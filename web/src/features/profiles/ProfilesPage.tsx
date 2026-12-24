@@ -34,7 +34,7 @@ export function ProfilesPage({
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<'activate' | 'refresh' | 'delete' | null>(null);
+  const [busyAction, setBusyAction] = useState<'activate' | 'refresh' | 'delete' | 'template' | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProfileItem | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -91,6 +91,42 @@ export function ProfilesPage({
       }
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(tr(`更新失败：${msg}`, `Update failed: ${msg}`), { duration: 8000 });
+    } finally {
+      setBusyId(null);
+      setBusyAction(null);
+    }
+  };
+
+  const handleEnableManagedRules = async (p: ProfileItem) => {
+    setBusyId(p.id);
+    setBusyAction('template');
+    try {
+      const res = await api.updateRuleTemplate({
+        profile_id: p.id,
+        rule_template: 'starline_standard',
+        apply: true,
+      });
+      if (res.reload_error) {
+        toast.warning(
+          t('profiles.shape.managedEnabledWarn', {
+            name: p.name,
+            error: res.reload_error,
+          }),
+        );
+      } else if (res.reloaded) {
+        toast.success(t('profiles.shape.managedEnabledReloaded', { name: p.name }));
+      } else {
+        toast.success(t('profiles.shape.managedEnabledSaved', { name: p.name }));
+      }
+      onRefresh();
+    } catch (err) {
+      const conflictPort = extractPortInUse(err);
+      if (conflictPort) {
+        onPortConflict?.(conflictPort);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(t('profiles.shape.managedEnableFailed', { error: msg }), { duration: 8000 });
     } finally {
       setBusyId(null);
       setBusyAction(null);
@@ -200,6 +236,7 @@ export function ProfilesPage({
               onActivate={(item) => void handleActivate(item)}
               onRefresh={(item) => void handleRefreshProfile(item)}
               onEditOverrides={setOverrideTarget}
+              onEnableManagedRules={(item) => void handleEnableManagedRules(item)}
               onDelete={(item) => {
                 setDeleteError(null);
                 setDeleteTarget(item);

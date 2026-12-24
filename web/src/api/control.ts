@@ -5,6 +5,7 @@ import type {
   DelayTestResponse,
   RoutingResponse,
   RuleMatchResult,
+  RuleStackResponse,
   RulesResponse,
   SetModeRequest,
   SetModeResponse,
@@ -12,6 +13,10 @@ import type {
   SwitchProxyResponse,
   TimeWindow,
   UnpinProxyResponse,
+  UpdateGlobalRulesRequest,
+  UpdateGlobalRulesResponse,
+  UpdateRuleTemplateRequest,
+  UpdateRuleTemplateResponse,
 } from '../types';
 import { buildQuery, fetchJson } from './client';
 
@@ -68,4 +73,16 @@ export const controlApi = {
     params: { target: string; port?: number | string; network?: string },
     signal?: AbortSignal,
   ) => fetchJson<RuleMatchResult>(`/api/rules/match${buildQuery(params)}`, { signal }),
+  ruleStack: (signal?: AbortSignal) =>
+    fetchJson<RuleStackResponse>('/api/rules/stack', { signal }),
+  updateGlobalRules: (body: UpdateGlobalRulesRequest) =>
+    fetchJson<UpdateGlobalRulesResponse>('/api/rules/global', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  updateRuleTemplate: (body: UpdateRuleTemplateRequest) =>
+    fetchJson<UpdateRuleTemplateResponse>('/api/rules/template', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
 };

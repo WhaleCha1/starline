@@ -83,6 +83,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		// P2-A control plane
 		newProfileCmd(opts),
 		newOverrideCmd(opts),
+		newRulesCmd(opts),
 		kernelCmd,
 		newSysproxyCmd(opts),
 		newRollbackCmd(opts),

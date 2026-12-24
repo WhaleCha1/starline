@@ -24,6 +24,7 @@ import (
 	"starline/internal/kernel"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
+	"starline/internal/nodes"
 	"starline/internal/probe"
 	"starline/internal/profile"
 	"starline/internal/redact"
@@ -280,6 +281,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/config/publish", s.handleConfigPublish)
 	s.mux.HandleFunc("PUT /api/mode", s.handleSetMode)
 	s.mux.HandleFunc("GET /api/rules", s.handleRules)
+	s.mux.HandleFunc("GET /api/rules/stack", s.handleGetRuleStack)
+	s.mux.HandleFunc("PUT /api/rules/global", s.handlePutGlobalRules)
+	s.mux.HandleFunc("PUT /api/rules/template", s.handlePutRuleTemplate)
 	s.mux.HandleFunc("GET /api/rules/match", s.handleRulesMatch)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
 	s.mux.HandleFunc("GET /api/logs/stream", s.handleLogsStream)
@@ -899,13 +903,20 @@ func resolveProxyChainHops(
 			if !ok {
 				alive = true
 			}
+			parsed := nodes.ParseNodeLabel(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
-				Name:       cur,
-				Type:       nodeType,
-				Kind:       "builtin",
-				DelayMS:    delay,
-				Alive:      alive,
-				Switchable: false,
+				Name:        cur,
+				Type:        nodeType,
+				Kind:        "builtin",
+				DelayMS:     delay,
+				Alive:       alive,
+				Switchable:  false,
+				CleanName:   parsed.CleanName,
+				ProviderTag: parsed.ProviderTag,
+				RegionCode:  parsed.RegionCode,
+				Protocol:    parsed.Protocol,
+				Multiplier:  parsed.Multiplier,
+				IsInfoNode:  parsed.IsInfoNode,
 			})
 			break
 		}
@@ -915,13 +926,20 @@ func resolveProxyChainHops(
 			if delay == 0 {
 				delay = latestDelayFromProxy(proxyMap, cur)
 			}
+			parsed := nodes.ParseNodeLabel(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
-				Name:       cur,
-				Type:       nodeType,
-				Kind:       "group",
-				DelayMS:    delay,
-				Alive:      alive,
-				Switchable: true,
+				Name:        cur,
+				Type:        nodeType,
+				Kind:        "group",
+				DelayMS:     delay,
+				Alive:       alive,
+				Switchable:  true,
+				CleanName:   parsed.CleanName,
+				ProviderTag: parsed.ProviderTag,
+				RegionCode:  parsed.RegionCode,
+				Protocol:    parsed.Protocol,
+				Multiplier:  parsed.Multiplier,
+				IsInfoNode:  parsed.IsInfoNode,
 			})
 			cur = strings.TrimSpace(info.Now)
 			continue
@@ -932,6 +950,7 @@ func resolveProxyChainHops(
 			dp = strings.TrimSpace(nm.DialerProxy)
 		}
 		if dp != "" {
+			parsed := nodes.ParseNodeLabel(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
 				Name:        cur,
 				Type:        nodeType,
@@ -940,18 +959,31 @@ func resolveProxyChainHops(
 				Alive:       alive,
 				DialerProxy: dp,
 				Switchable:  false,
+				CleanName:   parsed.CleanName,
+				ProviderTag: parsed.ProviderTag,
+				RegionCode:  parsed.RegionCode,
+				Protocol:    parsed.Protocol,
+				Multiplier:  parsed.Multiplier,
+				IsInfoNode:  parsed.IsInfoNode,
 			})
 			cur = dp
 			continue
 		}
 
+		parsed := nodes.ParseNodeLabel(cur, nodeType)
 		hops = append(hops, ProxyChainHopDTO{
-			Name:       cur,
-			Type:       nodeType,
-			Kind:       "leaf",
-			DelayMS:    delay,
-			Alive:      alive,
-			Switchable: false,
+			Name:        cur,
+			Type:        nodeType,
+			Kind:        "leaf",
+			DelayMS:     delay,
+			Alive:       alive,
+			Switchable:  false,
+			CleanName:   parsed.CleanName,
+			ProviderTag: parsed.ProviderTag,
+			RegionCode:  parsed.RegionCode,
+			Protocol:    parsed.Protocol,
+			Multiplier:  parsed.Multiplier,
+			IsInfoNode:  parsed.IsInfoNode,
 		})
 		break
 	}
@@ -1013,12 +1045,19 @@ func buildProxyMemberMeta(
 		if delay == 0 && isGroup {
 			delay = latestDelayFromProxy(proxyMap, member)
 		}
+		parsed := nodes.ParseNodeLabel(member, mType)
 		meta[member] = ProxyMemberMetaDTO{
 			Type:        mType,
 			DelayMS:     delay,
 			Alive:       alive,
 			IsGroup:     isGroup,
 			DialerProxy: dp,
+			CleanName:   parsed.CleanName,
+			ProviderTag: parsed.ProviderTag,
+			RegionCode:  parsed.RegionCode,
+			Protocol:    parsed.Protocol,
+			Multiplier:  parsed.Multiplier,
+			IsInfoNode:  parsed.IsInfoNode,
 		}
 	}
 	return meta

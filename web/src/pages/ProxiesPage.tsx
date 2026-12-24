@@ -31,6 +31,7 @@ import {
   isGroupChained,
   isGroupDialerChained,
   parseProxyLabel,
+  parseProxyLabelWithMeta,
 } from '../lib/proxyDisplay';
 import {
   Badge,
@@ -97,6 +98,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const groupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const handledGroupParamRef = useRef<string | null>(null);
+  const userToggledExpandRef = useRef(false);
 
   const [pendingSwitch, setPendingSwitch] = useState<{
     group: ProxyGroup;
@@ -172,6 +174,22 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
   const visibleGroups = useMemo(() => groups.filter((g) => !g.hidden), [groups]);
 
+  const businessGroups = useMemo(
+    () => visibleGroups.filter((g) => classifySection(g) === 'business'),
+    [visibleGroups],
+  );
+
+  // Auto-expand the first business group for sparse subscriptions (1–4 groups)
+  // unless the user manually toggled expansion or navigated via ?group=.
+  useEffect(() => {
+    if (targetGroupParam) return;
+    if (userToggledExpandRef.current) return;
+    if (expandedGroup !== null) return;
+    if (businessGroups.length > 0 && businessGroups.length <= 4) {
+      setExpandedGroup(businessGroups[0].name);
+    }
+  }, [businessGroups, expandedGroup, targetGroupParam]);
+
   const chainedGroupCount = useMemo(
     () => visibleGroups.filter((g) => isGroupChained(g, groupByName)).length,
     [visibleGroups, groupByName],
@@ -218,7 +236,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         (g.all ?? []).some(
           (m) =>
             m.toLowerCase().includes(q) ||
-            parseProxyLabel(m).cleanName.toLowerCase().includes(q),
+            parseProxyLabelWithMeta(m, g.member_meta?.[m]).cleanName.toLowerCase().includes(q),
         )
       ) {
         return true;
@@ -227,7 +245,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       return chain.some(
         (h) =>
           h.name.toLowerCase().includes(q) ||
-          parseProxyLabel(h.name).cleanName.toLowerCase().includes(q),
+          parseProxyLabelWithMeta(h.name, h).cleanName.toLowerCase().includes(q),
       );
     });
   }, [visibleGroups, query, viewFilter, pinnedNodes, groupByName]);
@@ -446,6 +464,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   }, [filteredGroups, testingAllProgress, preset, onRefresh, t]);
 
   const toggleExpandCard = useCallback((groupName: string) => {
+    userToggledExpandRef.current = true;
     setExpandedGroup((prev) => {
       if (prev === groupName) {
         return null;
@@ -855,7 +874,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               <span className="cjk-truncate">
                                 {t('proxies.cacheDiverged')}
                                 {g.configured_first
-                                  ? ` (${parseProxyLabel(g.configured_first).cleanName})`
+                                  ? ` (${parseProxyLabelWithMeta(g.configured_first, g.member_meta?.[g.configured_first]).cleanName})`
                                   : ''}
                               </span>
                             </div>
@@ -945,7 +964,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                     const selected = rawMember === activeHopGroup.now;
                                     const isFav = activeHopPinnedSet.has(rawMember);
                                     const meta = activeHopMeta[rawMember];
-                                    const parsed = parseProxyLabel(rawMember, meta?.type);
+                                    const parsed = parseProxyLabelWithMeta(rawMember, meta);
                                     const nodeKey = `${activeHopGroup.name}::${rawMember}`;
                                     const isTestingNode = testingNodeKey === nodeKey;
                                     const nodeSnap = nodeDelays[nodeKey];

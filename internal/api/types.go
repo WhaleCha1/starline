@@ -7,6 +7,7 @@ import (
 	"starline/internal/compiler"
 	"starline/internal/config"
 	"starline/internal/kernel"
+	"starline/internal/nodes"
 	"starline/internal/probe"
 	"starline/internal/rules"
 	"starline/internal/sysproxy"
@@ -205,6 +206,12 @@ type ProxyChainHopDTO struct {
 	Alive       bool   `json:"alive"`
 	DialerProxy string `json:"dialer_proxy,omitempty"`
 	Switchable  bool   `json:"switchable"`
+	CleanName   string `json:"clean_name,omitempty"`
+	ProviderTag string `json:"provider_tag,omitempty"`
+	RegionCode  string `json:"region_code,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Multiplier  string `json:"multiplier,omitempty"`
+	IsInfoNode  bool   `json:"is_info_node,omitempty"`
 }
 
 type ProxyMemberMetaDTO struct {
@@ -213,6 +220,12 @@ type ProxyMemberMetaDTO struct {
 	Alive       bool   `json:"alive"`
 	IsGroup     bool   `json:"is_group"`
 	DialerProxy string `json:"dialer_proxy,omitempty"`
+	CleanName   string `json:"clean_name,omitempty"`
+	ProviderTag string `json:"provider_tag,omitempty"`
+	RegionCode  string `json:"region_code,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Multiplier  string `json:"multiplier,omitempty"`
+	IsInfoNode  bool   `json:"is_info_node,omitempty"`
 }
 
 type ProxyGroupDTO struct {
@@ -532,12 +545,85 @@ type SetModeResponse struct {
 }
 
 type RuleEntry struct {
-	Index    int    `json:"index"`
-	Type     string `json:"type"`
-	Payload  string `json:"payload"`
-	Proxy    string `json:"proxy"`
-	Size     int    `json:"size,omitempty"`
-	HitCount int    `json:"hit_count"`
+	Index       int    `json:"index"`
+	Type        string `json:"type"`
+	Payload     string `json:"payload"`
+	Proxy       string `json:"proxy"`
+	Size        int    `json:"size,omitempty"`
+	HitCount    int    `json:"hit_count"`
+	SourceLayer string `json:"source_layer,omitempty"` // "global" | "profile_override" | "managed_ruleset" | "managed_patch" | "profile_base"
+}
+
+type ManagedModuleInfo struct {
+	ID                string   `json:"id"`
+	Enabled           bool     `json:"enabled"`
+	TargetGroup       string   `json:"target_group"`
+	Providers         []string `json:"providers"`
+	BuiltinPatchCount int      `json:"builtin_patch_count"`
+}
+
+type RuleTemplateConfig struct {
+	EnableAI          bool   `json:"enable_ai"`
+	EnableDev         bool   `json:"enable_dev"`
+	EnableStreaming   bool   `json:"enable_streaming"`
+	EnableIM          bool   `json:"enable_im"`
+	EnableAdsBlock    bool   `json:"enable_ads_block"`
+	EnableChinaDirect bool   `json:"enable_china_direct"`
+	RulesetMirror     string `json:"ruleset_mirror"`
+}
+
+type RuleStackResponse struct {
+	ActiveProfileID     string              `json:"active_profile_id"`
+	ActiveProfileName   string              `json:"active_profile_name"`
+	RuleTemplate        string              `json:"rule_template"`
+	TemplateConfig      RuleTemplateConfig  `json:"template_config"`
+	ProfileShape        *nodes.ProfileShape `json:"profile_shape,omitempty"`
+	GlobalRules         []string            `json:"global_rules"`
+	ProfilePrependRules []string            `json:"profile_prepend_rules"`
+	ManagedModules      []ManagedModuleInfo `json:"managed_modules"`
+}
+
+type UpdateGlobalRulesRequest struct {
+	Rules []string `json:"rules"`
+	Apply *bool    `json:"apply,omitempty"`
+}
+
+type UpdateGlobalRulesResponse struct {
+	OK            bool                  `json:"ok"`
+	Rules         []string              `json:"rules"`
+	GlobalRules   []string              `json:"global_rules,omitempty"`
+	Stack         *RuleStackResponse    `json:"stack,omitempty"`
+	Reloaded      bool                  `json:"reloaded"`
+	ReloadError   string                `json:"reload_error,omitempty"`
+	Warnings      []string              `json:"warnings,omitempty"`
+	Invariants    *cfgcheck.CheckResult `json:"invariants,omitempty"`
+	FilteredCount int                   `json:"filtered_count"`
+}
+
+type UpdateRuleTemplateRequest struct {
+	ProfileID         string  `json:"profile_id,omitempty"`
+	RuleTemplate      string  `json:"rule_template"`
+	EnableAI          *bool   `json:"enable_ai,omitempty"`
+	EnableDev         *bool   `json:"enable_dev,omitempty"`
+	EnableStreaming   *bool   `json:"enable_streaming,omitempty"`
+	EnableIM          *bool   `json:"enable_im,omitempty"`
+	EnableAdsBlock    *bool   `json:"enable_ads_block,omitempty"`
+	EnableChinaDirect *bool   `json:"enable_china_direct,omitempty"`
+	RulesetMirror     *string `json:"ruleset_mirror,omitempty"`
+	Apply             *bool   `json:"apply,omitempty"`
+}
+
+type UpdateRuleTemplateResponse struct {
+	OK             bool                  `json:"ok"`
+	ProfileID      string                `json:"profile_id"`
+	RuleTemplate   string                `json:"rule_template"`
+	TemplateConfig RuleTemplateConfig    `json:"template_config"`
+	Stack          *RuleStackResponse    `json:"stack,omitempty"`
+	Reloaded       bool                  `json:"reloaded"`
+	ReloadError    string                `json:"reload_error,omitempty"`
+	Warnings       []string              `json:"warnings,omitempty"`
+	Invariants     *cfgcheck.CheckResult `json:"invariants,omitempty"`
+	FilteredCount  int                   `json:"filtered_count"`
 }
 
 type RuleProviderInfo struct {
@@ -683,10 +769,12 @@ type ProfileDTO struct {
 	DownloadBytes     int64    `json:"download_bytes"`
 	TotalBytes        int64    `json:"total_bytes"`
 	ExpireAt          string   `json:"expire_at,omitempty"`
-	Active            bool     `json:"active"`
-	Warnings          []string `json:"warnings"`
-	CreatedAt         string   `json:"created_at,omitempty"`
-	UpdatedAt         string   `json:"updated_at,omitempty"`
+	Active            bool                `json:"active"`
+	Warnings          []string            `json:"warnings"`
+	Shape             *nodes.ProfileShape `json:"shape,omitempty"`
+	RuleTemplate      string              `json:"rule_template,omitempty"`
+	CreatedAt         string              `json:"created_at,omitempty"`
+	UpdatedAt         string              `json:"updated_at,omitempty"`
 }
 
 type ProfilesListResponse struct {

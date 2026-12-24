@@ -20,7 +20,9 @@ description: >-
 - Leave auth resolution to `starlinectl.exe` (reads default `%LOCALAPPDATA%\starline\run\control.token` or env automatically); **do not** inspect or pass the raw token in commands or replies.
 - Use `starline.exe` only for daemon-unique flags not present in `starlinectl`: `probe --follow` (blocking wait), `validate [--live]`, `config check`, or `config publish`.
 
-## 2. Read-Only 4-Step Diagnosis SOP
+## 2. Core 4-Object Model & Read-Only 4-Step Diagnosis SOP
+
+Starline separates control into four orthogonal objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (3-tier stack: global pinned rules -> profile prepend overrides -> rule template / managed rulesets + profile base), and **`connections`** (live sessions, drops, timeline).
 
 Run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
 
@@ -43,10 +45,11 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
 3. **Deterministic Route & Active Connection Inspection**
    ```powershell
    starlinectl.exe route <domain>:443 --json
+   starlinectl.exe rules stack --json
    starlinectl.exe active --host <domain> --json
    starlinectl.exe routing --group <group> --json
    ```
-   `route` evaluates live `/rules` without initiating DNS. Inspect `rationale` and `isolation_status`.
+   `route` evaluates live `/rules` without initiating DNS; `rules stack` shows active profile shape, template mode, global rules, and managed modules. Inspect `rationale` and `isolation_status`.
    *Done when*: matched rule, target chain, and live connection state are identified.
 
 4. **Redacted Diagnostic Bundle (only when requested or for offline escalation)**
@@ -72,7 +75,13 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
 
 **Other mutations** (still run `--dry-run --json` first; execute only within user-requested scope):
 - Traffic/probe: `unpin <group>`, `delay <group|node> [--preset gstatic_204|cloudflare_204] [--timeout-ms 5000] [--group|--node]`, `probe [--wait 10..240] [--host www.gstatic.com]` (async; returns ID), `mode <rule|global|direct>`.
-- Rules/overrides: `override get <profile_id>`, `override set <profile_id> [--preset balanced|long_conn] [--patch <json>] [--custom-yaml <file>] [--apply]`. For quick-rule inspection, pair with `route` and `routing`.
+- Rules/overrides:
+  - Read-only: `rules stack`, `rules global list`, `override get <profile_id>`.
+  - `rules global add <domain> --action <DIRECT|REJECT|group> [--match domain_suffix|domain] [--scope global|profile]` (default `scope: global`, `match: domain_suffix`).
+  - `rules global set [--rules <rule>...] [--rule <rule>...] [--file <path>] [--no-apply]` (repeatable flags preserve commas).
+  - `rules global remove <index-or-exact-rule> [--no-apply]` (1-based index or exact case-insensitive match).
+  - `rules template --mode <preserve|starline_standard> [--profile <id>] [--mirror jsdelivr|github] [--ai=true|false] [--dev=true|false] [--streaming=true|false] [--im=true|false] [--ads=true|false] [--china-direct=true|false] [--no-apply]` (only explicitly passed toggles are updated).
+  - `override set <profile_id> [--preset balanced|long_conn] [--patch <json>] [--custom-yaml <file>] [--apply]`.
 - Profiles/assets/ops: `profile list|get|add|activate|refresh|import-clash`, `kernel status|start|stop|restart|reload`, `sysproxy status|enable|disable|recover`, `rollback`, `assets status|sync`.
 
 *Never pass `--yes` silently; state the exact target and impact, then wait for explicit user approval.*

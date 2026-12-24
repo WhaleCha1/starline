@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
-import { RefreshCw, Search, Trash2, XCircle } from 'lucide-react';
+import { ArrowRight, RefreshCw, Search, Trash2, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api';
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 import type {
   ActiveConnection,
   CloseConnectionsScope,
   ConnSession,
   ProxyGroup,
+  RuleSourceLayer,
+  RuleStackResponse,
   TimeWindow,
 } from '../types';
 import {
@@ -22,8 +24,10 @@ import {
   isDirectChain,
   resolveCloseReason,
 } from '../lib/format';
+import { parseProxyLabel } from '../lib/proxyDisplay';
 import {
   Badge,
+  type BadgeTone,
   Button,
   ChainBreadcrumb,
   ConfirmAction,
@@ -35,8 +39,139 @@ import {
   Select,
 } from '../components/ui';
 
-type ConnTab = 'active' | 'sessions';
+type ConnTab = 'active' | 'grouped' | 'sessions';
+type GroupedBy = 'process' | 'host';
 type RouteScope = 'proxied' | 'all' | 'direct';
+
+const SOURCE_LAYER_TONE: Record<RuleSourceLayer, BadgeTone> = {
+  global: 'accent',
+  profile_override: 'info',
+  managed_patch: 'warn',
+  managed_ruleset: 'drift',
+  profile_base: 'neutral',
+};
+
+const SOURCE_LAYER_LABEL_KEYS: Record<RuleSourceLayer, TranslationKey> = {
+  global: 'rules.layer.global',
+  profile_override: 'rules.layer.profile_override',
+  managed_patch: 'rules.layer.managed_patch',
+  managed_ruleset: 'rules.layer.managed_ruleset',
+  profile_base: 'rules.layer.profile_base',
+};
+
+interface ParsedStackRule {
+  normType: string;
+  payload: string;
+}
+
+interface CompiledRuleStack {
+  globalRules: ParsedStackRule[];
+  profilePrependRules: ParsedStackRule[];
+  managedProviders: Set<string>;
+}
+
+function normalizeRuleType(raw: string | undefined | null): string {
+  return (raw ?? '').trim().replace(/[-_\s]/g, '').toLowerCase();
+}
+
+function parseStackRuleLine(raw: string): ParsedStackRule | null {
+  const parts = raw.split(',').map((p) => p.trim());
+  if (parts.length < 2) return null;
+  const normType = normalizeRuleType(parts[0]);
+  if (!normType) return null;
+  const payload = (parts[1] ?? '').toLowerCase();
+  return { normType, payload };
+}
+
+function compileRuleStack(stack: RuleStackResponse | null): CompiledRuleStack {
+  const globalRules: ParsedStackRule[] = [];
+  const profilePrependRules: ParsedStackRule[] = [];
+  const managedProviders = new Set<string>();
+  if (!stack) {
+    return { globalRules, profilePrependRules, managedProviders };
+  }
+  for (const line of stack.global_rules ?? []) {
+    const parsed = parseStackRuleLine(line);
+    if (parsed) globalRules.push(parsed);
+  }
+  for (const line of stack.profile_prepend_rules ?? []) {
+    const parsed = parseStackRuleLine(line);
+    if (parsed) profilePrependRules.push(parsed);
+  }
+  for (const mod of stack.managed_modules ?? []) {
+    for (const p of mod.providers ?? []) {
+      const clean = p.trim().toLowerCase();
+      if (clean) managedProviders.add(clean);
+    }
+  }
+  return { globalRules, profilePrependRules, managedProviders };
+}
+
+function matchCompiledRuleList(
+  rules: ParsedStackRule[],
+  normType: string,
+  payloadLower: string,
+  payloadFirst: string,
+): boolean {
+  for (const r of rules) {
+    if (r.normType !== normType) continue;
+    if (r.payload === payloadLower || r.payload === payloadFirst) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveConnRuleSourceLayer(
+  rule: string | undefined | null,
+  rulePayload: string | undefined | null,
+  compiled: CompiledRuleStack,
+): RuleSourceLayer | null {
+  const trimmedRule = (rule ?? '').trim();
+  if (!trimmedRule) return null;
+  const normType = normalizeRuleType(trimmedRule);
+  const payloadLower = (rulePayload ?? '').trim().toLowerCase();
+  const payloadFirst = payloadLower.split(',')[0].trim();
+
+  if (matchCompiledRuleList(compiled.globalRules, normType, payloadLower, payloadFirst)) {
+    return 'global';
+  }
+  if (matchCompiledRuleList(compiled.profilePrependRules, normType, payloadLower, payloadFirst)) {
+    return 'profile_override';
+  }
+  if (
+    normType === 'ruleset' &&
+    (payloadFirst.startsWith('sl-') || compiled.managedProviders.has(payloadFirst))
+  ) {
+    return 'managed_ruleset';
+  }
+  return 'profile_base';
+}
+
+function formatRuleDisplay(rule: string | undefined | null, payload: string | undefined | null): string {
+  const r = (rule ?? '').trim();
+  const p = (payload ?? '').trim();
+  if (!r) return '—';
+  if (!p) return r;
+  return `${r}(${p})`;
+}
+
+interface AggregatedConnGroup {
+  key: string;
+  isUnknown: boolean;
+  displayLabel: string;
+  count: number;
+  peerCount: number;
+  upBytes: number;
+  downBytes: number;
+  totalBytes: number;
+  maxDurationMs: number;
+  topDomain: string | null;
+  dominantRule: string;
+  dominantRulePayload: string;
+  dominantLayer: RuleSourceLayer | null;
+  dominantChain: string[];
+}
 
 const TERMINAL_PROXY_NAMES = new Set([
   'DIRECT',
@@ -143,6 +278,7 @@ export function ConnectionsPage({
   const initialQuery = searchParams.get('q')?.trim() ?? '';
 
   const [tab, setTab] = useState<ConnTab>(defaultTab);
+  const [groupBy, setGroupBy] = useState<GroupedBy>('process');
   const [routeScope, setRouteScope] = useState<RouteScope>('proxied');
   const [query, setQuery] = useState(initialQuery);
   const [cliffOnly, setCliffOnly] = useState(initialCliffOnly);
@@ -152,6 +288,8 @@ export function ConnectionsPage({
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [closingId, setClosingId] = useState<string | null>(null);
   const [quickRulePendingRow, setQuickRulePendingRow] = useState<string | null>(null);
+  const [ruleStack, setRuleStack] = useState<RuleStackResponse | null>(null);
+  const [stackRefreshKey, setStackRefreshKey] = useState(0);
 
   const { options: proxyTargetOptions, defaultTarget: defaultProxyTarget } = useMemo(
     () => resolveQuickRuleProxyOptions(proxyGroups, defaultGroup),
@@ -190,6 +328,33 @@ export function ConnectionsPage({
       setCliffOnly(true);
     }
   }, [initialCliffOnly]);
+
+  // Fetch live rule stack once on mount and on manual refresh / quick-rule change
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+
+    api
+      .ruleStack(ctrl.signal)
+      .then((res) => {
+        if (!cancelled) setRuleStack(res);
+      })
+      .catch(() => {
+        // gracefully keep prior stack snapshot if unavailable
+      });
+
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [stackRefreshKey]);
+
+  const compiledRuleStack = useMemo(() => compileRuleStack(ruleStack), [ruleStack]);
+
+  const handleManualRefresh = useCallback(() => {
+    setStackRefreshKey((k) => k + 1);
+    onRefresh();
+  }, [onRefresh]);
 
   // Eagerly fetch total_count for the History tab badge even before clicking it
   useEffect(() => {
@@ -287,11 +452,159 @@ export function ConnectionsPage({
       return (
         (c.host ?? '').toLowerCase().includes(q) ||
         (c.process ?? '').toLowerCase().includes(q) ||
+        (c.rule ?? '').toLowerCase().includes(q) ||
         (c.rule_payload ?? '').toLowerCase().includes(q) ||
         (c.chain ?? []).some((h) => h.toLowerCase().includes(q))
       );
     });
   }, [activeConns, query, routeScope]);
+
+  const aggregatedGroups = useMemo<AggregatedConnGroup[]>(() => {
+    interface Acc {
+      key: string;
+      isUnknown: boolean;
+      displayLabel: string;
+      count: number;
+      peers: Set<string>;
+      upBytes: number;
+      downBytes: number;
+      maxDurationMs: number;
+      domains: Map<string, number>;
+      rules: Map<string, { rule: string; payload: string; count: number; layer: RuleSourceLayer | null }>;
+      chains: Map<string, { chain: string[]; count: number }>;
+    }
+    const map = new Map<string, Acc>();
+    const unknownProcLabel = t('connections.grouped.unknownProcess');
+
+    for (const c of filteredActive) {
+      const rawHost = c.host || `${c.dst_ip}:${c.dst_port}`;
+      const rawProc = (c.process ?? '').trim();
+      const isUnknown = groupBy === 'process' && !rawProc;
+      const key = groupBy === 'process' ? (rawProc || '__unknown_process__') : rawHost;
+      const displayLabel = groupBy === 'process' ? (rawProc || unknownProcLabel) : rawHost;
+
+      let acc = map.get(key);
+      if (!acc) {
+        acc = {
+          key,
+          isUnknown,
+          displayLabel,
+          count: 0,
+          peers: new Set<string>(),
+          upBytes: 0,
+          downBytes: 0,
+          maxDurationMs: 0,
+          domains: new Map<string, number>(),
+          rules: new Map(),
+          chains: new Map(),
+        };
+        map.set(key, acc);
+      }
+
+      acc.count += 1;
+      acc.upBytes += c.up_bytes;
+      acc.downBytes += c.down_bytes;
+      const dur = c.duration_ms + elapsedMs;
+      if (dur > acc.maxDurationMs) acc.maxDurationMs = dur;
+
+      if (groupBy === 'process') {
+        if (rawHost) acc.peers.add(rawHost);
+      } else {
+        acc.peers.add(rawProc || unknownProcLabel);
+      }
+
+      const validDomain = extractQuickRuleDomain(c.host);
+      if (validDomain) {
+        acc.domains.set(validDomain, (acc.domains.get(validDomain) ?? 0) + 1);
+      }
+
+      const ruleName = (c.rule ?? '').trim();
+      if (ruleName) {
+        const rulePayload = (c.rule_payload ?? '').trim();
+        const rKey = `${ruleName}\0${rulePayload}`;
+        const existing = acc.rules.get(rKey);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          acc.rules.set(rKey, {
+            rule: ruleName,
+            payload: rulePayload,
+            count: 1,
+            layer: resolveConnRuleSourceLayer(ruleName, rulePayload, compiledRuleStack),
+          });
+        }
+      }
+
+      const chainArr = c.chain ?? [];
+      if (chainArr.length > 0) {
+        const cKey = chainArr.join('\0');
+        const existing = acc.chains.get(cKey);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          acc.chains.set(cKey, { chain: chainArr, count: 1 });
+        }
+      }
+    }
+
+    const result: AggregatedConnGroup[] = [];
+    for (const acc of map.values()) {
+      let topDomain: string | null = null;
+      let topDomainCount = -1;
+      for (const [d, cnt] of acc.domains.entries()) {
+        if (cnt > topDomainCount) {
+          topDomainCount = cnt;
+          topDomain = d;
+        }
+      }
+
+      let domRule = '';
+      let domPayload = '';
+      let domLayer: RuleSourceLayer | null = null;
+      let domRuleCount = -1;
+      for (const r of acc.rules.values()) {
+        if (r.count > domRuleCount) {
+          domRuleCount = r.count;
+          domRule = r.rule;
+          domPayload = r.payload;
+          domLayer = r.layer;
+        }
+      }
+
+      let domChain: string[] = [];
+      let domChainCount = -1;
+      for (const ch of acc.chains.values()) {
+        if (ch.count > domChainCount) {
+          domChainCount = ch.count;
+          domChain = ch.chain;
+        }
+      }
+
+      result.push({
+        key: acc.key,
+        isUnknown: acc.isUnknown,
+        displayLabel: acc.displayLabel,
+        count: acc.count,
+        peerCount: acc.peers.size,
+        upBytes: acc.upBytes,
+        downBytes: acc.downBytes,
+        totalBytes: acc.upBytes + acc.downBytes,
+        maxDurationMs: acc.maxDurationMs,
+        topDomain,
+        dominantRule: domRule,
+        dominantRulePayload: domPayload,
+        dominantLayer: domLayer,
+        dominantChain: domChain,
+      });
+    }
+
+    result.sort((a, b) => {
+      if (b.totalBytes !== a.totalBytes) return b.totalBytes - a.totalBytes;
+      if (b.count !== a.count) return b.count - a.count;
+      return b.maxDurationMs - a.maxDurationMs;
+    });
+    return result;
+  }, [filteredActive, groupBy, elapsedMs, compiledRuleStack, t]);
 
   const handleCloseOne = useCallback(
     async (id: string) => {
@@ -321,6 +634,7 @@ export function ConnectionsPage({
           domain,
           match_type: 'domain_suffix',
           action,
+          scope: 'global',
         });
         const baseMsg = t('connections.quickRule.added', { rule: res.rule });
         if (res.reloaded) {
@@ -330,10 +644,9 @@ export function ConnectionsPage({
             `${baseMsg}${t('connections.quickRule.reloadWarn', { error: res.reload_error })}`,
           );
         } else {
-          toast.success(
-            `${baseMsg} ${pick('（已保存至覆写，内核启动后生效）', '(Saved to override; applies on next core start)')}`,
-          );
+          toast.success(`${baseMsg}${t('connections.quickRule.savedPending')}`);
         }
+        setStackRefreshKey((k) => k + 1);
         onRefresh();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -344,7 +657,7 @@ export function ConnectionsPage({
         setQuickRulePendingRow(null);
       }
     },
-    [onRefresh, pick, quickRulePendingRow, t],
+    [onRefresh, quickRulePendingRow, t],
   );
 
   const openBulkConfirm = async (scope: CloseConnectionsScope) => {
@@ -547,6 +860,30 @@ export function ConnectionsPage({
         },
       },
       {
+        id: 'rule',
+        header: t('connections.col.rule'),
+        accessorFn: (c) => formatRuleDisplay(c.rule, c.rule_payload),
+        cell: ({ row }) => {
+          const c = row.original;
+          const label = formatRuleDisplay(c.rule, c.rule_payload);
+          const layer = resolveConnRuleSourceLayer(c.rule, c.rule_payload, compiledRuleStack);
+          const showBadge =
+            layer === 'global' || layer === 'profile_override' || layer === 'managed_ruleset';
+          return (
+            <div className="flex flex-wrap items-center gap-1 min-w-[110px] max-w-[200px]">
+              <span className="font-mono text-micro text-text-2 cjk-truncate" title={label}>
+                {label}
+              </span>
+              {showBadge && layer && (
+                <Badge tone={SOURCE_LAYER_TONE[layer]} size="xs" className="px-1 h-4 text-micro">
+                  {t(SOURCE_LAYER_LABEL_KEYS[layer])}
+                </Badge>
+              )}
+            </div>
+          );
+        },
+      },
+      {
         id: 'chain',
         header: t('connections.col.chains'),
         enableSorting: false,
@@ -607,7 +944,7 @@ export function ConnectionsPage({
         },
       },
     ],
-    [elapsedMs, closingId, handleCloseOne, pick, renderQuickRuleControls, t],
+    [elapsedMs, closingId, compiledRuleStack, handleCloseOne, pick, renderQuickRuleControls, t],
   );
 
   const sessionColumns = useMemo<ColumnDef<ConnSession, unknown>[]>(
@@ -727,6 +1064,30 @@ export function ConnectionsPage({
         ),
       },
       {
+        id: 'rule',
+        header: t('connections.col.rule'),
+        accessorFn: (c) => formatRuleDisplay(c.rule, c.rule_payload),
+        cell: ({ row }) => {
+          const c = row.original;
+          const label = formatRuleDisplay(c.rule, c.rule_payload);
+          const layer = resolveConnRuleSourceLayer(c.rule, c.rule_payload, compiledRuleStack);
+          const showBadge =
+            layer === 'global' || layer === 'profile_override' || layer === 'managed_ruleset';
+          return (
+            <div className="flex flex-wrap items-center gap-1 min-w-[110px] max-w-[200px]">
+              <span className="font-mono text-micro text-text-2 cjk-truncate" title={label}>
+                {label}
+              </span>
+              {showBadge && layer && (
+                <Badge tone={SOURCE_LAYER_TONE[layer]} size="xs" className="px-1 h-4 text-micro">
+                  {t(SOURCE_LAYER_LABEL_KEYS[layer])}
+                </Badge>
+              )}
+            </div>
+          );
+        },
+      },
+      {
         id: 'chain',
         header: t('connections.col.chains'),
         enableSorting: false,
@@ -789,18 +1150,23 @@ export function ConnectionsPage({
             options={[
               {
                 value: 'active',
-                label: pick('活跃连接', 'Active'),
+                label: t('connections.tab.active'),
                 badge: activeConns.length,
               },
               {
+                value: 'grouped',
+                label: t('connections.tab.grouped'),
+                badge: aggregatedGroups.length > 0 ? aggregatedGroups.length : undefined,
+              },
+              {
                 value: 'sessions',
-                label: pick('历史会话', 'History'),
+                label: t('connections.tab.sessions'),
                 badge: sessionsTotalCount ?? (sessions.length > 0 ? sessions.length : undefined),
               },
             ]}
           />
 
-          {tab === 'active' && (
+          {(tab === 'active' || tab === 'grouped') && (
             <SegmentedSwitch<RouteScope>
               value={routeScope}
               onChange={setRouteScope}
@@ -814,6 +1180,19 @@ export function ConnectionsPage({
             />
           )}
 
+          {tab === 'grouped' && (
+            <SegmentedSwitch<GroupedBy>
+              value={groupBy}
+              onChange={setGroupBy}
+              size="sm"
+              ariaLabel={pick('聚合维度', 'Group dimension')}
+              options={[
+                { value: 'process', label: t('connections.grouped.byProcess') },
+                { value: 'host', label: t('connections.grouped.byHost') },
+              ]}
+            />
+          )}
+
           <div className="relative w-52 sm:w-60">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
             <input
@@ -821,9 +1200,9 @@ export function ConnectionsPage({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={
-                tab === 'active'
-                  ? t('connections.searchPlaceholder')
-                  : pick('过滤 host，例如 api.example.com', 'Filter host, e.g. api.example.com')
+                tab === 'sessions'
+                  ? pick('过滤 host，例如 api.example.com', 'Filter host, e.g. api.example.com')
+                  : t('connections.searchPlaceholder')
               }
               className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-2.5 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
             />
@@ -884,7 +1263,7 @@ export function ConnectionsPage({
           <Button
             variant="secondary"
             size="sm"
-            onClick={onRefresh}
+            onClick={handleManualRefresh}
             className="w-8 px-0"
             aria-label={t('common.refresh')}
           >
@@ -893,7 +1272,7 @@ export function ConnectionsPage({
         </div>
       </Panel>
 
-      {/* Solid high-performance DataTables (no backdrop-filter on scroll area) */}
+      {/* Solid high-performance views (no backdrop-filter on scroll area) */}
       {tab === 'active' ? (
         <DataTable<ActiveConnection>
           data={filteredActive}
@@ -903,7 +1282,7 @@ export function ConnectionsPage({
           onRowClick={(r) => navigate(`/routing?conn_id=${encodeURIComponent(r.id)}`)}
           loading={activeLoading}
           error={activeError}
-          onRetry={onRefresh}
+          onRetry={handleManualRefresh}
           emptyTitle={t('connections.empty')}
           emptyHint={pick(
             '流量建立后将按 1s 轮询更新持续与静默时长。',
@@ -911,6 +1290,217 @@ export function ConnectionsPage({
           )}
           maxHeightClass="max-h-[640px]"
         />
+      ) : tab === 'grouped' ? (
+        activeLoading && aggregatedGroups.length === 0 ? (
+          <div className="space-y-2.5">
+            {[0, 1, 2].map((i) => (
+              <Panel key={i} className="h-24 animate-pulse" padding="none" />
+            ))}
+          </div>
+        ) : aggregatedGroups.length === 0 ? (
+          <Panel padding="md" className="h-auto py-12 items-center text-center gap-2">
+            <p className="text-sm font-medium text-text">{t('connections.grouped.empty')}</p>
+            <p className="text-xs text-text-3">
+              {pick(
+                '切换路由范围或清空搜索词后查看聚合结果。',
+                'Adjust route filter or clear search to view aggregated groups.',
+              )}
+            </p>
+          </Panel>
+        ) : (
+          <div className="space-y-2.5">
+            {aggregatedGroups.map((grp) => {
+              const rowKey = `grouped:${groupBy}:${grp.key}`;
+              const ruleLabel = formatRuleDisplay(grp.dominantRule, grp.dominantRulePayload);
+              const cleanChain = grp.dominantChain.map((hop) => ({
+                raw: hop,
+                clean: parseProxyLabel(hop).cleanName,
+              }));
+              const isDirect = isDirectChain(grp.dominantChain);
+              const busy = quickRulePendingRow === rowKey;
+              const anyBusy = quickRulePendingRow !== null;
+
+              return (
+                <Panel
+                  key={rowKey}
+                  padding="sm"
+                  className="gap-2.5 bg-surface border border-line-subtle"
+                >
+                  {/* Row 1: Identity + Counts + Traffic + Duration */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span
+                        className="font-mono text-sm font-semibold text-text cjk-truncate max-w-[320px]"
+                        title={grp.displayLabel}
+                      >
+                        {grp.displayLabel}
+                      </span>
+                      <Badge tone="accent" size="xs" mono>
+                        {t('connections.grouped.conns', { count: grp.count })}
+                      </Badge>
+                      <Badge tone="neutral" size="xs" mono>
+                        {groupBy === 'process'
+                          ? t('connections.grouped.domains', { count: grp.peerCount })
+                          : t('connections.grouped.processes', { count: grp.peerCount })}
+                      </Badge>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums shrink-0">
+                      <span className="text-text-2 whitespace-nowrap">
+                        <span className="text-text-faint">↑</span>
+                        {formatBytes(grp.upBytes)}{' '}
+                        <span className="text-text-faint">/ ↓</span>
+                        {formatBytes(grp.downBytes)}
+                      </span>
+                      <span className="text-text-3 whitespace-nowrap">
+                        {t('connections.grouped.maxDuration', {
+                          duration: formatDuration(grp.maxDurationMs),
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Row 2: Dominant Rule + Source Layer Badge + Dominant Proxy Chain */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 flex-1 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-micro text-text-faint shrink-0">
+                          {t('connections.grouped.dominantRule')}
+                        </span>
+                        <span
+                          className="font-mono text-micro text-text-2 cjk-truncate max-w-[220px]"
+                          title={ruleLabel}
+                        >
+                          {ruleLabel}
+                        </span>
+                        {grp.dominantLayer && (
+                          <Badge
+                            tone={SOURCE_LAYER_TONE[grp.dominantLayer]}
+                            size="xs"
+                          >
+                            {t(SOURCE_LAYER_LABEL_KEYS[grp.dominantLayer])}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-micro text-text-faint shrink-0">
+                          {t('connections.grouped.dominantChain')}
+                        </span>
+                        {cleanChain.length === 0 ? (
+                          <span className="text-micro text-text-faint">—</span>
+                        ) : isDirect ? (
+                          <Badge tone="neutral" size="xs" mono className="text-text-faint">
+                            DIRECT
+                          </Badge>
+                        ) : (
+                          <span
+                            className="inline-flex flex-wrap items-center gap-1 min-w-0"
+                            title={grp.dominantChain.join(' › ')}
+                          >
+                            {cleanChain.map((hop, idx) => (
+                              <span
+                                key={`${hop.raw}-${idx}`}
+                                className="inline-flex items-center gap-1 min-w-0"
+                              >
+                                {idx > 0 && (
+                                  <ArrowRight
+                                    className="h-2.5 w-2.5 text-text-faint shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span
+                                  className={cn(
+                                    'text-micro cjk-truncate max-w-[140px]',
+                                    idx === cleanChain.length - 1
+                                      ? 'font-medium text-accent'
+                                      : 'text-text-2',
+                                  )}
+                                  title={hop.raw}
+                                >
+                                  {hop.clean}
+                                </span>
+                              </span>
+                            ))}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Quick Actions */}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {grp.topDomain && (
+                        <div
+                          className={cn(
+                            'inline-flex items-center rounded-md border border-line-subtle bg-sunken p-0.5 gap-0.5 shrink-0',
+                            busy && 'opacity-65',
+                          )}
+                          role="group"
+                          aria-label={t('connections.quickRule.aria', { host: grp.topDomain })}
+                        >
+                          <button
+                            type="button"
+                            disabled={anyBusy}
+                            onClick={() =>
+                              void handleAddQuickRule(rowKey, grp.topDomain!, 'DIRECT')
+                            }
+                            title={`DOMAIN-SUFFIX,${grp.topDomain},DIRECT`}
+                            className="h-6 rounded-sm px-2 text-micro font-medium text-text-2 hover:bg-ok-soft hover:text-ok transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {t('connections.grouped.setGlobalDirect')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={anyBusy}
+                            onClick={() =>
+                              void handleAddQuickRule(rowKey, grp.topDomain!, effectiveProxyTarget)
+                            }
+                            title={`DOMAIN-SUFFIX,${grp.topDomain},${effectiveProxyTarget}`}
+                            className="h-6 rounded-sm px-2 text-micro font-medium text-text-2 hover:bg-accent-soft hover:text-accent transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {t('connections.quickRule.proxy')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={anyBusy}
+                            onClick={() =>
+                              void handleAddQuickRule(rowKey, grp.topDomain!, 'REJECT')
+                            }
+                            title={`DOMAIN-SUFFIX,${grp.topDomain},REJECT`}
+                            className="h-6 rounded-sm px-2 text-micro font-medium text-text-2 hover:bg-err-soft hover:text-err transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {t('connections.quickRule.reject')}
+                          </button>
+                        </div>
+                      )}
+
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        className="h-7 px-2.5 text-micro"
+                        onClick={() => {
+                          const targetQuery = grp.isUnknown
+                            ? (grp.topDomain ?? '')
+                            : grp.key;
+                          setQuery(targetQuery);
+                          setTab('active');
+                        }}
+                      >
+                        {t('connections.grouped.viewDetails')}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {groupBy === 'process' && grp.topDomain && (
+                    <div className="text-micro text-text-faint font-mono cjk-truncate">
+                      {t('connections.grouped.topDomainRule', { domain: grp.topDomain })}
+                    </div>
+                  )}
+                </Panel>
+              );
+            })}
+          </div>
+        )
       ) : (
         <DataTable<ConnSession>
           data={sessions}
@@ -920,7 +1510,7 @@ export function ConnectionsPage({
           onRowClick={(s) => navigate(`/routing?conn_id=${encodeURIComponent(s.conn_id || s.id)}`)}
           loading={sessionsLoading}
           error={sessionsError}
-          onRetry={onRefresh}
+          onRetry={handleManualRefresh}
           emptyTitle={pick('当前筛选条件下暂无历史会话', 'No history sessions match current filters')}
           emptyHint={pick(
             `时间窗口：${windowRange} · 连接关闭后自动记录至本地历史数据。`,

@@ -13,8 +13,20 @@ export interface ParsedProxyLabel {
   protocol?: string;
   /** Traffic multiplier tag (e.g. 0.1x, 0.5x, 2x, 4x). */
   multiplier?: string;
+  /** True when backend identifies this node as an informational/status placeholder. */
+  isInfoNode?: boolean;
   /** True for builtin Mihomo targets (DIRECT / REJECT / REJECT-DROP / PASS / COMPATIBLE). */
   isBuiltin?: boolean;
+}
+
+export interface ProxyLabelMeta {
+  type?: string;
+  clean_name?: string;
+  provider_tag?: string;
+  region_code?: string;
+  protocol?: string;
+  multiplier?: string;
+  is_info_node?: boolean;
 }
 
 const BUILTIN_NAMES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
@@ -373,6 +385,46 @@ export function parseProxyLabel(rawName: string, protocolType?: string): ParsedP
     regionCode,
     protocol,
     multiplier,
+  };
+}
+
+/**
+ * Prefer backend single-source-of-truth normalized fields when `meta?.clean_name`
+ * is present, falling back seamlessly to local `parseProxyLabel` when absent.
+ */
+export function parseProxyLabelWithMeta(
+  rawName: string,
+  meta?: ProxyLabelMeta,
+): ParsedProxyLabel {
+  const raw = rawName ?? '';
+  const trimmed = raw.trim();
+  const cleanFromMeta = meta?.clean_name?.trim();
+  if (!cleanFromMeta) {
+    const parsed = parseProxyLabel(rawName, meta?.type);
+    return meta?.is_info_node ? { ...parsed, isInfoNode: true } : parsed;
+  }
+
+  const upperRaw = trimmed.toUpperCase();
+  if (BUILTIN_NAMES.has(upperRaw)) {
+    return {
+      raw,
+      cleanName: upperRaw,
+      isBuiltin: true,
+    };
+  }
+
+  const protocol = meta?.protocol
+    ? normalizeProtocol(meta.protocol) || meta.protocol.trim()
+    : normalizeProtocol(meta?.type);
+
+  return {
+    raw,
+    cleanName: cleanFromMeta,
+    providerTag: meta?.provider_tag?.trim() || undefined,
+    regionCode: meta?.region_code?.trim() || undefined,
+    protocol: protocol || undefined,
+    multiplier: meta?.multiplier?.trim() || undefined,
+    isInfoNode: meta?.is_info_node || undefined,
   };
 }
 

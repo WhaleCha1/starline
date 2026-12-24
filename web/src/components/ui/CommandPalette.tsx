@@ -51,11 +51,11 @@ const NAV_COMMANDS: ReadonlyArray<{
 }> = [
   { path: '/', labelKey: 'cmd.nav.home', keywords: ['home', 'overview', 'dashboard', 'status', '首页'], icon: Home },
   { path: '/proxies', labelKey: 'cmd.nav.proxies', keywords: ['proxy', 'group', 'node', 'delay', '线路'], icon: Layers },
+  { path: '/rules', labelKey: 'cmd.nav.rules', keywords: ['rule', 'stack', 'template', 'match', 'simulate', '规则', '分流'], icon: ListFilter },
   { path: '/profiles', labelKey: 'cmd.nav.profiles', keywords: ['profile', 'subscription', 'sub', 'import', 'override', '订阅'], icon: Rss },
-  { path: '/diagnostics', labelKey: 'cmd.nav.diagnostics', keywords: ['diag', 'cliff', 'probe', 'histogram', 'connections', 'logs', 'rules', '诊断'], icon: Stethoscope },
+  { path: '/diagnostics', labelKey: 'cmd.nav.diagnostics', keywords: ['diag', 'cliff', 'probe', 'histogram', 'connections', 'logs', '诊断'], icon: Stethoscope },
   { path: '/settings', labelKey: 'cmd.nav.settings', keywords: ['setting', 'theme', 'density', 'guide', 'config', 'tun', '设置'], icon: Settings },
   { path: '/routing', labelKey: 'cmd.nav.routing', keywords: ['route', 'flow', 'topology', '路由'], icon: GitBranch },
-  { path: '/rules', labelKey: 'cmd.nav.rules', keywords: ['rule', 'match', 'simulate', '规则'], icon: ListFilter },
 ];
 
 export function CommandPalette({

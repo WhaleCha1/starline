@@ -67,6 +67,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 		"domain":     "  Example.COM:443  ",
 		"match_type": "domain_suffix",
 		"action":     "direct",
+		"scope":      "profile",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("quick-rule (stopped): want 200, got %d (%s)", resp.StatusCode, raw)
@@ -75,7 +76,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 	if err := json.Unmarshal(raw, &qr); err != nil {
 		t.Fatalf("decode quick-rule: %v", err)
 	}
-	if !qr.OK || qr.Rule != "DOMAIN-SUFFIX,example.com,DIRECT" || qr.Reloaded {
+	if !qr.OK || qr.Scope != "profile" || qr.Rule != "DOMAIN-SUFFIX,example.com,DIRECT" || qr.Reloaded {
 		t.Fatalf("unexpected quick-rule response: %+v", qr)
 	}
 	activeBytes, err := os.ReadFile(filepath.Join(srv.configDir, "active.yaml"))
@@ -95,6 +96,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 		"domain":     "example.com",
 		"match_type": "domain_suffix",
 		"action":     "DIRECT",
+		"scope":      "profile",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("duplicate quick-rule: want 200, got %d (%s)", resp.StatusCode, raw)
@@ -112,6 +114,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 		"domain":     "example.com",
 		"match_type": "domain_suffix",
 		"action":     "REJECT",
+		"scope":      "profile",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update quick-rule: want 200, got %d (%s)", resp.StatusCode, raw)
@@ -126,6 +129,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 		"domain":     "api.example.com",
 		"match_type": "domain",
 		"action":     "PROXY",
+		"scope":      "profile",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("second quick-rule: want 200, got %d (%s)", resp.StatusCode, raw)
@@ -152,6 +156,7 @@ func TestQuickRuleWorkflowDedupUpdateAndRollback(t *testing.T) {
 		"domain":     "fail.example.org",
 		"match_type": "domain_suffix",
 		"action":     "DIRECT",
+		"scope":      "profile",
 	})
 	fk.reloadErr = nil
 	if resp.StatusCode != http.StatusUnprocessableEntity {

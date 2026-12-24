@@ -55,6 +55,20 @@ export interface ConfigPublishResult {
 export type ProfileKind = 'remote' | 'local' | 'clash_import';
 export type OverridePreset = 'balanced' | 'long_conn';
 
+export interface ProfileShape {
+  kind: 'curated' | 'raw_nodes' | 'minimal';
+  proxy_count: number;
+  usable_proxy_count: number;
+  info_node_count: number;
+  group_count: number;
+  rule_count: number;
+  rule_provider_count: number;
+  has_dialer_chain: boolean;
+  has_proxy_providers: boolean;
+  regions: string[];
+  suggest_managed_rules: boolean;
+}
+
 export interface ProfileItem {
   id: string;
   name: string;
@@ -73,6 +87,8 @@ export interface ProfileItem {
   active: boolean;
   warnings?: string[];
   has_unsupported_scripts?: boolean;
+  shape?: ProfileShape;
+  rule_template?: 'preserve' | 'starline_standard' | string;
   created_at?: string;
   updated_at?: string;
 }
@@ -139,6 +155,14 @@ export interface ProfileTypedPatch {
   extra_exclude?: string[];
   disable_default_info_exclude?: boolean;
   prepend_rules?: string[];
+  rule_template?: 'preserve' | 'starline_standard';
+  enable_ai?: boolean;
+  enable_dev?: boolean;
+  enable_streaming?: boolean;
+  enable_im?: boolean;
+  enable_ads_block?: boolean;
+  enable_china_direct?: boolean;
+  ruleset_mirror?: 'jsdelivr' | 'github';
 }
 
 export interface ProfileOverride {
@@ -162,12 +186,15 @@ export interface QuickRuleRequest {
   domain: string;
   match_type: QuickRuleMatchType;
   action: string;
+  scope?: 'global' | 'profile';
 }
 
 export interface QuickRuleResponse {
   ok: boolean;
   rule: string;
   prepend_rules: string[];
+  scope?: 'global' | 'profile';
+  global_rules?: string[];
   reloaded?: boolean;
   reload_error?: string;
 }

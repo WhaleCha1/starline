@@ -15,6 +15,12 @@ export interface ProxyChainHop {
   alive: boolean;
   dialer_proxy?: string;
   switchable: boolean;
+  clean_name?: string;
+  provider_tag?: string;
+  region_code?: string;
+  protocol?: string;
+  multiplier?: string;
+  is_info_node?: boolean;
 }
 
 export interface ProxyMemberMeta {
@@ -23,6 +29,12 @@ export interface ProxyMemberMeta {
   alive: boolean;
   is_group: boolean;
   dialer_proxy?: string;
+  clean_name?: string;
+  provider_tag?: string;
+  region_code?: string;
+  protocol?: string;
+  multiplier?: string;
+  is_info_node?: boolean;
 }
 export type DelayHealth = 'ok' | 'warn' | 'err' | 'unknown';
 export type DelayPreset = 'gstatic_204' | 'cloudflare_204';

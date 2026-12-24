@@ -19,6 +19,7 @@ import (
 	"starline/internal/compiler"
 	"starline/internal/kernel"
 	"starline/internal/netguard"
+	"starline/internal/nodes"
 	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/store"
@@ -145,6 +146,13 @@ func (s *Server) toProfileDTO(rec store.ProfileRecord) ProfileDTO {
 		TotalBytes:        rec.TotalBytes,
 		Active:            rec.Active,
 		Warnings:          warnings,
+		RuleTemplate:      compiler.RuleTemplatePreserve,
+	}
+	if len(rec.ContentYAMLEnc) > 0 {
+		if plain, err := s.decryptBytes(rec.ContentYAMLEnc); err == nil {
+			shape := nodes.InspectProfileYAML(plain)
+			dto.Shape = &shape
+		}
 	}
 	if !rec.LastUpdatedAt.IsZero() {
 		dto.LastUpdatedAt = store.FormatTime(rec.LastUpdatedAt)
@@ -157,6 +165,19 @@ func (s *Server) toProfileDTO(rec store.ProfileRecord) ProfileDTO {
 	}
 	if !rec.UpdatedAt.IsZero() {
 		dto.UpdatedAt = store.FormatTime(rec.UpdatedAt)
+	}
+	return dto
+}
+
+func (s *Server) toProfileDTOWithCtx(ctx context.Context, rec store.ProfileRecord) ProfileDTO {
+	dto := s.toProfileDTO(rec)
+	if s.store != nil {
+		if ov, err := s.store.GetProfileOverride(ctx, rec.ID); err == nil && strings.TrimSpace(ov.PatchJSON) != "" {
+			var patch compiler.TypedPatch
+			if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
+				dto.RuleTemplate = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
+			}
+		}
 	}
 	return dto
 }
@@ -224,6 +245,18 @@ func (s *Server) resolveConfigDir() string {
 }
 
 func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord) (compiler.CompileResult, error) {
+	var globalRules []string
+	if s.store != nil {
+		var err error
+		globalRules, err = s.store.GetGlobalRules(ctx)
+		if err != nil {
+			return compiler.CompileResult{}, fmt.Errorf("load global rules: %w", err)
+		}
+	}
+	return s.compileProfileWithGlobalRules(ctx, rec, ov, globalRules)
+}
+
+func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, error) {
 	if len(rec.ContentYAMLEnc) == 0 {
 		return compiler.CompileResult{}, errors.New("profile has no YAML content yet; refresh or upload content first")
 	}
@@ -247,11 +280,12 @@ func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov
 		patch.MixedPort = s.kernel.MixedPort()
 	}
 	return compiler.Compile(baseYAML, compiler.Options{
-		Preset:         preset,
-		Patch:          patch,
-		CustomYAML:     []byte(ov.CustomYAML),
-		ControllerAddr: ctrlAddr,
-		Isolation:      s.profile.Isolation,
+		Preset:             preset,
+		Patch:              patch,
+		GlobalPrependRules: globalRules,
+		CustomYAML:         []byte(ov.CustomYAML),
+		ControllerAddr:     ctrlAddr,
+		Isolation:          s.profile.Isolation,
 	})
 }
 
@@ -339,7 +373,7 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]ProfileDTO, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, s.toProfileDTO(rec))
+		out = append(out, s.toProfileDTOWithCtx(r.Context(), rec))
 	}
 	writeJSON(w, http.StatusOK, ProfilesListResponse{Profiles: out})
 }
@@ -350,7 +384,7 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.toProfileDTO(rec))
+	writeJSON(w, http.StatusOK, s.toProfileDTOWithCtx(r.Context(), rec))
 }
 
 // POST /api/profiles
@@ -453,7 +487,7 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	dto := s.toProfileDTO(rec)
+	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.create", rec.ID, nil, map[string]any{"name": dto.Name, "kind": dto.Kind, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusCreated, dto)
 }
@@ -522,7 +556,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	dto := s.toProfileDTO(rec)
+	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.update", rec.ID, nil, map[string]any{"name": dto.Name, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusOK, dto)
 }
@@ -633,7 +667,7 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	resp.Profile = s.toProfileDTO(rec)
+	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": resp.NotModified, "reloaded": resp.Reloaded}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -729,7 +763,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	resp.Profile = s.toProfileDTO(rec)
+	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.import_clash", rec.ID, nil, map[string]any{
 		"name":                    rec.Name,
 		"imported_count":          resp.ImportedCount,

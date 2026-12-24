@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { ChevronDown, ChevronRight, Loader2, Plus, Save, Trash2, X } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronRight, Layers, Loader2, Plus, Save, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
 import { useI18n } from '../../i18n';
@@ -99,6 +100,7 @@ export function OverridesDrawer({
   onSaved,
   onPortConflict,
 }: OverridesDrawerProps) {
+  const navigate = useNavigate();
   const { t, locale } = useI18n();
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
@@ -262,8 +264,23 @@ export function OverridesDrawer({
     setSavingAction(applyNow ? 'apply' : 'save');
     setError(null);
     try {
+      const templateFields: Partial<ProfileTypedPatch> = {};
+      const src = patch;
+      if (src.rule_template !== undefined) templateFields.rule_template = src.rule_template;
+      if (src.enable_ai !== undefined) templateFields.enable_ai = src.enable_ai;
+      if (src.enable_dev !== undefined) templateFields.enable_dev = src.enable_dev;
+      if (src.enable_streaming !== undefined) templateFields.enable_streaming = src.enable_streaming;
+      if (src.enable_im !== undefined) templateFields.enable_im = src.enable_im;
+      if (src.enable_ads_block !== undefined) templateFields.enable_ads_block = src.enable_ads_block;
+      if (src.enable_china_direct !== undefined) {
+        templateFields.enable_china_direct = src.enable_china_direct;
+      }
+      if (src.ruleset_mirror !== undefined) templateFields.ruleset_mirror = src.ruleset_mirror;
+
       const nextPatch: ProfileTypedPatch = {
+        ...baseline?.patch,
         ...patch,
+        ...templateFields,
         prepend_rules: prependRules,
       };
       const res = await api.updateProfileOverrides(profile.id, {
@@ -357,6 +374,25 @@ export function OverridesDrawer({
               </div>
             ) : (
               <>
+                {/* Cross-profile Rule Stack shortcut */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken/70 px-3 py-2">
+                  <div className="flex items-center gap-2 min-w-0 text-xs text-text-2">
+                    <Layers className="h-3.5 w-3.5 shrink-0 text-accent" />
+                    <span className="min-w-0">{t('profiles.overridesDrawer.globalBanner')}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      navigate('/rules?tab=stack');
+                    }}
+                    className="inline-flex items-center gap-1 shrink-0 rounded-md px-2 py-1 text-xs font-medium text-accent hover:bg-accent-soft/50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>{t('profiles.overridesDrawer.globalBannerLink')}</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
+
                 {/* Preset */}
                 <section className="space-y-2">
                   <div className="text-xs font-semibold text-text">

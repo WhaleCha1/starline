@@ -8,6 +8,7 @@ import type {
   ProxyTier,
   TimelineSeverity,
 } from './core';
+import type { ProfileShape } from './profiles';
 
 export interface ProxyHistoryPoint {
   time: string;
@@ -238,6 +239,13 @@ export interface CloseConnectionsResponse {
   }>;
 }
 
+export type RuleSourceLayer =
+  | 'global'
+  | 'profile_override'
+  | 'managed_patch'
+  | 'managed_ruleset'
+  | 'profile_base';
+
 export interface RuleEntry {
   index: number;
   type: string;
@@ -245,6 +253,71 @@ export interface RuleEntry {
   proxy: string;
   size?: number;
   hit_count?: number;
+  source_layer?: RuleSourceLayer;
+}
+
+export interface ManagedModuleInfo {
+  id: 'ai' | 'dev' | 'streaming' | 'im' | 'ads_block' | 'china_direct' | string;
+  enabled: boolean;
+  target_group: string;
+  providers: string[];
+  builtin_patch_count: number;
+}
+
+export interface RuleTemplateConfig {
+  enable_ai: boolean;
+  enable_dev: boolean;
+  enable_streaming: boolean;
+  enable_im: boolean;
+  enable_ads_block: boolean;
+  enable_china_direct: boolean;
+  ruleset_mirror: 'jsdelivr' | 'github';
+}
+
+export interface RuleStackResponse {
+  active_profile_id: string;
+  active_profile_name: string;
+  rule_template: 'preserve' | 'starline_standard';
+  template_config: RuleTemplateConfig;
+  profile_shape?: ProfileShape;
+  global_rules: string[];
+  profile_prepend_rules: string[];
+  managed_modules: ManagedModuleInfo[];
+}
+
+export interface UpdateGlobalRulesRequest {
+  rules: string[];
+  apply?: boolean;
+}
+
+export interface UpdateGlobalRulesResponse {
+  ok: boolean;
+  global_rules: string[];
+  stack: RuleStackResponse;
+  reloaded?: boolean;
+  reload_error?: string;
+  warnings?: string[];
+}
+
+export interface UpdateRuleTemplateRequest {
+  profile_id?: string;
+  rule_template: 'preserve' | 'starline_standard';
+  enable_ai?: boolean;
+  enable_dev?: boolean;
+  enable_streaming?: boolean;
+  enable_im?: boolean;
+  enable_ads_block?: boolean;
+  enable_china_direct?: boolean;
+  ruleset_mirror?: 'jsdelivr' | 'github';
+  apply?: boolean;
+}
+
+export interface UpdateRuleTemplateResponse {
+  ok: boolean;
+  stack: RuleStackResponse;
+  reloaded?: boolean;
+  reload_error?: string;
+  warnings?: string[];
 }
 
 export interface RuleProviderInfo {

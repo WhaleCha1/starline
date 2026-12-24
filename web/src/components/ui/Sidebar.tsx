@@ -33,14 +33,16 @@ export interface NavItemConfig {
 }
 
 /**
- * Starline MVP 5-page independent VPN navigation.
+ * Starline 5+1 first-class navigation.
  * Legacy routes (/connections, /logs) live inside /diagnostics tabs;
- * /guide lives inside /settings; /routing and /rules are unlocked in the
- * collapsible "Pro Views" group when proMode is enabled.
+ * /guide lives inside /settings; /routing topology is unlocked in the
+ * collapsible "Pro Views" group when proMode is enabled (and always reachable
+ * via deep link or CommandPalette).
  */
 export const DEFAULT_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/', label: '首页', labelKey: 'nav.home', icon: Home, section: 'primary' },
   { to: '/proxies', label: '线路', labelKey: 'nav.proxies', icon: Layers, section: 'primary' },
+  { to: '/rules', label: '规则', labelKey: 'nav.rules', icon: ListFilter, section: 'primary' },
   { to: '/profiles', label: '订阅', labelKey: 'nav.profiles', icon: Rss, section: 'primary' },
   { to: '/diagnostics', label: '诊断', labelKey: 'nav.diagnostics', icon: Stethoscope, section: 'troubleshoot' },
   { to: '/settings', label: '设置', labelKey: 'nav.settings', icon: Settings, section: 'utility' },
@@ -48,7 +50,6 @@ export const DEFAULT_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
 
 export const PRO_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/routing', label: '路由', labelKey: 'nav.routing', icon: GitBranch, section: 'pro' },
-  { to: '/rules', label: '规则', labelKey: 'nav.rules', icon: ListFilter, section: 'pro' },
 ];
 
 export interface TrafficRateSample {

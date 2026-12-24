@@ -7,15 +7,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"starline/internal/compiler"
-	"starline/internal/kernel"
 	"starline/internal/redact"
 	"starline/internal/store"
 )
@@ -30,16 +27,30 @@ type QuickRuleRequest struct {
 	Domain    string `json:"domain"`
 	MatchType string `json:"match_type"` // "domain_suffix" | "domain"
 	Action    string `json:"action"`     // "DIRECT" | "REJECT" | "<proxy group name>"
+	Scope     string `json:"scope,omitempty"` // "" | "global" (default) | "profile"
 }
 
 // QuickRuleResponse reports the resulting rule line, override list, and kernel reload status.
 type QuickRuleResponse struct {
 	OK           bool     `json:"ok"`
+	Scope        string   `json:"scope,omitempty"`
 	Rule         string   `json:"rule"`
 	PrependRules []string `json:"prepend_rules"`
+	GlobalRules  []string `json:"global_rules,omitempty"`
 	Reloaded     bool     `json:"reloaded"`
 	ReloadError  string   `json:"reload_error,omitempty"`
 	Error        string   `json:"error,omitempty"`
+}
+
+func normalizeQuickRuleScope(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "global":
+		return "global", nil
+	case "profile":
+		return "profile", nil
+	default:
+		return "", fmt.Errorf("unsupported scope %q (expected global or profile)", raw)
+	}
 }
 
 func validateQuickRuleDomain(raw string) (string, error) {
@@ -233,21 +244,19 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	scope, err := normalizeQuickRuleScope(req.Scope)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	ctx := r.Context()
-	profiles, err := s.store.ListProfiles(ctx)
+	active, hasActive, err := s.findActiveProfile(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var active *store.ProfileRecord
-	for i := range profiles {
-		if profiles[i].Active {
-			active = &profiles[i]
-			break
-		}
-	}
-	if active == nil {
+	if !hasActive {
 		writeError(w, http.StatusNotFound, "no active profile found; activate a profile first")
 		return
 	}
@@ -279,6 +288,59 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 		prevRules = []string{}
 	}
 
+	if scope == "global" {
+		prevGlobal, gerr := s.store.GetGlobalRules(ctx)
+		if gerr != nil {
+			writeError(w, http.StatusInternalServerError, gerr.Error())
+			return
+		}
+		nextGlobal, ruleLine := upsertPrependRule(prevGlobal, mihomoType, domain, action)
+
+		// Compile before persisting so invalid profile/override states never mutate the DB.
+		compiled, cerr := s.compileProfileWithGlobalRules(ctx, active, ov, nextGlobal)
+		if cerr != nil {
+			s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine}, "err", started, cerr.Error())
+			writeError(w, http.StatusUnprocessableEntity, redact.Text(cerr.Error()))
+			return
+		}
+
+		savedGlobal, serr := s.store.SetGlobalRules(ctx, nextGlobal)
+		if serr != nil {
+			writeError(w, http.StatusInternalServerError, serr.Error())
+			return
+		}
+
+		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
+		if applyErr != nil {
+			_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+			errMsg := redact.Text(applyErr.Error())
+			s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
+			writeJSON(w, status, QuickRuleResponse{
+				OK:           false,
+				Scope:        scope,
+				Rule:         ruleLine,
+				PrependRules: prevRules,
+				GlobalRules:  prevGlobal,
+				Reloaded:     false,
+				ReloadError:  errMsg,
+				Error:        errMsg,
+			})
+			return
+		}
+
+		resp := QuickRuleResponse{
+			OK:           true,
+			Scope:        scope,
+			Rule:         ruleLine,
+			PrependRules: prevRules,
+			GlobalRules:  savedGlobal,
+			Reloaded:     reloaded,
+		}
+		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": reloaded}, "ok", started, "")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	nextPatch := prevPatch
 	nextRules, ruleLine := upsertPrependRule(prevPatch.PrependRules, mihomoType, domain, action)
 	nextPatch.PrependRules = nextRules
@@ -292,9 +354,9 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 	ov.UpdatedAt = time.Now().UTC()
 
 	// Compile before persisting so invalid profile/override states never mutate the DB.
-	compiled, err := s.compileProfile(ctx, *active, ov)
+	compiled, err := s.compileProfile(ctx, active, ov)
 	if err != nil {
-		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"rule": ruleLine}, "err", started, err.Error())
+		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine}, "err", started, err.Error())
 		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
 		return
 	}
@@ -304,89 +366,31 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rollback := func() {
+	reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
+	if applyErr != nil {
 		rollbackOV.UpdatedAt = time.Now().UTC()
 		_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
-	}
-
-	reloaded := false
-	kernelRunning := false
-	if s.kernel != nil {
-		st, _ := s.kernel.Status(ctx)
-		kernelRunning = st.State == kernel.StateRunning || st.Connected
-	}
-
-	if s.kernel != nil && kernelRunning && s.kernel.Capabilities().ReloadConfig {
-		cfgDir := s.resolveConfigDir()
-		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-			rollback()
-			writeError(w, http.StatusInternalServerError, "create config dir: "+err.Error())
-			return
-		}
-		tmpFile, err := os.CreateTemp(cfgDir, ".quickrule-*.yaml")
-		if err != nil {
-			rollback()
-			writeError(w, http.StatusInternalServerError, "create temp compiled yaml: "+err.Error())
-			return
-		}
-		tmpPath := tmpFile.Name()
-		defer func() { _ = os.Remove(tmpPath) }()
-		if _, err := tmpFile.Write(compiled.YAML); err != nil {
-			_ = tmpFile.Close()
-			rollback()
-			writeError(w, http.StatusInternalServerError, "write temp compiled yaml: "+err.Error())
-			return
-		}
-		if err := tmpFile.Chmod(0o600); err != nil {
-			_ = tmpFile.Close()
-			rollback()
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if err := tmpFile.Close(); err != nil {
-			rollback()
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-
-		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
-			rollback()
-			errMsg := redact.Text(err.Error())
-			s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"rule": ruleLine, "reloaded": false}, "err", started, errMsg)
-			status := http.StatusUnprocessableEntity
-			var portErr kernel.ErrPortInUse
-			if errors.As(err, &portErr) {
-				status = http.StatusConflict
-			}
-			writeJSON(w, status, QuickRuleResponse{
-				OK:           false,
-				Rule:         ruleLine,
-				PrependRules: prevRules,
-				Reloaded:     false,
-				ReloadError:  errMsg,
-				Error:        errMsg,
-			})
-			return
-		}
-		reloaded = true
-		s.refreshCollectorsFromKernel(ctx)
-	} else {
-		// Persist the compiled active.yaml when the kernel is not running so the next start picks it up.
-		cfgDir := s.resolveConfigDir()
-		activePath := filepath.Join(cfgDir, "active.yaml")
-		if err := atomicWriteFile(activePath, compiled.YAML, 0o600); err != nil {
-			rollback()
-			writeError(w, http.StatusInternalServerError, "failed to write active.yaml: "+err.Error())
-			return
-		}
+		errMsg := redact.Text(applyErr.Error())
+		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
+		writeJSON(w, status, QuickRuleResponse{
+			OK:           false,
+			Scope:        scope,
+			Rule:         ruleLine,
+			PrependRules: prevRules,
+			Reloaded:     false,
+			ReloadError:  errMsg,
+			Error:        errMsg,
+		})
+		return
 	}
 
 	resp := QuickRuleResponse{
 		OK:           true,
+		Scope:        scope,
 		Rule:         ruleLine,
 		PrependRules: nextRules,
 		Reloaded:     reloaded,
 	}
-	s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"rule": ruleLine, "reloaded": reloaded}, "ok", started, "")
+	s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": reloaded}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }

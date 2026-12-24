@@ -925,6 +925,8 @@ function WorkspaceShell() {
                     <RulesPage
                       hostFilterChips={runtimeUi?.host_filter_chips}
                       activeConns={activeConns}
+                      proxyGroups={proxyGroups}
+                      onRefresh={handleRefresh}
                     />
                   }
                 />

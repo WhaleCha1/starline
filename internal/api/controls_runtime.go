@@ -232,6 +232,8 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	globalSet, profileOverrideSet, ruleTemplate := s.loadRuleLayerSets(ctx)
+
 	type ruleHitKey struct {
 		ruleType string
 		payload  string
@@ -263,12 +265,13 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			payload:  strings.ToLower(strings.TrimSpace(rl.Payload)),
 		}
 		entries = append(entries, RuleEntry{
-			Index:    i,
-			Type:     rl.Type,
-			Payload:  redact.Text(rl.Payload),
-			Proxy:    rl.Proxy,
-			Size:     rl.Size,
-			HitCount: hitCounts[hk],
+			Index:       i,
+			Type:        rl.Type,
+			Payload:     redact.Text(rl.Payload),
+			Proxy:       rl.Proxy,
+			Size:        rl.Size,
+			HitCount:    hitCounts[hk],
+			SourceLayer: classifyRuleSourceLayer(rl.Type, rl.Payload, rl.Proxy, globalSet, profileOverrideSet, ruleTemplate),
 		})
 	}
 

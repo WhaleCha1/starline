@@ -1,16 +1,17 @@
-import { AlertTriangle, CheckCircle2, RefreshCw, Sliders, Trash2 } from 'lucide-react';
-import type { ProfileItem, ProfileKind } from '../../types';
+import { AlertTriangle, CheckCircle2, RefreshCw, Sliders, Sparkles, Trash2 } from 'lucide-react';
+import type { ProfileItem, ProfileKind, ProfileShape } from '../../types';
 import { useI18n } from '../../i18n';
 import { cn, formatBytes, formatTimeShort } from '../../lib/format';
-import { Badge, Button, Panel } from '../../components/ui';
+import { Badge, type BadgeTone, Button, Panel } from '../../components/ui';
 
 export interface ProfileCardProps {
   profile: ProfileItem;
   busy: boolean;
-  busyAction?: 'activate' | 'refresh' | 'delete' | null;
+  busyAction?: 'activate' | 'refresh' | 'delete' | 'template' | null;
   onActivate: (profile: ProfileItem) => void;
   onRefresh: (profile: ProfileItem) => void;
   onEditOverrides: (profile: ProfileItem) => void;
+  onEnableManagedRules?: (profile: ProfileItem) => void;
   onDelete: (profile: ProfileItem) => void;
 }
 
@@ -27,6 +28,7 @@ export function ProfileCard({
   onActivate,
   onRefresh,
   onEditOverrides,
+  onEnableManagedRules,
   onDelete,
 }: ProfileCardProps) {
   const { t, locale } = useI18n();
@@ -39,6 +41,23 @@ export function ProfileCard({
     if (kind === 'clash_import') return t('profiles.kind.clash_import');
     return kind;
   };
+
+  const shapeBadgeMeta = (shape: ProfileShape): { label: string; tone: BadgeTone } => {
+    if (shape.kind === 'raw_nodes') {
+      return { label: t('profiles.shape.raw_nodes'), tone: 'info' };
+    }
+    if (shape.kind === 'minimal') {
+      return { label: t('profiles.shape.minimal'), tone: 'neutral' };
+    }
+    return { label: t('profiles.shape.curated'), tone: 'neutral' };
+  };
+
+  const shape = profile.shape;
+  const isManagedRules = profile.rule_template === 'starline_standard';
+  const suggestManagedRules = Boolean(
+    shape?.suggest_managed_rules && !isManagedRules && onEnableManagedRules,
+  );
+  const regionCount = shape?.regions?.length ?? 0;
 
   const used = (profile.upload_bytes ?? 0) + (profile.download_bytes ?? 0);
   const total = profile.total_bytes ?? 0;
@@ -65,6 +84,20 @@ export function ProfileCard({
             <Badge tone="neutral" size="xs">
               {kindLabel(profile.kind)}
             </Badge>
+            {shape && (() => {
+              const meta = shapeBadgeMeta(shape);
+              return (
+                <Badge tone={meta.tone} size="xs">
+                  {meta.label}
+                </Badge>
+              );
+            })()}
+            {isManagedRules && (
+              <Badge tone="ok" size="xs">
+                <Sparkles className="h-3 w-3" />
+                {t('profiles.shape.managedRules')}
+              </Badge>
+            )}
             {profile.active && (
               <Badge tone="ok" size="xs" dot>
                 {t('profiles.active')}
@@ -79,6 +112,20 @@ export function ProfileCard({
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 font-mono tabular-nums">
             {profile.url_host && <span>{profile.url_host}</span>}
+            {shape && (
+              <span>
+                {t('profiles.shape.summary', {
+                  proxies: shape.proxy_count,
+                  regions: regionCount,
+                })}
+                {shape.info_node_count > 0 && (
+                  <span className="text-text-faint">
+                    {' · '}
+                    {t('profiles.shape.infoNodes', { count: shape.info_node_count })}
+                  </span>
+                )}
+              </span>
+            )}
             <span>
               {t('profiles.updated', {
                 time: profile.last_updated_at ? formatTimeShort(profile.last_updated_at) : '—',
@@ -140,6 +187,29 @@ export function ProfileCard({
             </ul>
           )}
         </details>
+      )}
+
+      {suggestManagedRules && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-info-border/50 bg-info-soft/35 px-3 py-2">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-info">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span>{t('profiles.shape.suggestTitle')}</span>
+            </div>
+            <p className="text-micro text-text-2">{t('profiles.shape.suggestDesc')}</p>
+          </div>
+          <Button
+            variant="secondary"
+            size="xs"
+            loading={busy && busyAction === 'template'}
+            disabled={busy}
+            onClick={() => onEnableManagedRules?.(profile)}
+            className="h-7 shrink-0 border-accent-border/60 bg-accent-soft/45 px-2.5 text-xs text-accent hover:bg-accent-soft/75"
+          >
+            <Sparkles className="h-3 w-3" />
+            {t('profiles.shape.enableManaged')}
+          </Button>
+        </div>
       )}
 
       {/* Footer Actions */}

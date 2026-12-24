@@ -48,6 +48,8 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 ## 2. `starlinectl` 子命令全量参考（核查自 `cmd/starlinectl/`）
 
+> **四对象模型**：控制面围绕 4 个正交对象组织——**`profiles`**（订阅源与覆写）、**`proxies`**（策略组选择、测速与容灾）、**`rules`**（三层规则栈：`global_rules` 全局置顶 → `profile_prepend_rules` 单订阅置顶 → `rule_template` 托管模块/底稿规则）、**`connections`**（活跃连接、异常断连与时间轴）。
+
 ### 2.1 只读观测与诊断
 
 | 命令 | 局部标志 | 说明 |
@@ -87,6 +89,12 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `profile import-clash <path>` | `--name`, `--activate` | 支持 `--dry-run` | 从用户显式路径导入 Clash 配置（跳过并告警 `.js` 脚本，绝不后台盲扫） |
 | `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置 |
 | `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（可选立即重编译重载） |
+| `rules stack` | — | 只读 | 查看三层规则栈状态、Profile 形态、全局规则与托管模块（`GET /api/rules/stack`） |
+| `rules global list` | — | 只读 | 列出全局置顶规则（1-based 序号与 `global_rules`） |
+| `rules global add <domain>` | `--action` (`DIRECT\|REJECT\|<group>`, 必填), `--match` (`domain_suffix\|domain`, 默认 `domain_suffix`), `--scope` (`global\|profile`, 默认 `global`) | 支持 `--dry-run` | 添加单条置顶快捷规则（`POST /api/profiles/active/quick-rule`） |
+| `rules global set` | `--rules` (可重复，保留逗号), `--rule` (`--rules` 别名), `--file` (换行规则文件，忽略空行与 `#`), `--no-apply` | 支持 `--dry-run` | 全量替换全局置顶规则（`PUT /api/rules/global`） |
+| `rules global remove <index-or-exact-rule>` | `--no-apply` | 支持 `--dry-run` | 按 1-based 序号或精确文本（忽略大小写）移除一条全局规则 |
+| `rules template` | `--mode` (`preserve\|starline_standard`, 必填), `--profile`, `--mirror` (`jsdelivr\|github`), `--ai`, `--dev`, `--streaming`, `--im`, `--ads`, `--china-direct`, `--no-apply` | 支持 `--dry-run` | 切换规则模板模式及托管模块开关（仅发送显式传入的标志，保留未指定开关原值） |
 | `kernel status` | — | 只读 | 查看托管内核状态、模式、版本、`mixed_port` 与重启次数 |
 | `kernel start\|stop\|restart\|reload` | — | 支持 `--dry-run` | 控制托管 Mihomo 内核生命周期 |
 | `kernel switch-port` | `--port` (`1..65535`) | **需 `--yes`** | 显式切换 `mixed-port` |

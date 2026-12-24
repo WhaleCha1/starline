@@ -31,6 +31,22 @@ var defaultInfoExcludeTerms = []string{
 	"重置",
 }
 
+const (
+	RuleTemplatePreserve         = "preserve"
+	RuleTemplateStarlineStandard = "starline_standard"
+)
+
+// NormalizeRuleTemplate canonicalizes a rule template identifier.
+// Empty or unrecognized values normalize to RuleTemplatePreserve.
+func NormalizeRuleTemplate(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case RuleTemplateStarlineStandard:
+		return RuleTemplateStarlineStandard
+	default:
+		return RuleTemplatePreserve
+	}
+}
+
 // TypedPatch defines structured, declarative overrides compiled without any JS engine.
 type TypedPatch struct {
 	MixedPort                 int      `json:"mixed_port,omitempty"`
@@ -50,16 +66,25 @@ type TypedPatch struct {
 	PrependRules              []string `json:"prepend_rules,omitempty"`
 	FilterTargetGroups        []string `json:"filter_target_groups,omitempty"`
 	DisableDefaultInfoExclude bool     `json:"disable_default_info_exclude,omitempty"`
+	RuleTemplate              string   `json:"rule_template,omitempty"`       // "" | "preserve" | "starline_standard"
+	EnableAI                  *bool    `json:"enable_ai,omitempty"`           // default true in starline_standard
+	EnableDev                 *bool    `json:"enable_dev,omitempty"`          // default true in starline_standard
+	EnableStreaming           *bool    `json:"enable_streaming,omitempty"`    // default true in starline_standard
+	EnableIM                  *bool    `json:"enable_im,omitempty"`           // default true in starline_standard
+	EnableAdsBlock            *bool    `json:"enable_ads_block,omitempty"`    // default true in starline_standard
+	EnableChinaDirect         *bool    `json:"enable_china_direct,omitempty"` // default true in starline_standard
+	RulesetMirror             string   `json:"ruleset_mirror,omitempty"`      // "" | "jsdelivr" | "github"
 }
 
 // Options controls layered declarative config compilation.
 type Options struct {
-	Preset         string
-	Patch          TypedPatch
-	CustomYAML     []byte
-	ControllerAddr string
-	Secret         string
-	Isolation      []config.IsolationRule
+	Preset             string
+	Patch              TypedPatch
+	GlobalPrependRules []string
+	CustomYAML         []byte
+	ControllerAddr     string
+	Secret             string
+	Isolation          []config.IsolationRule
 }
 
 // CompileResult holds compiled YAML bytes alongside warnings, invariant checks,
@@ -152,10 +177,29 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	}
 	applyPresetPack(doc, preset)
 
-	// Layer 3: TypedPatch
-	filteredCount, patchWarns, err := applyTypedPatch(doc, opts.Patch)
+	// Layer 2.5: Managed rule template (replaces proxy-groups, rule-providers, rules before prepends)
+	var (
+		filteredCount int
+		tplWarns      []string
+		skipGroupFilt bool
+		err           error
+	)
+	if NormalizeRuleTemplate(opts.Patch.RuleTemplate) == RuleTemplateStarlineStandard {
+		filteredCount, tplWarns, err = applyStarlineStandardTemplate(doc, opts.Patch)
+		if err != nil {
+			return CompileResult{}, err
+		}
+		warnings = append(warnings, tplWarns...)
+		skipGroupFilt = true
+	}
+
+	// Layer 3: TypedPatch + GlobalPrependRules (Layer 1a above Layer 1b above base/template)
+	patchFiltered, patchWarns, err := applyTypedPatch(doc, opts.Patch, opts.GlobalPrependRules, skipGroupFilt)
 	if err != nil {
 		return CompileResult{}, err
+	}
+	if !skipGroupFilt {
+		filteredCount = patchFiltered
 	}
 	warnings = append(warnings, patchWarns...)
 
@@ -225,7 +269,7 @@ func stripUnsupportedScriptFields(doc map[string]any, source string) []string {
 	return warns
 }
 
-func applyTypedPatch(doc map[string]any, patch TypedPatch) (int, []string, error) {
+func applyTypedPatch(doc map[string]any, patch TypedPatch, globalPrependRules []string, skipGroupFilter bool) (int, []string, error) {
 	var warns []string
 	if patch.MixedPort > 0 {
 		if patch.MixedPort > 65535 {
@@ -263,9 +307,14 @@ func applyTypedPatch(doc map[string]any, patch TypedPatch) (int, []string, error
 		doc["keep-alive-interval"] = patch.KeepAliveInterval
 	}
 
-	if len(patch.PrependRules) > 0 {
+	if len(globalPrependRules) > 0 || len(patch.PrependRules) > 0 {
 		existingRules := asStringSlice(doc["rules"])
-		merged := make([]any, 0, len(patch.PrependRules)+len(existingRules))
+		merged := make([]any, 0, len(globalPrependRules)+len(patch.PrependRules)+len(existingRules))
+		for _, r := range globalPrependRules {
+			if s := strings.TrimSpace(r); s != "" {
+				merged = append(merged, s)
+			}
+		}
 		for _, r := range patch.PrependRules {
 			if s := strings.TrimSpace(r); s != "" {
 				merged = append(merged, s)
@@ -275,6 +324,10 @@ func applyTypedPatch(doc map[string]any, patch TypedPatch) (int, []string, error
 			merged = append(merged, r)
 		}
 		doc["rules"] = merged
+	}
+
+	if skipGroupFilter {
+		return 0, warns, nil
 	}
 
 	filterExpr := BuildExcludeFilter(patch)
