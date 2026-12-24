@@ -4,9 +4,12 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import {
   Activity,
+  ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
+  Download,
   GitBranch,
+  Info,
   Layers,
   Loader2,
   Play,
@@ -22,7 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import type {
   ActiveConnection,
   CoexistenceStatusResponse,
@@ -175,6 +178,7 @@ export function HomePage({
   const [actionBusy, setActionBusy] = useState(false);
   const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
   const [parallelBusy, setParallelBusy] = useState(false);
+  const [restorePortBusy, setRestorePortBusy] = useState(false);
 
   useEffect(() => {
     if (mihomoConnected || profiles.length === 0) {
@@ -298,6 +302,10 @@ export function HomePage({
   );
   const serviceAvailable = Boolean(serviceStatus?.available);
   const tunEnabled = Boolean(serviceStatus?.tun_enabled);
+  const canOneClickInstall = Boolean(serviceStatus?.can_one_click_install);
+  const portAutoShifted = Boolean(kernelStatus?.port_auto_shifted);
+  const preferredPort = kernelStatus?.preferred_port ?? 7897;
+  const currentMixedPort = kernelStatus?.mixed_port ?? runtimeConfig?.mixed_port ?? 7898;
 
   const fastest = useMemo(() => {
     if (overview?.fastest_business_group?.name) {
@@ -415,6 +423,27 @@ export function HomePage({
     await handleRunQuickProbe();
   };
 
+  const handleRestorePreferredPort = async () => {
+    setRestorePortBusy(true);
+    try {
+      const res = await api.kernelRestorePreferredPort();
+      toast.success(
+        `已切回首选端口 ${res.port ?? preferredPort}${res.sysproxy_updated ? '（已同步更新系统代理）' : ''}`,
+      );
+      onRefresh();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast.warning(`首选端口 ${preferredPort} 仍被其他程序占用，请先退出占用程序后再切回`);
+      } else {
+        toast.error(`切回首选端口失败：${err instanceof Error ? err.message : String(err)}`, {
+          duration: Infinity,
+        });
+      }
+    } finally {
+      setRestorePortBusy(false);
+    }
+  };
+
   const handleStartParallelTrial = async () => {
     const port = coexistence?.suggested_parallel_port;
     if (!port) return;
@@ -498,6 +527,39 @@ export function HomePage({
               {heroState.summary}
             </p>
 
+            {portAutoShifted && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-info-border bg-info-soft/55 px-3 py-2 text-xs text-text-2 max-w-[680px]">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <Info className="h-4 w-4 text-info shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">
+                    首选端口{' '}
+                    <code className="font-mono font-medium text-text tabular-nums">
+                      {preferredPort}
+                    </code>{' '}
+                    正被其他程序占用，已自动在{' '}
+                    <code className="font-mono font-medium text-text tabular-nums">
+                      {currentMixedPort}
+                    </code>{' '}
+                    并行运行（不影响现有代理）。
+                  </span>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={restorePortBusy}
+                  onClick={() => void handleRestorePreferredPort()}
+                  className="shrink-0"
+                >
+                  {restorePortBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ArrowLeftRight className="h-3 w-3" />
+                  )}
+                  切回 {preferredPort}
+                </Button>
+              </div>
+            )}
+
             {showParallelTrial && coexistence && (
               <div className="flex items-start gap-2.5 rounded-lg border border-warn-border bg-warn-soft/45 px-3 py-2 text-xs text-text-2 max-w-[640px]">
                 <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
@@ -568,6 +630,19 @@ export function HomePage({
                     {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
                   </span>
                 </div>
+              ) : canOneClickInstall ? (
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings#service-tun')}
+                  className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-accent-border bg-accent-soft/65 px-2.5 py-1.5 text-micro text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <span className="font-medium text-text">启用 TUN 增强模式</span>
+                  <span className="inline-flex items-center gap-1 font-medium text-accent">
+                    <span>一键安装服务</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </span>
+                </button>
               ) : (
                 <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line-subtle bg-sunken/55 px-2.5 py-1.5 text-micro text-text-faint">
                   <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />

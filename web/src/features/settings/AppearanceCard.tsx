@@ -10,7 +10,11 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
-import type { RuntimeConfigResponse } from '../../types';
+import type {
+  AutomationSettingsResponse,
+  RuntimeConfigResponse,
+  UpdateAutomationSettingsRequest,
+} from '../../types';
 import type { DensityMode, ThemeMode } from '../../lib/preferences';
 import { cn } from '../../lib/format';
 import { Button, Panel, PanelHeader, SegmentedSwitch } from '../../components/ui';
@@ -23,6 +27,9 @@ export interface AppearanceCardProps {
   onDensityChange: (d: DensityMode) => void;
   proMode?: boolean;
   onProModeChange?: (next: boolean) => void;
+  automation?: AutomationSettingsResponse | null;
+  automationBusy?: boolean;
+  onUpdateAutomation?: (patch: UpdateAutomationSettingsRequest) => Promise<void>;
   zashboardUrl?: string;
   runtime: RuntimeConfigResponse | null;
   onOpenWizard: () => void;
@@ -35,10 +42,15 @@ export function AppearanceCard({
   onDensityChange,
   proMode = false,
   onProModeChange,
+  automation = null,
+  automationBusy = false,
+  onUpdateAutomation,
   zashboardUrl = 'https://board.zash.run.place/',
   runtime,
   onOpenWizard,
 }: AppearanceCardProps) {
+  const launchAtLogin = Boolean(automation?.launch_at_login);
+  const launchAtLoginSupported = automation?.launch_at_login_supported !== false;
   const [guideOpen, setGuideOpen] = useState(
     () => typeof window !== 'undefined' && window.location.hash === '#guide',
   );
@@ -113,6 +125,41 @@ export function AppearanceCard({
               { value: 'compact', label: '紧凑' },
             ]}
           />
+        </div>
+
+        <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-sm font-medium text-text">开机静默自启</div>
+            <div className="text-xs text-text-3">
+              {launchAtLoginSupported
+                ? '登录系统后静默启动至托盘，不弹出主窗口，无需管理员权限。'
+                : '当前平台不支持开机自启设置。'}
+            </div>
+          </div>
+          <Switch.Root
+            checked={launchAtLogin}
+            disabled={!launchAtLoginSupported || !onUpdateAutomation || automationBusy}
+            onCheckedChange={(checked) => {
+              if (onUpdateAutomation) void onUpdateAutomation({ launch_at_login: checked });
+            }}
+            aria-label="开机静默自启"
+            className={cn(
+              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
+              launchAtLoginSupported && onUpdateAutomation && !automationBusy
+                ? 'cursor-pointer'
+                : 'cursor-not-allowed opacity-50',
+              launchAtLogin
+                ? 'bg-accent border-accent-border'
+                : 'bg-sunken border-line-strong',
+            )}
+          >
+            <Switch.Thumb
+              className={cn(
+                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                launchAtLogin ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+              )}
+            />
+          </Switch.Root>
         </div>
 
         <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">

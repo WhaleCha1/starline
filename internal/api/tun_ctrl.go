@@ -47,9 +47,20 @@ type tunStatusReader interface {
 	TUNEnabled() bool
 }
 
+func (s *Server) setServiceAvailable(available bool) {
+	s.serviceAvailMu.Lock()
+	s.serviceAvailSet = true
+	s.serviceAvailable = available
+	s.serviceAvailMu.Unlock()
+}
+
 func (s *Server) isServiceAvailable() bool {
-	if s.serviceAvailable != nil {
-		return *s.serviceAvailable
+	s.serviceAvailMu.RLock()
+	set := s.serviceAvailSet
+	val := s.serviceAvailable
+	s.serviceAvailMu.RUnlock()
+	if set {
+		return val
 	}
 	if s.kernel == nil {
 		return false
@@ -87,9 +98,7 @@ func (s *Server) resolveUWPExempter() UWPExempter {
 	return nil
 }
 
-// GET /api/service/status
-// Always returns HTTP 200 (never 500) so portable or service-less setups render cleanly.
-func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) buildServiceStatusResponse(ctx context.Context) ServiceStatusResponse {
 	mode := "none"
 	if s.kernel != nil {
 		if m := strings.TrimSpace(s.kernel.Mode()); m != "" {
@@ -97,9 +106,10 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var resp ServiceStatusResponse
 	available := s.isServiceAvailable()
 	if !available || s.kernel == nil {
-		resp := ServiceStatusResponse{
+		resp = ServiceStatusResponse{
 			Available:   false,
 			Connected:   false,
 			State:       "not_installed",
@@ -108,41 +118,53 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 			InstallHint: defaultServiceInstallHint,
 		}
 		if s.kernel != nil {
-			cctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
+			cctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 			st, err := s.kernel.Status(cctx)
 			cancel()
 			if err == nil {
 				resp.KernelVersion = st.Version
 			}
 		}
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
+	} else {
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := s.kernel.Status(cctx)
+		cancel()
 
-	cctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	st, err := s.kernel.Status(cctx)
-	cancel()
-
-	state := strings.TrimSpace(st.State)
-	connected := st.Connected
-	if err != nil {
-		connected = false
+		state := strings.TrimSpace(st.State)
+		connected := st.Connected
+		if err != nil {
+			connected = false
+			if state == "" {
+				state = "disconnected"
+			}
+		}
 		if state == "" {
-			state = "disconnected"
+			state = kernel.StateStopped
+		}
+
+		resp = ServiceStatusResponse{
+			Available:     true,
+			Connected:     connected,
+			State:         state,
+			TUNEnabled:    s.kernelTUNEnabled(),
+			KernelVersion: st.Version,
+			Mode:          mode,
 		}
 	}
-	if state == "" {
-		state = kernel.StateStopped
-	}
 
-	writeJSON(w, http.StatusOK, ServiceStatusResponse{
-		Available:     true,
-		Connected:     connected,
-		State:         state,
-		TUNEnabled:    s.kernelTUNEnabled(),
-		KernelVersion: st.Version,
-		Mode:          mode,
-	})
+	if s.serviceInstaller != nil {
+		info := s.serviceInstaller.BinaryStatus(s.dataDir)
+		resp.SvcExeFound = info.SvcExeFound
+		resp.KernelExeFound = info.KernelExeFound
+		resp.CanOneClickInstall = info.CanOneClickInstall
+	}
+	return resp
+}
+
+// GET /api/service/status
+// Always returns HTTP 200 (never 500) so portable or service-less setups render cleanly.
+func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildServiceStatusResponse(r.Context()))
 }
 
 // POST /api/tun

@@ -22,6 +22,7 @@ import (
 	"starline/internal/api"
 	"starline/internal/apiclient"
 	"starline/internal/assets"
+	"starline/internal/autostart"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/config"
@@ -33,7 +34,9 @@ import (
 	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/rules"
+	"starline/internal/secret"
 	"starline/internal/store"
+	"starline/internal/svcmgr"
 	"starline/internal/sysproxy"
 	"starline/internal/winapp"
 )
@@ -329,16 +332,27 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		mihomoLogsMu.Unlock()
 	}
 
-	kernelMgr, serviceAvailable := initKernelManager(ctx, kernelInitOptions{
-		cmd:        cmd,
-		cfg:        cfg,
-		dataDir:    dataDir,
-		coreDir:    coreDir,
-		configDir:  configDir,
-		st:         st,
-		logMgr:     logMgr,
-		onClientFn: syncRuntimeClient,
+	automationCfg, autoErr := api.LoadAutomationConfig(ctx, st)
+	if autoErr != nil {
+		logMgr.Warn("system", fmt.Sprintf("load automation config warning: %v", redact.Text(autoErr.Error())))
+	}
+
+	kernelRT := initKernelManager(ctx, kernelInitOptions{
+		cmd:           cmd,
+		cfg:           cfg,
+		dataDir:       dataDir,
+		coreDir:       coreDir,
+		configDir:     configDir,
+		st:            st,
+		logMgr:        logMgr,
+		automationCfg: automationCfg,
+		onClientFn:    syncRuntimeClient,
 	})
+	kernelMgr := kernelRT.manager
+	serviceAvailable := kernelRT.serviceAvailable
+	svcMgr := svcmgr.NewManager(svcmgr.WithDataDir(dataDir))
+	autostartMgr := autostart.NewDefault()
+	exePath, _ := os.Executable()
 
 	assetsMgr := assets.NewManager(assets.Options{CoreDir: coreDir})
 	subFetcher := profile.NewFetcher(netguard.Options{}, profile.DefaultMaxBodyBytes)
@@ -462,30 +476,54 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if cfg.ProfileLoaded {
 		profilePtr = &cfg.Profile
 	}
+	autoUpdateEnabled := automationCfg.AutoUpdateProfiles
+	var srv *api.Server
+	profileScheduler := profile.NewScheduler(profile.SchedulerOptions{
+		Store:     st,
+		Fetcher:   subFetcher,
+		DecryptFn: secret.Unprotect,
+		EncryptFn: secret.Protect,
+		Enabled:   &autoUpdateEnabled,
+		OnActiveUpdated: func(uCtx context.Context, profileID string) error {
+			if srv == nil {
+				return nil
+			}
+			return srv.ReloadActiveProfile(uCtx, profileID)
+		},
+		Logger: func(level, msg string) {
+			logMgr.Emit("scheduler", level, msg)
+		},
+	})
 	webFS := embeddedWebFS()
-	srv := api.NewServerWithDeps(api.Deps{
-		Store:            st,
-		Tracker:          tracker,
-		Proxies:          proxyPoller,
-		ProbeRunner:      probeRunner,
-		WebDistDir:       cfg.WebDistDir,
-		WebFS:            webFS,
-		Mihomo:           kernelMgr.Client(),
-		MihomoURL:        cfg.MihomoURL,
-		Kernel:           kernelMgr,
-		Logs:             logMgr,
-		PolicyMeta:       policyMetaPtr,
-		RepoRules:        repoRules,
-		RuleMatcher:      ruleMatcher,
-		Checker:          checker,
-		Profile:          profilePtr,
-		ProfileLoaded:    cfg.ProfileLoaded,
-		SysProxy:         sysProxyMgr,
-		Assets:           assetsMgr,
-		Fetcher:          subFetcher,
-		DataDir:          dataDir,
-		ConfigDir:        configDir,
-		ServiceAvailable: &serviceAvailable,
+	srv = api.NewServerWithDeps(api.Deps{
+		Store:               st,
+		Tracker:             tracker,
+		Proxies:             proxyPoller,
+		ProbeRunner:         probeRunner,
+		WebDistDir:          cfg.WebDistDir,
+		WebFS:               webFS,
+		Mihomo:              kernelMgr.Client(),
+		MihomoURL:           cfg.MihomoURL,
+		Kernel:              kernelMgr,
+		Logs:                logMgr,
+		PolicyMeta:          policyMetaPtr,
+		RepoRules:           repoRules,
+		RuleMatcher:         ruleMatcher,
+		Checker:             checker,
+		Profile:             profilePtr,
+		ProfileLoaded:       cfg.ProfileLoaded,
+		SysProxy:            sysProxyMgr,
+		Assets:              assetsMgr,
+		Fetcher:             subFetcher,
+		DataDir:             dataDir,
+		ConfigDir:           configDir,
+		ServiceAvailable:    &serviceAvailable,
+		ServiceInstaller:    svcMgr,
+		ServiceConnectFn:    kernelRT.TryConnectService,
+		ServiceDisconnectFn: kernelRT.DisconnectToManaged,
+		Autostart:           autostartMgr,
+		ProfileScheduler:    profileScheduler,
+		ExePath:             exePath,
 		Options: api.ServerOptions{
 			AuthToken:    authToken,
 			AllowDevCORS: cfg.AllowDevCORS,
@@ -519,6 +557,26 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	go func() {
 		errCh <- httpSrv.Serve(ln)
 	}()
+
+	profileScheduler.Start(ctx)
+	defer profileScheduler.Stop()
+
+	if automationCfg.AutoStartKernel && kernelMgr.Mode() != "external" && kernelMgr.Capabilities().ManageLifecycle {
+		go func() {
+			actx, acancel := context.WithTimeout(ctx, 20*time.Second)
+			defer acancel()
+			if err := srv.AutoStartActiveProfile(actx); err != nil {
+				logMgr.Warn("system", fmt.Sprintf("auto-start active profile kernel skipped/failed: %s", redact.Text(err.Error())))
+				return
+			}
+			if kst, stErr := kernelMgr.Status(actx); stErr == nil && kst.Connected {
+				logMgr.Info("system", fmt.Sprintf("auto-start kernel ready (mode=%s, mixed_port=%d, preferred_port=%d, auto_shifted=%v)", kst.Mode, kst.MixedPort, kst.PreferredPort, kst.PortAutoShifted))
+				if kst.MixedPort > 0 {
+					srv.SetCurrentProxyURL(fmt.Sprintf("http://127.0.0.1:%d", kst.MixedPort))
+				}
+			}
+		}()
+	}
 
 	var tray *winapp.Tray
 	if !opts.serveCfg.noTray {

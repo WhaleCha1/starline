@@ -813,13 +813,76 @@ type AssetsSyncResponse struct {
    -------------------------------------------------------------------------- */
 
 type ServiceStatusResponse struct {
-	Available     bool   `json:"available"`
-	Connected     bool   `json:"connected"`
-	State         string `json:"state"`
-	TUNEnabled    bool   `json:"tun_enabled"`
-	KernelVersion string `json:"kernel_version,omitempty"`
-	Mode          string `json:"mode"`
-	InstallHint   string `json:"install_hint,omitempty"`
+	Available          bool   `json:"available"`
+	Connected          bool   `json:"connected"`
+	State              string `json:"state"`
+	TUNEnabled         bool   `json:"tun_enabled"`
+	KernelVersion      string `json:"kernel_version,omitempty"`
+	Mode               string `json:"mode"`
+	InstallHint        string `json:"install_hint,omitempty"`
+	SvcExeFound        bool   `json:"svc_exe_found"`
+	KernelExeFound     bool   `json:"kernel_exe_found"`
+	CanOneClickInstall bool   `json:"can_one_click_install"`
+}
+
+type ServiceConfirmRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+type ServiceInstallResponse struct {
+	OK            bool                   `json:"ok"`
+	Installed     bool                   `json:"installed"`
+	Connected     bool                   `json:"connected"`
+	ServiceStatus *ServiceStatusResponse `json:"service_status,omitempty"`
+	Message       string                 `json:"message,omitempty"`
+	Error         string                 `json:"error,omitempty"`
+	Code          string                 `json:"code,omitempty"`
+}
+
+type ServiceUninstallResponse struct {
+	OK            bool                   `json:"ok"`
+	Uninstalled   bool                   `json:"uninstalled"`
+	ServiceStatus *ServiceStatusResponse `json:"service_status,omitempty"`
+	Message       string                 `json:"message,omitempty"`
+	Error         string                 `json:"error,omitempty"`
+	Code          string                 `json:"code,omitempty"`
+}
+
+type ServiceReconnectResponse struct {
+	OK            bool                   `json:"ok"`
+	Connected     bool                   `json:"connected"`
+	ServiceStatus *ServiceStatusResponse `json:"service_status,omitempty"`
+	Message       string                 `json:"message,omitempty"`
+	Error         string                 `json:"error,omitempty"`
+	Code          string                 `json:"code,omitempty"`
+}
+
+type AutomationSettingsResponse struct {
+	PortStrategy             string `json:"port_strategy"`
+	PreferredPort            int    `json:"preferred_port"`
+	AutoStartKernel          bool   `json:"auto_start_kernel"`
+	AutoUpdateProfiles       bool   `json:"auto_update_profiles"`
+	DefaultUpdateIntervalMin int    `json:"default_update_interval_min"`
+	LaunchAtLogin            bool   `json:"launch_at_login"`
+	LaunchAtLoginSupported   bool   `json:"launch_at_login_supported"`
+}
+
+type UpdateAutomationSettingsRequest struct {
+	PortStrategy             *string `json:"port_strategy"`
+	PreferredPort            *int    `json:"preferred_port"`
+	AutoStartKernel          *bool   `json:"auto_start_kernel"`
+	AutoUpdateProfiles       *bool   `json:"auto_update_profiles"`
+	DefaultUpdateIntervalMin *int    `json:"default_update_interval_min"`
+	LaunchAtLogin            *bool   `json:"launch_at_login"`
+}
+
+type RestorePreferredPortResponse struct {
+	OK              bool   `json:"ok"`
+	Port            int    `json:"port,omitempty"`
+	MixedProxyURL   string `json:"mixed_proxy_url,omitempty"`
+	SysProxyUpdated bool   `json:"sysproxy_updated"`
+	Code            string `json:"code,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 type TUNRequest struct {

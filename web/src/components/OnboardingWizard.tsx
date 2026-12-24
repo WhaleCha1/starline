@@ -337,7 +337,9 @@ export function OnboardingWizard({
         await api.activateProfile(createdProfile.id);
       }
       await api.kernelStart();
-      toast.success(`已在独立端口 ${port} 启动并行试用（未开启系统代理）`);
+      toast.success(
+        `已在独立端口 ${port} 并行启动（智能避让，未改动现有系统代理；旧客户端退出后可一键切回）`,
+      );
       onCompleted();
       onOpenChange(false);
     } catch (err) {
@@ -726,8 +728,8 @@ export function OnboardingWizard({
                     <div className="min-w-0 space-y-0.5">
                       <div className="font-medium text-text">检测到外部代理正在运行</div>
                       <p className="text-micro text-text-3 leading-relaxed">
-                        {coexistence?.summary} 下一步可选择独立端口
-                        {parallelPort > 0 ? ` ${parallelPort} ` : ''}并行试用，不会撞端口或影响现有客户端。
+                        {coexistence?.summary} 默认已启用「智能避让」，下一步可在独立端口
+                        {parallelPort > 0 ? ` ${parallelPort} ` : ''}并行运行，不撞端口也不影响现有客户端。
                       </p>
                     </div>
                   </div>
@@ -779,11 +781,14 @@ export function OnboardingWizard({
                     </div>
 
                     <div className="rounded-lg border border-line-subtle bg-raised/75 px-3 py-2.5 text-micro text-text-2 leading-relaxed">
-                      选择「独立端口并行试用」会将托管内核切换至空闲端口{' '}
+                      在「智能避让」策略下，点击「独立端口并行试用」会在空闲端口{' '}
                       <span className="font-mono font-semibold text-accent tabular-nums">
                         {parallelPort}
                       </span>{' '}
-                      并启动，<strong>不会开启系统代理或 TUN</strong>，不影响当前运行的客户端，你可以立即测速、查看路由与诊断。
+                      并行启动内核，<strong>不会修改现有系统代理或 TUN</strong>，不影响当前运行的客户端；待旧客户端退出后，可在首页或设置页一键切回首选端口{' '}
+                      <span className="font-mono font-medium text-text tabular-nums">
+                        {coexistence?.default_port ?? 7897}
+                      </span>。
                     </div>
                   </div>
                 ) : (

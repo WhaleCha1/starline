@@ -6,10 +6,30 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 )
+
+// Port selection strategies for ManagedMihomoAdapter.
+const (
+	PortStrategyAutoFallback = "auto_fallback"
+	PortStrategyStrict       = "strict"
+)
+
+// MaxPortFallbackAttempts limits how many consecutive loopback ports are probed
+// above PreferredPort when PortStrategy is PortStrategyAutoFallback.
+const MaxPortFallbackAttempts = 32
+
+// NormalizePortStrategy canonicalizes a port strategy string to either
+// PortStrategyStrict or PortStrategyAutoFallback (the default).
+func NormalizePortStrategy(strategy string) string {
+	if strings.EqualFold(strings.TrimSpace(strategy), PortStrategyStrict) {
+		return PortStrategyStrict
+	}
+	return PortStrategyAutoFallback
+}
 
 // Kernel lifecycle states reported in Status.State.
 const (
@@ -48,6 +68,9 @@ type Status struct {
 	Meta             bool   `json:"meta,omitempty"`
 	URL              string `json:"url"`
 	MixedPort        int    `json:"mixed_port,omitempty"`
+	PreferredPort    int    `json:"preferred_port,omitempty"`
+	PortStrategy     string `json:"port_strategy,omitempty"`
+	PortAutoShifted  bool   `json:"port_auto_shifted,omitempty"`
 	RestartCount     int    `json:"restart_count,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
 	ActiveConfigPath string `json:"active_config_path,omitempty"`

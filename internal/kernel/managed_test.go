@@ -320,6 +320,7 @@ func TestManagedLifecycleDynamicPortAndMixedPortConflict(t *testing.T) {
 		ExePath:        exe,
 		DataDir:        dataDir,
 		MixedPort:      mixedPort,
+		PortStrategy:   PortStrategyStrict,
 		ControllerPort: preferredCtrl,
 		ReadyTimeout:   5 * time.Second,
 		Logger: func(level, msg string) {
@@ -630,5 +631,140 @@ func TestJobObjectClosesChildOnWindows(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatalf("child process was not terminated when Job Object closed")
+	}
+}
+
+func TestManagedAutoFallbackPortPolicy(t *testing.T) {
+	exe := buildFakeMihomo(t)
+	dataDir := t.TempDir()
+	// Pick two adjacent free ports so preferred+1 is guaranteed free when preferred is occupied.
+	var preferred int
+	var nextPort int
+	for attempt := 0; attempt < 20; attempt++ {
+		p := freeTCPPort(t)
+		if p < 65530 && checkTCPPortAvailable(p+1) == nil {
+			preferred = p
+			nextPort = p + 1
+			break
+		}
+	}
+	if preferred == 0 {
+		t.Fatal("failed to find two adjacent free loopback ports")
+	}
+	ctrlPort := freeTCPPort(t)
+
+	mgr := NewManagedMihomoAdapter(ManagedOptions{
+		ExePath:        exe,
+		DataDir:        dataDir,
+		PreferredPort:  preferred,
+		ControllerPort: ctrlPort,
+		ReadyTimeout:   5 * time.Second,
+	})
+	strategy, pref, shifted := mgr.PortPolicy()
+	if strategy != PortStrategyAutoFallback || pref != preferred || shifted {
+		t.Fatalf("unexpected default policy: strategy=%q pref=%d shifted=%v", strategy, pref, shifted)
+	}
+	writeYAML(t, mgr.ActiveConfigPath(), fmt.Sprintf("mode: rule\nmixed-port: %d\nfake-version: v-fb\n", preferred))
+
+	// Occupy preferred port -> auto_fallback must shift to preferred+1 without failing.
+	blocker, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred))
+	if err != nil {
+		t.Fatalf("occupy preferred port %d: %v", preferred, err)
+	}
+	defer blocker.Close()
+
+	ctx := context.Background()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start with auto_fallback failed: %v", err)
+	}
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	if got := mgr.MixedPort(); got < nextPort || got > preferred+MaxPortFallbackAttempts {
+		t.Fatalf("expected shifted port in [%d, %d], got %d", nextPort, preferred+MaxPortFallbackAttempts, got)
+	}
+	shiftedPort := mgr.MixedPort()
+	st, err := mgr.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !st.Connected || st.PreferredPort != preferred || st.PortStrategy != PortStrategyAutoFallback || !st.PortAutoShifted || st.MixedPort != shiftedPort {
+		t.Fatalf("unexpected shifted status: %+v", st)
+	}
+	activeBytes, _ := os.ReadFile(mgr.ActiveConfigPath())
+	if !strings.Contains(string(activeBytes), fmt.Sprintf("mixed-port: %d", shiftedPort)) {
+		t.Fatalf("expected active.yaml rewritten with mixed-port %d, got:\n%s", shiftedPort, string(activeBytes))
+	}
+
+	// Stop, release preferred port, and restart -> should reclaim preferred port and clear autoShifted.
+	if err := mgr.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	_ = blocker.Close()
+
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("second Start failed: %v", err)
+	}
+	st, err = mgr.Status(ctx)
+	if err != nil {
+		t.Fatalf("second Status: %v", err)
+	}
+	if st.MixedPort != preferred || st.PortAutoShifted {
+		t.Fatalf("expected preferred port reclaimed without shift, got %+v", st)
+	}
+
+	// Dynamic SetPortPolicy while running changes strategy & updates autoShifted accurately.
+	newPref := freeTCPPort(t)
+	mgr.SetPortPolicy(PortStrategyStrict, newPref)
+	strategy, pref, shifted = mgr.PortPolicy()
+	if strategy != PortStrategyStrict || pref != newPref || shifted != (preferred != newPref) {
+		t.Fatalf("unexpected policy after running SetPortPolicy: strategy=%q pref=%d shifted=%v", strategy, pref, shifted)
+	}
+
+	// Stopping and applying SetPortPolicy updates mixedPort immediately.
+	if err := mgr.Stop(ctx); err != nil {
+		t.Fatalf("Stop 2: %v", err)
+	}
+	mgr.SetPortPolicy(PortStrategyStrict, newPref)
+	if mgr.MixedPort() != newPref {
+		t.Fatalf("expected stopped SetPortPolicy to sync mixedPort to %d, got %d", newPref, mgr.MixedPort())
+	}
+}
+
+func TestSelectMixedPortBounds(t *testing.T) {
+	busyErr := errors.New("in use")
+
+	// Fallback stops after MaxPortFallbackAttempts.
+	probed := 0
+	_, _, err := selectMixedPort(7897, 7897, PortStrategyAutoFallback, func(int) error {
+		probed++
+		return busyErr
+	})
+	var portErr ErrPortInUse
+	if !errors.As(err, &portErr) || portErr.Port != 7897 {
+		t.Fatalf("expected ErrPortInUse{7897}, got %v", err)
+	}
+	if probed != MaxPortFallbackAttempts+1 {
+		t.Fatalf("expected %d probes (base + %d fallback), got %d", MaxPortFallbackAttempts+1, MaxPortFallbackAttempts, probed)
+	}
+
+	// Succeeds at the 32nd fallback offset.
+	port, shifted, err := selectMixedPort(7897, 7897, PortStrategyAutoFallback, func(p int) error {
+		if p == 7897+MaxPortFallbackAttempts {
+			return nil
+		}
+		return busyErr
+	})
+	if err != nil || !shifted || port != 7897+MaxPortFallbackAttempts {
+		t.Fatalf("got port=%d shifted=%v err=%v", port, shifted, err)
+	}
+
+	// Strict fails immediately without probing fallback ports.
+	probed = 0
+	_, _, err = selectMixedPort(7897, 7897, PortStrategyStrict, func(int) error {
+		probed++
+		return busyErr
+	})
+	if !errors.As(err, &portErr) || probed != 1 {
+		t.Fatalf("strict expected 1 probe + ErrPortInUse, got probed=%d err=%v", probed, err)
 	}
 }

@@ -10,7 +10,7 @@ import {
 import { Toaster, toast } from 'sonner';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { AlertTriangle, WifiOff } from 'lucide-react';
-import { api, extractPortInUse } from './api';
+import { ApiError, api, extractPortInUse } from './api';
 import type {
   ActiveConnection,
   HealthResponse,
@@ -419,6 +419,18 @@ function WorkspaceShell() {
         toast.success(nextEnabled ? 'TUN 增强模式已开启' : 'TUN 增强模式已关闭');
         handleRefresh();
       } catch (err) {
+        const isTunConflict =
+          err instanceof ApiError &&
+          err.status === 409 &&
+          ((err.payload as { code?: string } | undefined)?.code === 'tun_conflict' ||
+            /tun_conflict|已有.*(代理|内核|TUN)/i.test(err.message));
+        if (isTunConflict) {
+          toast.error(
+            '检测到宿主机已有其他代理内核/TUN 运行，请先退出旧客户端后再开启',
+            { duration: Infinity },
+          );
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(`切换 TUN 模式失败：${msg}`, { duration: Infinity });
       } finally {

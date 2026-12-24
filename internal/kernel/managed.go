@@ -51,7 +51,9 @@ type ManagedOptions struct {
 	DataDir        string          // Base Starline data directory (<DataDir>/core/mihomo.exe)
 	WorkDir        string          // Mihomo working directory (-d); defaults to <DataDir>/core
 	ConfigDir      string          // Directory for active.yaml & last_good.yaml; defaults to <DataDir>/config or WorkDir
-	MixedPort      int             // Local HTTP/SOCKS mixed-port; defaults to 7897 (never silently drifted)
+	MixedPort      int             // Local HTTP/SOCKS mixed-port; defaults to PreferredPort or 7897
+	PreferredPort  int             // Preferred local mixed-port; defaults to MixedPort or 7897
+	PortStrategy   string          // PortStrategyAutoFallback ("auto_fallback", default) or PortStrategyStrict ("strict")
 	ControllerPort int             // Preferred controller port on 127.0.0.1; dynamically allocated on conflict
 	MaxRestarts    int             // Consecutive abnormal exits before entering degraded; defaults to 5
 	Backoff        []time.Duration // Backoff schedule; defaults to [1s, 3s, 10s, 30s]
@@ -110,6 +112,9 @@ type ManagedMihomoAdapter struct {
 	mu               sync.RWMutex
 	state            string
 	mixedPort        int
+	preferredPort    int
+	portStrategy     string
+	portAutoShifted  bool
 	controllerPort   int
 	secret           string // strictly in-memory; never logged or exposed via API
 	baseURL          string
@@ -133,9 +138,16 @@ type ManagedMihomoAdapter struct {
 // NewManagedMihomoAdapter creates a ManagedMihomoAdapter initialized in the stopped state.
 // A missing kernel binary does not cause construction to fail; Start returns ErrKernelNotFound.
 func NewManagedMihomoAdapter(opts ManagedOptions) *ManagedMihomoAdapter {
-	if opts.MixedPort <= 0 {
+	switch {
+	case opts.PreferredPort > 0 && opts.MixedPort <= 0:
+		opts.MixedPort = opts.PreferredPort
+	case opts.MixedPort > 0 && opts.PreferredPort <= 0:
+		opts.PreferredPort = opts.MixedPort
+	case opts.MixedPort <= 0 && opts.PreferredPort <= 0:
 		opts.MixedPort = DefaultMixedPort
+		opts.PreferredPort = DefaultMixedPort
 	}
+	opts.PortStrategy = NormalizePortStrategy(opts.PortStrategy)
 	if opts.ControllerPort <= 0 {
 		opts.ControllerPort = DefaultControllerPort
 	}
@@ -174,6 +186,8 @@ func NewManagedMihomoAdapter(opts ManagedOptions) *ManagedMihomoAdapter {
 		opts:             opts,
 		state:            StateStopped,
 		mixedPort:        opts.MixedPort,
+		preferredPort:    opts.PreferredPort,
+		portStrategy:     opts.PortStrategy,
 		activeConfigPath: activePath,
 		lastGoodPath:     lastGoodPath,
 	}
@@ -193,10 +207,37 @@ func (a *ManagedMihomoAdapter) ProxyURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", p)
 }
 
+// MixedPort returns the currently active or configured mixed-port.
 func (a *ManagedMihomoAdapter) MixedPort() int {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.mixedPort
+}
+
+// SetPortPolicy updates the port conflict strategy and preferred mixed-port.
+// While stopped, mixedPort tracks preferredPort immediately; while running,
+// portAutoShifted reflects whether the active port differs from preferredPort.
+func (a *ManagedMihomoAdapter) SetPortPolicy(strategy string, preferredPort int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.portStrategy = NormalizePortStrategy(strategy)
+	if preferredPort > 0 && preferredPort <= 65535 {
+		a.preferredPort = preferredPort
+		if a.state != StateRunning && a.state != StateStarting {
+			a.mixedPort = preferredPort
+			a.portAutoShifted = false
+		} else {
+			a.portAutoShifted = a.mixedPort != a.preferredPort
+		}
+	}
+}
+
+// PortPolicy returns the configured port strategy, preferred port, and whether
+// the current mixed-port shifted away from preferredPort.
+func (a *ManagedMihomoAdapter) PortPolicy() (strategy string, preferredPort int, autoShifted bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.portStrategy, a.preferredPort, a.portAutoShifted
 }
 
 // PID returns the currently supervised kernel process ID, or 0 if not running.
@@ -242,6 +283,9 @@ func (a *ManagedMihomoAdapter) Status(ctx context.Context) (Status, error) {
 		State:            a.state,
 		URL:              a.baseURL,
 		MixedPort:        a.mixedPort,
+		PreferredPort:    a.preferredPort,
+		PortStrategy:     a.portStrategy,
+		PortAutoShifted:  a.portAutoShifted,
 		RestartCount:     a.restartCount,
 		LastError:        a.lastError,
 		ActiveConfigPath: a.activeConfigPath,
@@ -277,7 +321,10 @@ func (a *ManagedMihomoAdapter) Status(ctx context.Context) (Status, error) {
 }
 
 // Start launches the managed Mihomo kernel process using ActiveConfigPath.
-// It fails with ErrPortInUse if mixed-port is already occupied (never silently drifts).
+// Under PortStrategyStrict it fails with ErrPortInUse when the target port is busy.
+// Under PortStrategyAutoFallback (default) it probes up to MaxPortFallbackAttempts
+// consecutive loopback ports above the target port, updates mixed-port and
+// active.yaml before spawning, and marks PortAutoShifted=true.
 func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
@@ -288,7 +335,6 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 		return nil
 	}
 	activePath := a.activeConfigPath
-	mixedPort := a.mixedPort
 	a.mu.RUnlock()
 
 	exePath := ResolveExePath(a.opts.ExePath, a.opts.DataDir)
@@ -310,6 +356,8 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
+	prevMixedPort := a.mixedPort
+	prevShifted := a.portAutoShifted
 	a.restartCount = 0
 	a.lastError = ""
 	a.stopRequested = false
@@ -323,8 +371,10 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 
 	a.setState(StateStarting)
 
-	if err := a.launchOnce(ctx, gen, exePath, activePath, mixedPort); err != nil {
+	if err := a.launchOnce(ctx, gen, exePath, activePath); err != nil {
 		a.mu.Lock()
+		a.mixedPort = prevMixedPort
+		a.portAutoShifted = prevShifted
 		a.stopRequested = true
 		close(doneCh)
 		a.stopCh = nil
@@ -605,6 +655,7 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 
 	a.mu.Lock()
 	a.mixedPort = port
+	a.portAutoShifted = port != a.preferredPort
 	a.mu.Unlock()
 	a.logf("info", "switched mixed-port from %d to %d", oldPort, port)
 	return nil
@@ -615,13 +666,31 @@ func (a *ManagedMihomoAdapter) SetTUN(context.Context, bool) error {
 	return ErrUnsupported
 }
 
-func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePath, activePath string, mixedPort int) error {
-	// 1. Check mixed-port availability strictly without drifting.
-	if err := checkTCPPortAvailable(mixedPort); err != nil {
-		errOut := ErrPortInUse{Port: mixedPort}
-		a.setLastError(errOut.Error(), "")
-		return errOut
+func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePath, activePath string) error {
+	// 1. Resolve mixed-port according to port strategy (strict vs auto_fallback).
+	a.mu.RLock()
+	preferred := a.preferredPort
+	currentMixed := a.mixedPort
+	strategy := a.portStrategy
+	wasShifted := a.portAutoShifted
+	a.mu.RUnlock()
+
+	basePort := preferred
+	if !wasShifted && currentMixed > 0 && currentMixed != preferred {
+		basePort = currentMixed
 	}
+	mixedPort, autoShifted, err := selectMixedPort(basePort, preferred, strategy, checkTCPPortAvailable)
+	if err != nil {
+		a.setLastError(err.Error(), "")
+		return err
+	}
+	if autoShifted && mixedPort != basePort {
+		a.logf("info", "preferred port %d busy, auto-shifted mixed-port to %d", basePort, mixedPort)
+	}
+	a.mu.Lock()
+	a.mixedPort = mixedPort
+	a.portAutoShifted = autoShifted
+	a.mu.Unlock()
 
 	// 2. Allocate controller port (preferred port, or dynamic 127.0.0.1:0 on conflict).
 	ctrlPort, err := allocateControllerPort(a.opts.ControllerPort)
@@ -771,7 +840,6 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 		}
 		pe := a.pendingWait
 		a.pendingWait = nil
-		mixedPort := a.mixedPort
 		a.mu.Unlock()
 
 		if pe == nil {
@@ -845,13 +913,12 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 
 			a.mu.RLock()
 			cancelled := a.gen != gen || a.stopRequested
-			mixedPort = a.mixedPort
 			a.mu.RUnlock()
 			if cancelled {
 				return
 			}
 
-			err := a.launchOnce(context.Background(), gen, exePath, activePath, mixedPort)
+			err := a.launchOnce(context.Background(), gen, exePath, activePath)
 			if err == nil {
 				break
 			}
@@ -992,6 +1059,35 @@ func checkTCPPortAvailable(port int) error {
 		return err
 	}
 	return ln.Close()
+}
+
+// selectMixedPort chooses a free loopback port starting at basePort.
+// Under PortStrategyStrict it returns ErrPortInUse{Port: basePort} if busy.
+// Under PortStrategyAutoFallback it probes up to MaxPortFallbackAttempts consecutive
+// ports above basePort before returning ErrPortInUse{Port: basePort}.
+func selectMixedPort(basePort, preferredPort int, strategy string, probe func(int) error) (port int, autoShifted bool, err error) {
+	if basePort <= 0 || basePort > 65535 {
+		basePort = DefaultMixedPort
+	}
+	if probe == nil {
+		probe = checkTCPPortAvailable
+	}
+	if probe(basePort) == nil {
+		return basePort, preferredPort > 0 && basePort != preferredPort, nil
+	}
+	if NormalizePortStrategy(strategy) == PortStrategyStrict {
+		return 0, false, ErrPortInUse{Port: basePort}
+	}
+	for i := 1; i <= MaxPortFallbackAttempts; i++ {
+		cand := basePort + i
+		if cand > 65535 {
+			break
+		}
+		if probe(cand) == nil {
+			return cand, true, nil
+		}
+	}
+	return 0, false, ErrPortInUse{Port: basePort}
 }
 
 func allocateControllerPort(preferred int) (int, error) {

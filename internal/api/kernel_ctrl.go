@@ -27,6 +27,18 @@ func (s *Server) buildKernelStatusResponse(r *http.Request) KernelStatusResponse
 	st, _ := s.kernel.Status(r.Context())
 	st.Error = redact.Text(st.Error)
 	st.LastError = redact.Text(st.LastError)
+	if pc, ok := s.kernel.(interface{ PortPolicy() (string, int, bool) }); ok {
+		strat, pref, shifted := pc.PortPolicy()
+		if st.PortStrategy == "" {
+			st.PortStrategy = strat
+		}
+		if st.PreferredPort <= 0 {
+			st.PreferredPort = pref
+		}
+		if !st.PortAutoShifted && shifted {
+			st.PortAutoShifted = shifted
+		}
+	}
 	proxyURL := s.currentProxyURL()
 	if st.MixedPort > 0 {
 		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", st.MixedPort)
@@ -81,8 +93,11 @@ func (s *Server) handleKernelStart(w http.ResponseWriter, r *http.Request) {
 	if resp.MixedProxyURL != "" {
 		s.setCurrentProxyURL(resp.MixedProxyURL)
 	}
+	if resp.MixedPort > 0 {
+		s.syncOwnedSysProxy(resp.MixedPort)
+	}
 	s.refreshCollectorsFromKernel(ctx)
-	s.writeAudit(ctx, r, "kernel.start", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort}, "ok", started, "")
+	s.writeAudit(ctx, r, "kernel.start", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort, "port_auto_shifted": resp.PortAutoShifted}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -154,8 +169,11 @@ func (s *Server) handleKernelRestart(w http.ResponseWriter, r *http.Request) {
 	if resp.MixedProxyURL != "" {
 		s.setCurrentProxyURL(resp.MixedProxyURL)
 	}
+	if resp.MixedPort > 0 {
+		s.syncOwnedSysProxy(resp.MixedPort)
+	}
 	s.refreshCollectorsFromKernel(ctx)
-	s.writeAudit(ctx, r, "kernel.restart", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort}, "ok", started, "")
+	s.writeAudit(ctx, r, "kernel.restart", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort, "port_auto_shifted": resp.PortAutoShifted}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -230,15 +248,7 @@ func (s *Server) handleKernelSwitchPort(w http.ResponseWriter, r *http.Request) 
 		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(req.Port))
 	}
 
-	sysProxyUpdated := false
-	if s.sysProxy != nil {
-		if st, err := s.sysProxy.Status(); err == nil && st.Dirty {
-			newServer := fmt.Sprintf("127.0.0.1:%d", req.Port)
-			if err := s.sysProxy.Enable(newServer, st.Bypass); err == nil {
-				sysProxyUpdated = true
-			}
-		}
-	}
+	sysProxyUpdated := s.syncOwnedSysProxy(req.Port)
 	if s.onSwitchPort != nil {
 		_ = s.onSwitchPort(ctx, req.Port)
 	}

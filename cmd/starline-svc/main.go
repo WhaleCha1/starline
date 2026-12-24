@@ -46,6 +46,7 @@ func main() {
 		allowedSID := fs.String("allowed-user-sid", "", "Interactive user SID recorded for Named Pipe DACL")
 		allowedCallerDir := fs.String("allowed-caller-dir", "", "Directory prefix restricting caller executable")
 		noStart := fs.Bool("no-start", false, "Register service without starting immediately")
+		reinstall := fs.Bool("reinstall", false, "Stop and remove existing service before reinstalling")
 		_ = fs.Parse(args)
 		err = installService(installConfig{
 			RunDir:           *runDir,
@@ -53,6 +54,7 @@ func main() {
 			AllowedUserSID:   *allowedSID,
 			AllowedCallerDir: *allowedCallerDir,
 			NoStart:          *noStart,
+			Reinstall:        *reinstall,
 		})
 		if err == nil {
 			fmt.Printf("installed %s\n", ServiceName)
@@ -89,6 +91,7 @@ func defaultKernelExePath() string {
 	base := filepath.Dir(exe)
 	for _, cand := range []string{
 		filepath.Join(base, "core", "mihomo.exe"),
+		filepath.Join(base, "mihomo.exe"),
 		filepath.Join(base, "core", "mihomo"),
 	} {
 		if st, statErr := os.Stat(cand); statErr == nil && !st.IsDir() {

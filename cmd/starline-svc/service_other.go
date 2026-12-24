@@ -12,8 +12,20 @@ import (
 
 var errWindowsOnly = errors.New("starline-svc Windows service management is only supported on Windows")
 
+func defaultProgramDataBaseDir() string {
+	return "/var/lib/starline"
+}
+
+func defaultBinDir() string {
+	return "/var/lib/starline/bin"
+}
+
 func defaultRunDir() string {
 	return "/var/lib/starline/run"
+}
+
+func isReparsePoint(string) (bool, error) {
+	return false, nil
 }
 
 func ensureExclusiveRunDir(dir string) error {
@@ -50,6 +62,7 @@ type installConfig struct {
 	AllowedUserSID   string
 	AllowedCallerDir string
 	NoStart          bool
+	Reinstall        bool
 }
 
 func runService(runConfig) error          { return errWindowsOnly }

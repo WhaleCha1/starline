@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"starline/internal/assets"
+	"starline/internal/autostart"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/config"
@@ -29,6 +30,7 @@ import (
 	"starline/internal/rules"
 	"starline/internal/secret"
 	"starline/internal/store"
+	"starline/internal/svcmgr"
 	"starline/internal/sysproxy"
 )
 
@@ -64,11 +66,41 @@ type Deps struct {
 	Fetcher       *profile.Fetcher
 	DataDir          string
 	ConfigDir        string
-	OnSwitchPort     func(ctx context.Context, port int) error
-	ServiceAvailable *bool
-	KernelUpgrader   KernelUpgrader
-	UWPExempter      UWPExempter
-	Options          ServerOptions
+	OnSwitchPort        func(ctx context.Context, port int) error
+	ServiceAvailable    *bool
+	KernelUpgrader      KernelUpgrader
+	UWPExempter         UWPExempter
+	ServiceInstaller    ServiceInstaller
+	ServiceConnectFn    func(ctx context.Context) (bool, error)
+	ServiceDisconnectFn func(ctx context.Context)
+	ServicePollTimeout  time.Duration
+	ServicePollInterval time.Duration
+	Autostart           AutostartManager
+	ProfileScheduler    ProfileScheduler
+	ExePath             string
+	Options             ServerOptions
+}
+
+// ServiceInstaller abstracts one-click elevated service installation and binary checks.
+// *svcmgr.Manager satisfies this interface directly.
+type ServiceInstaller interface {
+	BinaryStatus(dataDir string) svcmgr.BinaryInfo
+	Install(ctx context.Context, opts svcmgr.InstallOptions) error
+	Uninstall(ctx context.Context) error
+}
+
+// AutostartManager abstracts launch-at-login persistence.
+// *autostart.Manager satisfies this interface directly.
+type AutostartManager interface {
+	Status() (autostart.Status, error)
+	SetEnabled(enabled bool, exePath string) error
+}
+
+// ProfileScheduler abstracts dynamic toggling of background subscription refreshes.
+// *profile.Scheduler satisfies this interface directly.
+type ProfileScheduler interface {
+	Enabled() bool
+	SetEnabled(enabled bool)
 }
 
 type Server struct {
@@ -95,13 +127,23 @@ type Server struct {
 	fetcher       *profile.Fetcher
 	dataDir          string
 	configDir        string
-	onSwitchPort     func(ctx context.Context, port int) error
-	serviceAvailable *bool
-	kernelUpgrader   KernelUpgrader
-	uwpExempter      UWPExempter
-	webDistDir       string
-	webFS            fs.FS
-	mux              *http.ServeMux
+	onSwitchPort        func(ctx context.Context, port int) error
+	serviceAvailMu      sync.RWMutex
+	serviceAvailSet     bool
+	serviceAvailable    bool
+	kernelUpgrader      KernelUpgrader
+	uwpExempter         UWPExempter
+	serviceInstaller    ServiceInstaller
+	serviceConnectFn    func(ctx context.Context) (bool, error)
+	serviceDisconnectFn func(ctx context.Context)
+	servicePollTimeout  time.Duration
+	servicePollInterval time.Duration
+	autostart           AutostartManager
+	profileScheduler    ProfileScheduler
+	exePath             string
+	webDistDir          string
+	webFS               fs.FS
+	mux                 *http.ServeMux
 
 	proxyURLMu sync.RWMutex
 	proxyURL   string
@@ -165,15 +207,26 @@ func NewServerWithDeps(deps Deps) *Server {
 		fetcher:       deps.Fetcher,
 		dataDir:          deps.DataDir,
 		configDir:        deps.ConfigDir,
-		onSwitchPort:     deps.OnSwitchPort,
-		serviceAvailable: deps.ServiceAvailable,
-		kernelUpgrader:   deps.KernelUpgrader,
-		uwpExempter:      deps.UWPExempter,
-		webDistDir:       deps.WebDistDir,
-		webFS:            deps.WebFS,
-		protectFn:     secret.Protect,
-		unprotectFn:   secret.Unprotect,
-		mux:           http.NewServeMux(),
+		onSwitchPort:        deps.OnSwitchPort,
+		kernelUpgrader:      deps.KernelUpgrader,
+		uwpExempter:         deps.UWPExempter,
+		serviceInstaller:    deps.ServiceInstaller,
+		serviceConnectFn:    deps.ServiceConnectFn,
+		serviceDisconnectFn: deps.ServiceDisconnectFn,
+		servicePollTimeout:  deps.ServicePollTimeout,
+		servicePollInterval: deps.ServicePollInterval,
+		autostart:           deps.Autostart,
+		profileScheduler:    deps.ProfileScheduler,
+		exePath:             deps.ExePath,
+		webDistDir:          deps.WebDistDir,
+		webFS:               deps.WebFS,
+		protectFn:           secret.Protect,
+		unprotectFn:         secret.Unprotect,
+		mux:                 http.NewServeMux(),
+	}
+	if deps.ServiceAvailable != nil {
+		s.serviceAvailSet = true
+		s.serviceAvailable = *deps.ServiceAvailable
 	}
 	if s.fetcher == nil {
 		s.fetcher = profile.NewFetcher(defaultFetcherOptions(), profile.DefaultMaxBodyBytes)
@@ -235,6 +288,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/settings/detection", s.handleGetDetectionSettings)
 	s.mux.HandleFunc("PUT /api/settings/detection", s.handlePutDetectionSettings)
 	s.mux.HandleFunc("DELETE /api/settings/detection", s.handleDeleteDetectionSettings)
+	s.mux.HandleFunc("GET /api/settings/automation", s.handleGetAutomationSettings)
+	s.mux.HandleFunc("PUT /api/settings/automation", s.handlePutAutomationSettings)
 
 	// P2-A managed VPN control-plane endpoints (all protected by withSecurity Bearer/Cookie+CSRF middleware)
 	s.mux.HandleFunc("GET /api/profiles", s.handleListProfiles)
@@ -255,6 +310,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/kernel/restart", s.handleKernelRestart)
 	s.mux.HandleFunc("POST /api/kernel/reload", s.handleKernelReload)
 	s.mux.HandleFunc("POST /api/kernel/switch-port", s.handleKernelSwitchPort)
+	s.mux.HandleFunc("POST /api/kernel/restore-preferred-port", s.handleKernelRestorePreferredPort)
 
 	s.mux.HandleFunc("GET /api/sysproxy", s.handleGetSysProxy)
 	s.mux.HandleFunc("POST /api/sysproxy", s.handlePostSysProxy)
@@ -268,6 +324,9 @@ func (s *Server) routes() {
 	// P2-B privileged service, TUN, signed kernel upgrade, and UWP exemption endpoints
 	s.mux.HandleFunc("GET /api/coexistence/status", s.handleCoexistenceStatus)
 	s.mux.HandleFunc("GET /api/service/status", s.handleServiceStatus)
+	s.mux.HandleFunc("POST /api/service/install", s.handleServiceInstall)
+	s.mux.HandleFunc("POST /api/service/uninstall", s.handleServiceUninstall)
+	s.mux.HandleFunc("POST /api/service/reconnect", s.handleServiceReconnect)
 	s.mux.HandleFunc("POST /api/tun", s.handleSetTUN)
 	s.mux.HandleFunc("POST /api/kernel/upgrade", s.handleKernelUpgrade)
 	s.mux.HandleFunc("POST /api/uwp/exempt", s.handleUWPExempt)

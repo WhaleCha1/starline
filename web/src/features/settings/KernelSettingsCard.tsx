@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Play, RefreshCw, RotateCcw, Square, Cpu } from 'lucide-react';
+import * as Switch from '@radix-ui/react-switch';
+import { ArrowLeftRight, Cpu, Info, Loader2, Play, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, extractPortInUse } from '../../api';
+import { ApiError, api, extractPortInUse } from '../../api';
 import type {
+  AutomationSettingsResponse,
   KernelStatusResponse,
+  PortStrategy,
   RuntimeConfigResponse,
   SysProxyStatusResponse,
+  UpdateAutomationSettingsRequest,
 } from '../../types';
 import { cn } from '../../lib/format';
 import {
@@ -14,6 +18,7 @@ import {
   ConfirmAction,
   Panel,
   PanelHeader,
+  SegmentedSwitch,
   sysProxyNeedsRecovery,
 } from '../../components/ui';
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
@@ -22,6 +27,9 @@ export interface KernelSettingsCardProps {
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
   runtime: RuntimeConfigResponse | null;
+  automation?: AutomationSettingsResponse | null;
+  automationBusy?: boolean;
+  onUpdateAutomation?: (patch: UpdateAutomationSettingsRequest) => Promise<void>;
   onRefreshGlobal: () => void;
   onPortConflict: (port: number) => void;
 }
@@ -41,21 +49,32 @@ export function KernelSettingsCard({
   kernelStatus,
   sysProxy,
   runtime,
+  automation = null,
+  automationBusy = false,
+  onUpdateAutomation,
   onRefreshGlobal,
   onPortConflict,
 }: KernelSettingsCardProps) {
   const [kernelBusy, setKernelBusy] = useState<string | null>(null);
   const [portInput, setPortInput] = useState('');
+  const [preferredPortInput, setPreferredPortInput] = useState('');
   const [portConfirmOpen, setPortConfirmOpen] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackPending, setRollbackPending] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
 
   useEffect(() => {
     if (typeof kernelStatus?.mixed_port === 'number' && kernelStatus.mixed_port > 0 && !portInput) {
       setPortInput(String(kernelStatus.mixed_port));
     }
   }, [kernelStatus?.mixed_port, portInput]);
+
+  useEffect(() => {
+    if (typeof automation?.preferred_port === 'number' && automation.preferred_port > 0) {
+      setPreferredPortInput(String(automation.preferred_port));
+    }
+  }, [automation?.preferred_port]);
 
   const handleKernelAction = async (action: 'start' | 'stop' | 'restart' | 'reload') => {
     setKernelBusy(action);
@@ -139,6 +158,38 @@ export function KernelSettingsCard({
     }
   };
 
+  const handleRestorePreferredPort = async () => {
+    const targetPort = kernelStatus?.preferred_port ?? automation?.preferred_port ?? 7897;
+    setRestoreBusy(true);
+    try {
+      const res = await api.kernelRestorePreferredPort();
+      toast.success(
+        `已切回首选端口 ${res.port ?? targetPort}${res.sysproxy_updated ? '（已同步更新系统代理）' : ''}`,
+      );
+      onRefreshGlobal();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast.warning(`首选端口 ${targetPort} 仍被其他程序占用，请先退出占用程序后再切回`);
+      } else {
+        toast.error(`切回首选端口失败：${err instanceof Error ? err.message : String(err)}`, {
+          duration: Infinity,
+        });
+      }
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
+
+  const handleSavePreferredPort = async () => {
+    if (!onUpdateAutomation) return;
+    const p = Math.trunc(Number(preferredPortInput));
+    if (!Number.isInteger(p) || p < 1024 || p > 65535) {
+      toast.error('首选端口需为 1024–65535 之间的有效整数');
+      return;
+    }
+    await onUpdateAutomation({ preferred_port: p });
+  };
+
   const kMeta = KERNEL_STATE_META[kernelStatus?.state ?? 'stopped'] ?? {
     label: kernelStatus?.state ?? '未知',
     tone: 'neutral' as const,
@@ -149,6 +200,13 @@ export function KernelSettingsCard({
     kernelStatus?.proxy_url ||
     runtime?.mixed_proxy_url ||
     (runtime?.mixed_port ? `http://127.0.0.1:${runtime.mixed_port}` : 'http://127.0.0.1:7897');
+  const portAutoShifted = Boolean(kernelStatus?.port_auto_shifted);
+  const shiftedPreferredPort = kernelStatus?.preferred_port ?? automation?.preferred_port ?? 7897;
+  const currentPort = kernelStatus?.mixed_port ?? runtime?.mixed_port ?? 7898;
+  const portStrategy: PortStrategy = automation?.port_strategy ?? kernelStatus?.port_strategy ?? 'auto_fallback';
+  const autoStartKernel = automation?.auto_start_kernel ?? true;
+  const autoUpdateProfiles = automation?.auto_update_profiles ?? true;
+  const defaultIntervalMin = automation?.default_update_interval_min ?? 720;
 
   return (
     <>
@@ -249,6 +307,31 @@ export function KernelSettingsCard({
           </div>
         </dl>
 
+        {portAutoShifted && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-info-border bg-info-soft/55 px-3.5 py-2.5 text-xs text-text-2">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <Info className="h-4 w-4 text-info shrink-0 mt-0.5" />
+              <span className="leading-relaxed">
+                首选端口 <code className="font-mono font-medium text-text">{shiftedPreferredPort}</code> 正被其他程序占用，已自动在{' '}
+                <code className="font-mono font-medium text-text">{currentPort}</code> 并行运行（不影响现有代理）。
+              </span>
+            </div>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={restoreBusy || kernelBusy !== null}
+              onClick={() => void handleRestorePreferredPort()}
+            >
+              {restoreBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ArrowLeftRight className="h-3 w-3" />
+              )}
+              切回 {shiftedPreferredPort}
+            </Button>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
           <div>
             <div className="text-xs font-medium text-text">Mixed 代理端口</div>
@@ -274,6 +357,151 @@ export function KernelSettingsCard({
             >
               切换端口
             </Button>
+          </div>
+        </div>
+
+        {/* Automation Policy Block */}
+        <div className="space-y-3 border-t border-line-subtle pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-text">端口与启动自动策略</div>
+              <div className="text-micro text-text-3">
+                控制端口冲突避让行为、应用启动时内核拉起与订阅后台定时刷新。
+              </div>
+            </div>
+            {automationBusy && (
+              <span className="inline-flex items-center gap-1 text-micro text-text-3">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                保存中
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-medium text-text">端口策略</div>
+              <div className="text-micro text-text-3">
+                智能避让会在首选端口被占时自动切换空闲端口并行启动，不干扰现有代理。
+              </div>
+            </div>
+            <SegmentedSwitch<PortStrategy>
+              value={portStrategy}
+              disabled={!onUpdateAutomation || automationBusy}
+              onChange={(next) => {
+                if (onUpdateAutomation) void onUpdateAutomation({ port_strategy: next });
+              }}
+              ariaLabel="端口策略"
+              options={[
+                { value: 'auto_fallback', label: '智能避让（推荐）' },
+                { value: 'strict', label: '严格固定' },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-medium text-text">首选端口</div>
+              <div className="text-micro text-text-3">
+                内核启动时优先尝试监听该端口，空闲时自动优先使用。
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                value={preferredPortInput}
+                disabled={!onUpdateAutomation || automationBusy}
+                onChange={(e) => setPreferredPortInput(e.target.value)}
+                placeholder="7897"
+                className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums disabled:opacity-50"
+              />
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={!onUpdateAutomation || automationBusy || !preferredPortInput.trim()}
+                onClick={() => void handleSavePreferredPort()}
+                className="h-8 px-2.5"
+              >
+                保存
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-medium text-text">启动时自动拉起内核</div>
+              <div className="text-micro text-text-3">
+                打开 Starline 时若已有激活订阅且非外部接管模式，自动编译并启动托管内核。
+              </div>
+            </div>
+            <Switch.Root
+              checked={autoStartKernel}
+              disabled={!onUpdateAutomation || automationBusy}
+              onCheckedChange={(checked) => {
+                if (onUpdateAutomation) void onUpdateAutomation({ auto_start_kernel: checked });
+              }}
+              aria-label="启动时自动拉起内核"
+              className={cn(
+                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
+                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
+                autoStartKernel ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
+              )}
+            >
+              <Switch.Thumb
+                className={cn(
+                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                  autoStartKernel ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                )}
+              />
+            </Switch.Root>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-medium text-text">订阅定时自动更新</div>
+              <div className="text-micro text-text-3">
+                后台定期按 ETag 检查远程订阅更新；更新失败时保留旧配置不中断网络。
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <select
+                value={String(defaultIntervalMin)}
+                aria-label="默认更新间隔"
+                disabled={!onUpdateAutomation || automationBusy || !autoUpdateProfiles}
+                onChange={(e) => {
+                  const v = Math.trunc(Number(e.target.value));
+                  if (onUpdateAutomation && v > 0) {
+                    void onUpdateAutomation({ default_update_interval_min: v });
+                  }
+                }}
+                className="h-8 rounded-md border border-line bg-raised px-2.5 text-xs text-text disabled:opacity-50"
+              >
+                <option value="360">每 6 小时</option>
+                <option value="720">每 12 小时</option>
+                <option value="1440">每 24 小时</option>
+              </select>
+              <Switch.Root
+                checked={autoUpdateProfiles}
+                disabled={!onUpdateAutomation || automationBusy}
+                onCheckedChange={(checked) => {
+                  if (onUpdateAutomation) void onUpdateAutomation({ auto_update_profiles: checked });
+                }}
+                aria-label="订阅定时自动更新"
+                className={cn(
+                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
+                  onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
+                  autoUpdateProfiles ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
+                )}
+              >
+                <Switch.Thumb
+                  className={cn(
+                    'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                    autoUpdateProfiles ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                  )}
+                />
+              </Switch.Root>
+            </div>
           </div>
         </div>
 

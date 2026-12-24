@@ -480,6 +480,13 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 		tunMap["enable"] = *opts.ForceTUN
 	}
 
+	if opts.AllowTUN && opts.ForceTUN != nil && *opts.ForceTUN {
+		applyWindowsTUNDefaults(tunMap)
+		if err := ensureDefaultTUNDNS(doc, warnings); err != nil {
+			return err
+		}
+	}
+
 	if tunMap != nil {
 		if en, ok := findKeyCI(tunMap, "enable"); ok {
 			if enabled, isBool := en.(bool); isBool && enabled && !opts.AllowTUN {
@@ -491,6 +498,97 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 	}
 
 	return nil
+}
+
+func applyWindowsTUNDefaults(tunMap map[string]any) {
+	if val, ok := findKeyCI(tunMap, "stack"); !ok || val == nil {
+		deleteKeyCI(tunMap, "stack")
+		tunMap["stack"] = "mixed"
+	}
+	if val, ok := findKeyCI(tunMap, "auto-route"); !ok || val == nil {
+		deleteKeyCI(tunMap, "auto-route")
+		tunMap["auto-route"] = true
+	}
+	if val, ok := findKeyCI(tunMap, "auto-detect-interface"); !ok || val == nil {
+		deleteKeyCI(tunMap, "auto-detect-interface")
+		tunMap["auto-detect-interface"] = true
+	}
+	if val, ok := findKeyCI(tunMap, "dns-hijack"); !ok || val == nil {
+		deleteKeyCI(tunMap, "dns-hijack")
+		tunMap["dns-hijack"] = []string{"any:53", "tcp://any:53"}
+	}
+}
+
+func ensureDefaultTUNDNS(doc map[string]any, warnings *[]string) error {
+	rawDNS, hasDNS := findKeyCI(doc, "dns")
+	if !hasDNS || rawDNS == nil {
+		deleteKeyCI(doc, "dns")
+		doc["dns"] = map[string]any{
+			"enable":        true,
+			"enhanced-mode": "fake-ip",
+			"fake-ip-range": "198.18.0.1/16",
+			"nameserver":    []string{"223.5.5.5", "119.29.29.29"},
+		}
+		*warnings = append(*warnings, "injected minimal default dns config for TUN mode")
+		return nil
+	}
+
+	dnsMap, ok := rawDNS.(map[string]any)
+	if !ok {
+		return errors.New("dns configuration must be a mapping")
+	}
+
+	if rawEn, hasEn := findKeyCI(dnsMap, "enable"); hasEn {
+		en, isBool := rawEn.(bool)
+		if !isBool {
+			return errors.New("dns.enable must be a boolean")
+		}
+		if en {
+			// Preserve caller's enabled DNS configuration verbatim.
+			return nil
+		}
+	}
+
+	deleteKeyCI(dnsMap, "enable")
+	dnsMap["enable"] = true
+
+	emVal, hasEM := findKeyCI(dnsMap, "enhanced-mode")
+	emStr, emIsStr := emVal.(string)
+	if !hasEM || emVal == nil || (emIsStr && strings.TrimSpace(emStr) == "") {
+		deleteKeyCI(dnsMap, "enhanced-mode")
+		dnsMap["enhanced-mode"] = "fake-ip"
+		emStr = "fake-ip"
+	}
+	if strings.EqualFold(strings.TrimSpace(emStr), "fake-ip") {
+		rangeVal, hasRange := findKeyCI(dnsMap, "fake-ip-range")
+		rangeStr, rangeIsStr := rangeVal.(string)
+		if !hasRange || rangeVal == nil || (rangeIsStr && strings.TrimSpace(rangeStr) == "") {
+			deleteKeyCI(dnsMap, "fake-ip-range")
+			dnsMap["fake-ip-range"] = "198.18.0.1/16"
+		}
+	}
+
+	nsVal, hasNS := findKeyCI(dnsMap, "nameserver")
+	if !hasNS || nsVal == nil || isEmptyList(nsVal) {
+		deleteKeyCI(dnsMap, "nameserver")
+		dnsMap["nameserver"] = []string{"223.5.5.5", "119.29.29.29"}
+	}
+
+	deleteKeyCI(doc, "dns")
+	doc["dns"] = dnsMap
+	*warnings = append(*warnings, "enabled minimal default dns config for TUN mode")
+	return nil
+}
+
+func isEmptyList(v any) bool {
+	switch list := v.(type) {
+	case []any:
+		return len(list) == 0
+	case []string:
+		return len(list) == 0
+	default:
+		return false
+	}
 }
 
 func findKeyCI(m map[string]any, key string) (any, bool) {

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
+import { toast } from 'sonner';
 import { api } from '../../api';
 import type {
+  AutomationSettingsResponse,
   KernelStatusResponse,
   RuntimeConfigResponse,
   ServiceStatusResponse,
   SysProxyStatusResponse,
+  UpdateAutomationSettingsRequest,
 } from '../../types';
 import type { DensityMode, ThemeMode } from '../../lib/preferences';
 import { KernelSettingsCard } from './KernelSettingsCard';
@@ -49,6 +52,8 @@ export function SettingsPage({
   onPortConflict,
 }: SettingsPageProps) {
   const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
+  const [automation, setAutomation] = useState<AutomationSettingsResponse | null>(null);
+  const [automationBusy, setAutomationBusy] = useState(false);
 
   const loadRuntime = useCallback(async () => {
     try {
@@ -59,9 +64,40 @@ export function SettingsPage({
     }
   }, []);
 
+  const loadAutomation = useCallback(async () => {
+    try {
+      const res = await api.automationSettings();
+      setAutomation(res);
+    } catch {
+      // keep fallback when backend endpoint is not yet ready
+    }
+  }, []);
+
+  const handleUpdateAutomation = useCallback(
+    async (patch: UpdateAutomationSettingsRequest) => {
+      setAutomationBusy(true);
+      try {
+        const res = await api.updateAutomationSettings(patch);
+        setAutomation(res);
+        toast.success('自动策略已保存');
+        if (patch.port_strategy !== undefined || patch.preferred_port !== undefined) {
+          onRefreshGlobal();
+        }
+      } catch (err) {
+        toast.error(`保存自动策略失败：${err instanceof Error ? err.message : String(err)}`, {
+          duration: Infinity,
+        });
+      } finally {
+        setAutomationBusy(false);
+      }
+    },
+    [onRefreshGlobal],
+  );
+
   useEffect(() => {
     void loadRuntime();
-  }, [loadRuntime]);
+    void loadAutomation();
+  }, [loadRuntime, loadAutomation]);
 
   useEffect(() => {
     if (window.location.hash === '#service-tun') {
@@ -77,6 +113,9 @@ export function SettingsPage({
         kernelStatus={kernelStatus}
         sysProxy={sysProxy}
         runtime={runtime}
+        automation={automation}
+        automationBusy={automationBusy}
+        onUpdateAutomation={handleUpdateAutomation}
         onRefreshGlobal={onRefreshGlobal}
         onPortConflict={onPortConflict}
       />
@@ -99,6 +138,9 @@ export function SettingsPage({
         onDensityChange={onDensityChange}
         proMode={proMode}
         onProModeChange={onProModeChange}
+        automation={automation}
+        automationBusy={automationBusy}
+        onUpdateAutomation={handleUpdateAutomation}
         zashboardUrl={zashboardUrl}
         runtime={runtime}
         onOpenWizard={onOpenWizard}

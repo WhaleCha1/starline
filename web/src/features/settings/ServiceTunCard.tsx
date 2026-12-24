@@ -4,8 +4,11 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Copy,
+  Download,
   Loader2,
+  RefreshCw,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
@@ -36,9 +39,22 @@ export function ServiceTunCard({
   const [upgradeError, setUpgradeError] = useState<string | null>(null);
   const [upgradeSuccess, setUpgradeSuccess] = useState<string | null>(null);
 
+  const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
+  const [installPending, setInstallPending] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+
+  const [uninstallConfirmOpen, setUninstallConfirmOpen] = useState(false);
+  const [uninstallPending, setUninstallPending] = useState(false);
+  const [uninstallError, setUninstallError] = useState<string | null>(null);
+
+  const [reconnectPending, setReconnectPending] = useState(false);
+
   const serviceAvailable = Boolean(serviceStatus?.available);
   const serviceConnected = Boolean(serviceStatus?.connected);
   const serviceTunEnabled = Boolean(serviceStatus?.tun_enabled);
+  const canOneClickInstall = Boolean(serviceStatus?.can_one_click_install);
+  const svcExeFound = serviceStatus?.svc_exe_found;
+  const kernelExeFound = serviceStatus?.kernel_exe_found;
   const rawInstallHint = serviceStatus?.install_hint?.trim() || '';
   const hintLooksLikeCmd =
     rawInstallHint !== '' &&
@@ -48,6 +64,63 @@ export function ServiceTunCard({
   const installCmd = hintLooksLikeCmd ? rawInstallHint : 'starline-svc.exe install';
   const installNote = !hintLooksLikeCmd && rawInstallHint ? rawInstallHint : '';
   const uninstallCmd = 'starline-svc.exe uninstall';
+
+  const handleInstallService = async () => {
+    setInstallPending(true);
+    setInstallError(null);
+    try {
+      const res = await api.serviceInstall();
+      setInstallConfirmOpen(false);
+      if (res.connected) {
+        toast.success(res.message || '增强服务已安装并连接，可直接开启 TUN 增强模式');
+      } else {
+        toast.success(res.message || '增强服务已安装，正在等待服务连接，可稍后点击「重新连接服务」');
+      }
+      onRefreshGlobal();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setInstallError(msg);
+      toast.error(`安装增强服务失败：${msg}`, { duration: Infinity });
+    } finally {
+      setInstallPending(false);
+    }
+  };
+
+  const handleUninstallService = async () => {
+    setUninstallPending(true);
+    setUninstallError(null);
+    try {
+      const res = await api.serviceUninstall();
+      setUninstallConfirmOpen(false);
+      toast.success(res.message || '已卸载增强服务并平滑切回普通内核模式');
+      onRefreshGlobal();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUninstallError(msg);
+      toast.error(`卸载增强服务失败：${msg}`, { duration: Infinity });
+    } finally {
+      setUninstallPending(false);
+    }
+  };
+
+  const handleReconnectService = async () => {
+    setReconnectPending(true);
+    try {
+      const res = await api.serviceReconnect();
+      if (res.connected) {
+        toast.success(res.message || '已成功连接增强服务');
+      } else {
+        toast.warning(res.message || '暂未检测到运行中的 starline-svc 服务管道');
+      }
+      onRefreshGlobal();
+    } catch (err) {
+      toast.error(`重新连接服务失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setReconnectPending(false);
+    }
+  };
 
   const handleCopyCommand = async (cmd: string) => {
     try {
@@ -169,7 +242,9 @@ export function ServiceTunCard({
             <div className="text-xs text-text-3">
               {serviceAvailable
                 ? '通过 starline-svc 接管系统虚拟网卡流量，免去每次手动 UAC 提权。'
-                : '当前为便携/未安装服务模式，请继续使用系统代理；安装 starline-svc 后可启用 TUN。'}
+                : canOneClickInstall
+                  ? '一键安装增强服务后即可直接开启 TUN 模式，无需重启应用。'
+                  : '当前为便携/未安装服务模式，请继续使用系统代理；安装 starline-svc 后可启用 TUN。'}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -203,44 +278,124 @@ export function ServiceTunCard({
           </div>
         </div>
 
-        <div className="space-y-2 border-t border-line-subtle pt-3">
-          <div className="text-xs font-medium text-text">安装 / 卸载命令行提示（管理员 PowerShell）</div>
-          {installNote && (
-            <p className="text-micro text-text-3 leading-relaxed">{installNote}</p>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2">
-              <div className="min-w-0">
-                <div className="text-micro text-text-3">安装服务</div>
-                <code className="block font-mono text-micro text-text cjk-truncate">{installCmd}</code>
-              </div>
-              <Button
-                variant="ghost"
-                size="xs"
-                aria-label="复制安装命令"
-                onClick={() => void handleCopyCommand(installCmd)}
-                className="h-7 w-7 px-0 shrink-0"
-              >
-                <Copy className="h-3.5 w-3.5" />
-              </Button>
+        {/* One-click Install / Reconnect / Uninstall Control Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line-subtle bg-sunken/70 px-3.5 py-3">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="text-xs font-medium text-text">
+              {serviceAvailable
+                ? serviceConnected
+                  ? '增强服务已就绪'
+                  : '增强服务已安装但未连接'
+                : canOneClickInstall
+                  ? '检测到本地服务组件，可一键安装'
+                  : '未检测到可一键安装的服务组件'}
             </div>
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2">
-              <div className="min-w-0">
-                <div className="text-micro text-text-3">卸载服务</div>
-                <code className="block font-mono text-micro text-text cjk-truncate">{uninstallCmd}</code>
-              </div>
-              <Button
-                variant="ghost"
-                size="xs"
-                aria-label="复制卸载命令"
-                onClick={() => void handleCopyCommand(uninstallCmd)}
-                className="h-7 w-7 px-0 shrink-0"
-              >
-                <Copy className="h-3.5 w-3.5" />
-              </Button>
+            <div className="text-micro text-text-3 leading-relaxed">
+              {serviceAvailable
+                ? serviceConnected
+                  ? '若遇到其他代理/TUN 冲突，请先退出旧客户端再开启 TUN。卸载时将平滑切回普通内核模式。'
+                  : '可尝试点击「重新连接服务」主动重探管道；无需重启 Starline。'
+                : canOneClickInstall
+                  ? '点击后仅触发一次 Windows UAC 确认，自动将服务与内核复制至受保护目录并连接。'
+                  : `组件检测：starline-svc.exe ${svcExeFound === false ? '缺失' : '未确认'} · mihomo.exe ${kernelExeFound === false ? '缺失' : '未确认'}。请先补全核心文件或使用下方命令安装。`}
             </div>
           </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!serviceAvailable && canOneClickInstall && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={installPending || reconnectPending}
+                onClick={() => {
+                  setInstallError(null);
+                  setInstallConfirmOpen(true);
+                }}
+              >
+                {installPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {installPending ? '正在安装…' : '一键安装增强服务 (UAC)'}
+              </Button>
+            )}
+            {(!serviceAvailable || !serviceConnected) && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={reconnectPending || installPending}
+                onClick={() => void handleReconnectService()}
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', reconnectPending && 'animate-spin')} />
+                重新连接服务
+              </Button>
+            )}
+            {serviceAvailable && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={uninstallPending || tunPending}
+                onClick={() => {
+                  setUninstallError(null);
+                  setUninstallConfirmOpen(true);
+                }}
+              >
+                {uninstallPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                卸载增强服务
+              </Button>
+            )}
+          </div>
         </div>
+
+        <details
+          open={!canOneClickInstall && !serviceAvailable}
+          className="space-y-2 border-t border-line-subtle pt-3"
+        >
+          <summary className="cursor-pointer text-xs font-medium text-text-2 select-none hover:text-text">
+            命令行备选（管理员 PowerShell）
+          </summary>
+          <div className="mt-2 space-y-2">
+            {installNote && (
+              <p className="text-micro text-text-3 leading-relaxed">{installNote}</p>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-micro text-text-3">安装服务</div>
+                  <code className="block font-mono text-micro text-text cjk-truncate">{installCmd}</code>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label="复制安装命令"
+                  onClick={() => void handleCopyCommand(installCmd)}
+                  className="h-7 w-7 px-0 shrink-0"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-micro text-text-3">卸载服务</div>
+                  <code className="block font-mono text-micro text-text cjk-truncate">{uninstallCmd}</code>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label="复制卸载命令"
+                  onClick={() => void handleCopyCommand(uninstallCmd)}
+                  className="h-7 w-7 px-0 shrink-0"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          </div>
+        </details>
 
         <div className="flex items-start gap-2.5 rounded-lg border border-warn-border bg-warn-soft/50 px-3.5 py-2.5 text-xs text-text-2 leading-relaxed">
           <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
@@ -346,6 +501,31 @@ export function ServiceTunCard({
           </div>
         )}
       </Panel>
+
+      <ConfirmAction
+        open={installConfirmOpen}
+        onOpenChange={setInstallConfirmOpen}
+        title="一键安装增强服务 (UAC)"
+        pending={installPending}
+        error={installError}
+        confirmLabel="授权并安装"
+        description="即将触发一次标准 Windows UAC 提权确认，安装并启动 starline-svc 特权服务。"
+        impact="安装器会将服务与内核安全复制至受 SYSTEM/管理员保护的系统目录，完成后自动连接并点亮 TUN 开关，无需重启 Starline。"
+        onConfirm={handleInstallService}
+      />
+
+      <ConfirmAction
+        open={uninstallConfirmOpen}
+        onOpenChange={setUninstallConfirmOpen}
+        title="确认卸载增强服务"
+        tone="warn"
+        pending={uninstallPending}
+        error={uninstallError}
+        confirmLabel="授权并卸载"
+        description="即将先关闭 TUN 增强模式，再触发一次 Windows UAC 确认卸载 starline-svc 服务并清理系统目录。"
+        impact="卸载后将自动平滑切回普通用户态内核，系统代理功能不受影响。"
+        onConfirm={handleUninstallService}
+      />
 
       <ConfirmAction
         open={upgradeConfirmOpen}

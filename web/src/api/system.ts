@@ -1,15 +1,20 @@
 import type {
   AssetsStatusResponse,
   AssetsSyncResponse,
+  AutomationSettingsResponse,
   CoexistenceStatusResponse,
   DetectionSettingsResponse,
   KernelActionResponse,
   KernelStatusResponse,
   KernelUpgradeRequest,
   KernelUpgradeResponse,
+  RestorePreferredPortResponse,
   RollbackResponse,
   RuntimeConfigResponse,
+  ServiceInstallResponse,
+  ServiceReconnectResponse,
   ServiceStatusResponse,
+  ServiceUninstallResponse,
   SetLogLevelRequest,
   SetLogLevelResponse,
   SysProxyActionRequest,
@@ -17,6 +22,7 @@ import type {
   SystemCleanupResponse,
   TunToggleRequest,
   TunToggleResponse,
+  UpdateAutomationSettingsRequest,
   UpdateDetectionRequest,
   UwpExemptRequest,
   UwpExemptResponse,
@@ -53,6 +59,15 @@ export const systemApi = {
       method: 'DELETE',
     }),
 
+  /* Automation Settings */
+  automationSettings: (signal?: AbortSignal) =>
+    fetchJson<AutomationSettingsResponse>('/api/settings/automation', { signal }),
+  updateAutomationSettings: (body: UpdateAutomationSettingsRequest) =>
+    fetchJson<AutomationSettingsResponse>('/api/settings/automation', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
   /* Kernel Lifecycle & Port Control */
   kernelStatus: (signal?: AbortSignal) =>
     fetchJson<KernelStatusResponse>('/api/kernel/status', { signal }),
@@ -81,6 +96,11 @@ export const systemApi = {
       method: 'POST',
       body: JSON.stringify({ port, confirm: true }),
     }),
+  kernelRestorePreferredPort: () =>
+    fetchJson<RestorePreferredPortResponse>('/api/kernel/restore-preferred-port', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 
   /* System Proxy */
   sysProxy: (signal?: AbortSignal) =>
@@ -108,6 +128,21 @@ export const systemApi = {
   /* Privileged Service, Coexistence, TUN, Signed Upgrade & UWP Loopback */
   serviceStatus: (signal?: AbortSignal) =>
     fetchJson<ServiceStatusResponse>('/api/service/status', { signal }),
+  serviceInstall: () =>
+    fetchJson<ServiceInstallResponse>('/api/service/install', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    }),
+  serviceUninstall: () =>
+    fetchJson<ServiceUninstallResponse>('/api/service/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    }),
+  serviceReconnect: () =>
+    fetchJson<ServiceReconnectResponse>('/api/service/reconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   coexistenceStatus: (signal?: AbortSignal) =>
     fetchJson<CoexistenceStatusResponse>('/api/coexistence/status', { signal }),
   setTun: (body: TunToggleRequest) =>

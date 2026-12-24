@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
+	"starline/internal/api"
 	"starline/internal/config"
 	"starline/internal/kernel"
 	"starline/internal/logging"
@@ -88,70 +89,202 @@ func (b svcpipcKernelClient) UWPExempt(ctx context.Context, packageFamily string
 }
 
 type kernelInitOptions struct {
-	cmd        *cobra.Command
-	cfg        config.Config
-	dataDir    string
-	coreDir    string
-	configDir  string
-	st         *store.Store
-	logMgr     *logging.Manager
-	onClientFn func(*mihomo.Client)
+	cmd           *cobra.Command
+	cfg           config.Config
+	dataDir       string
+	coreDir       string
+	configDir     string
+	st            *store.Store
+	logMgr        *logging.Manager
+	automationCfg api.AutomationConfig
+	onClientFn    func(*mihomo.Client)
 }
 
-// initKernelManager selects external, privileged service, or userspace managed Mihomo mode.
+type kernelRuntime struct {
+	manager          *kernel.SwitchableManager
+	managed          *kernel.ManagedMihomoAdapter
+	serviceAvailable bool
+	externalMode     bool
+	serviceDisabled  bool
+
+	configDir  string
+	logMgr     *logging.Manager
+	onClientFn func(*mihomo.Client)
+	svcMu      sync.Mutex
+}
+
+func (r *kernelRuntime) makeStateHandler(owner func() kernel.Manager) func(state string) {
+	return func(state string) {
+		r.logMgr.Info("kernel", fmt.Sprintf("kernel state -> %s", state))
+		cur := r.manager.Current()
+		if cur == nil || cur != owner() {
+			return
+		}
+		if state == kernel.StateRunning {
+			r.onClientFn(cur.Client())
+		} else if state == kernel.StateStopped || state == kernel.StateDegraded {
+			r.onClientFn(nil)
+		}
+	}
+}
+
+func (r *kernelRuntime) newServiceAdapter(svcClient *svcpipc.Client, mixedPort int) *kernel.ServiceMihomoAdapter {
+	var adapter *kernel.ServiceMihomoAdapter
+	adapter = kernel.NewServiceMihomoAdapter(svcpipcKernelClient{c: svcClient}, kernel.ServiceAdapterOptions{
+		MixedPort:        mixedPort,
+		ActiveConfigPath: filepath.Join(r.configDir, "active.yaml"),
+		Logger: func(level, msg string) {
+			r.logMgr.Emit("kernel", level, msg)
+		},
+		OnStateChange: r.makeStateHandler(func() kernel.Manager { return adapter }),
+	})
+	return adapter
+}
+
+// TryConnectService probes the privileged service pipe and hot-swaps SwitchableManager
+// from ManagedMihomoAdapter to ServiceMihomoAdapter when available (without restarting starline.exe).
+func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
+	r.svcMu.Lock()
+	defer r.svcMu.Unlock()
+
+	if r.externalMode || r.serviceDisabled {
+		return false, nil
+	}
+
+	if cur := r.manager.Current(); cur != nil && cur.Mode() == "service" {
+		pctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		st, err := cur.Status(pctx)
+		cancel()
+		if err != nil {
+			return false, err
+		}
+		if st.Connected {
+			r.onClientFn(cur.Client())
+		}
+		return true, nil
+	}
+
+	svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
+		PipeName: svcproto.DefaultPipeName,
+		Timeout:  800 * time.Millisecond,
+	})
+	probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	svcSt, probeErr := svcClient.Status(probeCtx)
+	probeCancel()
+	if probeErr != nil {
+		return false, probeErr
+	}
+
+	// Always stop the userspace managed kernel (even if still in StateStarting with PID==0)
+	// before swapping to service mode so an in-flight async Start cannot spawn an orphan mihomo.exe.
+	if r.managed != nil {
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		stopErr := r.managed.Stop(sctx)
+		scancel()
+		if stopErr != nil {
+			r.logMgr.Warn("service", fmt.Sprintf("stopping managed kernel before service swap failed: %v", stopErr))
+			return false, fmt.Errorf("stop managed kernel before switching to service mode: %w", stopErr)
+		}
+	}
+
+	mixedPort := r.manager.MixedPort()
+	if mixedPort <= 0 {
+		mixedPort = kernel.DefaultMixedPort
+	}
+	svcAdapter := r.newServiceAdapter(svcClient, mixedPort)
+	r.manager.Swap(svcAdapter)
+
+	pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	_, _ = svcAdapter.Status(pctx)
+	cancel()
+
+	r.onClientFn(svcAdapter.Client())
+	r.logMgr.Info("system", fmt.Sprintf("hot-switched kernel mode -> service (pipe=%s, state=%s, tun_enabled=%v)", svcproto.DefaultPipeName, svcSt.State, svcSt.TUNEnabled))
+	return true, nil
+}
+
+// DisconnectToManaged hot-swaps SwitchableManager back from ServiceMihomoAdapter to ManagedMihomoAdapter.
+func (r *kernelRuntime) DisconnectToManaged(ctx context.Context) {
+	r.svcMu.Lock()
+	defer r.svcMu.Unlock()
+
+	if r.externalMode || r.managed == nil {
+		return
+	}
+	cur := r.manager.Current()
+	if cur != nil && cur.Mode() != "service" {
+		return
+	}
+	r.manager.Swap(r.managed)
+	r.onClientFn(r.managed.Client())
+	r.logMgr.Info("system", "hot-switched kernel mode -> managed (userspace)")
+}
+
+// initKernelManager selects external, privileged service, or userspace managed Mihomo mode,
+// wrapped in a thread-safe SwitchableManager for runtime hot-switching.
 // Portable mode and STARLINE_NO_SERVICE=1 always stay in userspace managed mode.
-func initKernelManager(ctx context.Context, o kernelInitOptions) (kernel.Manager, bool) {
+func initKernelManager(ctx context.Context, o kernelInitOptions) *kernelRuntime {
+	rt := &kernelRuntime{
+		configDir:       o.configDir,
+		logMgr:          o.logMgr,
+		onClientFn:      o.onClientFn,
+		serviceDisabled: o.cfg.Portable || envFlagTrue("STARLINE_NO_SERVICE"),
+	}
+
 	explicitExternal := envFlagTrue("STARLINE_EXTERNAL")
 	explicitMihomoURL := o.cmd.Flags().Changed("mihomo-url") || strings.TrimSpace(os.Getenv("STARLINE_MIHOMO_URL")) != ""
 	resolvedExe := kernel.ResolveExePath(o.cfg.MihomoExePath, o.dataDir)
 	useExternal := explicitExternal || (explicitMihomoURL && resolvedExe == "")
 
 	if useExternal {
-		mgr := kernel.NewExternalMihomoAdapter(mihomo.NewClient(o.cfg.MihomoURL, o.cfg.Secret), o.cfg.MihomoURL).WithProxyURL(o.cfg.ProxyURL)
+		ext := kernel.NewExternalMihomoAdapter(mihomo.NewClient(o.cfg.MihomoURL, o.cfg.Secret), o.cfg.MihomoURL).WithProxyURL(o.cfg.ProxyURL)
+		rt.manager = kernel.NewSwitchableManager(ext)
+		rt.externalMode = true
 		o.logMgr.Info("system", fmt.Sprintf("kernel mode=external (controller=%s)", o.cfg.MihomoURL))
-		return mgr, false
+		return rt
 	}
 
-	mixedPort := parsePortFromURL(o.cfg.ProxyURL, kernel.DefaultMixedPort)
-	if !o.cmd.Flags().Changed("proxy-url") && strings.TrimSpace(os.Getenv("STARLINE_PROXY_URL")) == "" {
-		if saved, found, gErr := o.st.GetAppState(ctx, "mixed_port"); gErr == nil && found {
-			if p, pErr := strconv.Atoi(strings.TrimSpace(saved)); pErr == nil && p > 0 && p <= 65535 {
-				mixedPort = p
-			}
-		}
+	preferredPort := o.automationCfg.PreferredPort
+	if preferredPort <= 0 {
+		preferredPort = parsePortFromURL(o.cfg.ProxyURL, kernel.DefaultMixedPort)
 	}
+	if o.cmd.Flags().Changed("proxy-url") || strings.TrimSpace(os.Getenv("STARLINE_PROXY_URL")) != "" {
+		preferredPort = parsePortFromURL(o.cfg.ProxyURL, preferredPort)
+	}
+	portStrategy := kernel.NormalizePortStrategy(o.automationCfg.PortStrategy)
 	ctrlPort := parsePortFromURL(o.cfg.MihomoURL, kernel.DefaultControllerPort)
 
-	var kernelMgr kernel.Manager
-	onStateChange := func(state string) {
-		o.logMgr.Info("kernel", fmt.Sprintf("kernel state -> %s", state))
-		if state == kernel.StateRunning {
-			o.onClientFn(kernelMgr.Client())
-		} else if state == kernel.StateStopped || state == kernel.StateDegraded {
-			o.onClientFn(nil)
-		}
-	}
 	kernelLogger := func(level, msg string) {
 		o.logMgr.Emit("kernel", level, msg)
 	}
 
-	serviceAvailable := false
+	var managed *kernel.ManagedMihomoAdapter
+	rt.manager = kernel.NewSwitchableManager(nil)
+	managed = kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{
+		ExePath:        o.cfg.MihomoExePath,
+		DataDir:        o.dataDir,
+		WorkDir:        o.coreDir,
+		ConfigDir:      o.configDir,
+		MixedPort:      preferredPort,
+		PreferredPort:  preferredPort,
+		PortStrategy:   portStrategy,
+		ControllerPort: ctrlPort,
+		Logger:         kernelLogger,
+		OnStateChange:  rt.makeStateHandler(func() kernel.Manager { return managed }),
+	})
+	rt.managed = managed
+
+	var initial kernel.Manager = managed
 	// Only opt into ServiceMihomoAdapter when an installed starline-svc pipe explicitly responds.
-	if !o.cfg.Portable && !envFlagTrue("STARLINE_NO_SERVICE") {
+	if !rt.serviceDisabled {
 		svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
 			PipeName: svcproto.DefaultPipeName,
 			Timeout:  800 * time.Millisecond,
 		})
 		probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
 		if svcSt, probeErr := svcClient.Status(probeCtx); probeErr == nil {
-			serviceAvailable = true
-			activeCfg := filepath.Join(o.configDir, "active.yaml")
-			kernelMgr = kernel.NewServiceMihomoAdapter(svcpipcKernelClient{c: svcClient}, kernel.ServiceAdapterOptions{
-				MixedPort:        mixedPort,
-				ActiveConfigPath: activeCfg,
-				Logger:           kernelLogger,
-				OnStateChange:    onStateChange,
-			})
+			rt.serviceAvailable = true
+			initial = rt.newServiceAdapter(svcClient, preferredPort)
 			o.logMgr.Info("system", fmt.Sprintf("kernel mode=service (pipe=%s, state=%s, tun_enabled=%v)", svcproto.DefaultPipeName, svcSt.State, svcSt.TUNEnabled))
 		} else {
 			o.logMgr.Info("system", "starline-svc pipe unavailable; falling back to managed userspace kernel")
@@ -159,23 +292,14 @@ func initKernelManager(ctx context.Context, o kernelInitOptions) (kernel.Manager
 		probeCancel()
 	}
 
-	if kernelMgr == nil {
-		kernelMgr = kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{
-			ExePath:        o.cfg.MihomoExePath,
-			DataDir:        o.dataDir,
-			WorkDir:        o.coreDir,
-			ConfigDir:      o.configDir,
-			MixedPort:      mixedPort,
-			ControllerPort: ctrlPort,
-			Logger:         kernelLogger,
-			OnStateChange:  onStateChange,
-		})
+	rt.manager.Swap(initial)
+	if initial == managed {
 		if resolvedExe == "" {
 			o.logMgr.Info("system", fmt.Sprintf("kernel mode=managed (state=stopped, place mihomo binary under %s)", o.coreDir))
 		} else {
-			o.logMgr.Info("system", fmt.Sprintf("kernel mode=managed (exe=%s, mixed_port=%d)", resolvedExe, mixedPort))
+			o.logMgr.Info("system", fmt.Sprintf("kernel mode=managed (exe=%s, preferred_port=%d, strategy=%s)", resolvedExe, preferredPort, portStrategy))
 		}
 	}
 
-	return kernelMgr, serviceAvailable
+	return rt
 }

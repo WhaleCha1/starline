@@ -104,6 +104,26 @@ export interface SetLogLevelResponse {
 }
 
 export type KernelState = 'stopped' | 'starting' | 'running' | 'degraded' | 'external';
+export type PortStrategy = 'auto_fallback' | 'strict';
+
+export interface AutomationSettingsResponse {
+  port_strategy: PortStrategy;
+  preferred_port: number;
+  auto_start_kernel: boolean;
+  auto_update_profiles: boolean;
+  default_update_interval_min: number;
+  launch_at_login: boolean;
+  launch_at_login_supported?: boolean;
+}
+
+export interface UpdateAutomationSettingsRequest {
+  port_strategy?: PortStrategy;
+  preferred_port?: number;
+  auto_start_kernel?: boolean;
+  auto_update_profiles?: boolean;
+  default_update_interval_min?: number;
+  launch_at_login?: boolean;
+}
 
 export interface KernelStatusResponse {
   state: KernelState;
@@ -116,6 +136,9 @@ export interface KernelStatusResponse {
   mixed_proxy_url?: string;
   controller_addr?: string;
   proxy_url?: string;
+  preferred_port?: number;
+  port_strategy?: PortStrategy;
+  port_auto_shifted?: boolean;
   restart_count?: number;
   last_error?: string;
   error?: string;
@@ -129,6 +152,15 @@ export interface KernelStatusResponse {
     manage_tun: boolean;
     reload_config: boolean;
   };
+}
+
+export interface RestorePreferredPortResponse {
+  ok: boolean;
+  port?: number;
+  mixed_proxy_url?: string;
+  sysproxy_updated?: boolean;
+  code?: string;
+  error?: string;
 }
 
 export interface KernelActionResponse {
@@ -205,6 +237,37 @@ export interface ServiceStatusResponse {
   kernel_version?: string;
   mode: string;
   install_hint?: string;
+  svc_exe_found?: boolean;
+  kernel_exe_found?: boolean;
+  can_one_click_install?: boolean;
+}
+
+export interface ServiceInstallResponse {
+  ok: boolean;
+  installed: boolean;
+  connected: boolean;
+  service_status?: ServiceStatusResponse;
+  message?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface ServiceUninstallResponse {
+  ok: boolean;
+  uninstalled: boolean;
+  service_status?: ServiceStatusResponse;
+  message?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface ServiceReconnectResponse {
+  ok: boolean;
+  connected: boolean;
+  service_status?: ServiceStatusResponse;
+  message?: string;
+  error?: string;
+  code?: string;
 }
 
 export interface TunToggleRequest {

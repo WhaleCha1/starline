@@ -25,7 +25,7 @@ export function AddProfileDialog({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [yaml, setYaml] = useState('');
-  const [interval, setInterval] = useState('1440');
+  const [interval, setInterval] = useState('720');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,7 +57,7 @@ export function AddProfileDialog({
         kind,
         url: kind === 'remote' ? url.trim() : undefined,
         content_yaml: kind === 'local' ? yaml : undefined,
-        update_interval_min: kind === 'remote' && intervalMin > 0 ? intervalMin : undefined,
+        update_interval_min: kind === 'remote' ? intervalMin : undefined,
         fetch_now: kind === 'remote',
       });
       if (isFirstProfile) {
@@ -141,15 +141,17 @@ export function AddProfileDialog({
                   </div>
                 </label>
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-text-2">自动更新间隔（分钟，0 为手动）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={10080}
+                  <span className="text-xs font-medium text-text-2">自动更新频率</span>
+                  <select
                     value={interval}
                     onChange={(e) => setInterval(e.target.value)}
-                    className="h-9 w-36 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text tabular-nums"
-                  />
+                    className="h-9 w-full sm:w-56 rounded-lg border border-line bg-sunken px-3 text-xs text-text hover:border-line-strong"
+                  >
+                    <option value="720">每 12 小时（推荐）</option>
+                    <option value="360">每 6 小时</option>
+                    <option value="1440">每 24 小时</option>
+                    <option value="0">仅手动更新</option>
+                  </select>
                 </label>
               </>
             ) : (

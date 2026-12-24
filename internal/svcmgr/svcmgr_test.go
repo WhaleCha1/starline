@@ -1,0 +1,220 @@
+package svcmgr
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+type fakeElevator struct {
+	calls []struct {
+		exe  string
+		args []string
+	}
+	err error
+}
+
+func (f *fakeElevator) RunElevated(_ context.Context, exePath string, args []string) error {
+	cp := append([]string(nil), args...)
+	f.calls = append(f.calls, struct {
+		exe  string
+		args []string
+	}{exe: exePath, args: cp})
+	return f.err
+}
+
+func TestLocateBinariesOrder(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	exeDir := filepath.Join(base, "app")
+	pfDir := filepath.Join(base, "pf")
+
+	dDataCore := filepath.Join(dataDir, "core")
+	dExeCore := filepath.Join(exeDir, "core")
+	dPfStar := filepath.Join(pfDir, "Starline")
+	for _, d := range []string{dDataCore, dExeCore, exeDir, dPfStar} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %q: %v", d, err)
+		}
+	}
+
+	// Put mihomo in <dataDir>/core (highest priority) and also <pf>/Starline.
+	dataMihomo := filepath.Join(dDataCore, "mihomo.exe")
+	exeCoreSvc := filepath.Join(dExeCore, "starline-svc.exe")
+	exeRootSvc := filepath.Join(exeDir, "starline-svc.exe")
+	pfMihomo := filepath.Join(dPfStar, "mihomo.exe")
+
+	for _, f := range []string{dataMihomo, exeCoreSvc, exeRootSvc, pfMihomo} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", f, err)
+		}
+	}
+
+	dirs := binarySearchDirs(dataDir, exeDir, pfDir)
+	gotSvc, gotKernel := locateBinariesInDirs(dirs)
+	if gotSvc != exeCoreSvc {
+		t.Fatalf("expected exe/core starline-svc.exe %q, got %q", exeCoreSvc, gotSvc)
+	}
+	if gotKernel != dataMihomo {
+		t.Fatalf("expected data/core mihomo.exe %q, got %q", dataMihomo, gotKernel)
+	}
+}
+
+func TestManagerBinaryStatusAndInstallUninstallMocked(t *testing.T) {
+	base := t.TempDir()
+	coreDir := filepath.Join(base, "core")
+	callerDir := filepath.Join(base, "Starline App")
+	if err := os.MkdirAll(coreDir, 0o700); err != nil {
+		t.Fatalf("mkdir core: %v", err)
+	}
+	if err := os.MkdirAll(callerDir, 0o700); err != nil {
+		t.Fatalf("mkdir caller: %v", err)
+	}
+	svcExe := filepath.Join(coreDir, "starline-svc.exe")
+	kernelExe := filepath.Join(coreDir, "mihomo.exe")
+	if err := os.WriteFile(svcExe, []byte("svc"), 0o600); err != nil {
+		t.Fatalf("write svc: %v", err)
+	}
+	if err := os.WriteFile(kernelExe, []byte("kernel"), 0o600); err != nil {
+		t.Fatalf("write kernel: %v", err)
+	}
+
+	elev := &fakeElevator{}
+	mgr := NewManager(
+		WithDataDir(base),
+		WithElevator(elev),
+		WithBinaryLocator(func(string) (string, string) { return svcExe, kernelExe }),
+		WithCurrentSID(func() (string, error) { return "S-1-5-21-1000-2000-3000-1001", nil }),
+		WithCallerDir(func() (string, error) { return callerDir, nil }),
+		WithPlatformSupported(true),
+	)
+
+	st := mgr.BinaryStatus(base)
+	if !st.SvcExeFound || !st.KernelExeFound || !st.CanOneClickInstall {
+		t.Fatalf("unexpected BinaryStatus: %+v", st)
+	}
+
+	if err := mgr.Install(context.Background(), InstallOptions{DataDir: base}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if len(elev.calls) != 1 {
+		t.Fatalf("expected exactly 1 UAC call, got %d", len(elev.calls))
+	}
+	call := elev.calls[0]
+	if call.exe != svcExe {
+		t.Fatalf("expected exe=%q, got %q", svcExe, call.exe)
+	}
+	wantArgs := []string{
+		"install",
+		"--reinstall",
+		"--allowed-user-sid", "S-1-5-21-1000-2000-3000-1001",
+		"--allowed-caller-dir", callerDir,
+		"--kernel-exe", kernelExe,
+	}
+	if !reflect.DeepEqual(call.args, wantArgs) {
+		t.Fatalf("args mismatch:\ngot:  %#v\nwant: %#v", call.args, wantArgs)
+	}
+
+	// Uninstall uses strictly ["uninstall"].
+	if err := mgr.Uninstall(context.Background()); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(elev.calls) != 2 || !reflect.DeepEqual(elev.calls[1].args, []string{"uninstall"}) {
+		t.Fatalf("unexpected uninstall call: %#v", elev.calls[1])
+	}
+}
+
+func TestManagerRejectsUnsafeInputsAndNonWindows(t *testing.T) {
+	base := t.TempDir()
+	svcExe := filepath.Join(base, "starline-svc.exe")
+	evilExe := filepath.Join(base, "cmd.exe")
+	kernelExe := filepath.Join(base, "mihomo.exe")
+	for _, f := range []string{svcExe, evilExe, kernelExe} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", f, err)
+		}
+	}
+
+	elev := &fakeElevator{}
+	mgr := NewManager(
+		WithDataDir(base),
+		WithElevator(elev),
+		WithBinaryLocator(func(string) (string, string) { return svcExe, kernelExe }),
+		WithCurrentSID(func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }),
+		WithCallerDir(func() (string, error) { return base, nil }),
+		WithPlatformSupported(true),
+	)
+
+	// Reject arbitrary binary override.
+	if err := mgr.Install(context.Background(), InstallOptions{SvcExe: evilExe, KernelExe: kernelExe}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for non-starline-svc exe, got %v", err)
+	}
+	// Reject SID injection.
+	if err := mgr.Install(context.Background(), InstallOptions{AllowedUserSID: "S-1-5-18 & calc.exe"}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for bad SID, got %v", err)
+	}
+	// Reject embedded quote in caller dir.
+	if err := mgr.Install(context.Background(), InstallOptions{AllowedCallerDir: `C:\foo" --evil`}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for quoted caller dir, got %v", err)
+	}
+	// Ensure zero elevated calls were made.
+	if len(elev.calls) != 0 {
+		t.Fatalf("expected 0 elevated calls on invalid inputs, got %d", len(elev.calls))
+	}
+
+	// Non-platform-supported reports CanOneClickInstall=false and ErrUnsupportedPlatform.
+	unsupportedMgr := NewManager(
+		WithDataDir(base),
+		WithElevator(elev),
+		WithBinaryLocator(func(string) (string, string) { return svcExe, kernelExe }),
+		WithPlatformSupported(false),
+	)
+	if unsupportedMgr.BinaryStatus(base).CanOneClickInstall {
+		t.Fatal("expected CanOneClickInstall=false when platform unsupported")
+	}
+	if err := unsupportedMgr.Install(context.Background(), InstallOptions{}); !errors.Is(err, ErrUnsupportedPlatform) {
+		t.Fatalf("expected ErrUnsupportedPlatform, got %v", err)
+	}
+}
+
+func TestManagerUninstallFallsBackToStagedSvcExe(t *testing.T) {
+	base := t.TempDir()
+	staged := filepath.Join(base, "starline-svc.exe")
+	if err := os.WriteFile(staged, []byte("staged"), 0o600); err != nil {
+		t.Fatalf("write staged: %v", err)
+	}
+	elev := &fakeElevator{}
+	mgr := NewManager(
+		WithElevator(elev),
+		WithBinaryLocator(func(string) (string, string) { return "", "" }),
+		WithStagedSvcPath(staged),
+		WithPlatformSupported(true),
+	)
+	if err := mgr.Uninstall(context.Background()); err != nil {
+		t.Fatalf("Uninstall fallback failed: %v", err)
+	}
+	if len(elev.calls) != 1 || elev.calls[0].exe != staged {
+		t.Fatalf("expected fallback staged exe %q, got %#v", staged, elev.calls)
+	}
+}
+
+func TestJoinEscapedWinArgs(t *testing.T) {
+	got := joinEscapedWinArgs([]string{
+		"install",
+		"--reinstall",
+		"--allowed-caller-dir",
+		`C:\Program Files\Starline\`,
+		"--kernel-exe",
+		`C:\Users\Alice Smith\AppData\Local\Starline\core\mihomo.exe`,
+	})
+	if !strings.Contains(got, `"C:\Program Files\Starline\\"`) {
+		t.Fatalf("expected trailing backslash doubled before closing quote, got: %s", got)
+	}
+	if !strings.Contains(got, `"C:\Users\Alice Smith\AppData\Local\Starline\core\mihomo.exe"`) {
+		t.Fatalf("expected spaced path quoted, got: %s", got)
+	}
+}

@@ -26,35 +26,94 @@ import (
 
 const createNoWindow = 0x08000000
 
-func defaultRunDir() string {
+func defaultProgramDataBaseDir() string {
 	pd := strings.TrimSpace(os.Getenv("ProgramData"))
 	if pd == "" {
 		pd = `C:\ProgramData`
 	}
-	return filepath.Join(pd, "starline", "run")
+	return filepath.Join(pd, "starline")
+}
+
+func defaultBinDir() string {
+	return filepath.Join(defaultProgramDataBaseDir(), "bin")
+}
+
+func defaultRunDir() string {
+	return filepath.Join(defaultProgramDataBaseDir(), "run")
+}
+
+func isReparsePoint(path string) (bool, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return false, nil
+		}
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
 }
 
 // ensureExclusiveRunDir creates dir and restricts its protected DACL strictly to
 // SYSTEM and BUILTIN\Administrators when running with sufficient privileges.
 func ensureExclusiveRunDir(dir string) error {
+	return ensureExclusiveDir(dir)
+}
+
+func ensureExclusiveDir(dir string) error {
+	reparse, err := isReparsePoint(dir)
+	if err != nil {
+		return fmt.Errorf("inspect dir %q: %w", dir, err)
+	}
+	if reparse {
+		return fmt.Errorf("directory %q must not be a symlink or reparse point", dir)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// Protected DACL: SYSTEM and Administrators full control, inherited by files/subdirs.
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	reparse, err = isReparsePoint(dir)
 	if err != nil {
-		return fmt.Errorf("build runDir security descriptor: %w", err)
+		return fmt.Errorf("re-inspect dir %q: %w", dir, err)
+	}
+	if reparse {
+		return fmt.Errorf("directory %q must not be a symlink or reparse point", dir)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat dir %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("path %q is not a regular directory", dir)
+	}
+	// Take ownership (BUILTIN\Administrators) and enforce a protected DACL granting full
+	// control strictly to SYSTEM and BUILTIN\Administrators (inherited by files/subdirs).
+	// Taking ownership defeats pre-created %ProgramData% directory LPE where a low-privilege
+	// creator would otherwise retain implicit WRITE_DAC.
+	sd, err := windows.SecurityDescriptorFromString("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	if err != nil {
+		return fmt.Errorf("build directory security descriptor: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return fmt.Errorf("extract directory owner SID: %w", err)
+	}
+	group, _, err := sd.Group()
+	if err != nil || group == nil {
+		return fmt.Errorf("extract directory group SID: %w", err)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
-		return fmt.Errorf("extract runDir DACL: %w", err)
+		return fmt.Errorf("extract directory DACL: %w", err)
 	}
 	err = windows.SetNamedSecurityInfo(
 		dir,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
+		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner,
+		group,
 		dacl,
 		nil,
 	)
@@ -172,6 +231,7 @@ type installConfig struct {
 	AllowedUserSID   string
 	AllowedCallerDir string
 	NoStart          bool
+	Reinstall        bool
 }
 
 type winServiceHandler struct {
@@ -266,12 +326,46 @@ func runService(cfg runConfig) error {
 	return serveErr
 }
 
+func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration) error {
+	st, err := s.Query()
+	if err == nil && st.State != svc.Stopped && st.State != svc.StopPending {
+		_, _ = s.Control(svc.Stop)
+	}
+	stopDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(stopDeadline) {
+		st, err = s.Query()
+		if err != nil || st.State == svc.Stopped {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	if err := s.Delete(); err != nil {
+		_ = s.Close()
+		return fmt.Errorf("delete service %q: %w", ServiceName, err)
+	}
+	_ = s.Close()
+
+	if deleteWait > 0 {
+		delDeadline := time.Now().Add(deleteWait)
+		for time.Now().Before(delDeadline) {
+			check, openErr := m.OpenService(ServiceName)
+			if openErr != nil {
+				break
+			}
+			_ = check.Close()
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
 func installService(cfg installConfig) error {
-	exePath, err := os.Executable()
+	srcExePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	exePath, err = filepath.Abs(exePath)
+	srcExePath, err = filepath.Abs(srcExePath)
 	if err != nil {
 		return err
 	}
@@ -289,14 +383,36 @@ func installService(cfg installConfig) error {
 
 	callerDir := strings.TrimSpace(cfg.AllowedCallerDir)
 	if callerDir == "" {
-		callerDir = filepath.Dir(exePath)
+		callerDir = filepath.Dir(srcExePath)
 	}
+	callerDir, err = filepath.Abs(callerDir)
+	if err != nil {
+		return fmt.Errorf("resolve caller dir: %w", err)
+	}
+
+	baseDir := defaultProgramDataBaseDir()
+	binDir := defaultBinDir()
 	runDir := strings.TrimSpace(cfg.RunDir)
 	if runDir == "" {
 		runDir = defaultRunDir()
+	} else {
+		runDir, err = filepath.Abs(runDir)
+		if err != nil {
+			return fmt.Errorf("resolve run dir: %w", err)
+		}
 	}
-	if err := ensureExclusiveRunDir(runDir); err != nil {
-		return fmt.Errorf("create exclusive run dir: %w", err)
+
+	// Validate source files before touching any existing SCM registration.
+	srcExePath, err = validateRegularSourceFile(srcExePath, "service executable")
+	if err != nil {
+		return err
+	}
+	srcKernelExe := strings.TrimSpace(cfg.KernelExe)
+	if srcKernelExe != "" {
+		srcKernelExe, err = validateRegularSourceFile(srcKernelExe, "kernel executable")
+		if err != nil {
+			return err
+		}
 	}
 
 	m, err := mgr.Connect()
@@ -306,8 +422,24 @@ func installService(cfg installConfig) error {
 	defer func() { _ = m.Disconnect() }()
 
 	if existing, openErr := m.OpenService(ServiceName); openErr == nil {
-		_ = existing.Close()
-		return fmt.Errorf("service %q already exists (run uninstall first)", ServiceName)
+		if !cfg.Reinstall {
+			_ = existing.Close()
+			return fmt.Errorf("service %q already exists (use --reinstall or run uninstall first)", ServiceName)
+		}
+		// Stop and delete first so Windows releases mapped handles inside %ProgramData%\starline\bin.
+		if err := stopAndDeleteService(m, existing, 10*time.Second); err != nil {
+			return fmt.Errorf("reinstall cleanup failed: %w", err)
+		}
+	}
+
+	// Harden %ProgramData%\starline parent, binDir, and runDir with SY/BA protected DACL
+	// before staging any binaries so SYSTEM never runs from user-writable directories.
+	if err := ensureExclusiveDir(baseDir); err != nil {
+		return fmt.Errorf("secure base dir %q: %w", baseDir, err)
+	}
+	staged, err := stageServiceAssets(srcExePath, srcKernelExe, binDir, runDir, ensureExclusiveDir)
+	if err != nil {
+		return fmt.Errorf("stage privileged binaries: %w", err)
 	}
 
 	args := []string{
@@ -316,17 +448,25 @@ func installService(cfg installConfig) error {
 		"--allowed-user-sid", userSID,
 		"--allowed-caller-dir", callerDir,
 	}
-	if strings.TrimSpace(cfg.KernelExe) != "" {
-		args = append(args, "--kernel-exe", cfg.KernelExe)
+	if staged.KernelExe != "" {
+		args = append(args, "--kernel-exe", staged.KernelExe)
 	}
 
-	s, err := m.CreateService(ServiceName, exePath, mgr.Config{
+	svcCfg := mgr.Config{
 		DisplayName: "Starline Privileged Kernel Service",
 		Description: "Manages the local Starline Mihomo kernel and TUN interface over a restricted Named Pipe.",
 		StartType:   mgr.StartAutomatic,
-	}, args...)
-	if err != nil {
-		return fmt.Errorf("create service %q: %w", ServiceName, err)
+	}
+	var s *mgr.Service
+	for attempt := 0; attempt < 10; attempt++ {
+		s, err = m.CreateService(ServiceName, staged.ServiceExe, svcCfg, args...)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) || attempt == 9 {
+			return fmt.Errorf("create service %q: %w", ServiceName, err)
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
 	defer func() { _ = s.Close() }()
 
@@ -347,25 +487,19 @@ func uninstallService() error {
 
 	s, err := m.OpenService(ServiceName)
 	if err != nil {
-		return fmt.Errorf("open service %q: %w", ServiceName, err)
-	}
-	defer func() { _ = s.Close() }()
-
-	st, err := s.Query()
-	if err == nil && st.State != svc.Stopped && st.State != svc.StopPending {
-		_, _ = s.Control(svc.Stop)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err = s.Query()
-		if err != nil || st.State == svc.Stopped {
-			break
+		if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return fmt.Errorf("open service %q: %w", ServiceName, err)
 		}
-		time.Sleep(250 * time.Millisecond)
+	} else {
+		if err := stopAndDeleteService(m, s, 5*time.Second); err != nil {
+			return err
+		}
 	}
 
-	if err := s.Delete(); err != nil {
-		return fmt.Errorf("delete service %q: %w", ServiceName, err)
+	// Best-effort cleanup of staged binaries and runtime dir (tolerates missing paths
+	// and avoids failing uninstall if invoked directly from %ProgramData%\starline\bin).
+	for _, rmErr := range cleanupStagedDirs(defaultBinDir(), defaultRunDir()) {
+		fmt.Fprintf(os.Stderr, "[starline-svc] cleanup warning: %v\n", rmErr)
 	}
 	return nil
 }
