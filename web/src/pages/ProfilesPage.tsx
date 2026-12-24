@@ -200,23 +200,29 @@ export function ProfilesPage({
     }
   };
 
-  const handleDetectClashPath = async () => {
+  const handleDetectClashPath = async (silent = false) => {
     setImportDetecting(true);
     setImportError(null);
     try {
       const res = await api.detectClashPaths();
       if (res.candidates && res.candidates.length > 0) {
-        setImportPath(res.candidates[0].path);
-        toast.success(`已填入 ${res.candidates[0].label}`);
-      } else {
+        setImportPath((prev) => prev.trim() || res.candidates[0].path);
+        if (!silent) toast.success(`已定位 ${res.candidates[0].label}`);
+      } else if (!silent) {
         setImportError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入');
       }
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
+      if (!silent) setImportError(err instanceof Error ? err.message : String(err));
     } finally {
       setImportDetecting(false);
     }
   };
+
+  useEffect(() => {
+    if (importOpen && !importPath) {
+      void handleDetectClashPath(true);
+    }
+  }, [importOpen]);
 
   const handleImportLocalFile = async (file: File | null) => {
     if (!file) return;
@@ -724,7 +730,7 @@ export function ProfilesPage({
             </div>
 
             <p className="text-xs text-text-3 leading-relaxed">
-              点击下方按钮自动填入本机 Clash Verge 目录、选择本地 YAML 文件，或手动粘贴路径。仅在你主动操作时读取，检测到 JS 脚本覆写将被安全拦截并提示。
+              打开后会自动定位本机 Clash Verge 默认目录并优先导入当前生效配置，也可直接选择本地 YAML 文件。若包含不兼容的 JS 脚本覆写将自动跳过并给出清单提醒。
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -733,14 +739,14 @@ export function ProfilesPage({
                 variant="secondary"
                 size="xs"
                 disabled={importDetecting || importPending}
-                onClick={() => void handleDetectClashPath()}
+                onClick={() => void handleDetectClashPath(false)}
               >
                 {importDetecting ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Search className="h-3.5 w-3.5" />
                 )}
-                自动填入 Clash Verge 目录
+                重新检测 Clash Verge 目录
               </Button>
               <Button
                 type="button"

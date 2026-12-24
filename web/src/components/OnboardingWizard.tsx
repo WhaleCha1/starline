@@ -49,6 +49,7 @@ export function OnboardingWizard({
   const [clashPath, setClashPath] = useState('');
   const [detectingClash, setDetectingClash] = useState(false);
   const [clashCandidates, setClashCandidates] = useState<ClashCandidate[]>([]);
+  const [allowSkipScripts, setAllowSkipScripts] = useState(true);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [createdProfile, setCreatedProfile] = useState<ProfileItem | null>(null);
@@ -73,7 +74,7 @@ export function OnboardingWizard({
     }
   }, [open]);
 
-  const handleDetectClash = async () => {
+  const handleDetectClash = async (silent = false) => {
     setDetectingClash(true);
     setImportError(null);
     try {
@@ -81,17 +82,23 @@ export function OnboardingWizard({
       const list = res.candidates ?? [];
       setClashCandidates(list);
       if (list.length > 0) {
-        setClashPath(list[0].path);
-        toast.success(`已找到 ${list[0].label}`);
-      } else {
+        setClashPath((prev) => prev.trim() || list[0].path);
+        if (!silent) toast.success(`已定位 ${list[0].label}`);
+      } else if (!silent) {
         setImportError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入配置文件');
       }
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
+      if (!silent) setImportError(err instanceof Error ? err.message : String(err));
     } finally {
       setDetectingClash(false);
     }
   };
+
+  useEffect(() => {
+    if (open && step === 1 && importMode === 'clash' && !clashPath && clashCandidates.length === 0) {
+      void handleDetectClash(true);
+    }
+  }, [open, step, importMode]);
 
   const handlePickLocalYAML = async (file: File | null) => {
     if (!file) return;
@@ -401,7 +408,7 @@ export function OnboardingWizard({
                     <FolderInput className="h-4 w-4 text-accent shrink-0" />
                     <div className="min-w-0">
                       <div className="text-xs font-medium">从 Clash Verge 导入</div>
-                      <div className="text-micro text-text-3">显式指定路径，零后台扫描</div>
+                      <div className="text-micro text-text-3">一键定位本机配置或选 YAML</div>
                     </div>
                   </button>
                 </div>
@@ -441,14 +448,14 @@ export function OnboardingWizard({
                           variant="secondary"
                           size="xs"
                           disabled={detectingClash || importing}
-                          onClick={() => void handleDetectClash()}
+                          onClick={() => void handleDetectClash(false)}
                         >
                           {detectingClash ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           ) : (
                             <Search className="h-3.5 w-3.5" />
                           )}
-                          自动填入 Clash Verge 目录
+                          重新检测 Clash Verge 目录
                         </Button>
                         <Button
                           type="button"
@@ -505,7 +512,19 @@ export function OnboardingWizard({
                           className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
                         />
                         <span className="block text-micro text-text-faint">
-                          仅在你主动点击时查找标准安装目录；检测到 JS 脚本覆写时将安全拦截并提示。
+                          将自动识别当前生效订阅，跳过应用自身设置文件；也可直接选择任意本地 YAML 导入。
+                        </span>
+                      </label>
+
+                      <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-sunken/70 px-3 py-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowSkipScripts}
+                          onChange={(e) => setAllowSkipScripts(e.target.checked)}
+                          className="mt-0.5 accent-accent"
+                        />
+                        <span className="text-micro text-text-2 leading-relaxed">
+                          同意读取上述目录配置；若原配置包含 JS 脚本覆写，自动跳过脚本并保留节点与分流规则（可在下一步改用内置预设）
                         </span>
                       </label>
                     </div>
@@ -668,7 +687,7 @@ export function OnboardingWizard({
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={importing}
+                  disabled={importing || (importMode === 'clash' && !allowSkipScripts)}
                   onClick={() => void handleImport()}
                 >
                   {importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
