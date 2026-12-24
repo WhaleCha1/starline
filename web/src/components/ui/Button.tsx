@@ -4,21 +4,21 @@ import { Loader2 } from 'lucide-react';
 import { cn } from '../../lib/format';
 
 export const buttonVariants = cva(
-  'relative inline-flex items-center justify-center border font-medium whitespace-nowrap shrink-0 cursor-pointer select-none transition-colors duration-150 disabled:bg-sunken disabled:text-text-faint disabled:border-line-subtle disabled:cursor-not-allowed disabled:hover:bg-sunken disabled:hover:text-text-faint disabled:hover:border-line-subtle',
+  'relative inline-flex items-center justify-center border font-medium whitespace-nowrap shrink-0 cursor-pointer select-none transition-[background-color,border-color,color,box-shadow] duration-150 disabled:bg-sunken/70 disabled:text-text-faint disabled:border-line-subtle disabled:shadow-none disabled:cursor-not-allowed disabled:hover:bg-sunken/70 disabled:hover:text-text-faint disabled:hover:border-line-subtle',
   {
     variants: {
       variant: {
         /** Strictly reserved for the single primary Decide CTA per screen. */
         solid:
-          'border-transparent bg-accent text-on-accent hover:bg-accent-hover',
+          'starline-cta-crystal bg-accent text-on-accent hover:bg-accent-hover',
         primary:
-          'border-accent-border bg-accent-soft text-accent hover:border-accent hover:bg-selected',
+          'border-accent-border/75 bg-accent-soft/60 text-accent shadow-inset-highlight hover:border-accent hover:bg-accent-soft/90',
         secondary:
-          'border-line bg-sunken text-text-2 hover:border-line-strong hover:bg-hover hover:text-text',
+          'border-line bg-overlay/30 text-text-2 shadow-inset-highlight hover:border-line-strong hover:bg-hover/55 hover:text-text',
         ghost:
-          'border-transparent bg-transparent text-text-2 hover:bg-hover/70 hover:text-text',
+          'border-transparent bg-transparent text-text-2 hover:bg-hover/50 hover:text-text',
         danger:
-          'border-err-border bg-err-soft text-err hover:border-err hover:bg-err-soft/80',
+          'border-err-border/75 bg-err-soft/60 text-err shadow-inset-highlight hover:border-err hover:bg-err-soft/85',
       },
       size: {
         xs: 'h-6 gap-1 rounded-sm px-2 text-xs',

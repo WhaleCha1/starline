@@ -97,35 +97,23 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       {
         id: 'business',
         title: l('业务入口', 'Business Groups'),
-        desc: l(
-          '业务分流策略组（未知或新增组默认归入此处，绝不隐藏）',
-          'Primary routing groups (unknown or newly added groups appear here by default)',
-        ),
+        desc: l('常用业务分流组', 'Primary routing groups'),
       },
       {
         id: 'infra',
         title: l('基础与容灾组', 'Infrastructure & Failover'),
-        desc: l(
-          '被其他组依赖或用于自动故障转移、前置与防环路的基础设施组',
-          'Underlying failover, relay, and DNS-safe groups depended on by business groups',
-        ),
+        desc: l('容灾与测速基础组', 'Failover & probe groups'),
       },
       {
         id: 'reject',
         title: l('拦截策略', 'Block Rules'),
-        desc: l(
-          '当前指向 REJECT 的拦截组（默认折叠保持顶部聚焦）',
-          'Groups currently routed to REJECT (collapsed by default to stay focused)',
-        ),
+        desc: l('当前拦截的规则组', 'Groups routed to REJECT'),
         collapsible: true,
       },
       {
         id: 'pool',
         title: l('节点池', 'Node Pools'),
-        desc: l(
-          '按地区或分组聚合的底层候选节点池（默认折叠保持视图紧凑）',
-          'Regional and provider candidate pools (collapsed by default for compactness)',
-        ),
+        desc: l('底层候选节点池', 'Underlying node pools'),
         collapsible: true,
       },
     ],
@@ -358,8 +346,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
   return (
     <div className="space-y-5 min-w-0">
-      {/* Toolbar */}
-      <Panel className="h-auto flex-row flex-wrap items-center justify-between gap-3" padding="sm">
+      {/* Lightweight floating toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 py-0.5">
         <div className="relative flex-1 min-w-[200px] max-w-[360px]">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
           <input
@@ -367,7 +355,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('proxies.searchPlaceholder')}
-            className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-3 text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+            className="h-8 w-full rounded-md starline-glass-trough pl-8 pr-3 text-xs text-text placeholder:text-text-faint"
           />
         </div>
 
@@ -377,10 +365,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             aria-pressed={pinnedOnly}
             onClick={() => setPinnedOnly((prev) => !prev)}
             className={cn(
-              'inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+              'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
               pinnedOnly
-                ? 'border-warn-border bg-warn-soft text-warn'
-                : 'border-line bg-sunken text-text-2 hover:border-line-strong hover:text-text',
+                ? 'border border-warn-border bg-warn-soft/75 text-warn'
+                : 'starline-glass-trough text-text-2 hover:text-text',
             )}
           >
             <Star
@@ -411,7 +399,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             {t('common.refresh')}
           </Button>
         </div>
-      </Panel>
+      </div>
 
       {error && (
         <div className="rounded-lg border border-err-border bg-err-soft px-4 py-3 text-xs text-err">
@@ -541,14 +529,23 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                 <h3 className="text-sm font-semibold text-text cjk-truncate" title={g.name}>
                                   {g.name}
                                 </h3>
-                                <Badge tone="neutral" mono size="xs">
-                                  {g.type}
-                                </Badge>
+                                {isAuto && (
+                                  <span className="font-mono text-micro text-text-faint whitespace-nowrap">
+                                    {g.type}
+                                  </span>
+                                )}
                                 {groupPinnedCount > 0 && (
-                                  <Badge tone="warn" size="xs">
-                                    <Star className="h-2.5 w-2.5 fill-current" />
-                                    {t('proxies.pinnedCount', { count: groupPinnedCount })}
-                                  </Badge>
+                                  <span
+                                    className="inline-flex items-center gap-1 font-mono text-xs text-text-3 tabular-nums"
+                                    title={t('proxies.pinnedCount', { count: groupPinnedCount })}
+                                    aria-label={t('proxies.pinnedCount', { count: groupPinnedCount })}
+                                  >
+                                    <Star
+                                      className="h-3 w-3 text-warn fill-current shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                    <span>{groupPinnedCount}</span>
+                                  </span>
                                 )}
                                 {kernelLocked && (
                                   <Badge tone="warn" size="xs">
@@ -576,7 +573,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-2.5 shrink-0">
                               <span
                                 className={cn(
                                   'font-mono text-xs font-medium tabular-nums whitespace-nowrap',
@@ -585,13 +582,13 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               >
                                 {formatDelay(g.delay_ms)}
                               </span>
-                              <Sparkline points={g.history ?? []} alive={g.alive} width={88} height={24} />
+                              <Sparkline points={g.history ?? []} alive={g.alive} width={76} height={20} />
                             </div>
                           </div>
 
                           {/* Divergence warning */}
                           {g.cache_diverged && (
-                            <div className="flex items-center gap-1.5 rounded-md bg-warn-soft/60 px-2.5 py-1.5 text-xs text-warn">
+                            <div className="flex items-center gap-1.5 rounded-md starline-glass-trough px-2.5 py-1.5 text-xs text-warn">
                               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                               <span>
                                 {l('已选缓存偏离配置首选', 'Cached selection differs from config default')}
@@ -657,9 +654,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                             )}
                           </div>
 
-                          {/* Borderless member well & constant-weight tonal pills with pin star + quick single-node test */}
+                          {/* Aligned recessed member grid & borderless translucent pills with pin star + quick single-node test */}
                           {isExpanded && sortedMembers.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 rounded-lg bg-sunken p-2.5">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2 rounded-lg starline-glass-trough p-3">
                               {sortedMembers.map((m) => {
                                 const selected = m === g.now;
                                 const isFav = groupPinnedSet.has(m);
@@ -670,12 +667,12 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                   <div
                                     key={m}
                                     className={cn(
-                                      'group/chip inline-flex items-center h-7 max-w-full rounded-md transition-colors',
+                                      'group/chip flex items-center justify-between h-7 w-full min-w-0 rounded-md border transition-colors',
                                       selected
-                                        ? 'bg-selected text-accent'
+                                        ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight'
                                         : isFav
-                                          ? 'bg-raised text-text ring-1 ring-inset ring-warn-border/60 hover:bg-hover'
-                                          : 'bg-raised text-text-2 hover:bg-hover hover:text-text',
+                                          ? 'border-transparent bg-hover/28 text-text hover:bg-hover/48'
+                                          : 'border-transparent bg-hover/18 text-text-2 hover:bg-hover/40 hover:text-text',
                                     )}
                                   >
                                     <button
@@ -691,7 +688,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                           : m
                                       }
                                       className={cn(
-                                        'inline-flex items-center gap-1.5 h-full min-w-0 pl-2.5 pr-1 font-mono text-xs font-normal',
+                                        'flex flex-1 items-center gap-1.5 h-full min-w-0 pl-2 pr-1 font-mono text-xs font-normal text-left',
                                         selected ? 'cursor-default' : 'cursor-pointer',
                                       )}
                                     >
@@ -702,7 +699,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                         )}
                                         aria-hidden="true"
                                       />
-                                      <span className="cjk-truncate max-w-[220px]">{m}</span>
+                                      <span className="cjk-truncate min-w-0 flex-1">{m}</span>
                                       {nodeSnap && (
                                         <span
                                           className={cn(

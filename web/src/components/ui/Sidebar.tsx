@@ -121,28 +121,22 @@ function NavRow({
       aria-label={collapsed ? label : undefined}
       className={({ isActive }) =>
         cn(
-          'group relative flex items-center h-8 rounded-md text-xs font-medium transition-colors duration-150 select-none',
+          'group relative flex items-center h-9 rounded-lg border text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-150 select-none',
           collapsed ? 'justify-center px-0' : 'gap-2.5 px-3',
           isActive
-            ? 'bg-selected text-text shadow-inset-highlight'
-            : 'text-text-2 hover:bg-hover/70 hover:text-text',
+            ? 'starline-glass-nav-active text-text'
+            : 'border-transparent text-text-2 hover:bg-hover/45 hover:text-text',
         )
       }
     >
       {({ isActive }) => (
         <>
-          {isActive && !collapsed && (
-            <span
-              className="absolute left-0.5 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent"
-              aria-hidden="true"
-            />
-          )}
           <Icon
             className={cn(
-              'h-4 w-4 shrink-0',
+              'h-4 w-4 shrink-0 transition-colors duration-150',
               isActive ? 'text-accent' : 'text-text-3 group-hover:text-text-2',
             )}
-            strokeWidth={1.75}
+            strokeWidth={isActive ? 1.85 : 1.65}
           />
           {!collapsed && (
             <>
@@ -211,19 +205,24 @@ function SidebarContent({
     badges?.[item.to] ?? item.badge ?? 'none';
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-sidebar text-text select-none">
+    <div className="relative flex h-full min-h-0 flex-col text-text select-none">
+      {/* Crisp right-edge hairline so frosted sidebar stays distinct in light mode */}
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-y-0 right-0 z-base w-px bg-line/75"
+      />
       {/* Brand / Collapse header */}
       <div
         className={cn(
-          'flex h-[var(--layout-topbar-h)] items-center border-b border-line-subtle shrink-0',
-          collapsed ? 'justify-center px-2' : 'justify-between px-3',
+          'flex h-[var(--layout-topbar-h)] items-center border-b border-line/50 shrink-0',
+          collapsed ? 'justify-center px-2' : 'justify-between px-3.5',
         )}
       >
         {!collapsed && (
           <div className="flex items-center gap-2 min-w-0">
             {brandSlot ?? (
               <>
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-accent-soft border border-accent-border shadow-inset-highlight text-accent shrink-0">
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md text-accent shrink-0">
                   <StarlineMark className="h-[18px] w-[18px]" />
                 </span>
                 <div className="min-w-0 leading-none">
@@ -240,7 +239,7 @@ function SidebarContent({
             type="button"
             onClick={onNavigate}
             aria-label={t('nav.closeMenu')}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover/55 hover:text-text transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -250,7 +249,7 @@ function SidebarContent({
             onClick={onToggleCollapse}
             title={collapsed ? t('nav.expandSidebarHint') : t('nav.collapseSidebarHint')}
             aria-label={collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer shrink-0"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover/55 hover:text-text transition-colors cursor-pointer shrink-0"
           >
             {collapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
@@ -264,14 +263,9 @@ function SidebarContent({
       {/* Navigation groups */}
       <nav
         aria-label={t('nav.mainAria')}
-        className="flex flex-1 min-h-0 flex-col overflow-y-auto px-2.5 py-3.5 gap-4"
+        className="flex flex-1 min-h-0 flex-col overflow-y-auto px-2.5 py-4 gap-5"
       >
         <div className="space-y-1">
-          {!collapsed && (
-            <div className="px-3 pb-1 text-micro font-medium text-text-faint cjk-label">
-              {t('nav.section.primary')}
-            </div>
-          )}
           {primary.map((item) => (
             <NavRow
               key={item.to}
@@ -285,12 +279,7 @@ function SidebarContent({
         </div>
 
         {troubleshoot.length > 0 && (
-          <div className="space-y-1">
-            {!collapsed && (
-              <div className="px-3 pb-1 text-micro font-medium text-text-faint cjk-label">
-                {t('nav.section.troubleshoot')}
-              </div>
-            )}
+          <div className="space-y-1 pt-2 border-t border-line/40">
             {troubleshoot.map((item) => (
               <NavRow
                 key={item.to}
@@ -338,7 +327,7 @@ function SidebarContent({
 
       {/* Bottom utility group */}
       {utility.length > 0 && (
-        <div className="border-t border-line-subtle px-2.5 py-2.5 space-y-1 shrink-0">
+        <div className="border-t border-line/50 px-2.5 py-2.5 space-y-1 shrink-0">
           {utility.map((item) => (
             <NavRow
               key={item.to}
@@ -374,7 +363,7 @@ export function Sidebar({
       <aside
         data-collapsed={collapsed ? 'true' : 'false'}
         className={cn(
-          'hidden md:flex flex-col shrink-0 border-r border-line-subtle bg-sidebar transition-[width] duration-150 ease-out overflow-hidden',
+          'hidden md:flex flex-col shrink-0 border-r-0 starline-glass-sidebar transition-[width] duration-150 ease-out overflow-hidden',
           collapsed
             ? 'w-[var(--layout-sidebar-collapsed-w)]'
             : 'w-[var(--layout-sidebar-w)]',
@@ -398,7 +387,7 @@ export function Sidebar({
           <Dialog.Overlay className="fixed inset-0 z-drawer bg-backdrop md:hidden" />
           <Dialog.Content
             aria-describedby={undefined}
-            className="fixed inset-y-0 left-0 z-drawer w-[var(--layout-sidebar-w)] border-r border-line starline-glass-overlay shadow-overlay md:hidden focus:outline-none"
+            className="fixed inset-y-0 left-0 z-drawer w-[var(--layout-sidebar-w)] border-r-0 starline-glass-overlay shadow-overlay md:hidden focus:outline-none"
           >
             <Dialog.Title className="sr-only">{t('nav.menuTitle')}</Dialog.Title>
             <SidebarContent

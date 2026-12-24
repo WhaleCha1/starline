@@ -102,7 +102,7 @@ export function ProfileCard({
             </span>
             <span>{pct}%</span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken">
+          <div className="h-1.5 w-full overflow-hidden rounded-full starline-glass-trough">
             <div
               className={cn(
                 'h-full rounded-full transition-all',
@@ -116,14 +116,14 @@ export function ProfileCard({
 
       {/* Errors & Script Intercept Warnings */}
       {profile.last_error && (
-        <div className="rounded-md bg-err-soft/70 px-2.5 py-2 text-xs text-err">
+        <div className="rounded-md starline-glass-trough px-3 py-2 text-xs text-err">
           {tr('最近错误：', 'Last error: ')}
           {profile.last_error}
         </div>
       )}
 
       {hasWarn && (
-        <details className="rounded-md bg-warn-soft/55 px-2.5 py-2 text-xs text-warn">
+        <details className="rounded-md starline-glass-trough px-3 py-2 text-xs text-warn">
           <summary className="cursor-pointer font-medium select-none">
             {profile.has_unsupported_scripts
               ? t('profiles.scriptWarning')

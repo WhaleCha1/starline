@@ -126,12 +126,12 @@ export function Topbar({
               type="button"
               onClick={onOpenMobileMenu}
               aria-label={t('nav.openMenu')}
-              className="inline-flex md:hidden h-7 w-7 items-center justify-center rounded-md border border-line-subtle bg-raised text-text-2 hover:text-text hover:bg-hover cursor-pointer shrink-0"
+              className="inline-flex md:hidden h-7 w-7 items-center justify-center rounded-md border border-line-subtle bg-overlay/25 shadow-inset-highlight text-text-2 hover:text-text hover:border-line-strong hover:bg-hover/45 transition-colors cursor-pointer shrink-0"
             >
               <Menu className="h-4 w-4" />
             </button>
           )}
-          <h1 className="text-title font-semibold text-text cjk-label cjk-truncate">
+          <h1 className="text-title font-semibold tracking-tight text-text cjk-label cjk-truncate">
             {title}
           </h1>
           <StatusPill
@@ -147,18 +147,18 @@ export function Topbar({
           />
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           {extraRight}
 
           {onToggleSysProxy && (
             <div
               className={cn(
-                'inline-flex items-center gap-2 h-7 rounded-md border px-2 text-xs font-medium transition-colors',
+                'inline-flex items-center gap-2 h-7 rounded-md border px-2.5 text-xs font-medium shadow-inset-highlight transition-colors',
                 isSelfActive
-                  ? 'border-accent-border bg-accent-soft text-accent'
+                  ? 'border-accent-border/65 bg-accent-soft/45 text-accent'
                   : isExternalActive
-                    ? 'border-warn-border bg-warn-soft text-warn'
-                    : 'border-line bg-raised text-text-2',
+                    ? 'border-warn-border/35 bg-warn-soft/20 text-warn'
+                    : 'border-line-subtle bg-overlay/25 text-text-2',
                 !sysProxySupported && 'opacity-55',
               )}
               title={
@@ -217,7 +217,7 @@ export function Topbar({
                     'inline-flex h-4 w-7 items-center rounded-full border transition-colors',
                     isSelfActive
                       ? 'bg-accent border-accent-border'
-                      : 'bg-sunken border-line-strong',
+                      : 'bg-overlay/45 border-line-strong/60',
                   )}
                 >
                   <Switch.Thumb
@@ -254,11 +254,11 @@ export function Topbar({
               type="button"
               onClick={onOpenCommand}
               aria-label={t('topbar.commandAria')}
-              className="inline-flex items-center gap-1.5 h-7 rounded-md border border-line-subtle bg-raised px-2.5 text-micro text-text-2 hover:border-line-strong hover:text-text cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-7 rounded-md border border-line-subtle bg-overlay/25 shadow-inset-highlight px-2.5 text-micro text-text-2 hover:border-line-strong hover:bg-hover/45 hover:text-text transition-colors cursor-pointer whitespace-nowrap"
             >
               <Search className="h-3.5 w-3.5 text-text-3 shrink-0" />
               <span className="hidden lg:inline">{t('topbar.command')}</span>
-              <kbd className="hidden sm:inline rounded-sm bg-sunken border border-line-subtle px-1 py-0 font-mono text-micro text-text-3">
+              <kbd className="hidden sm:inline rounded-sm bg-canvas/30 border border-line-subtle px-1 py-0 font-mono text-micro text-text-3">
                 Ctrl K
               </kbd>
             </button>

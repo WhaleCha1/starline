@@ -73,71 +73,73 @@ export function HeroOrbitMotif({ className }: { className?: string }) {
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={cn(
-        'pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[54%] opacity-75',
+        'pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[48%] opacity-30',
         className,
       )}
       aria-hidden="true"
     >
       <defs>
-        <radialGradient id={fadeGradId} cx="78%" cy="32%" r="68%">
+        <radialGradient id={fadeGradId} cx="82%" cy="28%" r="64%">
           <stop offset="0%" stopColor="white" stopOpacity="1" />
-          <stop offset="65%" stopColor="white" stopOpacity="0.65" />
+          <stop offset="60%" stopColor="white" stopOpacity="0.45" />
           <stop offset="100%" stopColor="white" stopOpacity="0" />
         </radialGradient>
         <mask id={fadeMaskId}>
           <rect width="420" height="200" fill={`url(#${fadeGradId})`} />
         </mask>
         <radialGradient id={glowGradId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.22" />
-          <stop offset="100%" stopColor="var(--accent-primary)" stopOpacity="0" />
+          <stop offset="0%" stopColor="var(--text-primary)" stopOpacity="0.06" />
+          <stop offset="100%" stopColor="var(--text-primary)" stopOpacity="0" />
         </radialGradient>
       </defs>
 
       <g mask={`url(#${fadeMaskId})`}>
-        {/* Soft optical glass aura behind focal node */}
-        <circle cx="332" cy="46" r="84" fill={`url(#${glowGradId})`} />
+        {/* Whisper optical aura behind focal node (avoids competing with prism beam) */}
+        <circle cx="336" cy="44" r="76" fill={`url(#${glowGradId})`} />
 
-        {/* Outer reference meridian */}
+        {/* Outer engraved meridian */}
         <circle
-          cx="332"
-          cy="46"
+          cx="336"
+          cy="44"
           r="142"
-          stroke="var(--accent-orbit-faint)"
-          strokeWidth="1"
+          stroke="var(--border-subtle)"
+          strokeWidth="0.85"
         />
 
         {/* Slanted primary elliptical trajectory */}
         <ellipse
-          cx="326"
-          cy="54"
+          cx="330"
+          cy="52"
           rx="184"
           ry="72"
-          transform="rotate(-18 326 54)"
-          stroke="var(--accent-orbit-line)"
-          strokeWidth="1.1"
+          transform="rotate(-18 330 52)"
+          stroke="var(--border-default)"
+          strokeOpacity="0.62"
+          strokeWidth="0.85"
         />
 
         {/* Inner dashed telemetry ring */}
         <circle
-          cx="332"
-          cy="46"
+          cx="336"
+          cy="44"
           r="62"
-          stroke="var(--accent-orbit-faint)"
-          strokeWidth="1"
-          strokeDasharray="2.5 5.5"
+          stroke="var(--border-subtle)"
+          strokeOpacity="0.7"
+          strokeWidth="0.8"
+          strokeDasharray="2 6"
         />
 
-        {/* Subtle geometric Polaris glint at focal center */}
+        {/* Restraint geometric Polaris glint at focal center */}
         <path
-          d="M332 34 Q333.5 44.5 344 46 Q333.5 47.5 332 58 Q330.5 47.5 320 46 Q330.5 44.5 332 34 Z"
-          fill="var(--accent-primary)"
-          fillOpacity="0.34"
+          d="M336 33 Q337.3 42.7 347 44 Q337.3 45.3 336 55 Q334.7 45.3 325 44 Q334.7 42.7 336 33 Z"
+          fill="var(--text-secondary)"
+          fillOpacity="0.16"
         />
 
         {/* Orbital satellite pearls */}
-        <circle cx="242" cy="96" r="2.75" fill="var(--accent-primary)" fillOpacity="0.68" />
-        <circle cx="242" cy="96" r="6" stroke="var(--accent-orbit-line)" strokeWidth="0.9" />
-        <circle cx="390" cy="24" r="2" fill="var(--accent-primary)" fillOpacity="0.45" />
+        <circle cx="246" cy="94" r="2.2" fill="var(--text-secondary)" fillOpacity="0.34" />
+        <circle cx="246" cy="94" r="5.5" stroke="var(--border-default)" strokeOpacity="0.45" strokeWidth="0.75" />
+        <circle cx="392" cy="24" r="1.75" fill="var(--text-secondary)" fillOpacity="0.24" />
       </g>
     </svg>
   );

@@ -489,7 +489,7 @@ export function HomePage({
       await api.kernelStart();
       toast.success(
         l(
-          `已在独立端口 ${port} 启动并行试用（不影响当前运行的 Clash Verge）`,
+          `已在独立端口 ${port} 启动并行试用（不影响当前运行的其他代理）`,
           `Parallel trial started on port ${port} without changing your existing proxy`,
         ),
       );
@@ -542,52 +542,57 @@ export function HomePage({
         role="status"
         aria-live="polite"
         className={cn(
-          'starline-hero-card starline-glass-panel rounded-xl border bg-raised shadow-card p-5 min-w-0 space-y-4',
+          'starline-hero-card starline-glass-panel starline-glint-strong rounded-xl border p-6 min-w-0 space-y-5',
           heroState.tone === 'warn' && 'border-warn-border',
           heroState.tone === 'err' && 'border-err-border',
-          heroState.tone !== 'warn' && heroState.tone !== 'err' && 'border-line',
         )}
       >
         <HeroOrbitMotif />
 
-        {/* Band 1: Header row (status + title + primary action) */}
-        <div className="relative z-base flex flex-wrap items-start justify-between gap-4 min-w-0">
-          <div className="space-y-1.5 min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
+        {/* Band 1: Header row (quiet optical metadata + hero title + primary action) */}
+        <div className="relative z-base flex flex-wrap items-start justify-between gap-5 min-w-0">
+          <div className="space-y-2 min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-3">
               <span
-                className={cn('h-2 w-2 rounded-full shrink-0', heroState.beaconClass)}
+                className={cn('h-1.5 w-1.5 rounded-full shrink-0', heroState.beaconClass)}
                 aria-hidden="true"
               />
-              {heroState.tone !== 'offline' && (
-                <Badge
-                  tone={
-                    heroState.tone === 'ok'
-                      ? 'accent'
-                      : heroState.tone === 'warn'
-                        ? 'warn'
-                        : 'err'
-                  }
-                  size="xs"
-                >
-                  {heroState.badgeText}
-                </Badge>
-              )}
-              <Badge tone="neutral" mono size="xs">
-                {modeLabel}
-              </Badge>
+              <span
+                className={cn(
+                  'font-medium',
+                  heroState.tone === 'warn'
+                    ? 'text-warn'
+                    : heroState.tone === 'err'
+                      ? 'text-err'
+                      : heroState.tone === 'ok'
+                        ? 'text-text-2'
+                        : 'text-text-3',
+                )}
+              >
+                {heroState.badgeText}
+              </span>
+              <span className="text-text-faint select-none" aria-hidden="true">
+                ·
+              </span>
+              <span>{modeLabel}</span>
               {activeProfile && (
-                <Badge tone="neutral" size="xs">
-                  {activeProfile.name}
-                </Badge>
+                <>
+                  <span className="text-text-faint select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="cjk-truncate max-w-[260px]" title={activeProfile.name}>
+                    {activeProfile.name}
+                  </span>
+                </>
               )}
             </div>
 
-            <h2 className="text-heading font-semibold text-text cjk-label">
+            <h2 className="text-hero font-semibold tracking-tight text-text cjk-label">
               {heroState.title}
             </h2>
 
             {heroSubtitle && (
-              <p className="text-xs text-text-2 leading-relaxed max-w-[68ch]">
+              <p className="text-xs text-text-3 leading-relaxed max-w-[68ch]">
                 {heroSubtitle}
               </p>
             )}
@@ -645,11 +650,11 @@ export function HomePage({
           </div>
         </div>
 
-        {/* Band 2: Full-width contextual banners */}
+        {/* Band 2: Full-width recessed optical glass troughs */}
         {portAutoShifted && (
-          <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 rounded-md bg-info-soft/55 px-3 py-2 text-xs text-text-2">
+          <div className="relative z-base flex flex-wrap items-center justify-between gap-3 rounded-lg starline-glass-trough px-3.5 py-2.5 text-xs text-text-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
-              <Info className="h-4 w-4 text-info shrink-0" />
+              <Info className="h-3.5 w-3.5 text-text-3 shrink-0" />
               <span className="leading-relaxed">
                 {t('home.hero.portShifted', {
                   preferred: preferredPort,
@@ -671,10 +676,10 @@ export function HomePage({
         )}
 
         {showParallelTrial && coexistence && (
-          <div className="relative z-base rounded-md bg-warn-soft/45 px-3 py-2.5 text-xs text-text-2 space-y-1.5">
+          <div className="relative z-base rounded-lg starline-glass-trough px-3.5 py-2.5 text-xs text-text-2 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <ShieldAlert className="h-4 w-4 text-warn shrink-0" />
+                <ShieldAlert className="h-3.5 w-3.5 text-warn shrink-0" />
                 <span className="font-medium text-text">
                   {l(
                     `已检测到其他代理占用：${conflictTags.join(' · ')}`,
@@ -702,17 +707,22 @@ export function HomePage({
           </div>
         )}
 
-        {/* Band 3: Utility footer (TUN status + anomaly alert + terminal env) */}
-        <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-3">
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+        {/* Band 3: Slim horizontal utility strip (TUN + anomaly notice + terminal env) */}
+        <div className="relative z-base flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3.5">
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
             {serviceAvailable ? (
-              <div className="inline-flex items-center gap-2 rounded-md bg-sunken px-2.5 py-1">
-                <Shield className={cn('h-3.5 w-3.5 shrink-0', tunEnabled ? 'text-accent' : 'text-text-3')} />
+              <div className="inline-flex min-h-7 items-center gap-2 text-xs">
+                <Shield
+                  className={cn(
+                    'h-3.5 w-3.5 shrink-0',
+                    tunEnabled ? 'text-accent' : 'text-text-3',
+                  )}
+                />
                 <label
                   htmlFor="home-tun-switch"
                   className={cn(
-                    'text-xs font-medium text-text',
-                    !tunPending && onToggleTun ? 'cursor-pointer' : 'cursor-not-allowed opacity-70',
+                    'font-medium text-text-2',
+                    !tunPending && onToggleTun ? 'cursor-pointer hover:text-text' : 'cursor-not-allowed opacity-70',
                   )}
                 >
                   {t('home.tun.title')}
@@ -730,7 +740,7 @@ export function HomePage({
                       'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
                       tunEnabled
                         ? 'bg-accent border-accent-border'
-                        : 'bg-raised border-line-strong',
+                        : 'bg-hover/35 border-line-strong',
                     )}
                   >
                     <Switch.Thumb
@@ -741,7 +751,7 @@ export function HomePage({
                     />
                   </Switch.Root>
                 </span>
-                <span className="font-mono text-xs text-text-3">
+                <span className="font-mono text-xs text-text-faint">
                   {tunPending
                     ? l('切换中…', 'Switching…')
                     : tunEnabled
@@ -750,13 +760,16 @@ export function HomePage({
                 </span>
               </div>
             ) : externalTunConflict ? (
-              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-3">
+              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
                 <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
                 <span>
                   {l(
                     '检测到外部 TUN，并行试用暂不接管',
                     'External TUN detected; parallel trial keeps it untouched',
                   )}
+                </span>
+                <span className="text-text-faint select-none" aria-hidden="true">
+                  ·
                 </span>
                 <button
                   type="button"
@@ -771,25 +784,31 @@ export function HomePage({
               <button
                 type="button"
                 onClick={() => navigate('/settings#service-tun')}
-                className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-accent-soft/65 px-2.5 py-1 text-xs text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
+                className="group inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-2 hover:text-text transition-colors cursor-pointer"
               >
-                <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
-                <span className="font-medium text-text">{t('home.tun.title')}</span>
-                <span className="inline-flex items-center gap-1 font-medium text-accent">
+                <Download className="h-3.5 w-3.5 shrink-0 text-text-3 group-hover:text-accent transition-colors" />
+                <span className="font-medium">{t('home.tun.title')}</span>
+                <span className="text-text-faint select-none" aria-hidden="true">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1 text-accent group-hover:text-accent-hover transition-colors">
                   <span>{t('settings.service.install')}</span>
                   <ArrowRight className="h-3 w-3" />
                 </span>
               </button>
             ) : (
-              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-faint">
+              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
                 <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
                 <span>
                   {t('home.tun.title')} ({t('home.tun.needService')})
                 </span>
+                <span className="text-text-faint select-none" aria-hidden="true">
+                  ·
+                </span>
                 <button
                   type="button"
                   onClick={() => navigate('/settings#service-tun')}
-                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
                 >
                   <span>{t('nav.settings')}</span>
                   <ArrowRight className="h-3 w-3" />
@@ -798,28 +817,34 @@ export function HomePage({
             )}
 
             {todayAnomaly > 0 && (
-              <button
-                type="button"
-                onClick={() => navigate('/diagnostics?tab=connections')}
-                className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-warn-soft/55 px-2.5 py-1 text-xs text-warn hover:bg-warn-soft transition-colors cursor-pointer"
-              >
-                <Activity className="h-3.5 w-3.5 shrink-0" />
-                <span className="tabular-nums">
-                  {l(
-                    `近 24h 异常中断 ${todayAnomaly} 次`,
-                    `${todayAnomaly} abnormal drops in 24h`,
-                  )}
-                </span>
-                <ArrowRight className="h-3 w-3" />
-              </button>
+              <>
+                <span className="hidden sm:block h-3.5 w-px bg-line-subtle shrink-0" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => navigate('/diagnostics?tab=connections')}
+                  className="inline-flex min-h-7 items-center gap-1.5 text-xs text-warn hover:underline transition-colors cursor-pointer"
+                >
+                  <Activity className="h-3.5 w-3.5 shrink-0" />
+                  <span className="tabular-nums">
+                    {l(
+                      `近 24h 异常中断 ${todayAnomaly} 次`,
+                      `${todayAnomaly} abnormal drops in 24h`,
+                    )}
+                  </span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              </>
             )}
             {todayAnomaly === 0 && todayIdleRecycle > 0 && (
-              <span className="text-xs text-text-faint tabular-nums">
-                {l(
-                  `近 24h 含 ${todayIdleRecycle} 次正常空闲回收`,
-                  `${todayIdleRecycle} normal idle recycles in 24h`,
-                )}
-              </span>
+              <>
+                <span className="hidden sm:block h-3.5 w-px bg-line-subtle shrink-0" aria-hidden="true" />
+                <span className="text-xs text-text-faint tabular-nums">
+                  {l(
+                    `近 24h 含 ${todayIdleRecycle} 次正常空闲回收`,
+                    `${todayIdleRecycle} normal idle recycles in 24h`,
+                  )}
+                </span>
+              </>
             )}
           </div>
 
@@ -827,7 +852,7 @@ export function HomePage({
             variant="ghost"
             size="sm"
             onClick={() => setEnvModalOpen(true)}
-            className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
+            className="h-7 px-2 text-xs text-text-2 hover:text-text"
           >
             <Terminal className="h-3.5 w-3.5 text-text-3" />
             {t('home.proxyEnv.title')}
@@ -836,7 +861,7 @@ export function HomePage({
 
         {/* Technical details collapsed for calm trust */}
         {kernelStatus?.last_error && (
-          <details className="relative z-base rounded-lg bg-sunken px-3 py-2 text-xs text-text-3">
+          <details className="relative z-base rounded-lg starline-glass-trough px-3.5 py-2 text-xs text-text-3">
             <summary className="cursor-pointer font-medium text-text-2 select-none">
               {l('详情（内核状态信息）', 'Details (kernel status)')}
             </summary>
@@ -847,7 +872,7 @@ export function HomePage({
         {(probeError || probeResult) && (
           <div className="relative z-base border-t border-line-subtle pt-3 space-y-2">
             {probeError && (
-              <div className="rounded-lg bg-err-soft/70 px-3 py-2 text-xs text-err">
+              <div className="rounded-lg starline-glass-trough px-3.5 py-2 text-xs text-err">
                 {l(`检测失败：${probeError}`, `Probe failed: ${probeError}`)}
               </div>
             )}
@@ -890,11 +915,11 @@ export function HomePage({
             value: fastest ? Math.round(fastest.delay_ms) : '—',
             unit: fastest ? 'ms' : undefined,
             tone: fastest
-              ? resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'ok'
-                ? 'ok'
-                : resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'warn'
-                  ? 'warn'
-                  : 'err'
+              ? resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'warn'
+                ? 'warn'
+                : resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'err'
+                  ? 'err'
+                  : 'default'
               : 'default',
             hint: fastest
               ? `${fastest.name} · ${fastest.now}`
@@ -925,7 +950,7 @@ export function HomePage({
             ),
             value: overview ? todayAnomaly : '—',
             unit: overview ? l('次', '') : undefined,
-            tone: todayAnomaly > 0 ? 'warn' : 'ok',
+            tone: todayAnomaly > 0 ? 'warn' : 'default',
             hint:
               todayAnomaly > 0
                 ? l('点击前往诊断页查详情', 'Click to inspect in Diagnostics')
@@ -936,7 +961,7 @@ export function HomePage({
       />
 
       {/* Full-width Quick Line Switch */}
-      <Panel className="h-auto gap-3" padding="md">
+      <Panel className="starline-glint-soft h-auto gap-3" padding="md">
         <PanelHeader
           icon={<GitBranch className="h-4 w-4" />}
           title={t('home.quickSwitch.title')}
@@ -955,7 +980,7 @@ export function HomePage({
 
         {/* Quick pills for primary measured business group (pinned nodes first) */}
         {showPrimaryQuickCard && primaryGroup && (
-          <div className="space-y-2.5 rounded-lg bg-sunken p-3">
+          <div className="space-y-3 rounded-lg starline-glass-trough p-3.5">
             <div className="flex items-center justify-between gap-2 text-xs text-text-3">
               <button
                 type="button"
@@ -966,7 +991,7 @@ export function HomePage({
               >
                 <span
                   className={cn(
-                    'h-2 w-2 rounded-full shrink-0',
+                    'h-1.5 w-1.5 rounded-full shrink-0',
                     primaryGroup.alive ? 'bg-ok' : 'bg-err',
                   )}
                 />
@@ -974,12 +999,19 @@ export function HomePage({
                   {primaryGroup.name}
                 </span>
                 {AUTO_GROUP_TYPES.has(primaryGroup.type) && (
-                  <Badge tone="neutral" mono size="xs">
+                  <span className="font-mono text-micro text-text-faint">
                     {primaryGroup.type}
-                  </Badge>
+                  </span>
                 )}
               </button>
-              <span className="font-mono tabular-nums shrink-0">
+              <span
+                className={cn(
+                  'font-mono tabular-nums shrink-0',
+                  delayHealthTextClass(
+                    resolveDelayHealth(primaryGroup.delay_health, primaryGroup.alive, primaryGroup.delay_ms),
+                  ),
+                )}
+              >
                 {formatDelay(primaryGroup.delay_ms)}
               </span>
             </div>
@@ -995,10 +1027,10 @@ export function HomePage({
                     disabled={active || busy}
                     onClick={() => void handleQuickSwitch(primaryGroup, member)}
                     className={cn(
-                      'relative inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors max-w-full',
+                      'relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs transition-colors max-w-full',
                       active
-                        ? 'bg-selected text-accent cursor-default'
-                        : 'bg-raised text-text-2 hover:bg-hover hover:text-text cursor-pointer',
+                        ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight cursor-default'
+                        : 'border-transparent bg-hover/20 text-text-2 hover:bg-hover/42 hover:text-text cursor-pointer',
                     )}
                   >
                     <span
@@ -1036,7 +1068,7 @@ export function HomePage({
         )}
 
         {businessGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-md bg-sunken px-4 py-7 text-center text-xs text-text-3 gap-2.5">
+          <div className="flex flex-col items-center justify-center rounded-lg starline-glass-trough px-4 py-8 text-center text-xs text-text-3 gap-2.5">
             {profiles.length === 0 ? (
               <>
                 <EmptyStateGlyph variant="profiles" />
@@ -1090,12 +1122,12 @@ export function HomePage({
                   <button
                     type="button"
                     onClick={() => navigate(`/proxies?group=${encodeURIComponent(g.name)}`)}
-                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2 py-2.5 text-left hover:bg-hover/45 transition-colors cursor-pointer min-w-0"
+                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2.5 py-3 text-left hover:bg-hover/35 transition-colors cursor-pointer min-w-0"
                   >
                     <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
                       <span
                         className={cn(
-                          'h-2 w-2 rounded-full shrink-0',
+                          'h-1.5 w-1.5 rounded-full shrink-0',
                           g.alive ? 'bg-ok' : 'bg-err',
                         )}
                       />
@@ -1117,21 +1149,21 @@ export function HomePage({
                       </div>
                     </div>
                     {isAuto ? (
-                      <Badge tone="neutral" mono size="xs">
+                      <span className="font-mono text-micro text-text-faint whitespace-nowrap">
                         {g.type}
-                      </Badge>
+                      </span>
                     ) : (
                       <span aria-hidden="true" />
                     )}
                     <span
                       className={cn(
                         'font-mono text-xs tabular-nums whitespace-nowrap text-right',
-                        delayHealthTextClass(health),
+                        health === 'ok' ? 'text-text-2' : delayHealthTextClass(health),
                       )}
                     >
                       {formatDelay(g.delay_ms)}
                     </span>
-                    <ArrowRight className="h-3.5 w-3.5 text-text-faint group-hover:text-accent transition-colors shrink-0" />
+                    <ArrowRight className="h-3.5 w-3.5 text-text-faint opacity-40 group-hover:opacity-100 group-hover:text-accent transition-all shrink-0" />
                   </button>
                 </li>
               );
@@ -1169,7 +1201,7 @@ export function HomePage({
           <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
           <Dialog.Content
             aria-describedby={undefined}
-            className="starline-glass-overlay fixed left-1/2 top-[20%] z-modal w-[calc(100vw-24px)] max-w-[640px] -translate-x-1/2 rounded-xl border border-line-strong bg-overlay p-5 shadow-overlay focus:outline-none space-y-4"
+            className="starline-glass-overlay fixed left-1/2 top-[20%] z-modal w-[calc(100vw-24px)] max-w-[640px] -translate-x-1/2 rounded-xl border p-5 focus:outline-none space-y-4"
           >
             <div className="flex items-center justify-between gap-3">
               <Dialog.Title className="text-base font-semibold text-text">

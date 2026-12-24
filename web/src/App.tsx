@@ -67,7 +67,7 @@ function RouteFallback() {
     <div
       role="status"
       aria-label={t('common.pageLoading')}
-      className="flex min-h-[240px] flex-1 items-center justify-center rounded-xl border border-line-subtle bg-raised/50"
+      className="flex min-h-[240px] flex-1 items-center justify-center rounded-xl border border-line-subtle starline-glass-trough"
     >
       <span className="inline-flex items-center gap-2 text-xs text-text-3">
         <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
@@ -631,8 +631,8 @@ function WorkspaceShell() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
 
-        <main className="flex flex-1 flex-col py-3 sm:py-4">
-          <PageShell className="flex flex-1 flex-col gap-4">
+        <main className="flex flex-1 flex-col py-4 sm:py-5">
+          <PageShell className="flex flex-1 flex-col gap-5">
             {safeTheme && (
               <StatusBanner
                 tone="info"
@@ -829,7 +829,7 @@ function WorkspaceShell() {
               </Routes>
             </Suspense>
 
-            <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-4 text-micro text-text-faint font-mono tabular-nums">
+            <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-5 text-micro text-text-faint font-mono tabular-nums">
               <span>
                 {t('footer.stats', {
                   version: health?.version ?? '—',
@@ -883,7 +883,7 @@ function WorkspaceShell() {
                 max={65535}
                 value={suggestedPort}
                 onChange={(e) => setSuggestedPort(e.target.value)}
-                className="h-8 w-28 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text tabular-nums"
+                className="h-8 w-28 rounded-md border border-line bg-overlay/25 px-2.5 font-mono text-xs text-text tabular-nums"
               />
             </label>
           </div>

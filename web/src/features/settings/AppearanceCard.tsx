@@ -298,17 +298,26 @@ export function AppearanceCard({
     {
       id: 'obsidian',
       label: t('appearance.preset.obsidian'),
-      sub: t('appearance.preset.obsidianSub'),
+      sub:
+        effectiveTheme === 'light'
+          ? tr('冰川白琉璃 · 方案 B', 'Frost Crystal · Light B')
+          : tr('暗夜光学棱镜 · 方案 C', 'Smoked Prism · Dark C'),
     },
     {
       id: 'arctic',
-      label: t('appearance.preset.arctic'),
-      sub: t('appearance.preset.arcticSub'),
+      label:
+        effectiveTheme === 'light'
+          ? t('appearance.preset.arctic')
+          : tr('极光深海', 'Aurora Deep'),
+      sub:
+        effectiveTheme === 'light'
+          ? tr('极地清透 · 冰晶蓝', 'Polar Frost · Glacial')
+          : tr('深海极光 · 方案 A', 'Liquid Aurora · Dark A'),
     },
     {
       id: 'graphite',
       label: t('appearance.preset.graphite'),
-      sub: t('appearance.preset.graphiteSub'),
+      sub: tr('极简中性石墨', 'Neutral Graphite'),
     },
   ];
 
@@ -428,10 +437,10 @@ export function AppearanceCard({
                   aria-pressed={selected}
                   onClick={() => setPreset(item.id)}
                   className={cn(
-                    'group flex flex-col gap-2 rounded-lg border p-2.5 text-left transition-all cursor-pointer',
+                    'group flex flex-col gap-2 rounded-lg p-2.5 text-left transition-all cursor-pointer',
                     selected
-                      ? 'border-accent-border bg-selected shadow-card'
-                      : 'border-line bg-sunken/60 hover:border-line-strong hover:bg-hover/40',
+                      ? 'border border-accent-border bg-selected/65 shadow-card'
+                      : 'starline-glass-trough hover:border-line-strong hover:bg-hover/30',
                   )}
                 >
                   {/* Visual Swatch Card driven purely by semantic CSS tokens */}
@@ -439,10 +448,33 @@ export function AppearanceCard({
                     data-theme={effectiveTheme}
                     data-preset={item.id}
                     data-accent={accent}
-                    className="h-12 w-full rounded-md border border-line bg-canvas p-1.5 flex items-stretch gap-1.5 overflow-hidden"
+                    style={{
+                      backgroundImage:
+                        item.id === 'obsidian'
+                          ? 'linear-gradient(128deg, transparent 26%, var(--prism-beam-halo) 44%, var(--prism-beam-core) 56%, var(--prism-beam-halo) 66%, transparent 80%)'
+                          : item.id === 'arctic'
+                            ? 'radial-gradient(110% 100% at 88% 8%, var(--ambient-glow-1), transparent 62%), radial-gradient(95% 95% at 14% 96%, var(--ambient-glow-2), transparent 65%), linear-gradient(135deg, var(--prism-beam-halo), var(--prism-beam-accent))'
+                            : 'none',
+                    }}
+                    className="relative h-14 w-full rounded-md border border-line bg-canvas p-1.5 flex items-stretch gap-1.5 overflow-hidden"
                   >
-                    <div className="w-4 rounded-sm bg-sidebar border border-line-subtle shrink-0" />
-                    <div className="flex-1 rounded-sm bg-raised border border-line-subtle p-1.5 flex flex-col justify-between">
+                    {item.id !== 'graphite' && (
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          background:
+                            'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 36%, var(--glass-glint-peak) 64%, transparent 100%)',
+                        }}
+                        className="pointer-events-none absolute top-0 left-2 right-2 h-px"
+                      />
+                    )}
+                    <div className="w-4 rounded-sm bg-glass border border-line-subtle shrink-0" />
+                    <div
+                      className={cn(
+                        'flex-1 rounded-sm border border-line-subtle p-1.5 flex flex-col justify-between',
+                        item.id === 'graphite' ? 'bg-raised' : 'bg-glass-strong',
+                      )}
+                    >
                       <div className="h-1.5 w-8 rounded-full bg-accent" />
                       <div className="flex gap-1">
                         <div className="h-1 w-5 rounded-full bg-text-faint" />
@@ -482,10 +514,10 @@ export function AppearanceCard({
                   aria-pressed={selected}
                   onClick={() => setAccent(item.id)}
                   className={cn(
-                    'inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
+                    'inline-flex h-8 items-center gap-2 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer',
                     selected
-                      ? 'border-accent-border bg-selected text-text shadow-card'
-                      : 'border-line bg-sunken/70 text-text-2 hover:border-line-strong hover:text-text',
+                      ? 'border border-accent-border bg-selected/80 text-text shadow-card'
+                      : 'starline-glass-trough text-text-2 hover:text-text',
                   )}
                 >
                   <span
@@ -547,7 +579,7 @@ export function AppearanceCard({
                 : 'cursor-not-allowed opacity-50',
               launchAtLogin
                 ? 'bg-accent border-accent-border'
-                : 'bg-sunken border-line-strong',
+                : 'bg-hover/35 border-line-strong',
             )}
           >
             <Switch.Thumb
@@ -573,7 +605,7 @@ export function AppearanceCard({
               'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
               proMode
                 ? 'bg-accent border-accent-border'
-                : 'bg-sunken border-line-strong',
+                : 'bg-hover/35 border-line-strong',
             )}
           >
             <Switch.Thumb
@@ -626,7 +658,7 @@ export function AppearanceCard({
           )}
 
           {advancedOpen && (
-            <div className="space-y-4 rounded-lg border border-line bg-sunken/55 p-4">
+            <div className="space-y-4 rounded-lg starline-glass-trough p-4">
               {/* Custom CSS Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5 min-w-0 flex-1">
@@ -645,7 +677,7 @@ export function AppearanceCard({
                     'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
                     customCssEnabled
                       ? 'bg-accent border-accent-border'
-                      : 'bg-raised border-line-strong',
+                      : 'bg-hover/35 border-line-strong',
                   )}
                 >
                   <Switch.Thumb
@@ -695,7 +727,7 @@ export function AppearanceCard({
                     }}
                     placeholder={t('appearance.advanced.cssPlaceholder')}
                     spellCheck={false}
-                    className="w-full rounded-lg border border-line bg-raised p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
+                    className="w-full rounded-lg starline-glass-trough p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
                   />
                 )}
 
@@ -803,7 +835,7 @@ export function AppearanceCard({
                 )}
 
                 {assets.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-line bg-raised/50 px-3 py-5 text-center text-xs text-text-faint">
+                  <div className="rounded-lg border border-dashed border-line bg-hover/15 px-3 py-5 text-center text-xs text-text-faint">
                     {t('appearance.assets.empty')}
                   </div>
                 ) : (
@@ -814,11 +846,13 @@ export function AppearanceCard({
                         <div
                           key={asset.name}
                           className={cn(
-                            'rounded-lg border overflow-hidden bg-raised flex flex-col',
-                            isCurrent ? 'border-accent-border shadow-card' : 'border-line',
+                            'rounded-lg overflow-hidden flex flex-col',
+                            isCurrent
+                              ? 'border border-accent-border bg-selected/35 shadow-card'
+                              : 'starline-glass-trough',
                           )}
                         >
-                          <div className="relative h-24 w-full bg-sunken overflow-hidden">
+                          <div className="relative h-24 w-full bg-hover/20 overflow-hidden">
                             <img
                               src={asset.url}
                               alt={asset.name}
@@ -909,7 +943,7 @@ export function AppearanceCard({
             href={zashboardUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 h-8 rounded-md border border-line bg-sunken px-3 text-xs font-medium text-text-2 hover:border-line-strong hover:text-text"
+            className="inline-flex items-center gap-1.5 h-8 rounded-md starline-glass-trough px-3 text-xs font-medium text-text-2 hover:text-text transition-colors"
           >
             <span>{tr('打开 Zashboard', 'Open Zashboard')}</span>
             <ExternalLink className="h-3.5 w-3.5 text-text-3" />

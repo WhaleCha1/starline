@@ -19,11 +19,11 @@ const DEFAULT_LABELS: Record<StatusPillState, string> = {
 };
 
 const STATE_STYLES: Record<StatusPillState, string> = {
-  live: 'bg-ok-soft text-ok border-ok-border',
-  degraded: 'bg-warn-soft text-warn border-warn-border',
-  offline: 'bg-err-soft text-err border-err-border',
-  reconnecting: 'bg-warn-soft text-warn border-warn-border',
-  replay: 'bg-info-soft text-info border-info-border',
+  live: 'bg-ok-soft/45 text-ok border-ok-border/45',
+  degraded: 'bg-warn-soft/45 text-warn border-warn-border/45',
+  offline: 'bg-err-soft/50 text-err border-err-border/50',
+  reconnecting: 'bg-warn-soft/45 text-warn border-warn-border/45',
+  replay: 'bg-info-soft/45 text-info border-info-border/45',
 };
 
 const DOT_STYLES: Record<StatusPillState, string> = {

@@ -89,21 +89,21 @@ export function CommandPalette({
   }
 
   const itemClass = cn(
-    'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs text-text-2 cursor-pointer select-none',
-    'data-[selected=true]:bg-selected data-[selected=true]:text-text',
+    'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs text-text-2 cursor-pointer select-none transition-colors',
+    'data-[selected=true]:bg-selected/75 data-[selected=true]:text-text',
   );
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[4px]" />
         <Dialog.Content
           aria-describedby={undefined}
           className="fixed left-1/2 top-[18%] z-modal w-[calc(100vw-24px)] max-w-[540px] -translate-x-1/2 overflow-hidden rounded-xl border starline-glass-overlay focus:outline-none isolate"
         >
           <Dialog.Title className="sr-only">{t('cmd.title')}</Dialog.Title>
           <Command label={t('cmd.label')} className="flex flex-col">
-            <div className="flex items-center gap-2 border border-transparent border-b-line px-3 h-11 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-inset focus-within:ring-focus">
+            <div className="flex items-center gap-2 border border-transparent border-b-line-subtle px-3.5 h-11 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-inset focus-within:ring-focus">
               <Search className="h-4 w-4 text-text-3 shrink-0" />
               <Command.Input
                 value={search}
@@ -111,7 +111,7 @@ export function CommandPalette({
                 placeholder={t('cmd.placeholder')}
                 className="flex-1 bg-transparent text-sm text-text placeholder:text-text-faint outline-none focus-visible:outline-none"
               />
-              <kbd className="rounded-sm bg-sunken border border-line-subtle px-1.5 py-0.5 font-mono text-micro text-text-3">
+              <kbd className="rounded-sm bg-overlay/35 border border-line-subtle px-1.5 py-0.5 font-mono text-micro text-text-3">
                 Esc
               </kbd>
             </div>
@@ -190,7 +190,7 @@ export function CommandPalette({
                       {act.icon && <span className="shrink-0 text-text-3">{act.icon}</span>}
                       <span className="flex-1 cjk-truncate">{act.label}</span>
                       {act.shortcut && (
-                        <kbd className="rounded-sm bg-sunken border border-line-subtle px-1.5 py-0 font-mono text-micro text-text-3">
+                        <kbd className="rounded-sm bg-overlay/35 border border-line-subtle px-1.5 py-0 font-mono text-micro text-text-3">
                           {act.shortcut}
                         </kbd>
                       )}
@@ -227,7 +227,7 @@ export function CommandPalette({
                   >
                     <PanelLeft className="h-4 w-4 text-text-3 shrink-0" />
                     <span className="flex-1">{t('cmd.tool.sidebar')}</span>
-                    <kbd className="rounded-sm bg-sunken border border-line-subtle px-1.5 py-0 font-mono text-micro text-text-3">
+                    <kbd className="rounded-sm bg-overlay/35 border border-line-subtle px-1.5 py-0 font-mono text-micro text-text-3">
                       Ctrl B
                     </kbd>
                   </Command.Item>
@@ -257,7 +257,7 @@ export function CommandPalette({
               </Command.Group>
             </Command.List>
 
-            <div className="flex items-center justify-between gap-2 border-t border-line-subtle bg-sunken/70 px-3 py-1.5 text-micro text-text-faint">
+            <div className="flex items-center justify-between gap-2 border-t border-line-subtle bg-overlay/20 px-3.5 py-2 text-micro text-text-faint">
               <span>{t('cmd.hint')}</span>
               <span className="font-mono">starline</span>
             </div>

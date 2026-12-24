@@ -55,7 +55,7 @@ export function SegmentedSwitch<T extends string>({
               }
             }}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer',
+              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium transition-[background-color,color,box-shadow] duration-150 whitespace-nowrap shrink-0 cursor-pointer',
               size === 'sm' ? 'h-6 px-2 text-micro' : 'h-7 px-2.5 text-xs',
               selected
                 ? 'seg-thumb text-text'

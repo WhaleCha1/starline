@@ -58,11 +58,11 @@ export function Select({
       <SelectPrimitive.Trigger
         aria-label={ariaLabel}
         className={cn(
-          'inline-flex items-center justify-between gap-2 border border-line bg-sunken font-medium text-text rounded-md whitespace-nowrap cursor-pointer transition-colors duration-150',
-          'hover:border-line-strong hover:bg-hover/60',
+          'inline-flex items-center justify-between gap-2 border border-line bg-overlay/25 shadow-inset-highlight font-medium text-text rounded-md whitespace-nowrap cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150',
+          'hover:border-line-strong hover:bg-hover/45',
           'data-[state=open]:border-focus data-[state=open]:ring-1 data-[state=open]:ring-focus',
           'data-[placeholder]:text-text-faint',
-          'disabled:bg-sunken disabled:text-text-faint disabled:border-line-subtle disabled:cursor-not-allowed',
+          'disabled:bg-sunken/70 disabled:text-text-faint disabled:border-line-subtle disabled:shadow-none disabled:cursor-not-allowed',
           size === 'sm' ? 'h-7 px-2.5 text-xs min-w-[96px]' : 'h-8 px-3 text-xs min-w-[120px]',
           className,
         )}
@@ -95,7 +95,7 @@ export function Select({
                   disabled={opt.disabled}
                   className={cn(
                     'relative flex items-center gap-2 rounded-md py-1.5 pl-7 pr-2.5 text-xs text-text-2 outline-none select-none cursor-pointer transition-colors',
-                    'data-[highlighted]:bg-selected data-[highlighted]:text-text',
+                    'data-[highlighted]:bg-selected/75 data-[highlighted]:text-text',
                     'data-[state=checked]:text-text',
                     'data-[disabled]:text-text-faint data-[disabled]:cursor-not-allowed data-[disabled]:data-[highlighted]:bg-transparent',
                   )}

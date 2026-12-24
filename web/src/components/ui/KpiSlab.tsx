@@ -46,7 +46,7 @@ export function KpiSlab({
   const { t } = useI18n();
   return (
     <div
-      className={cn('kpi-slab', className)}
+      className={cn('kpi-slab starline-glint-mid', className)}
       data-cols={columns}
       role="region"
       aria-label={t('common.keyMetrics')}
@@ -68,9 +68,9 @@ export function KpiSlab({
             </div>
 
             {loading ? (
-              <div className="mt-1.5 h-7 w-20 rounded-sm bg-overlay animate-pulse" />
+              <div className="mt-2 h-7 w-20 rounded-sm bg-overlay/45 animate-pulse" />
             ) : (
-              <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
+              <div className="mt-2 flex items-baseline gap-1.5 min-w-0">
                 {item.failMark && (
                   <span
                     className={cn(
@@ -90,7 +90,7 @@ export function KpiSlab({
                   {item.value}
                 </span>
                 {item.unit && (
-                  <span className="text-micro font-mono text-text-3 shrink-0">
+                  <span className="text-xs font-normal text-text-3 shrink-0">
                     {item.unit}
                   </span>
                 )}
@@ -98,7 +98,7 @@ export function KpiSlab({
             )}
 
             {item.hint && (
-              <div className="mt-1 text-micro text-text-faint cjk-truncate">
+              <div className="mt-1.5 text-micro text-text-faint cjk-truncate">
                 {item.hint}
               </div>
             )}
@@ -107,8 +107,8 @@ export function KpiSlab({
 
         const cellClass = cn(
           'kpi-cell flex flex-col justify-between min-w-0 text-left',
-          compact ? 'px-3 py-2.5' : 'px-4 py-3.5',
-          item.onClick && 'hover:bg-hover/40 transition-colors cursor-pointer',
+          compact ? 'px-3.5 py-2.5' : 'px-5 py-4 sm:px-6 sm:py-5',
+          item.onClick && 'hover:bg-hover/30 transition-colors cursor-pointer',
         );
 
         if (item.onClick) {
