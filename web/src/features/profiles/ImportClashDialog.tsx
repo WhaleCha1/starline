@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { Loader2, Search, Upload, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
+import { useI18n } from '../../i18n';
 import { Button } from '../../components/ui';
 
 export interface ImportClashDialogProps {
@@ -18,6 +19,10 @@ export function ImportClashDialog({
   isFirstProfile,
   onImported,
 }: ImportClashDialogProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [importPath, setImportPath] = useState('');
   const [importName, setImportName] = useState('');
   const [pending, setPending] = useState(false);
@@ -25,23 +30,35 @@ export function ImportClashDialog({
   const [error, setError] = useState<string | null>(null);
   const localFileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleDetectPath = useCallback(async (silent = false) => {
-    setDetecting(true);
-    setError(null);
-    try {
-      const res = await api.detectClashPaths();
-      if (res.candidates && res.candidates.length > 0) {
-        setImportPath((prev) => prev.trim() || res.candidates[0].path);
-        if (!silent) toast.success(`已定位 ${res.candidates[0].label}`);
-      } else if (!silent) {
-        setError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入');
+  const handleDetectPath = useCallback(
+    async (silent = false) => {
+      setDetecting(true);
+      setError(null);
+      try {
+        const res = await api.detectClashPaths();
+        if (res.candidates && res.candidates.length > 0) {
+          setImportPath((prev) => prev.trim() || res.candidates[0].path);
+          if (!silent) {
+            toast.success(
+              tr(`已定位 ${res.candidates[0].label}`, `Detected ${res.candidates[0].label}`),
+            );
+          }
+        } else if (!silent) {
+          setError(
+            tr(
+              '未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入',
+              'No default Clash Verge directory found. You can select a local YAML file directly.',
+            ),
+          );
+        }
+      } catch (err) {
+        if (!silent) setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setDetecting(false);
       }
-    } catch (err) {
-      if (!silent) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDetecting(false);
-    }
-  }, []);
+    },
+    [isEn],
+  );
 
   useEffect(() => {
     if (open && !importPath) {
@@ -56,12 +73,13 @@ export function ImportClashDialog({
     try {
       const text = await file.text();
       if (!text.trim()) {
-        setError('所选 YAML 文件为空');
+        setError(tr('所选 YAML 文件为空', 'Selected YAML file is empty'));
         return;
       }
-      const derived = importName.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || '本地配置';
+      const derived =
+        importName.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || tr('本地配置', 'Local profile');
       await api.createProfile({ name: derived, kind: 'local', content_yaml: text });
-      toast.success(`已导入本地配置：${derived}`);
+      toast.success(tr(`已导入本地配置：${derived}`, `Imported local profile: ${derived}`));
       onOpenChange(false);
       setImportPath('');
       setImportName('');
@@ -78,7 +96,12 @@ export function ImportClashDialog({
     setError(null);
     const trimmed = importPath.trim();
     if (!trimmed) {
-      setError('请手动输入 Clash Verge 配置目录或 YAML 文件路径');
+      setError(
+        tr(
+          '请手动输入 Clash Verge 配置目录或 YAML 文件路径',
+          'Please enter a Clash Verge directory or YAML file path',
+        ),
+      );
       return;
     }
     setPending(true);
@@ -89,9 +112,14 @@ export function ImportClashDialog({
         activate: isFirstProfile,
       });
       if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
-        toast.warning('已导入配置：检测到自动化脚本并已安全拦截');
+        toast.warning(
+          tr(
+            '已导入配置：检测到自动化脚本并已安全拦截',
+            'Profile imported: script fields were safely ignored',
+          ),
+        );
       } else {
-        toast.success(`已导入「${res.profile.name}」`);
+        toast.success(tr(`已导入「${res.profile.name}」`, `Imported "${res.profile.name}"`));
       }
       onOpenChange(false);
       setImportPath('');
@@ -110,21 +138,21 @@ export function ImportClashDialog({
         <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong bg-overlay p-5 shadow-overlay focus:outline-none space-y-4"
+          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong p-5 shadow-overlay focus:outline-none space-y-4"
         >
           <div className="flex items-center justify-between gap-2">
             <Dialog.Title className="text-base font-semibold text-text">
-              从 Clash Verge 导入
+              {t('profiles.importDialog.title')}
             </Dialog.Title>
             <Dialog.Close asChild>
-              <Button variant="ghost" size="xs" aria-label="关闭" className="h-7 w-7 px-0">
+              <Button variant="ghost" size="xs" aria-label={t('common.close')} className="h-7 w-7 px-0">
                 <X className="h-4 w-4" />
               </Button>
             </Dialog.Close>
           </div>
 
           <p className="text-xs text-text-3 leading-relaxed max-w-[68ch]">
-            打开后会自动定位本机 Clash Verge 默认目录并优先导入当前生效配置，也可直接选择本地配置文件。若包含不兼容的自动化脚本将自动跳过并给出清单提醒。
+            {t('profiles.importDialog.desc')}
           </p>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -140,7 +168,7 @@ export function ImportClashDialog({
               ) : (
                 <Search className="h-3.5 w-3.5" />
               )}
-              重新检测 Clash Verge 目录
+              {tr('重新检测 Clash Verge 目录', 'Re-detect Clash Verge directory')}
             </Button>
             <Button
               type="button"
@@ -150,7 +178,7 @@ export function ImportClashDialog({
               onClick={() => localFileInputRef.current?.click()}
             >
               <Upload className="h-3.5 w-3.5" />
-              选择本地 YAML 文件
+              {tr('选择本地 YAML 文件', 'Select local YAML file')}
             </Button>
             <input
               ref={localFileInputRef}
@@ -163,22 +191,25 @@ export function ImportClashDialog({
 
           <div className="space-y-3">
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">配置目录或 YAML 路径</span>
+              <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.path')}</span>
               <input
                 type="text"
                 value={importPath}
                 onChange={(e) => setImportPath(e.target.value)}
-                placeholder="点击上方按钮自动填入，或粘贴目录 / YAML 路径"
+                placeholder={tr(
+                  '点击上方按钮自动填入，或粘贴目录 / YAML 路径',
+                  'Use auto-detect above or paste a directory / YAML path',
+                )}
                 className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint"
               />
             </label>
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">导入后显示名称（可选）</span>
+              <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.name')}</span>
               <input
                 type="text"
                 value={importName}
                 onChange={(e) => setImportName(e.target.value)}
-                placeholder="留空则自动命名"
+                placeholder={tr('留空则自动命名', 'Leave blank to auto-name')}
                 className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
               />
             </label>
@@ -192,7 +223,7 @@ export function ImportClashDialog({
 
           <div className="flex items-center justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button
               variant="solid"
@@ -200,7 +231,7 @@ export function ImportClashDialog({
               loading={pending}
               onClick={() => void handleImportClash()}
             >
-              开始导入
+              {t('profiles.importDialog.submit')}
             </Button>
           </div>
         </Dialog.Content>

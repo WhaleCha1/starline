@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../api';
+import { useI18n } from '../i18n';
 import type {
   ClashCandidate,
   CoexistenceStatusResponse,
@@ -43,6 +44,10 @@ export function OnboardingWizard({
   onCompleted,
   onPortConflict,
 }: OnboardingWizardProps) {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en-US';
+  const l = (zh: string, en: string) => (isEn ? en : zh);
+
   const [step, setStep] = useState<1 | 2>(1);
   const contentRef = useRef<HTMLDivElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
@@ -115,9 +120,14 @@ export function OnboardingWizard({
       setClashCandidates(list);
       if (list.length > 0) {
         setClashPath((prev) => prev.trim() || list[0].path);
-        if (!silent) toast.success(`已定位 ${list[0].label}`);
+        if (!silent) toast.success(l(`已定位 ${list[0].label}`, `Found ${list[0].label}`));
       } else if (!silent) {
-        setImportError('未在默认目录找到 Clash Verge，可点击「选择本地配置文件」直接导入');
+        setImportError(
+          l(
+            '未在默认目录找到 Clash Verge，可点击「选择本地配置文件」直接导入',
+            'Clash Verge was not found in default paths; pick a local YAML file instead',
+          ),
+        );
       }
     } catch (err) {
       if (!silent) setImportError(err instanceof Error ? err.message : String(err));
@@ -140,10 +150,11 @@ export function OnboardingWizard({
     try {
       const text = await file.text();
       if (!text.trim()) {
-        setImportError('所选配置文件内容为空');
+        setImportError(l('所选配置文件内容为空', 'Selected config file is empty'));
         return;
       }
-      const derivedName = name.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || '本地配置';
+      const derivedName =
+        name.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || l('本地配置', 'Local Profile');
       const created = await api.createProfile({
         name: derivedName,
         kind: 'local',
@@ -163,7 +174,7 @@ export function OnboardingWizard({
           ]);
         }
       }
-      toast.success(`已导入本地配置：${derivedName}`);
+      toast.success(l(`已导入本地配置：${derivedName}`, `Imported local profile: ${derivedName}`));
       setStep(2);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
@@ -179,17 +190,21 @@ export function OnboardingWizard({
     if (importMode === 'remote') {
       const trimmedUrl = url.trim();
       if (!trimmedUrl) {
-        setImportError('请输入订阅链接（支持 http:// 或 https://）');
+        setImportError(
+          l('请输入订阅链接（支持 http:// 或 https://）', 'Enter a subscription URL (http:// or https://)'),
+        );
         return;
       }
       if (!/^https?:\/\//i.test(trimmedUrl)) {
-        setImportError('订阅链接须以 http:// 或 https:// 开头');
+        setImportError(
+          l('订阅链接须以 http:// 或 https:// 开头', 'Subscription URL must start with http:// or https://'),
+        );
         return;
       }
       setImporting(true);
       try {
         const created = await api.createProfile({
-          name: name.trim() || '我的订阅',
+          name: name.trim() || l('我的订阅', 'My Subscription'),
           kind: 'remote',
           url: trimmedUrl,
           fetch_now: true,
@@ -208,7 +223,7 @@ export function OnboardingWizard({
             ]);
           }
         }
-        toast.success('订阅已导入并设为当前配置');
+        toast.success(l('订阅已导入并设为当前配置', 'Subscription imported and activated'));
         setStep(2);
       } catch (err) {
         setImportError(err instanceof Error ? err.message : String(err));
@@ -220,7 +235,12 @@ export function OnboardingWizard({
 
     const trimmedPath = clashPath.trim();
     if (!trimmedPath) {
-      setImportError('请填写 Clash Verge 配置目录或本地配置文件完整路径');
+      setImportError(
+        l(
+          '请填写 Clash Verge 配置目录或本地配置文件完整路径',
+          'Enter the Clash Verge config directory or full YAML file path',
+        ),
+      );
       return;
     }
     setImporting(true);
@@ -233,9 +253,14 @@ export function OnboardingWizard({
       setCreatedProfile(res.profile);
       setImportWarnings(res.warnings ?? []);
       if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
-        toast.warning('已导入配置，自动化脚本已自动跳过');
+        toast.warning(
+          l(
+            '已导入配置，自动化脚本已自动跳过',
+            'Profile imported; unsupported scripts were skipped safely',
+          ),
+        );
       } else {
-        toast.success('已从 Clash Verge 导入配置');
+        toast.success(l('已从 Clash Verge 导入配置', 'Imported profile from Clash Verge'));
       }
       setStep(2);
     } catch (err) {
@@ -267,7 +292,12 @@ export function OnboardingWizard({
         apply,
       });
       if (res.reload_error) {
-        toast.warning(`预设已保存，但重载提示：${res.reload_error}`);
+        toast.warning(
+          l(
+            `预设已保存，但重载提示：${res.reload_error}`,
+            `Preset saved with reload notice: ${res.reload_error}`,
+          ),
+        );
       }
       return {};
     } catch (err) {
@@ -289,7 +319,12 @@ export function OnboardingWizard({
         await api.activateProfile(createdProfile.id);
       }
       await api.kernelStart();
-      toast.success(`已在端口 ${port} 并行启动，未改动现有系统代理`);
+      toast.success(
+        l(
+          `已在端口 ${port} 并行启动，未改动现有系统代理`,
+          `Started in parallel on port ${port} without modifying system proxy`,
+        ),
+      );
       onCompleted();
       onOpenChange(false);
     } catch (err) {
@@ -342,7 +377,12 @@ export function OnboardingWizard({
         } catch {
           // Keep snapshot
         }
-        setProxyError(`端口 ${presetRes.conflictPort} 正被占用，请改用并行试用`);
+        setProxyError(
+          l(
+            `端口 ${presetRes.conflictPort} 正被占用，请改用并行试用`,
+            `Port ${presetRes.conflictPort} is in use; use parallel trial instead`,
+          ),
+        );
         return;
       }
 
@@ -357,13 +397,18 @@ export function OnboardingWizard({
           } catch {
             // Keep snapshot
           }
-          setProxyError(`端口 ${conflictPort} 正被占用，请改用并行试用`);
+          setProxyError(
+            l(
+              `端口 ${conflictPort} 正被占用，请改用并行试用`,
+              `Port ${conflictPort} is in use; use parallel trial instead`,
+            ),
+          );
           return;
         }
       }
 
       await api.setSysProxy({ action: 'enable' });
-      toast.success('系统代理已开启，Starline 已就绪');
+      toast.success(l('系统代理已开启，Starline 已就绪', 'System proxy enabled; Starline is ready'));
       onCompleted();
       onOpenChange(false);
     } catch (err) {
@@ -380,8 +425,8 @@ export function OnboardingWizard({
   void onPortConflict;
 
   const steps = [
-    { num: 1, label: '导入配置' },
-    { num: 2, label: '优化预设与启动' },
+    { num: 1, label: l('导入配置', 'Import Profile') },
+    { num: 2, label: l('优化预设与启动', 'Preset & Launch') },
   ] as const;
 
   return (
@@ -402,7 +447,7 @@ export function OnboardingWizard({
               contentRef.current?.focus();
             }
           }}
-          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong bg-overlay shadow-overlay focus:outline-none"
+          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong bg-overlay shadow-overlay focus:outline-none"
         >
           {/* Header with subtle orbital wash */}
           <div className="starline-hero-card border-b border-line-subtle px-5 py-4">
@@ -413,15 +458,20 @@ export function OnboardingWizard({
                 </span>
                 <div className="min-w-0">
                   <Dialog.Title className="text-base font-semibold text-text cjk-label">
-                    欢迎使用 Starline
+                    {t('wizard.title')}
                   </Dialog.Title>
                   <p className="text-xs text-text-3">
-                    2 步完成配置导入、稳定性优化与代理启动
+                    {t('wizard.subtitle')}
                   </p>
                 </div>
               </div>
               <Dialog.Close asChild>
-                <Button variant="ghost" size="xs" aria-label="关闭向导" className="h-7 w-7 px-0">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label={l('关闭向导', 'Close wizard')}
+                  className="h-7 w-7 px-0"
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </Dialog.Close>
@@ -481,8 +531,8 @@ export function OnboardingWizard({
                   >
                     <Link2 className="h-4 w-4 text-accent shrink-0" />
                     <div className="min-w-0">
-                      <div className="text-xs font-medium">粘贴订阅链接</div>
-                      <div className="text-xs text-text-3">自动加密保存</div>
+                      <div className="text-xs font-medium">{t('wizard.mode.remote')}</div>
+                      <div className="text-xs text-text-3">{l('自动加密保存', 'Encrypted locally')}</div>
                     </div>
                   </button>
                   <button
@@ -500,27 +550,35 @@ export function OnboardingWizard({
                   >
                     <FolderInput className="h-4 w-4 text-accent shrink-0" />
                     <div className="min-w-0">
-                      <div className="text-xs font-medium">从 Clash Verge 导入</div>
-                      <div className="text-xs text-text-3">或选本地配置文件</div>
+                      <div className="text-xs font-medium">{t('wizard.mode.clash')}</div>
+                      <div className="text-xs text-text-3">{l('或选本地配置文件', 'Or pick a local YAML')}</div>
                     </div>
                   </button>
                 </div>
 
                 <div className="space-y-3">
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-text-2">配置名称（可选）</span>
+                    <span className="text-xs font-medium text-text-2">
+                      {l('配置名称（可选）', 'Profile Name (optional)')}
+                    </span>
                     <input
                       type="text"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder={importMode === 'remote' ? '例如：主力订阅' : '留空则沿用原名'}
+                      placeholder={
+                        importMode === 'remote'
+                          ? t('profiles.addDialog.namePlaceholder')
+                          : l('留空则沿用原名', 'Leave blank to keep original name')
+                      }
                       className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint hover:border-line-strong"
                     />
                   </label>
 
                   {importMode === 'remote' ? (
                     <label className="block space-y-1">
-                      <span className="text-xs font-medium text-text-2">订阅链接</span>
+                      <span className="text-xs font-medium text-text-2">
+                        {t('profiles.addDialog.url')}
+                      </span>
                       <input
                         ref={urlInputRef}
                         type="url"
@@ -546,7 +604,7 @@ export function OnboardingWizard({
                           className="h-7 px-2.5 text-xs"
                         >
                           <Search className="h-3.5 w-3.5" />
-                          重新检测 Clash Verge 目录
+                          {l('重新检测 Clash Verge 目录', 'Re-detect Clash Verge')}
                         </Button>
                         <Button
                           type="button"
@@ -557,7 +615,7 @@ export function OnboardingWizard({
                           className="h-7 px-2.5 text-xs"
                         >
                           <Upload className="h-3.5 w-3.5" />
-                          选择本地配置文件
+                          {l('选择本地配置文件', 'Choose Local YAML')}
                         </Button>
                         <input
                           ref={fileInputRef}
@@ -590,7 +648,10 @@ export function OnboardingWizard({
 
                       <label className="block space-y-1">
                         <span className="text-xs font-medium text-text-2">
-                          Clash Verge 配置目录或本地配置文件路径
+                          {l(
+                            'Clash Verge 配置目录或本地配置文件路径',
+                            'Clash Verge Directory or YAML File Path',
+                          )}
                         </span>
                         <input
                           ref={clashPathInputRef}
@@ -600,11 +661,17 @@ export function OnboardingWizard({
                             setClashPath(e.target.value);
                             if (importError) setImportError(null);
                           }}
-                          placeholder="点击上方按钮自动填入，或粘贴目录 / 文件路径"
+                          placeholder={l(
+                            '点击上方按钮自动填入，或粘贴目录 / 文件路径',
+                            'Click detect above, or paste a directory / file path',
+                          )}
                           className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
                         />
                         <span className="block text-xs text-text-faint leading-relaxed">
-                          将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。
+                          {l(
+                            '将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。',
+                            'Active config is detected automatically. Unsupported scripts are skipped safely while preserving nodes and rules.',
+                          )}
                         </span>
                       </label>
                     </div>
@@ -625,7 +692,12 @@ export function OnboardingWizard({
                   <div className="flex items-start gap-2 rounded-lg bg-warn-soft px-3 py-2.5 text-xs text-warn">
                     <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                     <div className="space-y-1 min-w-0">
-                      <div className="font-medium">导入时已跳过部分不兼容项（自动化脚本已跳过）</div>
+                      <div className="font-medium">
+                        {l(
+                          '导入时已跳过部分不兼容项（自动化脚本已跳过）',
+                          'Skipped unsupported items during import (scripts disabled safely)',
+                        )}
+                      </div>
                       <ul className="list-disc pl-4 space-y-0.5 text-xs">
                         {importWarnings.map((w, i) => (
                           <li key={i}>{w}</li>
@@ -637,10 +709,13 @@ export function OnboardingWizard({
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-text-2">选择推荐优化预设</span>
+                    <span className="text-xs font-medium text-text-2">
+                      {l('选择推荐优化预设', 'Choose Optimization Preset')}
+                    </span>
                     {createdProfile && (
                       <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
-                        当前配置：<span className="text-text">{createdProfile.name}</span>
+                        {l('当前配置：', 'Profile: ')}
+                        <span className="text-text">{createdProfile.name}</span>
                       </span>
                     )}
                   </div>
@@ -656,11 +731,16 @@ export function OnboardingWizard({
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-text">长连接稳定</span>
-                        <Badge tone="accent" size="xs">推荐</Badge>
+                        <span className="text-xs font-semibold text-text">
+                          {t('profiles.overridesDrawer.presetLongConn')}
+                        </span>
+                        <Badge tone="accent" size="xs">{l('推荐', 'Recommended')}</Badge>
                       </div>
                       <p className="text-xs text-text-3 leading-relaxed">
-                        启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。
+                        {l(
+                          '启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。',
+                          'Enables keep-alive heartbeats, unified delay checks, and active relay guards to prevent unexpected streaming drops.',
+                        )}
                       </p>
                     </button>
 
@@ -675,11 +755,16 @@ export function OnboardingWizard({
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-text">均衡日常</span>
-                        <Badge tone="neutral" size="xs">轻量</Badge>
+                        <span className="text-xs font-semibold text-text">
+                          {t('profiles.overridesDrawer.presetBalanced')}
+                        </span>
+                        <Badge tone="neutral" size="xs">{l('轻量', 'Light')}</Badge>
                       </div>
                       <p className="text-xs text-text-3 leading-relaxed">
-                        并发握手与基础保活，适合日常浏览、下载与多终端办公场景。
+                        {l(
+                          '并发握手与基础保活，适合日常浏览、下载与多终端办公场景。',
+                          'Concurrent handshakes and basic keep-alive tuned for everyday browsing, downloads, and office work.',
+                        )}
                       </p>
                     </button>
                   </div>
@@ -690,7 +775,7 @@ export function OnboardingWizard({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-medium text-text flex items-center gap-1.5">
                       <Sparkles className="h-3.5 w-3.5 text-accent" />
-                      连通性快速体检（可选）
+                      {l('连通性快速体检（可选）', 'Quick Connectivity Check (optional)')}
                     </div>
                     <Button
                       variant="secondary"
@@ -699,7 +784,7 @@ export function OnboardingWizard({
                       onClick={() => void handleRunProbe()}
                       className="h-7 px-2.5 text-xs"
                     >
-                      立即检测
+                      {l('立即检测', 'Run Check')}
                     </Button>
                   </div>
                   {probeError && <p className="text-xs text-err">{probeError}</p>}
@@ -707,14 +792,17 @@ export function OnboardingWizard({
                     <div className="flex flex-wrap gap-1.5">
                       {probeResult.results.map((r) => (
                         <Badge key={r.preset} tone={r.ok ? 'ok' : 'err'} size="xs" mono>
-                          {r.label} {r.ok ? formatDelay(r.latency_ms) : '不可达'}
+                          {r.label} {r.ok ? formatDelay(r.latency_ms) : l('不可达', 'Unreachable')}
                         </Badge>
                       ))}
                     </div>
                   )}
                   {!probeResult && !probeError && (
                     <p className="text-xs text-text-faint">
-                      可在导入后快速检测常用目标连通性，也可跳过稍后在首页执行。
+                      {l(
+                        '可在导入后快速检测常用目标连通性，也可跳过稍后在首页执行。',
+                        'Test reachability now or skip and run it later from the Home page.',
+                      )}
                     </p>
                   )}
                 </div>
@@ -723,7 +811,7 @@ export function OnboardingWizard({
                 {coexistenceLoading && !coexistence ? (
                   <div className="flex items-center justify-center gap-2 rounded-lg bg-sunken px-4 py-4 text-xs text-text-3">
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    正在检测本地端口与代理环境…
+                    {l('正在检测本地端口与代理环境…', 'Checking local ports and active proxies…')}
                   </div>
                 ) : hasConflict ? (
                   <div className="space-y-2 rounded-lg bg-warn-soft/55 p-3">
@@ -731,7 +819,7 @@ export function OnboardingWizard({
                       <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
                       <div className="space-y-1 min-w-0 flex-1">
                         <div className="text-xs font-semibold text-text">
-                          检测到其他代理客户端正在运行
+                          {l('检测到其他代理客户端正在运行', 'Another proxy client is running')}
                         </div>
                         <p className="text-xs text-text-2 leading-relaxed">
                           {coexistence?.summary}
@@ -739,33 +827,44 @@ export function OnboardingWizard({
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
                           {coexistence?.port_in_use && (
                             <Badge tone="warn" mono size="xs">
-                              端口 {coexistence.default_port} 已占用
+                              {l(
+                                `端口 ${coexistence.default_port} 已占用`,
+                                `Port ${coexistence.default_port} in use`,
+                              )}
                             </Badge>
                           )}
                           {coexistence?.external_sysproxy && (
                             <Badge tone="warn" size="xs">
-                              外部系统代理
+                              {l('外部系统代理', 'External system proxy')}
                             </Badge>
                           )}
                           {coexistence?.has_wintun_adapter && (
                             <Badge tone="warn" size="xs">
-                              检测到 TUN 网卡
+                              {l('检测到 TUN 网卡', 'TUN adapter detected')}
                             </Badge>
                           )}
                         </div>
                       </div>
                     </div>
                     <p className="text-xs text-text-3 leading-relaxed">
-                      点击「在 {parallelPort} 并行试用」将使用空闲端口并行启动，不修改现有系统代理或 TUN。
+                      {l(
+                        `点击「在 ${parallelPort} 并行试用」将使用空闲端口并行启动，不修改现有系统代理或 TUN。`,
+                        `Click "Try in parallel on ${parallelPort}" to start on an unused port without altering existing system proxy or TUN.`,
+                      )}
                     </p>
                   </div>
                 ) : (
                   <div className="flex items-start gap-2.5 rounded-lg bg-ok-soft/60 p-3">
                     <ShieldCheck className="h-4 w-4 text-ok shrink-0 mt-0.5" />
                     <div className="space-y-0.5 min-w-0">
-                      <div className="text-xs font-semibold text-text">配置已准备就绪</div>
+                      <div className="text-xs font-semibold text-text">
+                        {l('配置已准备就绪', 'Ready to launch')}
+                      </div>
                       <p className="text-xs text-text-2 leading-relaxed">
-                        开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流；异常退出后下次启动会自动协助恢复网络。
+                        {l(
+                          '开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流；异常退出后下次启动会自动协助恢复网络。',
+                          'Once enabled, browsers and desktop apps route through Starline automatically, with crash recovery on next launch.',
+                        )}
                       </p>
                     </div>
                   </div>
@@ -773,7 +872,12 @@ export function OnboardingWizard({
 
                 {proxyError && (
                   <div className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
-                    {hasConflict ? `并行试用启动失败：${proxyError}` : `启动或开启系统代理失败：${proxyError}`}
+                    {hasConflict
+                      ? l(`并行试用启动失败：${proxyError}`, `Parallel trial failed: ${proxyError}`)
+                      : l(
+                          `启动或开启系统代理失败：${proxyError}`,
+                          `Failed to start kernel or enable system proxy: ${proxyError}`,
+                        )}
                   </div>
                 )}
               </div>
@@ -785,7 +889,7 @@ export function OnboardingWizard({
             <div>
               {step === 1 ? (
                 <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-                  稍后再说
+                  {t('wizard.skip')}
                 </Button>
               ) : (
                 <Button
@@ -795,7 +899,7 @@ export function OnboardingWizard({
                   onClick={() => setStep(1)}
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  上一步
+                  {t('common.back')}
                 </Button>
               )}
             </div>
@@ -808,7 +912,7 @@ export function OnboardingWizard({
                   loading={importing}
                   onClick={() => void handleImport()}
                 >
-                  导入并继续
+                  {t('wizard.next')}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Button>
               )}
@@ -822,7 +926,7 @@ export function OnboardingWizard({
                     disabled={parallelStarting}
                     onClick={() => void handleSkipStart()}
                   >
-                    暂不启动
+                    {l('暂不启动', 'Skip Launch')}
                   </Button>
                   <Button
                     variant="solid"
@@ -832,7 +936,7 @@ export function OnboardingWizard({
                     onClick={() => void handleStartParallelTrial()}
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    在 {parallelPort} 并行试用
+                    {l(`在 ${parallelPort} 并行试用`, `Try on ${parallelPort}`)}
                   </Button>
                 </>
               )}
@@ -846,7 +950,7 @@ export function OnboardingWizard({
                     disabled={enablingProxy || (coexistenceLoading && !coexistence)}
                     onClick={() => void handleSkipStart()}
                   >
-                    暂不启动
+                    {l('暂不启动', 'Skip Launch')}
                   </Button>
                   <Button
                     variant="solid"
@@ -856,7 +960,7 @@ export function OnboardingWizard({
                     onClick={() => void handleEnableAndFinish()}
                   >
                     <Globe className="h-3.5 w-3.5" />
-                    开启系统代理并完成
+                    {l('开启系统代理并完成', 'Enable Proxy & Finish')}
                   </Button>
                 </>
               )}

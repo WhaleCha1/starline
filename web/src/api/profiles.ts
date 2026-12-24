@@ -13,6 +13,8 @@ import type {
   ProfileOverrideSaveResult,
   ProfileRefreshResult,
   ProfilesListResponse,
+  QuickRuleRequest,
+  QuickRuleResponse,
   UpdateProfileOverrideRequest,
   UpdateProfileRequest,
 } from '../types';
@@ -75,6 +77,11 @@ export const profilesApi = {
   updateProfileOverrides: (id: string, body: UpdateProfileOverrideRequest) =>
     fetchJson<ProfileOverrideSaveResult>(`/api/profiles/${encodeURIComponent(id)}/overrides`, {
       method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  addQuickRule: (body: QuickRuleRequest) =>
+    fetchJson<QuickRuleResponse>('/api/profiles/active/quick-rule', {
+      method: 'POST',
       body: JSON.stringify(body),
     }),
 };

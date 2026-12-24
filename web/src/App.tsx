@@ -9,7 +9,7 @@ import {
 } from 'react-router-dom';
 import { Toaster, toast } from 'sonner';
 import * as Tooltip from '@radix-ui/react-tooltip';
-import { AlertTriangle, WifiOff } from 'lucide-react';
+import { AlertTriangle, ShieldCheck, WifiOff } from 'lucide-react';
 import { ApiError, api, extractPortInUse } from './api';
 import type {
   ActiveConnection,
@@ -25,6 +25,7 @@ import type {
   SysProxyStatusResponse,
   TimeWindow,
 } from './types';
+import { I18nProvider, useI18n, type TranslationKey } from './i18n';
 import { usePreferences } from './lib/preferences';
 import { formatTimeShort, formatUptime } from './lib/format';
 import {
@@ -61,15 +62,16 @@ const RulesPage = lazy(() =>
 );
 
 function RouteFallback() {
+  const { t } = useI18n();
   return (
     <div
       role="status"
-      aria-label="页面加载中"
+      aria-label={t('common.pageLoading')}
       className="flex min-h-[240px] flex-1 items-center justify-center rounded-xl border border-line-subtle bg-raised/50"
     >
       <span className="inline-flex items-center gap-2 text-xs text-text-3">
         <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
-        页面加载中…
+        {t('common.pageLoading')}
       </span>
     </div>
   );
@@ -79,14 +81,14 @@ const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
 const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
 const PRO_MODE_KEY = 'starline:pro-mode';
 
-const ROUTE_TITLES: Record<string, string> = {
-  '/': '首页',
-  '/proxies': '线路',
-  '/profiles': '订阅',
-  '/diagnostics': '诊断',
-  '/settings': '设置',
-  '/routing': '路由',
-  '/rules': '规则',
+const ROUTE_TITLE_KEYS: Record<string, TranslationKey> = {
+  '/': 'nav.home',
+  '/proxies': 'nav.proxies',
+  '/profiles': 'nav.profiles',
+  '/diagnostics': 'nav.diagnostics',
+  '/settings': 'nav.settings',
+  '/routing': 'nav.routing',
+  '/rules': 'nav.rules',
 };
 
 function readProMode(): boolean {
@@ -135,15 +137,40 @@ function WorkspaceShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const nowMs = useNowTicker(1000);
+  const { t } = useI18n();
   const {
     theme,
     effectiveTheme,
     density,
     sidebarCollapsed,
+    customCssEnabled,
+    customCssVersion,
+    safeTheme,
     setTheme,
     setDensity,
     toggleSidebar,
+    resetAppearance,
   } = usePreferences();
+
+  // Dynamically mount / refresh custom CSS stylesheet (bypassed in ?safe-theme=1)
+  useEffect(() => {
+    const linkId = 'starline-custom-css';
+    const existing = document.getElementById(linkId) as HTMLLinkElement | null;
+    if (!customCssEnabled || safeTheme) {
+      if (existing) existing.remove();
+      return;
+    }
+    const href = `/api/theme/custom.css?v=${customCssVersion}`;
+    if (existing) {
+      existing.href = href;
+      return;
+    }
+    const link = document.createElement('link');
+    link.id = linkId;
+    link.rel = 'stylesheet';
+    link.href = href;
+    document.head.appendChild(link);
+  }, [customCssEnabled, customCssVersion, safeTheme]);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [proMode, setProMode] = useState<boolean>(() =>
@@ -345,15 +372,18 @@ function WorkspaceShell() {
   const handleConfirmPortSwitch = useCallback(async () => {
     const nextPort = Math.trunc(Number(suggestedPort));
     if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
-      setSwitchPortError('请输入 1024–65535 之间的有效端口号');
+      setSwitchPortError(t('portConflict.invalidPort'));
       return;
     }
     setSwitchPortPending(true);
     setSwitchPortError(null);
     try {
       const res = await api.kernelSwitchPort(nextPort);
+      const portNum = res.port ?? nextPort;
       toast.success(
-        `代理端口已切换为 ${res.port ?? nextPort}${res.sysproxy_updated ? '（已同步系统代理）' : ''}`,
+        res.sysproxy_updated
+          ? t('toast.portSwitchedWithSysproxy', { port: portNum })
+          : t('toast.portSwitched', { port: portNum }),
       );
       setConflictPort(null);
       handleRefresh();
@@ -362,30 +392,30 @@ function WorkspaceShell() {
     } finally {
       setSwitchPortPending(false);
     }
-  }, [suggestedPort, handleRefresh]);
+  }, [suggestedPort, handleRefresh, t]);
 
   const handleToggleSysProxy = useCallback(
     async (enable: boolean) => {
       if (enable && !mihomoConnected) {
-        toast.warning('内核尚未启动，请先导入订阅并启动内核后再开启系统代理');
+        toast.warning(t('toast.sysproxyNeedKernel'));
         return;
       }
       setSysProxyPending(true);
       try {
         const res = await api.setSysProxy({ action: enable ? 'enable' : 'disable' });
         if (mountedRef.current) setSysProxy(res);
-        toast.success(enable ? '系统代理已开启' : '系统代理已关闭并还原网络');
+        toast.success(enable ? t('toast.sysproxyOn') : t('toast.sysproxyOff'));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换系统代理失败：${msg}`, {
+        toast.error(t('toast.sysproxyFail', { error: msg }), {
           duration: Infinity,
-          action: { label: '重试', onClick: () => void handleToggleSysProxy(enable) },
+          action: { label: t('common.retry'), onClick: () => void handleToggleSysProxy(enable) },
         });
       } finally {
         if (mountedRef.current) setSysProxyPending(false);
       }
     },
-    [mihomoConnected],
+    [mihomoConnected, t],
   );
 
   const handleRecoverSysProxy = useCallback(async () => {
@@ -393,23 +423,29 @@ function WorkspaceShell() {
     try {
       const res = await api.setSysProxy({ action: 'recover' });
       if (mountedRef.current) setSysProxy(res);
-      toast.success('已一键恢复原始网络代理设置');
+      toast.success(t('toast.sysproxyRecovered'));
       handleRefresh();
     } catch (err) {
-      toast.error(`恢复网络失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-        action: { label: '重试', onClick: () => void handleRecoverSysProxy() },
-      });
+      toast.error(
+        t('toast.sysproxyRecoverFail', { error: err instanceof Error ? err.message : String(err) }),
+        {
+          duration: Infinity,
+          action: { label: t('common.retry'), onClick: () => void handleRecoverSysProxy() },
+        },
+      );
     } finally {
       if (mountedRef.current) setSysProxyPending(false);
     }
-  }, [handleRefresh]);
+  }, [handleRefresh, t]);
 
-  const handleProModeChange = useCallback((next: boolean) => {
-    setProMode(next);
-    writeProMode(next);
-    toast.success(next ? '已开启专业视图模式，侧栏已解锁「路由」与「规则」' : '已切换回简洁 5 页导航');
-  }, []);
+  const handleProModeChange = useCallback(
+    (next: boolean) => {
+      setProMode(next);
+      writeProMode(next);
+      toast.success(next ? t('toast.proModeOn') : t('toast.proModeOff'));
+    },
+    [t],
+  );
 
   const handleToggleTun = useCallback(
     async (enabled: boolean) => {
@@ -420,7 +456,7 @@ function WorkspaceShell() {
         if (mountedRef.current) {
           setServiceStatus((prev) => (prev ? { ...prev, tun_enabled: nextEnabled } : prev));
         }
-        toast.success(nextEnabled ? 'TUN 增强模式已开启' : 'TUN 增强模式已关闭');
+        toast.success(nextEnabled ? t('toast.tunOn') : t('toast.tunOff'));
         handleRefresh();
       } catch (err) {
         const isTunConflict =
@@ -429,28 +465,25 @@ function WorkspaceShell() {
           ((err.payload as { code?: string } | undefined)?.code === 'tun_conflict' ||
             /tun_conflict|已有.*(代理|内核|TUN)/i.test(err.message));
         if (isTunConflict) {
-          toast.error(
-            '检测到宿主机已有其他代理内核/TUN 运行，请先退出旧客户端后再开启',
-            { duration: Infinity },
-          );
+          toast.error(t('toast.tunConflict'), { duration: Infinity });
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换 TUN 模式失败：${msg}`, {
+        toast.error(t('toast.tunFail', { error: msg }), {
           duration: Infinity,
-          action: { label: '重试', onClick: () => void handleToggleTun(enabled) },
+          action: { label: t('common.retry'), onClick: () => void handleToggleTun(enabled) },
         });
       } finally {
         if (mountedRef.current) setTunPending(false);
       }
     },
-    [handleRefresh],
+    [handleRefresh, t],
   );
 
   const handleStartKernel = useCallback(async () => {
     try {
       await api.kernelStart();
-      toast.success('托管内核已启动');
+      toast.success(t('toast.kernelStarted'));
       handleRefresh();
     } catch (err) {
       const p = extractPortInUse(err);
@@ -458,41 +491,55 @@ function WorkspaceShell() {
         handleOpenPortConflict(p);
         return;
       }
-      toast.error(`启动内核失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-        action: { label: '重试', onClick: () => void handleStartKernel() },
-      });
+      toast.error(
+        t('toast.kernelStartFail', { error: err instanceof Error ? err.message : String(err) }),
+        {
+          duration: Infinity,
+          action: { label: t('common.retry'), onClick: () => void handleStartKernel() },
+        },
+      );
     }
-  }, [handleRefresh, handleOpenPortConflict]);
+  }, [handleRefresh, handleOpenPortConflict, t]);
 
   const handleModeChange = useCallback(
     async (nextMode: ProxyMode) => {
       if (!mihomoConnected) {
-        toast.warning('内核尚未启动，请先导入订阅并启动内核后再切换运行模式');
+        toast.warning(t('toast.modeNeedKernel'));
         return;
       }
       setModePending(true);
       try {
         const res = await api.setMode({ mode: nextMode });
         if (mountedRef.current) setMode(res.mode);
-        toast.success(`运行模式已切换为 ${res.mode}`);
+        toast.success(t('toast.modeSwitched', { mode: res.mode }));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换模式失败：${msg}`, {
+        toast.error(t('toast.modeFail', { error: msg }), {
           duration: Infinity,
-          action: { label: '重试', onClick: () => void handleModeChange(nextMode) },
+          action: { label: t('common.retry'), onClick: () => void handleModeChange(nextMode) },
         });
       } finally {
         if (mountedRef.current) setModePending(false);
       }
     },
-    [mihomoConnected],
+    [mihomoConnected, t],
   );
 
   const handleJumpToCliffSessions = useCallback(() => {
     setJumpCliffFlag(true);
     navigate('/diagnostics?tab=connections');
   }, [navigate]);
+
+  const handleExitSafeTheme = useCallback(() => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('safe-theme');
+    window.location.href = url.toString();
+  }, []);
+
+  const handleResetFromSafeTheme = useCallback(() => {
+    resetAppearance();
+    toast.success(t('toast.appearanceReset'));
+  }, [resetAppearance, t]);
 
   const statusState: StatusPillState = !daemonHealthy
     ? 'offline'
@@ -501,14 +548,14 @@ function WorkspaceShell() {
       : 'degraded';
 
   const statusLabel = !daemonHealthy
-    ? '服务离线'
+    ? t('topbar.status.offline')
     : mihomoConnected
       ? kernelStatus?.state === 'external'
-        ? '外部接管'
-        : '内核运行中'
+        ? t('topbar.status.external')
+        : t('topbar.status.live')
       : kernelStatus?.state === 'stopped'
-        ? '内核未启动'
-        : '控制口断开';
+        ? t('topbar.status.stopped')
+        : t('topbar.status.degraded');
 
   const proxyBadgeSummary = useMemo(() => {
     let lockedCount = 0;
@@ -521,11 +568,11 @@ function WorkspaceShell() {
       if (!g.alive || g.delay_health === 'err') errCount += 1;
     }
     const parts: string[] = [];
-    if (lockedCount > 0) parts.push(`锁定 ${lockedCount} 组`);
-    if (divergedCount > 0) parts.push(`偏离默认 ${divergedCount} 组`);
-    if (errCount > 0) parts.push(`异常 ${errCount} 组`);
+    if (lockedCount > 0) parts.push(t('nav.badge.lockedCount', { count: lockedCount }));
+    if (divergedCount > 0) parts.push(t('nav.badge.divergedCount', { count: divergedCount }));
+    if (errCount > 0) parts.push(t('nav.badge.errCount', { count: errCount }));
     return { hasIssue: parts.length > 0, title: parts.join(' · ') };
-  }, [proxyGroups]);
+  }, [proxyGroups, t]);
 
   const navBadges = useMemo<Partial<Record<string, NavBadgeState>>>(() => {
     const out: Partial<Record<string, NavBadgeState>> = {};
@@ -546,10 +593,10 @@ function WorkspaceShell() {
     () => resolveSysProxyState(sysProxy, mixedProxyUrl),
     [sysProxy, mixedProxyUrl],
   );
-  const pageTitle = ROUTE_TITLES[location.pathname] ?? '首页';
+  const pageTitle = t(ROUTE_TITLE_KEYS[location.pathname] ?? 'nav.home');
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-canvas text-text">
+    <div className="flex h-screen w-full overflow-hidden starline-ambient-mesh text-text">
       <Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={toggleSidebar}
@@ -558,10 +605,10 @@ function WorkspaceShell() {
         proMode={proMode}
         badges={navBadges}
         badgeTitles={{
-          '/diagnostics': '静默探测运行中',
-          '/proxies': proxyBadgeSummary.title || '策略组存在需关注项',
-          '/profiles': '部分订阅含警告或更新错误',
-          '/': '服务离线',
+          '/diagnostics': t('nav.badge.probeRunning'),
+          '/proxies': proxyBadgeSummary.title || t('nav.badge.proxyIssue'),
+          '/profiles': t('nav.badge.profileIssue'),
+          '/': t('nav.badge.offline'),
         }}
       />
 
@@ -586,15 +633,34 @@ function WorkspaceShell() {
 
         <main className="flex flex-1 flex-col py-3 sm:py-4">
           <PageShell className="flex flex-1 flex-col gap-4">
+            {safeTheme && (
+              <StatusBanner
+                tone="info"
+                icon={<ShieldCheck className="h-5 w-5" />}
+                title={t('banner.safeTheme.title')}
+                summary={t('banner.safeTheme.summary')}
+                actions={
+                  <div className="flex items-center gap-2">
+                    <Button variant="secondary" size="xs" onClick={handleResetFromSafeTheme}>
+                      {t('banner.safeTheme.reset')}
+                    </Button>
+                    <Button variant="primary" size="xs" onClick={handleExitSafeTheme}>
+                      {t('banner.safeTheme.exit')}
+                    </Button>
+                  </div>
+                }
+              />
+            )}
+
             {daemonOffline && (
               <StatusBanner
                 tone="offline"
                 icon={<WifiOff className="h-5 w-5" />}
-                title="无法连接 Starline 本地服务"
+                title={t('banner.offline.title')}
                 summary={daemonOffline}
                 actions={
                   <Button variant="danger" size="xs" onClick={handleRefresh}>
-                    重试连接
+                    {t('banner.offline.retry')}
                   </Button>
                 }
               />
@@ -604,8 +670,8 @@ function WorkspaceShell() {
               <StatusBanner
                 tone="warn"
                 icon={<AlertTriangle className="h-5 w-5" />}
-                title="检测到残留的系统代理设置"
-                summary="内核未运行但系统代理仍指向 Starline，建议立即还原网络。"
+                title={t('banner.sysproxyResidue.title')}
+                summary={t('banner.sysproxyResidue.summary')}
                 actions={
                   <Button
                     variant="primary"
@@ -613,7 +679,7 @@ function WorkspaceShell() {
                     disabled={sysProxyPending}
                     onClick={() => void handleRecoverSysProxy()}
                   >
-                    一键恢复网络
+                    {t('banner.sysproxyResidue.action')}
                   </Button>
                 }
               />
@@ -765,13 +831,16 @@ function WorkspaceShell() {
 
             <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-4 text-micro text-text-faint font-mono tabular-nums">
               <span>
-                Starline {health?.version ?? '—'} · 采样 {health?.sample_count ?? 0} · 运行{' '}
-                {formatUptime(health?.uptime_s)}
+                {t('footer.stats', {
+                  version: health?.version ?? '—',
+                  samples: health?.sample_count ?? 0,
+                  uptime: formatUptime(health?.uptime_s),
+                })}
               </span>
               <span>
                 {lastSyncMs > 0
-                  ? `同步 ${formatTimeShort(new Date(lastSyncMs).toISOString())}`
-                  : '等待同步'}
+                  ? t('footer.synced', { time: formatTimeShort(new Date(lastSyncMs).toISOString()) })
+                  : t('footer.waiting')}
               </span>
             </footer>
           </PageShell>
@@ -798,18 +867,16 @@ function WorkspaceShell() {
         onOpenChange={(open) => {
           if (!open) setConflictPort(null);
         }}
-        title={`端口 ${conflictPort ?? ''} 已被其他程序占用`}
+        title={t('portConflict.title', { port: conflictPort ?? '' })}
         tone="warn"
         pending={switchPortPending}
         error={switchPortError}
-        confirmLabel="确认切换端口"
+        confirmLabel={t('portConflict.confirm')}
         description={
           <div className="space-y-2.5">
-            <p>
-              可能已有其他代理软件正在监听该端口。为避免冲突，你可以退出占用程序，或确认将 Starline 切换至以下空闲端口：
-            </p>
+            <p>{t('portConflict.description')}</p>
             <label className="inline-flex items-center gap-2 text-xs text-text-2">
-              <span>目标端口</span>
+              <span>{t('portConflict.targetPort')}</span>
               <input
                 type="number"
                 min={1024}
@@ -821,7 +888,7 @@ function WorkspaceShell() {
             </label>
           </div>
         }
-        impact="确认后将同步更新配置、本地代理地址及已开启的系统代理。"
+        impact={t('portConflict.impact')}
         onConfirm={handleConfirmPortSwitch}
       />
 
@@ -856,10 +923,12 @@ function WorkspaceShell() {
 
 export default function App() {
   return (
-    <Tooltip.Provider delayDuration={180}>
-      <BrowserRouter>
-        <WorkspaceShell />
-      </BrowserRouter>
-    </Tooltip.Provider>
+    <I18nProvider>
+      <Tooltip.Provider delayDuration={180}>
+        <BrowserRouter>
+          <WorkspaceShell />
+        </BrowserRouter>
+      </Tooltip.Provider>
+    </I18nProvider>
   );
 }

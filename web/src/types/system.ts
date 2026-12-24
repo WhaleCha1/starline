@@ -319,3 +319,25 @@ export interface CoexistenceStatusResponse {
   recommended_mode: 'exclusive' | 'parallel_trial';
   summary: string;
 }
+
+export interface ThemeAssetItem {
+  name: string;
+  size: number;
+  content_type: string;
+  url: string;
+}
+
+export interface ThemeStatusResponse {
+  dir: string;
+  has_custom_css: boolean;
+  custom_css_bytes: number;
+  assets: ThemeAssetItem[];
+}
+
+export interface ThemeCssSaveResponse {
+  ok?: boolean;
+  dir?: string;
+  has_custom_css?: boolean;
+  custom_css_bytes?: number;
+  assets?: ThemeAssetItem[];
+}

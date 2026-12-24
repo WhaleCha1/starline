@@ -20,6 +20,9 @@ import type {
   SysProxyActionRequest,
   SysProxyStatusResponse,
   SystemCleanupResponse,
+  ThemeAssetItem,
+  ThemeCssSaveResponse,
+  ThemeStatusResponse,
   TunToggleRequest,
   TunToggleResponse,
   UpdateAutomationSettingsRequest,
@@ -189,4 +192,38 @@ export const systemApi = {
     const blob = await res.blob();
     return { blob, filename };
   },
+
+  /* Custom Theme CSS & Local Assets */
+  themeStatus: (signal?: AbortSignal) =>
+    fetchJson<ThemeStatusResponse>('/api/theme/status', { signal }),
+  getCustomCss: async (signal?: AbortSignal): Promise<string> => {
+    const res = await fetch(`/api/theme/custom.css?t=${Date.now()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'text/css, text/plain, */*' },
+      signal,
+    });
+    if (!res.ok) {
+      throw new ApiError(`读取自定义样式失败 (${res.status})`, res.status);
+    }
+    return await res.text();
+  },
+  saveCustomCss: (css: string) =>
+    fetchJson<ThemeCssSaveResponse>('/api/theme/custom.css', {
+      method: 'PUT',
+      body: JSON.stringify({ css }),
+    }),
+  deleteCustomCss: () =>
+    fetchJson<{ ok?: boolean }>('/api/theme/custom.css', {
+      method: 'DELETE',
+    }),
+  uploadThemeAsset: (name: string, dataBase64: string) =>
+    fetchJson<ThemeAssetItem>('/api/theme/assets', {
+      method: 'POST',
+      body: JSON.stringify({ name, data_base64: dataBase64 }),
+    }),
+  deleteThemeAsset: (name: string) =>
+    fetchJson<{ ok?: boolean }>(`/api/theme/assets/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
 };

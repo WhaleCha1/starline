@@ -31,18 +31,28 @@
   --p-sky-300: #7dd3fc;
   --p-sky-700: #0369a1;
 
-  /* Teal (download / secondary orbit) */
+  /* Teal (download / secondary orbit / teal accent) */
+  --p-teal-200: #99f6e4;
   --p-teal-300: #5eead4;
   --p-teal-600: #0f766e;
+  --p-teal-700: #115e59;
+
+  /* Violet (nebula accent) */
+  --p-violet-200: #ddd6fe;
+  --p-violet-300: #c4b5fd;
+  --p-violet-700: #6d28d9;
+  --p-violet-800: #5b21b6;
 
   /* Green (online / healthy) */
   --p-green-300: #6ee7b7;
   --p-green-700: #047857;
 
-  /* Amber (warning / attention) */
+  /* Amber (warning / attention / amber accent) */
+  --p-amber-200: #f8d48c;
   --p-amber-300: #f4be5e;
   --p-amber-700: #b45309;
   --p-amber-800: #9a3e06;
+  --p-amber-900: #7c3105;
 
   /* Red (error / offline) */
   --p-red-300: #f58e8b;
@@ -139,6 +149,23 @@
   --surface-hover: #232d43;
   --surface-selected: #1f3357;
   --surface-backdrop: rgba(6, 9, 16, 0.78);
+  --surface-glass: rgba(23, 29, 44, 0.72);
+  --surface-glass-strong: rgba(29, 37, 56, 0.84);
+  --surface-glass-topbar: rgba(18, 23, 36, 0.76);
+  --surface-glass-overlay: rgba(26, 33, 50, 0.86);
+
+  /* Optical Glass Rim & Ambient Mesh */
+  --glass-rim-top: rgba(226, 238, 255, 0.14);
+  --glass-rim-border: rgba(190, 212, 245, 0.16);
+  --glass-bg-scrim: rgba(10, 13, 20, 0.76);
+  --ambient-glow-1: rgba(111, 168, 255, 0.065);
+  --ambient-glow-2: rgba(94, 234, 212, 0.045);
+
+  /* Accent preview swatches (for appearance selector) */
+  --accent-swatch-starlight: var(--p-star-300);
+  --accent-swatch-teal: var(--p-teal-300);
+  --accent-swatch-violet: var(--p-violet-300);
+  --accent-swatch-amber: var(--p-amber-300);
 
   /* Orbital Hairline Borders */
   --border-subtle: rgba(190, 212, 245, 0.075);
@@ -239,6 +266,23 @@
   --surface-hover: #e0e7f2;
   --surface-selected: #e1ecff;
   --surface-backdrop: rgba(15, 23, 42, 0.36);
+  --surface-glass: rgba(255, 255, 255, 0.76);
+  --surface-glass-strong: rgba(255, 255, 255, 0.88);
+  --surface-glass-topbar: rgba(241, 245, 250, 0.78);
+  --surface-glass-overlay: rgba(255, 255, 255, 0.9);
+
+  /* Optical Glass Rim & Ambient Mesh */
+  --glass-rim-top: rgba(255, 255, 255, 0.94);
+  --glass-rim-border: rgba(148, 163, 184, 0.28);
+  --glass-bg-scrim: rgba(241, 245, 250, 0.82);
+  --ambient-glow-1: rgba(29, 78, 216, 0.055);
+  --ambient-glow-2: rgba(15, 118, 110, 0.04);
+
+  /* Accent preview swatches (for appearance selector) */
+  --accent-swatch-starlight: var(--p-cobalt-600);
+  --accent-swatch-teal: var(--p-teal-600);
+  --accent-swatch-violet: var(--p-violet-700);
+  --accent-swatch-amber: var(--p-amber-800);
 
   /* Orbital Hairline Borders */
   --border-subtle: #e0e6f0;
@@ -316,4 +360,195 @@
 
   --toast-bg: #ffffff;
   --toast-border: #d0d9e6;
+}
+
+/* --------------------------------------------------------------------------
+   Theme Presets: [data-preset="obsidian" | "arctic" | "graphite"]
+   Each preset refines surface temperature & ambient starlight mood while
+   preserving WCAG AA contrast across both dark and light modes.
+   -------------------------------------------------------------------------- */
+[data-theme="dark"][data-preset="arctic"] {
+  --surface-sidebar: #09131c;
+  --surface-sunken: #0c1925;
+  --surface-canvas: #10202e;
+  --surface-raised: #152839;
+  --surface-overlay: #1a3145;
+  --surface-hover: #213c54;
+  --surface-selected: #1b3d59;
+  --surface-glass: rgba(21, 40, 57, 0.68);
+  --surface-glass-strong: rgba(26, 49, 69, 0.82);
+  --surface-glass-topbar: rgba(16, 32, 46, 0.74);
+  --surface-glass-overlay: rgba(22, 42, 60, 0.84);
+  --glass-rim-top: rgba(208, 240, 255, 0.17);
+  --glass-rim-border: rgba(165, 214, 242, 0.19);
+  --glass-bg-scrim: rgba(9, 19, 28, 0.72);
+  --ambient-glow-1: rgba(125, 211, 252, 0.08);
+  --ambient-glow-2: rgba(94, 234, 212, 0.06);
+}
+
+[data-theme="light"][data-preset="arctic"] {
+  --surface-sidebar: #e3edf5;
+  --surface-sunken: #dde9f3;
+  --surface-canvas: #eaf3fa;
+  --surface-raised: #f5fafe;
+  --surface-overlay: #fcfeff;
+  --surface-hover: #d8e7f3;
+  --surface-selected: #d6eafc;
+  --surface-glass: rgba(248, 252, 255, 0.74);
+  --surface-glass-strong: rgba(252, 254, 255, 0.88);
+  --surface-glass-topbar: rgba(234, 243, 250, 0.76);
+  --surface-glass-overlay: rgba(250, 253, 255, 0.9);
+  --glass-rim-top: rgba(255, 255, 255, 0.96);
+  --glass-rim-border: rgba(125, 168, 200, 0.28);
+  --glass-bg-scrim: rgba(234, 243, 250, 0.78);
+  --ambient-glow-1: rgba(3, 105, 161, 0.065);
+  --ambient-glow-2: rgba(15, 118, 110, 0.05);
+}
+
+[data-theme="dark"][data-preset="graphite"] {
+  --surface-sidebar: #101114;
+  --surface-sunken: #14161a;
+  --surface-canvas: #181a1f;
+  --surface-raised: #1e2026;
+  --surface-overlay: #252830;
+  --surface-hover: #2d313b;
+  --surface-selected: #2a3342;
+  --surface-glass: rgba(30, 32, 38, 0.74);
+  --surface-glass-strong: rgba(37, 40, 48, 0.86);
+  --surface-glass-topbar: rgba(24, 26, 31, 0.78);
+  --surface-glass-overlay: rgba(33, 36, 44, 0.88);
+  --glass-rim-top: rgba(245, 247, 250, 0.12);
+  --glass-rim-border: rgba(220, 224, 232, 0.14);
+  --glass-bg-scrim: rgba(16, 17, 20, 0.78);
+  --ambient-glow-1: rgba(212, 218, 228, 0.045);
+  --ambient-glow-2: rgba(166, 175, 190, 0.03);
+}
+
+[data-theme="light"][data-preset="graphite"] {
+  --surface-sidebar: #ebebed;
+  --surface-sunken: #e7e7ea;
+  --surface-canvas: #f3f3f5;
+  --surface-raised: #fbfbfc;
+  --surface-overlay: #ffffff;
+  --surface-hover: #e2e2e6;
+  --surface-selected: #e2e6ed;
+  --surface-glass: rgba(252, 252, 253, 0.78);
+  --surface-glass-strong: rgba(255, 255, 255, 0.9);
+  --surface-glass-topbar: rgba(243, 243, 245, 0.82);
+  --surface-glass-overlay: rgba(255, 255, 255, 0.92);
+  --glass-rim-top: rgba(255, 255, 255, 0.95);
+  --glass-rim-border: rgba(120, 124, 134, 0.24);
+  --glass-bg-scrim: rgba(243, 243, 245, 0.84);
+  --ambient-glow-1: rgba(71, 85, 105, 0.04);
+  --ambient-glow-2: rgba(100, 116, 139, 0.03);
+}
+
+/* --------------------------------------------------------------------------
+   AA-Safe Accent Palettes: [data-accent="starlight" | "teal" | "violet" | "amber"]
+   -------------------------------------------------------------------------- */
+[data-theme="dark"][data-accent="teal"] {
+  --accent-primary: var(--p-teal-300);
+  --accent-hover: var(--p-teal-200);
+  --accent-soft: #102e2b;
+  --accent-border: rgba(94, 234, 212, 0.36);
+  --accent-glow: rgba(94, 234, 212, 0.16);
+  --accent-orbit-line: rgba(94, 234, 212, 0.16);
+  --accent-orbit-faint: rgba(94, 234, 212, 0.075);
+  --accent-hero-sheen: rgba(94, 234, 212, 0.09);
+  --border-focus: var(--p-teal-300);
+  --flow-connector-active: var(--p-teal-300);
+  --flow-node-active-border: rgba(94, 234, 212, 0.54);
+}
+
+[data-theme="light"][data-accent="teal"] {
+  --accent-primary: var(--p-teal-600);
+  --accent-hover: var(--p-teal-700);
+  --accent-soft: #e0f5f2;
+  --accent-border: rgba(15, 118, 110, 0.28);
+  --accent-glow: rgba(15, 118, 110, 0.11);
+  --accent-orbit-line: rgba(15, 118, 110, 0.15);
+  --accent-orbit-faint: rgba(15, 118, 110, 0.06);
+  --accent-hero-sheen: rgba(15, 118, 110, 0.055);
+  --border-focus: var(--p-teal-600);
+  --flow-connector-active: var(--p-teal-600);
+  --flow-node-active-border: rgba(15, 118, 110, 0.44);
+}
+
+[data-theme="dark"][data-accent="violet"] {
+  --accent-primary: var(--p-violet-300);
+  --accent-hover: var(--p-violet-200);
+  --accent-soft: #251d40;
+  --accent-border: rgba(196, 181, 253, 0.36);
+  --accent-glow: rgba(196, 181, 253, 0.16);
+  --accent-orbit-line: rgba(196, 181, 253, 0.16);
+  --accent-orbit-faint: rgba(196, 181, 253, 0.075);
+  --accent-hero-sheen: rgba(196, 181, 253, 0.095);
+  --border-focus: var(--p-violet-300);
+  --flow-connector-active: var(--p-violet-300);
+  --flow-node-active-border: rgba(196, 181, 253, 0.54);
+}
+
+[data-theme="light"][data-accent="violet"] {
+  --accent-primary: var(--p-violet-700);
+  --accent-hover: var(--p-violet-800);
+  --accent-soft: #efe9fe;
+  --accent-border: rgba(109, 40, 217, 0.28);
+  --accent-glow: rgba(109, 40, 217, 0.11);
+  --accent-orbit-line: rgba(109, 40, 217, 0.15);
+  --accent-orbit-faint: rgba(109, 40, 217, 0.06);
+  --accent-hero-sheen: rgba(109, 40, 217, 0.055);
+  --border-focus: var(--p-violet-700);
+  --flow-connector-active: var(--p-violet-700);
+  --flow-node-active-border: rgba(109, 40, 217, 0.44);
+}
+
+[data-theme="dark"][data-accent="amber"] {
+  --accent-primary: var(--p-amber-300);
+  --accent-hover: var(--p-amber-200);
+  --accent-soft: #332614;
+  --accent-border: rgba(244, 190, 94, 0.36);
+  --accent-glow: rgba(244, 190, 94, 0.16);
+  --accent-orbit-line: rgba(244, 190, 94, 0.16);
+  --accent-orbit-faint: rgba(244, 190, 94, 0.075);
+  --accent-hero-sheen: rgba(244, 190, 94, 0.085);
+  --border-focus: var(--p-amber-300);
+  --flow-connector-active: var(--p-amber-300);
+  --flow-node-active-border: rgba(244, 190, 94, 0.54);
+}
+
+[data-theme="light"][data-accent="amber"] {
+  --accent-primary: var(--p-amber-800);
+  --accent-hover: var(--p-amber-900);
+  --accent-soft: #fdefd4;
+  --accent-border: rgba(154, 62, 6, 0.28);
+  --accent-glow: rgba(154, 62, 6, 0.11);
+  --accent-orbit-line: rgba(154, 62, 6, 0.15);
+  --accent-orbit-faint: rgba(154, 62, 6, 0.06);
+  --accent-hero-sheen: rgba(154, 62, 6, 0.055);
+  --border-focus: var(--p-amber-800);
+  --flow-connector-active: var(--p-amber-800);
+  --flow-node-active-border: rgba(154, 62, 6, 0.44);
+}
+
+/* --------------------------------------------------------------------------
+   Solid Surface Override & Reduced Transparency Accessibility
+   -------------------------------------------------------------------------- */
+[data-surface="solid"] {
+  --surface-glass: var(--surface-raised);
+  --surface-glass-strong: var(--surface-overlay);
+  --surface-glass-topbar: var(--surface-canvas);
+  --surface-glass-overlay: var(--surface-overlay);
+  --glass-rim-border: var(--border-default);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-theme="dark"],
+  [data-theme="light"] {
+    --surface-glass: var(--surface-raised);
+    --surface-glass-strong: var(--surface-overlay);
+    --surface-glass-topbar: var(--surface-canvas);
+    --surface-glass-overlay: var(--surface-overlay);
+    --glass-rim-border: var(--border-default);
+  }
 }

@@ -1,5 +1,6 @@
 import * as SelectPrimitive from '@radix-ui/react-select';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
+import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
 
 /**
@@ -30,12 +31,14 @@ export function Select({
   value,
   onValueChange,
   options,
-  placeholder = '请选择',
+  placeholder,
   disabled = false,
   size = 'md',
   ariaLabel,
   className,
 }: SelectProps) {
+  const { t } = useI18n();
+  const resolvedPlaceholder = placeholder ?? t('common.selectPlaceholder');
   const hasEmptyOption = options.some((opt) => opt.value === '');
   const radixValue =
     value === ''
@@ -64,7 +67,7 @@ export function Select({
           className,
         )}
       >
-        <SelectPrimitive.Value placeholder={placeholder} className="cjk-truncate" />
+        <SelectPrimitive.Value placeholder={resolvedPlaceholder} className="cjk-truncate" />
         <SelectPrimitive.Icon asChild>
           <ChevronDown className="h-3.5 w-3.5 text-text-3 shrink-0" aria-hidden="true" />
         </SelectPrimitive.Icon>
@@ -75,10 +78,10 @@ export function Select({
           position="popper"
           sideOffset={4}
           className={cn(
-            'z-toast min-w-[var(--radix-select-trigger-width)] max-h-[var(--radix-select-content-available-height)] overflow-hidden rounded-lg border border-line bg-overlay text-text shadow-float',
+            'z-toast min-w-[var(--radix-select-trigger-width)] max-h-[var(--radix-select-content-available-height)] overflow-hidden rounded-lg border starline-glass-overlay text-text shadow-float',
           )}
         >
-          <SelectPrimitive.ScrollUpButton className="flex h-6 items-center justify-center bg-overlay text-text-3 cursor-default">
+          <SelectPrimitive.ScrollUpButton className="flex h-6 items-center justify-center text-text-3 cursor-default">
             <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
           </SelectPrimitive.ScrollUpButton>
 
@@ -110,7 +113,7 @@ export function Select({
             })}
           </SelectPrimitive.Viewport>
 
-          <SelectPrimitive.ScrollDownButton className="flex h-6 items-center justify-center bg-overlay text-text-3 cursor-default">
+          <SelectPrimitive.ScrollDownButton className="flex h-6 items-center justify-center text-text-3 cursor-default">
             <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
           </SelectPrimitive.ScrollDownButton>
         </SelectPrimitive.Content>

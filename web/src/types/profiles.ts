@@ -138,6 +138,7 @@ export interface ProfileTypedPatch {
   exclude_protocols?: string[];
   extra_exclude?: string[];
   disable_default_info_exclude?: boolean;
+  prepend_rules?: string[];
 }
 
 export interface ProfileOverride {
@@ -153,6 +154,22 @@ export interface UpdateProfileOverrideRequest {
   patch: ProfileTypedPatch;
   custom_yaml?: string;
   apply?: boolean;
+}
+
+export type QuickRuleMatchType = 'domain_suffix' | 'domain';
+
+export interface QuickRuleRequest {
+  domain: string;
+  match_type: QuickRuleMatchType;
+  action: string;
+}
+
+export interface QuickRuleResponse {
+  ok: boolean;
+  rule: string;
+  prepend_rules: string[];
+  reloaded?: boolean;
+  reload_error?: string;
 }
 
 export interface ProfileActivateResult {

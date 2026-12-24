@@ -114,6 +114,29 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
+func isAllowedMutatingContentType(method, urlPath, mediaType string) bool {
+	if strings.EqualFold(mediaType, "application/json") {
+		return true
+	}
+	if method == http.MethodPut && urlPath == "/api/theme/custom.css" {
+		return strings.EqualFold(mediaType, "text/css") || strings.EqualFold(mediaType, "text/plain")
+	}
+	if method == http.MethodPost && urlPath == "/api/theme/assets" {
+		return strings.EqualFold(mediaType, "multipart/form-data")
+	}
+	return false
+}
+
+func allowedMutatingContentTypeMsg(method, urlPath string) string {
+	if method == http.MethodPut && urlPath == "/api/theme/custom.css" {
+		return "Content-Type must be application/json, text/css, or text/plain"
+	}
+	if method == http.MethodPost && urlPath == "/api/theme/assets" {
+		return "Content-Type must be application/json or multipart/form-data"
+	}
+	return "Content-Type must be application/json"
+}
+
 func (s *Server) hasAuthorizationHeader(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get("Authorization")) != ""
 }
@@ -238,14 +261,14 @@ func (s *Server) withSecurity(next http.Handler) http.Handler {
 					return
 				}
 
-				// Enforce Content-Type: application/json for all POST/PUT/PATCH requests,
-				// and for DELETE requests carrying a body.
+				// Enforce Content-Type: application/json for mutating requests, except the
+				// theme endpoints that also accept plain CSS or multipart asset uploads.
 				hasBody := r.ContentLength > 0 || len(r.TransferEncoding) > 0
 				if r.Method != http.MethodDelete || hasBody {
 					ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 					mediaType, _, err := mime.ParseMediaType(ct)
-					if err != nil || !strings.EqualFold(mediaType, "application/json") {
-						writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+					if err != nil || !isAllowedMutatingContentType(r.Method, r.URL.Path, mediaType) {
+						writeError(w, http.StatusUnsupportedMediaType, allowedMutatingContentTypeMsg(r.Method, r.URL.Path))
 						return
 					}
 				}

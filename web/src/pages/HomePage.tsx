@@ -17,12 +17,15 @@ import {
   Shield,
   ShieldAlert,
   ShieldOff,
+  Star,
   Terminal,
   X,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError, api } from '../api';
+import { useI18n } from '../i18n';
+import { usePreferences } from '../lib/preferences';
 import type {
   ActiveConnection,
   CoexistenceStatusResponse,
@@ -58,6 +61,8 @@ import {
   sysProxyNeedsRecovery,
 } from '../components/ui';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
+
+const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
 export interface HomePageProps {
   health: HealthResponse | null;
@@ -98,6 +103,11 @@ export function HomePage({
   onStartKernel,
 }: HomePageProps) {
   const navigate = useNavigate();
+  const { locale, t } = useI18n();
+  const { pinnedNodes } = usePreferences();
+  const isEn = locale === 'en-US';
+  const l = (zh: string, en: string) => (isEn ? en : zh);
+
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [probePending, setProbePending] = useState(false);
@@ -167,16 +177,35 @@ export function HomePage({
       setProbeResult(res);
       const okCount = res.results.filter((r) => r.ok).length;
       if (okCount === res.results.length) {
-        toast.success(`连通性检测通过（${okCount}/${res.results.length} 可达）`);
+        toast.success(
+          l(
+            `连通性检测通过（${okCount}/${res.results.length} 可达）`,
+            `Connectivity check passed (${okCount}/${res.results.length} reachable)`,
+          ),
+        );
       } else if (okCount > 0) {
-        toast.warning(`部分目标可达（${okCount}/${res.results.length}）`);
+        toast.warning(
+          l(
+            `部分目标可达（${okCount}/${res.results.length}）`,
+            `Partially reachable (${okCount}/${res.results.length})`,
+          ),
+        );
       } else {
-        toast.error('当前代理目标全部不可达，请检查节点或代理端口', { duration: Infinity });
+        toast.error(
+          l(
+            '当前代理目标全部不可达，请检查节点或代理端口',
+            'All probe targets are unreachable; check active nodes or proxy port',
+          ),
+          { duration: Infinity },
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setProbeError(msg);
-      toast.error(`连通性检测失败：${msg}`, { duration: Infinity });
+      toast.error(
+        l(`连通性检测失败：${msg}`, `Connectivity check failed: ${msg}`),
+        { duration: Infinity },
+      );
     } finally {
       setProbePending(false);
     }
@@ -187,12 +216,13 @@ export function HomePage({
     setSwitchingKey(`${group.name}::${target}`);
     try {
       const res = await api.switchProxy(group.name, { target, close_conns: false });
-      toast.success(`已切换 ${res.group} → ${res.now}`);
+      toast.success(t('proxies.switchedTo', { group: res.group, node: res.now }));
       onRefresh();
     } catch (err) {
-      toast.error(`切换失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-      });
+      toast.error(
+        t('proxies.switchFailed', { error: err instanceof Error ? err.message : String(err) }),
+        { duration: Infinity },
+      );
     } finally {
       setSwitchingKey(null);
     }
@@ -221,8 +251,30 @@ export function HomePage({
     return (biz.length > 0 ? biz : visible).slice(0, 6);
   }, [proxyGroups]);
 
-  const primaryGroup = businessGroups[0] ?? null;
-  const showPrimaryQuickCard = Boolean(primaryGroup && (primaryGroup.all ?? []).length > 0);
+  // Prefer the first business group that already has a measured latency > 0
+  const primaryGroup = useMemo(() => {
+    if (businessGroups.length === 0) return null;
+    return businessGroups.find((g) => g.delay_ms > 0) ?? businessGroups[0];
+  }, [businessGroups]);
+
+  const primaryPinnedList = useMemo(
+    () => (primaryGroup ? (pinnedNodes[primaryGroup.name] ?? []) : []),
+    [pinnedNodes, primaryGroup],
+  );
+  const primaryPinnedSet = useMemo(() => new Set(primaryPinnedList), [primaryPinnedList]);
+
+  const primaryMembers = useMemo(() => {
+    const members = primaryGroup?.all ?? [];
+    if (primaryPinnedList.length === 0) return members;
+    const order = new Map(primaryPinnedList.map((name, idx) => [name, idx]));
+    const pinned = members
+      .filter((m) => order.has(m))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    const rest = members.filter((m) => !order.has(m));
+    return [...pinned, ...rest];
+  }, [primaryGroup, primaryPinnedList]);
+
+  const showPrimaryQuickCard = Boolean(primaryGroup && primaryMembers.length > 0);
   const remainingGroups = useMemo(
     () =>
       showPrimaryQuickCard && primaryGroup
@@ -230,6 +282,7 @@ export function HomePage({
         : businessGroups,
     [businessGroups, primaryGroup, showPrimaryQuickCard],
   );
+
   const serviceAvailable = Boolean(serviceStatus?.available);
   const tunEnabled = Boolean(serviceStatus?.tun_enabled);
   const canOneClickInstall = Boolean(serviceStatus?.can_one_click_install);
@@ -249,7 +302,12 @@ export function HomePage({
     return { name: f.name, now: f.now, delay_ms: f.delay_ms, alive: f.alive };
   }, [overview?.fastest_business_group, businessGroups]);
 
-  const modeLabel = mode === 'rule' ? '规则分流' : mode === 'global' ? '全局代理' : '直连模式';
+  const modeLabel =
+    mode === 'rule'
+      ? l('规则分流', 'Rule Mode')
+      : mode === 'global'
+        ? l('全局代理', 'Global Mode')
+        : l('直连模式', 'Direct Mode');
   const activeProfile = profiles.find((p) => p.active) ?? null;
   const sysProxyInfo = useMemo(
     () => resolveSysProxyState(sysProxy, mixedProxyUrl),
@@ -262,9 +320,9 @@ export function HomePage({
       return {
         tone: 'warn' as const,
         beaconClass: 'bg-warn',
-        badgeText: '需恢复网络',
-        title: '检测到残留的系统代理设置',
-        summary: '内核未运行但系统代理仍指向 Starline，建议一键还原网络设置。',
+        badgeText: l('需恢复网络', 'Recovery Needed'),
+        title: t('banner.sysproxyResidue.title'),
+        summary: t('banner.sysproxyResidue.summary'),
         primaryAction: 'recover' as const,
       };
     }
@@ -272,9 +330,12 @@ export function HomePage({
       return {
         tone: 'err' as const,
         beaconClass: 'bg-err',
-        badgeText: '内核已熔断',
-        title: '托管内核连续启动失败',
-        summary: '已自动暂停重试以保护系统稳定。可查看详情、回滚配置或重新启动。',
+        badgeText: l('内核已熔断', 'Kernel Degraded'),
+        title: l('托管内核连续启动失败', 'Managed kernel failed repeatedly'),
+        summary: l(
+          '已自动暂停重试以保护系统稳定。可查看详情、回滚配置或重新启动。',
+          'Automatic retries paused for stability. Inspect details, roll back config, or restart.',
+        ),
         primaryAction: 'start' as const,
       };
     }
@@ -282,12 +343,21 @@ export function HomePage({
       return {
         tone: 'offline' as const,
         beaconClass: 'bg-text-faint',
-        badgeText: kernelStatus?.state === 'starting' ? '正在启动' : '内核未启动',
-        title: profiles.length === 0 ? '欢迎使用 Starline' : '内核尚未启动',
+        badgeText:
+          kernelStatus?.state === 'starting'
+            ? l('正在启动', 'Starting')
+            : l('内核未启动', 'Kernel Stopped'),
+        title: profiles.length === 0 ? t('wizard.title') : t('home.hero.stopped'),
         summary:
           profiles.length === 0
-            ? '导入订阅或从 Clash Verge 迁入配置后，即可开启稳定代理与长连接观测。'
-            : '启动本地托管内核后，即可连接节点并开启系统代理。',
+            ? l(
+                '导入订阅或从 Clash Verge 迁入配置后，即可开启稳定代理与长连接观测。',
+                'Import a subscription or migrate from Clash Verge to start reliable proxying and long-connection telemetry.',
+              )
+            : l(
+                '启动本地托管内核后，即可连接节点并开启系统代理。',
+                'Start the managed local kernel to connect nodes and enable the system proxy.',
+              ),
         primaryAction: (profiles.length === 0 ? 'wizard' : 'start') as 'wizard' | 'start',
       };
     }
@@ -296,9 +366,12 @@ export function HomePage({
       return {
         tone: 'err' as const,
         beaconClass: 'bg-err',
-        badgeText: '部分异常',
-        title: '部分线路当前不可达',
-        summary: '建议执行连通性检测或切换至备用线路。',
+        badgeText: l('部分异常', 'Degraded'),
+        title: l('部分线路当前不可达', 'Some lines are unreachable'),
+        summary: l(
+          '建议执行连通性检测或切换至备用线路。',
+          'Run a connectivity check or switch to a backup line.',
+        ),
         primaryAction: 'probe' as const,
       };
     }
@@ -306,24 +379,42 @@ export function HomePage({
       return {
         tone: 'warn' as const,
         beaconClass: 'bg-warn',
-        badgeText: '运行中 · 需关注',
-        title: '网络运行正常，存在稳定性提醒',
-        summary: '可前往诊断页查看异常连接分布与节点可靠性。',
+        badgeText: l('运行中 · 需关注', 'Running · Attention'),
+        title: l('网络运行正常，存在稳定性提醒', 'Online with stability notices'),
+        summary: l(
+          '可前往诊断页查看异常连接分布与节点可靠性。',
+          'Open Diagnostics to inspect abnormal connection drops and node reliability.',
+        ),
         primaryAction: 'probe' as const,
       };
     }
     return {
       tone: 'ok' as const,
       beaconClass: 'bg-accent starline-beacon',
-      badgeText: kernelStatus?.state === 'external' ? '外部内核在线' : '星轨在线',
-      title: '网络畅通',
+      badgeText:
+        kernelStatus?.state === 'external'
+          ? t('home.hero.external')
+          : l('星轨在线', 'Starline Online'),
+      title: t('home.hero.connected'),
+      // Avoid repeating the external-proxy notice when the blue port-shift banner is already visible
       summary:
-        sysProxyInfo.state === 'external'
-          ? `当前系统代理正指向其他程序（${sysProxyInfo.actualServer}），可在顶部栏切换接管。`
+        !portAutoShifted && sysProxyInfo.state === 'external'
+          ? t('home.hero.externalProxyHint', { server: sysProxyInfo.actualServer })
           : '',
       primaryAction: 'probe' as const,
     };
-  }, [sysProxy, sysProxyInfo, kernelStatus, mihomoConnected, profiles.length, overview?.quick_health, todayAnomaly, modeLabel]);
+  }, [
+    sysProxy,
+    sysProxyInfo,
+    portAutoShifted,
+    kernelStatus,
+    mihomoConnected,
+    profiles.length,
+    overview?.quick_health,
+    todayAnomaly,
+    isEn,
+    t,
+  ]);
 
   const handlePrimaryHeroAction = async () => {
     if (heroState.primaryAction === 'wizard') {
@@ -355,17 +446,29 @@ export function HomePage({
     setRestorePortBusy(true);
     try {
       const res = await api.kernelRestorePreferredPort();
+      const port = res.port ?? preferredPort;
       toast.success(
-        `已切回首选端口 ${res.port ?? preferredPort}${res.sysproxy_updated ? '（已同步更新系统代理）' : ''}`,
+        res.sysproxy_updated
+          ? t('toast.portSwitchedWithSysproxy', { port })
+          : t('toast.portSwitched', { port }),
       );
       onRefresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        toast.warning(`首选端口 ${preferredPort} 仍被其他程序占用，请先退出占用程序后再切回`);
+        toast.warning(
+          l(
+            `首选端口 ${preferredPort} 仍被其他程序占用，请先退出占用程序后再切回`,
+            `Preferred port ${preferredPort} is still in use; close the occupying app before switching back`,
+          ),
+        );
       } else {
-        toast.error(`切回首选端口失败：${err instanceof Error ? err.message : String(err)}`, {
-          duration: Infinity,
-        });
+        toast.error(
+          l(
+            `切回首选端口失败：${err instanceof Error ? err.message : String(err)}`,
+            `Failed to restore preferred port: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          { duration: Infinity },
+        );
       }
     } finally {
       setRestorePortBusy(false);
@@ -384,12 +487,20 @@ export function HomePage({
         activated = true;
       }
       await api.kernelStart();
-      toast.success(`已在独立端口 ${port} 启动并行试用（不影响当前运行的 Clash Verge）`);
+      toast.success(
+        l(
+          `已在独立端口 ${port} 启动并行试用（不影响当前运行的 Clash Verge）`,
+          `Parallel trial started on port ${port} without changing your existing proxy`,
+        ),
+      );
       onRefresh();
     } catch (err) {
       if (activated) onRefresh();
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`并行试用启动失败：${msg}`, { duration: Infinity });
+      toast.error(
+        l(`并行试用启动失败：${msg}`, `Failed to start parallel trial: ${msg}`),
+        { duration: Infinity },
+      );
     } finally {
       setParallelBusy(false);
     }
@@ -404,31 +515,34 @@ export function HomePage({
   const conflictTags = useMemo(() => {
     if (!coexistence?.conflict_detected) return [];
     const tags: string[] = [];
-    if (coexistence.port_in_use) tags.push(`端口 ${coexistence.default_port}`);
-    if (coexistence.has_wintun_adapter) tags.push('虚拟网卡 (TUN)');
-    if (coexistence.external_sysproxy) tags.push('系统代理');
+    if (coexistence.port_in_use) tags.push(l(`端口 ${coexistence.default_port}`, `Port ${coexistence.default_port}`));
+    if (coexistence.has_wintun_adapter) tags.push(l('虚拟网卡 (TUN)', 'Virtual NIC (TUN)'));
+    if (coexistence.external_sysproxy) tags.push(t('topbar.sysproxy'));
     if (tags.length === 0 && (coexistence.external_kernels?.length ?? 0) > 0) {
-      tags.push('外部代理进程');
+      tags.push(l('外部代理进程', 'External proxy process'));
     }
     return tags;
-  }, [coexistence]);
+  }, [coexistence, isEn, t]);
 
   const externalTunConflict = Boolean(
     !mihomoConnected && coexistence?.conflict_detected && coexistence.has_wintun_adapter,
   );
 
   const heroSubtitle = showParallelTrial
-    ? '检测到本机正在运行其他代理，建议在独立端口并行试用，不修改系统代理与 TUN，互不干扰。'
+    ? l(
+        '检测到本机正在运行其他代理，建议在独立端口并行试用，不修改系统代理与 TUN，互不干扰。',
+        'Another proxy is running on this machine. Start a parallel trial on a dedicated port without altering system proxy or TUN.',
+      )
     : heroState.summary;
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Starline Orbital Hero Status Card (banded full-width layout) */}
+      {/* Starline Orbital Hero Status Card (optical glass surface, graceful solid fallback) */}
       <section
         role="status"
         aria-live="polite"
         className={cn(
-          'starline-hero-card rounded-xl border bg-raised shadow-card p-5 min-w-0 space-y-4',
+          'starline-hero-card starline-glass-panel rounded-xl border bg-raised shadow-card p-5 min-w-0 space-y-4',
           heroState.tone === 'warn' && 'border-warn-border',
           heroState.tone === 'err' && 'border-err-border',
           heroState.tone !== 'warn' && heroState.tone !== 'err' && 'border-line',
@@ -490,7 +604,10 @@ export function HomePage({
                   onClick={() => void handleStartParallelTrial()}
                 >
                   <Layers className="h-3.5 w-3.5" />
-                  并行试用 ({coexistence.suggested_parallel_port})
+                  {l(
+                    `并行试用 (${coexistence.suggested_parallel_port})`,
+                    `Parallel Trial (${coexistence.suggested_parallel_port})`,
+                  )}
                 </Button>
                 <Button
                   variant="secondary"
@@ -500,7 +617,7 @@ export function HomePage({
                   onClick={() => void handlePrimaryHeroAction()}
                 >
                   <Play className="h-3.5 w-3.5" />
-                  直接启动
+                  {l('直接启动', 'Start Directly')}
                 </Button>
               </>
             ) : (
@@ -517,32 +634,27 @@ export function HomePage({
                   <Play className="h-3.5 w-3.5" />
                 )}
                 {heroState.primaryAction === 'wizard'
-                  ? '开始 2 步配置'
+                  ? l('开始 2 步配置', 'Start 2-Step Setup')
                   : heroState.primaryAction === 'recover'
-                    ? '一键恢复网络'
+                    ? t('home.hero.recoverNetwork')
                     : heroState.primaryAction === 'start'
-                      ? '启动内核'
-                      : '一键连通性检测'}
+                      ? t('home.hero.startKernel')
+                      : l('一键连通性检测', 'Run Connectivity Check')}
               </Button>
             )}
           </div>
         </div>
 
-        {/* Band 2: Full-width contextual banners (never squeezed beside CTA buttons) */}
+        {/* Band 2: Full-width contextual banners */}
         {portAutoShifted && (
           <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 rounded-md bg-info-soft/55 px-3 py-2 text-xs text-text-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <Info className="h-4 w-4 text-info shrink-0" />
               <span className="leading-relaxed">
-                首选端口{' '}
-                <code className="font-mono font-medium text-text tabular-nums">
-                  {preferredPort}
-                </code>{' '}
-                正被其他程序占用，已自动在{' '}
-                <code className="font-mono font-medium text-text tabular-nums">
-                  {currentMixedPort}
-                </code>{' '}
-                并行运行（不影响现有代理）。
+                {t('home.hero.portShifted', {
+                  preferred: preferredPort,
+                  current: currentMixedPort,
+                })}
               </span>
             </div>
             <Button
@@ -553,7 +665,7 @@ export function HomePage({
               className="h-7 shrink-0 px-2.5 text-xs"
             >
               <ArrowLeftRight className="h-3 w-3" />
-              切回 {preferredPort}
+              {t('home.hero.restorePreferredPort', { port: preferredPort })}
             </Button>
           </div>
         )}
@@ -564,17 +676,23 @@ export function HomePage({
               <div className="flex items-center gap-2 min-w-0">
                 <ShieldAlert className="h-4 w-4 text-warn shrink-0" />
                 <span className="font-medium text-text">
-                  已检测到其他代理占用：{conflictTags.join(' · ')}
+                  {l(
+                    `已检测到其他代理占用：${conflictTags.join(' · ')}`,
+                    `Other proxy detected: ${conflictTags.join(' · ')}`,
+                  )}
                 </span>
               </div>
               <span className="font-mono text-xs text-text-3 tabular-nums shrink-0">
-                推荐并行端口 {coexistence.suggested_parallel_port}
+                {l(
+                  `推荐并行端口 ${coexistence.suggested_parallel_port}`,
+                  `Suggested port ${coexistence.suggested_parallel_port}`,
+                )}
               </span>
             </div>
             {coexistence.summary && (
               <details className="text-xs text-text-3">
                 <summary className="cursor-pointer select-none hover:text-text-2 w-fit">
-                  查看检测详情
+                  {l('查看检测详情', 'View detection details')}
                 </summary>
                 <p className="mt-1.5 leading-relaxed text-text-3">
                   {coexistence.summary}
@@ -584,7 +702,7 @@ export function HomePage({
           </div>
         )}
 
-        {/* Band 3: Full-width balanced utility footer (TUN status + anomaly alert if >0 + terminal env) */}
+        {/* Band 3: Utility footer (TUN status + anomaly alert + terminal env) */}
         <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-3">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             {serviceAvailable ? (
@@ -597,7 +715,7 @@ export function HomePage({
                     !tunPending && onToggleTun ? 'cursor-pointer' : 'cursor-not-allowed opacity-70',
                   )}
                 >
-                  TUN 增强模式
+                  {t('home.tun.title')}
                 </label>
                 <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
                   <Switch.Root
@@ -607,7 +725,7 @@ export function HomePage({
                     onCheckedChange={(checked) => {
                       if (onToggleTun) void onToggleTun(checked);
                     }}
-                    aria-label="TUN 增强模式"
+                    aria-label={t('home.tun.title')}
                     className={cn(
                       'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
                       tunEnabled
@@ -624,19 +742,28 @@ export function HomePage({
                   </Switch.Root>
                 </span>
                 <span className="font-mono text-xs text-text-3">
-                  {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
+                  {tunPending
+                    ? l('切换中…', 'Switching…')
+                    : tunEnabled
+                      ? t('common.enabled')
+                      : t('common.disabled')}
                 </span>
               </div>
             ) : externalTunConflict ? (
               <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-3">
                 <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
-                <span>检测到外部 TUN，并行试用暂不接管</span>
+                <span>
+                  {l(
+                    '检测到外部 TUN，并行试用暂不接管',
+                    'External TUN detected; parallel trial keeps it untouched',
+                  )}
+                </span>
                 <button
                   type="button"
                   onClick={() => navigate('/settings#service-tun')}
                   className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
                 >
-                  <span>服务设置</span>
+                  <span>{l('服务设置', 'Service Settings')}</span>
                   <ArrowRight className="h-3 w-3" />
                 </button>
               </div>
@@ -647,22 +774,24 @@ export function HomePage({
                 className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-accent-soft/65 px-2.5 py-1 text-xs text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
-                <span className="font-medium text-text">TUN 增强模式</span>
+                <span className="font-medium text-text">{t('home.tun.title')}</span>
                 <span className="inline-flex items-center gap-1 font-medium text-accent">
-                  <span>一键安装服务</span>
+                  <span>{t('settings.service.install')}</span>
                   <ArrowRight className="h-3 w-3" />
                 </span>
               </button>
             ) : (
               <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-faint">
                 <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
-                <span>TUN 增强模式（需安装服务）</span>
+                <span>
+                  {t('home.tun.title')} ({t('home.tun.needService')})
+                </span>
                 <button
                   type="button"
                   onClick={() => navigate('/settings#service-tun')}
                   className="inline-flex min-h-6 items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
                 >
-                  <span>设置</span>
+                  <span>{t('nav.settings')}</span>
                   <ArrowRight className="h-3 w-3" />
                 </button>
               </div>
@@ -675,13 +804,21 @@ export function HomePage({
                 className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-warn-soft/55 px-2.5 py-1 text-xs text-warn hover:bg-warn-soft transition-colors cursor-pointer"
               >
                 <Activity className="h-3.5 w-3.5 shrink-0" />
-                <span className="tabular-nums">近 24h 异常中断 {todayAnomaly} 次</span>
+                <span className="tabular-nums">
+                  {l(
+                    `近 24h 异常中断 ${todayAnomaly} 次`,
+                    `${todayAnomaly} abnormal drops in 24h`,
+                  )}
+                </span>
                 <ArrowRight className="h-3 w-3" />
               </button>
             )}
             {todayAnomaly === 0 && todayIdleRecycle > 0 && (
               <span className="text-xs text-text-faint tabular-nums">
-                近 24h 含 {todayIdleRecycle} 次正常空闲回收
+                {l(
+                  `近 24h 含 ${todayIdleRecycle} 次正常空闲回收`,
+                  `${todayIdleRecycle} normal idle recycles in 24h`,
+                )}
               </span>
             )}
           </div>
@@ -693,7 +830,7 @@ export function HomePage({
             className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
           >
             <Terminal className="h-3.5 w-3.5 text-text-3" />
-            终端代理命令
+            {t('home.proxyEnv.title')}
           </Button>
         </div>
 
@@ -701,7 +838,7 @@ export function HomePage({
         {kernelStatus?.last_error && (
           <details className="relative z-base rounded-lg bg-sunken px-3 py-2 text-xs text-text-3">
             <summary className="cursor-pointer font-medium text-text-2 select-none">
-              详情（内核状态信息）
+              {l('详情（内核状态信息）', 'Details (kernel status)')}
             </summary>
             <p className="mt-1.5 font-mono text-err break-all">{kernelStatus.last_error}</p>
           </details>
@@ -711,7 +848,7 @@ export function HomePage({
           <div className="relative z-base border-t border-line-subtle pt-3 space-y-2">
             {probeError && (
               <div className="rounded-lg bg-err-soft/70 px-3 py-2 text-xs text-err">
-                检测失败：{probeError}
+                {l(`检测失败：${probeError}`, `Probe failed: ${probeError}`)}
               </div>
             )}
             {probeResult && (
@@ -730,12 +867,12 @@ export function HomePage({
                     )}
                     <span className="font-medium text-text">{item.label}</span>
                     <span className="font-mono text-xs tabular-nums">
-                      {item.ok ? formatDelay(item.latency_ms) : '不可达'}
+                      {item.ok ? formatDelay(item.latency_ms) : l('不可达', 'Unreachable')}
                     </span>
                   </Badge>
                 ))}
                 <span className="ml-auto font-mono text-xs text-text-faint tabular-nums">
-                  耗时 {probeResult.elapsed_ms} ms
+                  {l(`耗时 ${probeResult.elapsed_ms} ms`, `Elapsed ${probeResult.elapsed_ms} ms`)}
                 </span>
               </div>
             )}
@@ -749,7 +886,7 @@ export function HomePage({
         loading={loading && !overview}
         items={[
           {
-            label: '最快可用线路',
+            label: l('最快可用线路', 'Fastest Available Line'),
             value: fastest ? Math.round(fastest.delay_ms) : '—',
             unit: fastest ? 'ms' : undefined,
             tone: fastest
@@ -762,31 +899,37 @@ export function HomePage({
             hint: fastest
               ? `${fastest.name} · ${fastest.now}`
               : mihomoConnected
-                ? '暂无已测速线路'
-                : '内核启动后自动测速',
+                ? l('暂无已测速线路', 'No tested lines yet')
+                : l('内核启动后自动测速', 'Auto-tested after kernel starts'),
             onClick: () =>
               navigate(
                 fastest ? `/proxies?group=${encodeURIComponent(fastest.name)}` : '/proxies',
               ),
           },
           {
-            label: '今日流量',
+            label: l('今日流量', "Today's Traffic"),
             value: overview ? formatBytes(todayUp + todayDown) : '—',
             hint: overview
               ? `↑ ${formatBytes(todayUp)} · ↓ ${formatBytes(todayDown)}`
-              : '本地当日 00:00 起统计',
+              : l('本地当日 00:00 起统计', 'Counted from local midnight'),
           },
           {
             label: (
               <span className="inline-flex items-center gap-1">
-                <span>异常中断 (24h)</span>
-                <HelpTip text={GLOSSARY.cliff_drop.summary} label="异常中断与空闲回收的区别" />
+                <span>{t('home.kpi.drops')}</span>
+                <HelpTip
+                  text={GLOSSARY.cliff_drop.summary}
+                  label={l('异常中断与空闲回收的区别', 'Difference between abnormal drops and idle recycles')}
+                />
               </span>
             ),
             value: overview ? todayAnomaly : '—',
-            unit: overview ? '次' : undefined,
+            unit: overview ? l('次', '') : undefined,
             tone: todayAnomaly > 0 ? 'warn' : 'ok',
-            hint: todayAnomaly > 0 ? '点击前往诊断页查详情' : '近 24h 长连接保持稳定',
+            hint:
+              todayAnomaly > 0
+                ? l('点击前往诊断页查详情', 'Click to inspect in Diagnostics')
+                : t('home.diag.allCalm'),
             onClick: () => navigate('/diagnostics?tab=connections'),
           },
         ]}
@@ -796,7 +939,7 @@ export function HomePage({
       <Panel className="h-auto gap-3" padding="md">
         <PanelHeader
           icon={<GitBranch className="h-4 w-4" />}
-          title="常用线路快切"
+          title={t('home.quickSwitch.title')}
           actions={
             <Button
               variant="ghost"
@@ -804,13 +947,13 @@ export function HomePage({
               onClick={() => navigate('/proxies')}
               className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
             >
-              全部线路
+              {t('home.quickSwitch.viewAll')}
               <ArrowRight className="h-3 w-3" />
             </Button>
           }
         />
 
-        {/* Quick pills for primary group's first few candidates */}
+        {/* Quick pills for primary measured business group (pinned nodes first) */}
         {showPrimaryQuickCard && primaryGroup && (
           <div className="space-y-2.5 rounded-lg bg-sunken p-3">
             <div className="flex items-center justify-between gap-2 text-xs text-text-3">
@@ -830,18 +973,21 @@ export function HomePage({
                 <span className="font-medium text-text-2 cjk-truncate">
                   {primaryGroup.name}
                 </span>
-                <Badge tone="neutral" mono size="xs">
-                  {primaryGroup.type}
-                </Badge>
+                {AUTO_GROUP_TYPES.has(primaryGroup.type) && (
+                  <Badge tone="neutral" mono size="xs">
+                    {primaryGroup.type}
+                  </Badge>
+                )}
               </button>
               <span className="font-mono tabular-nums shrink-0">
                 {formatDelay(primaryGroup.delay_ms)}
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {(primaryGroup.all ?? []).slice(0, 6).map((member) => {
+              {primaryMembers.slice(0, 6).map((member) => {
                 const active = member === primaryGroup.now;
                 const busy = switchingKey === `${primaryGroup.name}::${member}`;
+                const isPinned = primaryPinnedSet.has(member);
                 return (
                   <button
                     key={member}
@@ -861,13 +1007,20 @@ export function HomePage({
                         busy && 'invisible',
                       )}
                     >
-                      <span
-                        className={cn(
-                          'h-1.5 w-1.5 rounded-full shrink-0',
-                          active ? 'bg-accent' : 'bg-transparent',
-                        )}
-                        aria-hidden="true"
-                      />
+                      {isPinned ? (
+                        <Star
+                          className="h-3 w-3 shrink-0 text-warn fill-current"
+                          aria-label={t('home.quickSwitch.pinned')}
+                        />
+                      ) : (
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            active ? 'bg-accent' : 'bg-transparent',
+                          )}
+                          aria-hidden="true"
+                        />
+                      )}
                       <span className="cjk-truncate max-w-[180px]">{member}</span>
                     </span>
                     {busy && (
@@ -887,40 +1040,40 @@ export function HomePage({
             {profiles.length === 0 ? (
               <>
                 <EmptyStateGlyph variant="profiles" />
-                <p>尚未导入订阅配置</p>
+                <p>{t('home.hero.noProfile')}</p>
                 <Button
                   variant="secondary"
                   size="xs"
                   className="h-7 px-2.5 text-xs"
                   onClick={() => navigate('/profiles')}
                 >
-                  前往订阅页导入
+                  {l('前往订阅页导入', 'Import in Profiles')}
                 </Button>
               </>
             ) : !mihomoConnected ? (
               <>
                 <EmptyStateGlyph variant="standby" />
-                <p>内核启动后将自动加载当前配置的策略组</p>
+                <p>{l('内核启动后将自动加载当前配置的策略组', 'Proxy groups load automatically once the kernel starts')}</p>
                 <Button
                   variant="ghost"
                   size="xs"
                   className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
                   onClick={() => navigate('/profiles')}
                 >
-                  管理订阅配置
+                  {t('home.sub.manage')}
                 </Button>
               </>
             ) : (
               <>
                 <EmptyStateGlyph variant="proxies" />
-                <p>当前配置暂无可展示的策略组</p>
+                <p>{t('home.quickSwitch.empty')}</p>
                 <Button
                   variant="secondary"
                   size="xs"
                   className="h-7 px-2.5 text-xs"
                   onClick={() => navigate('/profiles')}
                 >
-                  检查订阅配置
+                  {l('检查订阅配置', 'Inspect Profiles')}
                 </Button>
               </>
             )}
@@ -929,6 +1082,9 @@ export function HomePage({
           <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] content-start gap-x-3 divide-y divide-line-subtle">
             {remainingGroups.map((g) => {
               const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
+              const isAuto = AUTO_GROUP_TYPES.has(g.type);
+              const pinnedList = pinnedNodes[g.name] ?? [];
+              const hasPinned = pinnedList.length > 0;
               return (
                 <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
                   <button
@@ -944,17 +1100,29 @@ export function HomePage({
                         )}
                       />
                       <div className="min-w-0 flex-1 overflow-hidden">
-                        <div className="text-xs font-medium text-text cjk-truncate">
-                          {g.name}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-medium text-text cjk-truncate">
+                            {g.name}
+                          </span>
+                          {hasPinned && (
+                            <Star
+                              className="h-3 w-3 shrink-0 text-warn fill-current"
+                              aria-label={t('home.quickSwitch.pinned')}
+                            />
+                          )}
                         </div>
                         <div className="font-mono text-xs text-text-3 cjk-truncate">
                           {g.now || '—'}
                         </div>
                       </div>
                     </div>
-                    <Badge tone="neutral" mono size="xs">
-                      {g.type}
-                    </Badge>
+                    {isAuto ? (
+                      <Badge tone="neutral" mono size="xs">
+                        {g.type}
+                      </Badge>
+                    ) : (
+                      <span aria-hidden="true" />
+                    )}
                     <span
                       className={cn(
                         'font-mono text-xs tabular-nums whitespace-nowrap text-right',
@@ -971,7 +1139,12 @@ export function HomePage({
           </ul>
         ) : (
           <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-xs text-text-faint">
-            <span>当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。</span>
+            <span>
+              {l(
+                '当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。',
+                'Only 1 primary group detected; click any node above to switch immediately.',
+              )}
+            </span>
             <button
               type="button"
               onClick={() =>
@@ -983,7 +1156,7 @@ export function HomePage({
               }
               className="inline-flex min-h-6 items-center gap-1 shrink-0 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
             >
-              <span>测速与管理</span>
+              <span>{l('测速与管理', 'Test & Manage')}</span>
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
@@ -996,20 +1169,32 @@ export function HomePage({
           <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
           <Dialog.Content
             aria-describedby={undefined}
-            className="fixed left-1/2 top-[20%] z-modal w-[calc(100vw-24px)] max-w-[640px] -translate-x-1/2 rounded-xl border border-line-strong bg-overlay p-5 shadow-overlay focus:outline-none space-y-4"
+            className="starline-glass-overlay fixed left-1/2 top-[20%] z-modal w-[calc(100vw-24px)] max-w-[640px] -translate-x-1/2 rounded-xl border border-line-strong bg-overlay p-5 shadow-overlay focus:outline-none space-y-4"
           >
             <div className="flex items-center justify-between gap-3">
               <Dialog.Title className="text-base font-semibold text-text">
-                复制终端代理环境变量
+                {t('home.proxyEnv.title')}
               </Dialog.Title>
               <Dialog.Close asChild>
-                <Button variant="ghost" size="xs" aria-label="关闭对话框" className="h-7 w-7 px-0">
+                <Button variant="ghost" size="xs" aria-label={t('common.closeDialog')} className="h-7 w-7 px-0">
                   <X className="h-4 w-4" />
                 </Button>
               </Dialog.Close>
             </div>
             <p className="text-xs text-text-3 leading-relaxed">
-              当命令行工具（如 <code className="font-mono">git</code>、<code className="font-mono">curl</code>、<code className="font-mono">pnpm</code>）未走系统代理时，复制以下对应终端的命令即可临时接入本地代理端口。
+              {isEn ? (
+                <>
+                  When CLI tools (<code className="font-mono">git</code>,{' '}
+                  <code className="font-mono">curl</code>,{' '}
+                  <code className="font-mono">pnpm</code>) bypass the system proxy, copy the snippet below to route your terminal through the local proxy port.
+                </>
+              ) : (
+                <>
+                  当命令行工具（如 <code className="font-mono">git</code>、
+                  <code className="font-mono">curl</code>、
+                  <code className="font-mono">pnpm</code>）未走系统代理时，复制以下对应终端的命令即可临时接入本地代理端口。
+                </>
+              )}
             </p>
             <ProxyEnvCopy hideHeader proxyUrl={mixedProxyUrl} />
           </Dialog.Content>

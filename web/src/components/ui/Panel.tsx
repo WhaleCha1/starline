@@ -7,9 +7,9 @@ export const panelVariants = cva(
   {
     variants: {
       surface: {
-        raised: 'border-line bg-raised shadow-card',
+        raised: 'border-line bg-raised starline-specular-edge',
         sunken: 'border-line-subtle bg-sunken',
-        overlay: 'border-line-strong bg-overlay shadow-overlay',
+        overlay: 'border-line-strong starline-glass-overlay',
       },
       padding: {
         none: 'p-0',

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
+import { useI18n } from '../../i18n';
 import type { ServiceStatusResponse } from '../../types';
 import { cn } from '../../lib/format';
 import { Badge, Button, ConfirmAction, Panel, PanelHeader } from '../../components/ui';
@@ -28,6 +29,10 @@ export function ServiceTunCard({
   onToggleTun,
   onRefreshGlobal,
 }: ServiceTunCardProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [uwpFamily, setUwpFamily] = useState('');
   const [uwpBusy, setUwpBusy] = useState(false);
   const [uwpResult, setUwpResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -72,7 +77,7 @@ export function ServiceTunCard({
       const res = await api.serviceInstall();
       setInstallConfirmOpen(false);
       if (res.connected) {
-        toast.success(res.message || '增强服务已安装并连接');
+        toast.success(res.message || tr('增强服务已安装并连接', 'Privileged service installed and connected'));
         if (autoEnableTunAfterInstall && onToggleTun) {
           try {
             await onToggleTun(true);
@@ -84,15 +89,23 @@ export function ServiceTunCard({
         toast.success(
           res.message ||
             (autoEnableTunAfterInstall
-              ? '增强服务已安装，连接就绪后可开启 TUN 增强模式'
-              : '增强服务已安装，正在等待服务连接，可稍后点击「重新连接服务」'),
+              ? tr(
+                  '增强服务已安装，连接就绪后可开启 TUN 增强模式',
+                  'Service installed. Enable TUN once connection is ready.',
+                )
+              : tr(
+                  '增强服务已安装，正在等待服务连接，可稍后点击「重连服务」',
+                  'Service installed. Waiting for pipe connection; you can retry Reconnect later.',
+                )),
         );
       }
       onRefreshGlobal();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setInstallError(msg);
-      toast.error(`安装增强服务失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`安装增强服务失败：${msg}`, `Failed to install service: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setInstallPending(false);
     }
@@ -104,12 +117,17 @@ export function ServiceTunCard({
     try {
       const res = await api.serviceUninstall();
       setUninstallConfirmOpen(false);
-      toast.success(res.message || '已卸载增强服务并平滑切回普通内核模式');
+      toast.success(
+        res.message ||
+          tr('已卸载增强服务并平滑切回普通内核模式', 'Service uninstalled; switched back to standard mode'),
+      );
       onRefreshGlobal();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setUninstallError(msg);
-      toast.error(`卸载增强服务失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`卸载增强服务失败：${msg}`, `Failed to uninstall service: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setUninstallPending(false);
     }
@@ -120,15 +138,22 @@ export function ServiceTunCard({
     try {
       const res = await api.serviceReconnect();
       if (res.connected) {
-        toast.success(res.message || '已成功连接增强服务');
+        toast.success(res.message || tr('已成功连接增强服务', 'Connected to privileged service'));
       } else {
-        toast.warning(res.message || '暂未检测到运行中的增强服务管道');
+        toast.warning(
+          res.message ||
+            tr('暂未检测到运行中的增强服务管道', 'No running service pipe detected yet'),
+        );
       }
       onRefreshGlobal();
     } catch (err) {
-      toast.error(`重新连接服务失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-      });
+      toast.error(
+        tr(
+          `重新连接服务失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to reconnect service: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { duration: Infinity },
+      );
     } finally {
       setReconnectPending(false);
     }
@@ -137,9 +162,9 @@ export function ServiceTunCard({
   const handleCopyCommand = async (cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd);
-      toast.success('已复制命令到剪贴板');
+      toast.success(t('common.copied'));
     } catch {
-      toast.error('复制失败，请手动选中复制');
+      toast.error(tr('复制失败，请手动选中复制', 'Copy failed; please copy manually'));
     }
   };
 
@@ -153,13 +178,17 @@ export function ServiceTunCard({
       );
       const text =
         res.message ||
-        (family ? `已为 ${family} 提交回环豁免请求。` : '已提交商店应用回环豁免请求。');
+        (family
+          ? tr(`已为 ${family} 提交回环豁免请求。`, `Submitted loopback exemption for ${family}.`)
+          : tr('已提交商店应用回环豁免请求。', 'Submitted UWP loopback exemption request.'));
       setUwpResult({ ok: true, text });
-      toast.success('回环豁免已执行');
+      toast.success(tr('回环豁免已执行', 'Loopback exemption applied'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setUwpResult({ ok: false, text: msg });
-      toast.error(`执行回环豁免失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`执行回环豁免失败：${msg}`, `Loopback exemption failed: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setUwpBusy(false);
     }
@@ -169,7 +198,12 @@ export function ServiceTunCard({
 
   const handleOpenUpgradeConfirm = () => {
     if (!semverValid) {
-      setUpgradeError('请输入合法的锁定版本号（例如 v1.19.35），禁止传入 URL 或文件路径。');
+      setUpgradeError(
+        tr(
+          '请输入合法的锁定版本号（例如 v1.19.35），禁止传入 URL 或文件路径。',
+          'Enter a valid pinned semver tag (e.g. v1.19.35). URLs and file paths are rejected.',
+        ),
+      );
       return;
     }
     setUpgradeError(null);
@@ -185,29 +219,34 @@ export function ServiceTunCard({
       const res = await api.upgradeKernel({ version: v, confirm: true });
       const finalVer = res.version || v;
       setUpgradeSuccess(
-        `已完成签名校验并升级内核至 ${finalVer}${res.backup_path ? `（旧版本已备份，支持自动回滚）` : ''}。`,
+        tr(
+          `已完成签名校验并升级内核至 ${finalVer}${res.backup_path ? '（旧版本已备份，支持自动回滚）' : ''}。`,
+          `Verified signature and upgraded kernel to ${finalVer}${res.backup_path ? ' (previous version backed up)' : ''}.`,
+        ),
       );
       setUpgradeConfirmOpen(false);
-      toast.success(`内核已升级至 ${finalVer}`);
+      toast.success(tr(`内核已升级至 ${finalVer}`, `Kernel upgraded to ${finalVer}`));
       onRefreshGlobal();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setUpgradeError(msg);
-      toast.error(`内核升级失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`内核升级失败：${msg}`, `Kernel upgrade failed: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setUpgradePending(false);
     }
   };
 
-  const modeLabel = serviceAvailable ? '服务模式' : '便携模式';
+  const modeLabel = serviceAvailable ? tr('服务模式', 'Service') : tr('便携模式', 'Portable');
 
   return (
     <>
       <Panel id="service-tun" padding="md" className="h-auto space-y-4 scroll-mt-16">
         <PanelHeader
           icon={<ShieldCheck className="h-4 w-4" />}
-          title="服务与 TUN"
-          subtitle="管理增强服务、TUN 增强模式与应用回环豁免。"
+          title={t('settings.service.title')}
+          subtitle={t('settings.service.subtitle')}
           meta={
             <div className="flex items-center gap-1.5">
               <Badge
@@ -217,9 +256,9 @@ export function ServiceTunCard({
               >
                 {serviceAvailable
                   ? serviceConnected
-                    ? '服务已连接'
-                    : '服务未就绪'
-                  : '未安装'}
+                    ? tr('服务已连接', 'Connected')
+                    : tr('服务未就绪', 'Disconnected')
+                  : tr('未安装', 'Not installed')}
               </Badge>
               <Badge tone="neutral" size="xs">
                 {modeLabel}
@@ -235,13 +274,22 @@ export function ServiceTunCard({
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="text-sm font-medium text-text">TUN 增强模式</div>
+            <div className="text-sm font-medium text-text">{t('settings.service.tunToggle')}</div>
             <p className="text-xs text-text-3 max-w-[68ch]">
               {serviceAvailable
-                ? '通过增强服务接管系统虚拟网卡流量，免去每次手动授权。'
+                ? tr(
+                    '通过增强服务接管系统虚拟网卡流量，免去每次手动授权。',
+                    'Routes virtual adapter traffic through the privileged service without repeated prompts.',
+                  )
                 : canOneClickInstall
-                  ? '一键安装增强服务后即可直接开启 TUN 模式，无需重启应用。'
-                  : '当前为便携模式，请继续使用系统代理；安装服务后可用。'}
+                  ? tr(
+                      '一键安装增强服务后即可直接开启 TUN 模式，无需重启应用。',
+                      'Install the privileged service once to toggle TUN without restarting Starline.',
+                    )
+                  : tr(
+                      '当前为便携模式，请继续使用系统代理；安装服务后可用。',
+                      'Running in portable mode; install the privileged service to unlock TUN.',
+                    )}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -251,7 +299,7 @@ export function ServiceTunCard({
               onCheckedChange={(checked) => {
                 if (onToggleTun) void onToggleTun(checked);
               }}
-              aria-label="TUN 增强模式"
+              aria-label={t('settings.service.tunToggle')}
               className={cn(
                 'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
                 serviceAvailable && !tunPending ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
@@ -270,7 +318,13 @@ export function ServiceTunCard({
               />
             </Switch.Root>
             <span className="font-mono text-xs text-text-3 w-12 text-right">
-              {!serviceAvailable ? '未安装' : tunPending ? '切换中' : serviceTunEnabled ? '开' : '关'}
+              {!serviceAvailable
+                ? tr('未安装', 'N/A')
+                : tunPending
+                  ? tr('切换中', '...')
+                  : serviceTunEnabled
+                    ? t('common.on')
+                    : t('common.off')}
             </span>
           </div>
         </div>
@@ -281,20 +335,32 @@ export function ServiceTunCard({
             <div className="text-xs font-medium text-text">
               {serviceAvailable
                 ? serviceConnected
-                  ? '增强服务已就绪'
-                  : '增强服务已安装但未连接'
+                  ? tr('增强服务已就绪', 'Privileged service is ready')
+                  : tr('增强服务已安装但未连接', 'Service installed but not connected')
                 : canOneClickInstall
-                  ? '检测到本地服务组件，可一键安装'
-                  : '未检测到可一键安装的服务组件'}
+                  ? tr('检测到本地服务组件，可一键安装', 'Local service binary detected')
+                  : tr('未检测到可一键安装的服务组件', 'Service binary not detected')}
             </div>
             <p className="text-xs text-text-3 leading-relaxed max-w-[68ch]">
               {serviceAvailable
                 ? serviceConnected
-                  ? '若遇到其他代理或虚拟网卡冲突，请先退出旧客户端再开启 TUN。卸载时将平滑切回普通内核模式。'
-                  : '可尝试点击「重新连接服务」主动重探管道，无需重启应用。'
+                  ? tr(
+                      '若遇到其他代理或虚拟网卡冲突，请先退出旧客户端再开启 TUN。卸载时将平滑切回普通内核模式。',
+                      'Exit other VPN/TUN clients before enabling TUN. Uninstalling falls back cleanly to standard mode.',
+                    )
+                  : tr(
+                      '可尝试点击「重连服务」主动重探管道，无需重启应用。',
+                      'Click Reconnect to probe the named pipe without restarting the app.',
+                    )
                 : canOneClickInstall
-                  ? '点击后仅触发一次系统授权确认，自动将服务与内核复制至受保护目录并连接。'
-                  : `组件检测：服务程序 ${svcExeFound === false ? '缺失' : '未确认'} · 内核程序 ${kernelExeFound === false ? '缺失' : '未确认'}。请先补全核心文件或使用下方命令安装。`}
+                  ? tr(
+                      '点击后仅触发一次系统授权确认，自动将服务与内核复制至受保护目录并连接。',
+                      'Triggers a single UAC prompt to install the service and kernel into a protected directory.',
+                    )
+                  : tr(
+                      `组件检测：服务程序 ${svcExeFound === false ? '缺失' : '未确认'} · 内核程序 ${kernelExeFound === false ? '缺失' : '未确认'}。请先补全核心文件或使用下方命令安装。`,
+                      `Check: service ${svcExeFound === false ? 'missing' : 'unknown'} · kernel ${kernelExeFound === false ? 'missing' : 'unknown'}. Restore binaries or use the CLI below.`,
+                    )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -311,7 +377,7 @@ export function ServiceTunCard({
                 }}
               >
                 <Download className="h-3.5 w-3.5" />
-                一键安装增强服务
+                {t('settings.service.install')}
               </Button>
             )}
             {(!serviceAvailable || !serviceConnected) && (
@@ -323,7 +389,7 @@ export function ServiceTunCard({
                 onClick={() => void handleReconnectService()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                重新连接服务
+                {t('settings.service.reconnect')}
               </Button>
             )}
             {serviceAvailable && (
@@ -338,7 +404,7 @@ export function ServiceTunCard({
                 }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                卸载增强服务
+                {t('settings.service.uninstall')}
               </Button>
             )}
           </div>
@@ -349,7 +415,7 @@ export function ServiceTunCard({
           className="space-y-2 border-t border-line-subtle pt-3"
         >
           <summary className="cursor-pointer text-xs font-medium text-text-2 select-none hover:text-text">
-            命令行备选（管理员 PowerShell）
+            {tr('命令行备选（管理员 PowerShell）', 'CLI fallback (Admin PowerShell)')}
           </summary>
           <div className="mt-2 space-y-2">
             {installNote && (
@@ -358,13 +424,13 @@ export function ServiceTunCard({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
                 <div className="min-w-0">
-                  <div className="text-micro text-text-3">安装服务</div>
+                  <div className="text-micro text-text-3">{tr('安装服务', 'Install service')}</div>
                   <code className="block font-mono text-xs text-text cjk-truncate">{installCmd}</code>
                 </div>
                 <Button
                   variant="ghost"
                   size="xs"
-                  aria-label="复制安装命令"
+                  aria-label={tr('复制安装命令', 'Copy install command')}
                   onClick={() => void handleCopyCommand(installCmd)}
                   className="h-7 w-7 px-0 shrink-0"
                 >
@@ -373,13 +439,13 @@ export function ServiceTunCard({
               </div>
               <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
                 <div className="min-w-0">
-                  <div className="text-micro text-text-3">卸载服务</div>
+                  <div className="text-micro text-text-3">{tr('卸载服务', 'Uninstall service')}</div>
                   <code className="block font-mono text-xs text-text cjk-truncate">{uninstallCmd}</code>
                 </div>
                 <Button
                   variant="ghost"
                   size="xs"
-                  aria-label="复制卸载命令"
+                  aria-label={tr('复制卸载命令', 'Copy uninstall command')}
                   onClick={() => void handleCopyCommand(uninstallCmd)}
                   className="h-7 w-7 px-0 shrink-0"
                 >
@@ -393,16 +459,22 @@ export function ServiceTunCard({
         <div className="flex items-start gap-2.5 rounded-lg bg-warn-soft/50 px-3.5 py-2.5 text-xs text-text-2 leading-relaxed">
           <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
           <p className="max-w-[68ch]">
-            <span className="font-semibold text-warn">安全提示：</span>
-            当前版本尚未配置商业代码签名，Windows 首次运行或安装增强服务时可能提示未知发布者；请仅从官方发布渠道获取并核对发布页提供的校验值后继续。
+            <span className="font-semibold text-warn">{tr('安全提示：', 'Security note: ')}</span>
+            {tr(
+              '当前版本尚未配置商业代码签名，Windows 首次运行或安装增强服务时可能提示未知发布者；请仅从官方发布渠道获取并核对发布页提供的校验值后继续。',
+              'This build is unsigned; Windows may show an unknown publisher warning on first launch or service install. Always verify SHA-256 checksums from the official release.',
+            )}
           </p>
         </div>
 
         <div className="space-y-2 border-t border-line-subtle pt-3">
           <div>
-            <div className="text-xs font-medium text-text">商店应用回环豁免</div>
+            <div className="text-xs font-medium text-text">{t('settings.service.uwpExempt')}</div>
             <p className="text-xs text-text-3 max-w-[68ch]">
-              Windows 商店等系统应用默认无法访问本机代理端口，按需通过增强服务执行回环豁免。
+              {tr(
+                'Windows 商店等系统应用默认无法访问本机代理端口，按需通过增强服务执行回环豁免。',
+                'Microsoft Store and UWP apps block loopback by default; exempt them on demand via the service.',
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -411,8 +483,8 @@ export function ServiceTunCard({
               value={uwpFamily}
               disabled={!serviceAvailable || uwpBusy}
               onChange={(e) => setUwpFamily(e.target.value)}
-              placeholder="可选：应用包名（留空按默认处理）"
-              aria-label="应用包名"
+              placeholder={tr('可选：应用包名（留空按默认处理）', 'Optional package family name')}
+              aria-label={tr('应用包名', 'Package family name')}
               className="h-8 flex-1 min-w-[220px] rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint disabled:opacity-50"
             />
             <Button
@@ -422,7 +494,7 @@ export function ServiceTunCard({
               disabled={!serviceAvailable}
               onClick={() => void handleUwpExempt()}
             >
-              执行回环豁免
+              {t('settings.service.uwpExempt')}
             </Button>
           </div>
           {uwpResult && (
@@ -441,18 +513,26 @@ export function ServiceTunCard({
       <Panel id="kernel-upgrade" padding="md" className="h-auto space-y-3">
         <PanelHeader
           icon={<ArrowUpCircle className="h-4 w-4" />}
-          title="内核升级"
-          subtitle="仅支持锁定版本号，经增强服务执行签名校验与自动回滚。"
+          title={tr('内核升级', 'Kernel upgrade')}
+          subtitle={tr(
+            '仅支持锁定版本号，经增强服务执行签名校验与自动回滚。',
+            'Pinned version tags only; verified via Ed25519 signature with automatic rollback.',
+          )}
           meta={
             <Badge tone={serviceAvailable ? 'accent' : 'neutral'} size="xs">
-              {serviceAvailable ? '签名校验与自动回滚' : '安装服务后可用'}
+              {serviceAvailable
+                ? tr('签名校验与自动回滚', 'Signed & rollback-safe')
+                : tr('安装服务后可用', 'Requires service')}
             </Badge>
           }
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
           <p className="text-xs text-text-3 leading-relaxed flex-1 min-w-[220px] max-w-[68ch]">
-            不支持传入自定义地址或本地文件路径。预检或启动失败时将自动回滚至升级前版本。
+            {tr(
+              '不支持传入自定义地址或本地文件路径。预检或启动失败时将自动回滚至升级前版本。',
+              'Custom URLs and local paths are rejected. Failed upgrades roll back automatically.',
+            )}
           </p>
           <div className="flex items-center gap-2 shrink-0">
             <input
@@ -463,8 +543,8 @@ export function ServiceTunCard({
                 setUpgradeVersion(e.target.value);
                 if (upgradeError) setUpgradeError(null);
               }}
-              placeholder="例如 v1.19.35"
-              aria-label="目标内核版本号"
+              placeholder={tr('例如 v1.19.35', 'e.g. v1.19.35')}
+              aria-label={tr('目标内核版本号', 'Target kernel version')}
               className="h-8 w-36 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint disabled:opacity-50"
             />
             <Button
@@ -474,14 +554,14 @@ export function ServiceTunCard({
               disabled={!serviceAvailable || !upgradeVersion.trim()}
               onClick={handleOpenUpgradeConfirm}
             >
-              校验并升级
+              {tr('校验并升级', 'Verify & upgrade')}
             </Button>
           </div>
         </div>
 
         {!serviceAvailable && (
           <p className="text-xs text-text-faint max-w-[68ch]">
-            安装服务后可用。
+            {tr('安装服务后可用。', 'Available after installing the privileged service.')}
           </p>
         )}
         {upgradeError && (
@@ -499,14 +579,18 @@ export function ServiceTunCard({
       <ConfirmAction
         open={installConfirmOpen}
         onOpenChange={setInstallConfirmOpen}
-        title="一键安装增强服务"
+        title={t('settings.service.install')}
         pending={installPending}
         error={installError}
-        confirmLabel="授权并安装"
+        confirmLabel={tr('授权并安装', 'Authorize & install')}
+        cancelLabel={t('common.cancel')}
         description={
           <div className="space-y-3">
             <p className="max-w-[68ch]">
-              即将触发一次系统授权确认，安装并启动增强服务。
+              {tr(
+                '即将触发一次系统授权确认，安装并启动增强服务。',
+                'Triggers a single UAC prompt to install and start the privileged service.',
+              )}
             </p>
             <label className="flex items-center gap-2 rounded-lg bg-sunken px-3 py-2 text-xs font-medium text-text cursor-pointer select-none">
               <input
@@ -516,37 +600,57 @@ export function ServiceTunCard({
                 onChange={(e) => setAutoEnableTunAfterInstall(e.target.checked)}
                 className="h-4 w-4 rounded border-line bg-raised accent-accent cursor-pointer"
               />
-              <span>安装完成后自动开启 TUN</span>
+              <span>{tr('安装完成后自动开启 TUN', 'Enable TUN after install')}</span>
             </label>
           </div>
         }
-        impact="安装器会将服务与内核复制至受保护的系统目录，完成后自动连接，无需重启应用。"
+        impact={tr(
+          '安装器会将服务与内核复制至受保护的系统目录，完成后自动连接，无需重启应用。',
+          'Copies the service and kernel into a protected system folder and connects automatically.',
+        )}
         onConfirm={handleInstallService}
       />
 
       <ConfirmAction
         open={uninstallConfirmOpen}
         onOpenChange={setUninstallConfirmOpen}
-        title="确认卸载增强服务"
+        title={t('settings.service.uninstall')}
         tone="warn"
         pending={uninstallPending}
         error={uninstallError}
-        confirmLabel="授权并卸载"
-        description="即将先关闭 TUN 增强模式，再触发一次系统授权确认卸载增强服务并清理系统目录。"
-        impact="卸载后将自动平滑切回普通模式，系统代理功能不受影响。"
+        confirmLabel={tr('授权并卸载', 'Authorize & uninstall')}
+        cancelLabel={t('common.cancel')}
+        description={tr(
+          '即将先关闭 TUN 增强模式，再触发一次系统授权确认卸载增强服务并清理系统目录。',
+          'Disables TUN first, then requests UAC elevation to uninstall the service and clean up.',
+        )}
+        impact={tr(
+          '卸载后将自动平滑切回普通模式，系统代理功能不受影响。',
+          'Smoothly falls back to standard mode; system proxy remains functional.',
+        )}
         onConfirm={handleUninstallService}
       />
 
       <ConfirmAction
         open={upgradeConfirmOpen}
         onOpenChange={setUpgradeConfirmOpen}
-        title={`确认升级内核至 ${upgradeVersion.trim()}`}
+        title={tr(
+          `确认升级内核至 ${upgradeVersion.trim()}`,
+          `Upgrade kernel to ${upgradeVersion.trim()}?`,
+        )}
         tone="warn"
         pending={upgradePending}
         error={upgradeError}
-        confirmLabel="确认校验并升级"
-        description="将由增强服务拉取官方签名清单，完成签名校验与自动回滚保护后替换内核。"
-        impact="替换前自动备份旧版本；若预检或启动失败将自动回滚。"
+        confirmLabel={tr('确认校验并升级', 'Verify & upgrade')}
+        cancelLabel={t('common.cancel')}
+        description={tr(
+          '将由增强服务拉取官方签名清单，完成签名校验与自动回滚保护后替换内核。',
+          'The service downloads the signed manifest, verifies signatures, and replaces the kernel.',
+        )}
+        impact={tr(
+          '替换前自动备份旧版本；若预检或启动失败将自动回滚。',
+          'Backs up the previous binary first and rolls back automatically if startup fails.',
+        )}
         onConfirm={handleConfirmUpgrade}
       />
     </>

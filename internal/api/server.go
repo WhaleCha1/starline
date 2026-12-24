@@ -303,6 +303,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/profiles/{id}/refresh", s.handleRefreshProfile)
 	s.mux.HandleFunc("GET /api/profiles/{id}/overrides", s.handleGetProfileOverrides)
 	s.mux.HandleFunc("PUT /api/profiles/{id}/overrides", s.handlePutProfileOverrides)
+	s.mux.HandleFunc("POST /api/profiles/active/quick-rule", s.handleQuickRule)
+
+	// Custom theme CSS & local safe assets
+	s.mux.HandleFunc("GET /api/theme/status", s.handleThemeStatus)
+	s.mux.HandleFunc("GET /api/theme/custom.css", s.handleGetCustomCSS)
+	s.mux.HandleFunc("PUT /api/theme/custom.css", s.handlePutCustomCSS)
+	s.mux.HandleFunc("DELETE /api/theme/custom.css", s.handleDeleteCustomCSS)
+	s.mux.HandleFunc("GET /api/theme/assets/{name}", s.handleGetThemeAsset)
+	s.mux.HandleFunc("POST /api/theme/assets", s.handleUploadThemeAsset)
+	s.mux.HandleFunc("DELETE /api/theme/assets/{name}", s.handleDeleteThemeAsset)
 
 	s.mux.HandleFunc("GET /api/kernel/status", s.handleKernelStatus)
 	s.mux.HandleFunc("POST /api/kernel/start", s.handleKernelStart)

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { ChevronDown, ChevronRight, Loader2, Save, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, Plus, Save, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
+import { useI18n } from '../../i18n';
 import type { LogLevel, OverridePreset, ProfileItem, ProfileTypedPatch } from '../../types';
 import { cn } from '../../lib/format';
 import { Badge, Button, Select } from '../../components/ui';
@@ -16,14 +17,14 @@ export interface OverridesDrawerProps {
 }
 
 const REGION_CHIPS = [
-  { id: 'HK', label: '香港 HK' },
-  { id: 'TW', label: '台湾 TW' },
-  { id: 'SG', label: '新加坡 SG' },
-  { id: 'JP', label: '日本 JP' },
-  { id: 'US', label: '美国 US' },
-  { id: 'KR', label: '韩国 KR' },
-  { id: 'GB', label: '英国 GB' },
-  { id: 'DE', label: '德国 DE' },
+  { id: 'HK', zh: '香港 HK', en: 'Hong Kong HK' },
+  { id: 'TW', zh: '台湾 TW', en: 'Taiwan TW' },
+  { id: 'SG', zh: '新加坡 SG', en: 'Singapore SG' },
+  { id: 'JP', zh: '日本 JP', en: 'Japan JP' },
+  { id: 'US', zh: '美国 US', en: 'United States US' },
+  { id: 'KR', zh: '韩国 KR', en: 'South Korea KR' },
+  { id: 'GB', zh: '英国 GB', en: 'United Kingdom GB' },
+  { id: 'DE', zh: '德国 DE', en: 'Germany DE' },
 ] as const;
 
 const PROTOCOL_CHIPS = [
@@ -37,17 +38,10 @@ const PROTOCOL_CHIPS = [
   { id: 'anytls', label: 'AnyTLS' },
 ] as const;
 
-const LOG_LEVEL_OPTIONS = [
-  { value: '', label: '沿用预设' },
-  { value: 'debug', label: '详细' },
-  { value: 'info', label: '常规' },
-  { value: 'warn', label: '警告' },
-  { value: 'error', label: '仅错误' },
-] as const;
-
 interface OverrideSnapshot {
   preset: OverridePreset;
   patch: ProfileTypedPatch;
+  prependRules: string[];
   customYaml: string;
 }
 
@@ -70,6 +64,14 @@ function sameSortedList(a: string[] | undefined, b: string[] | undefined): boole
   return true;
 }
 
+function sameOrderedList(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function countOverrideChanges(curr: OverrideSnapshot, base: OverrideSnapshot): number {
   let n = 0;
   if (curr.preset !== base.preset) n += 1;
@@ -81,6 +83,7 @@ function countOverrideChanges(curr: OverrideSnapshot, base: OverrideSnapshot): n
   if ((curr.patch.log_level || undefined) !== (base.patch.log_level || undefined)) n += 1;
   if (Boolean(curr.patch.allow_lan) !== Boolean(base.patch.allow_lan)) n += 1;
   if (Boolean(curr.patch.ipv6) !== Boolean(base.patch.ipv6)) n += 1;
+  if (!sameOrderedList(curr.prependRules, base.prependRules)) n += 1;
   if (curr.customYaml !== base.customYaml) n += 1;
   return n;
 }
@@ -96,6 +99,10 @@ export function OverridesDrawer({
   onSaved,
   onPortConflict,
 }: OverridesDrawerProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savingAction, setSavingAction] = useState<'save' | 'apply' | null>(null);
@@ -103,10 +110,24 @@ export function OverridesDrawer({
   const [error, setError] = useState<string | null>(null);
   const [preset, setPreset] = useState<OverridePreset>('balanced');
   const [patch, setPatch] = useState<ProfileTypedPatch>({});
+  const [prependRules, setPrependRules] = useState<string[]>([]);
+  const [newRuleInput, setNewRuleInput] = useState('');
+  const [newRuleError, setNewRuleError] = useState<string | null>(null);
   const [customYaml, setCustomYaml] = useState('');
   const [baseline, setBaseline] = useState<OverrideSnapshot | null>(null);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [yamlExpanded, setYamlExpanded] = useState(false);
+
+  const logLevelOptions = useMemo(
+    () => [
+      { value: '', label: tr('沿用预设', 'Use preset') },
+      { value: 'debug', label: tr('详细', 'Debug') },
+      { value: 'info', label: tr('常规', 'Info') },
+      { value: 'warn', label: tr('警告', 'Warn') },
+      { value: 'error', label: tr('仅错误', 'Error') },
+    ],
+    [isEn],
+  );
 
   const profileId = profile?.id ?? null;
 
@@ -114,6 +135,8 @@ export function OverridesDrawer({
     if (!profileId) {
       setBaseline(null);
       setConfirmDiscardOpen(false);
+      setNewRuleInput('');
+      setNewRuleError(null);
       return;
     }
     let cancelled = false;
@@ -124,6 +147,8 @@ export function OverridesDrawer({
     setError(null);
     setConfirmDiscardOpen(false);
     setYamlExpanded(false);
+    setNewRuleInput('');
+    setNewRuleError(null);
 
     const load = async () => {
       try {
@@ -131,13 +156,18 @@ export function OverridesDrawer({
         if (cancelled) return;
         const nextPreset: OverridePreset = res.preset || 'balanced';
         const nextPatch = res.patch ?? {};
+        const nextPrepend = Array.isArray(nextPatch.prepend_rules)
+          ? [...nextPatch.prepend_rules]
+          : [];
         const nextYaml = res.custom_yaml ?? '';
         setPreset(nextPreset);
         setPatch(clonePatch(nextPatch));
+        setPrependRules(nextPrepend);
         setCustomYaml(nextYaml);
         setBaseline({
           preset: nextPreset,
           patch: clonePatch(nextPatch),
+          prependRules: [...nextPrepend],
           customYaml: nextYaml,
         });
         if (nextYaml.trim() !== '') {
@@ -146,7 +176,12 @@ export function OverridesDrawer({
       } catch (err) {
         if (cancelled || ctrl.signal.aborted) return;
         const msg = err instanceof Error ? err.message : String(err);
-        setLoadError(`无法读取当前覆写配置：${msg}（为防止覆盖原有设置，已暂停保存）`);
+        setLoadError(
+          tr(
+            `无法读取当前覆写配置：${msg}（为防止覆盖原有设置，已暂停保存）`,
+            `Failed to load overrides: ${msg} (saving paused to avoid overwriting existing settings)`,
+          ),
+        );
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -161,8 +196,8 @@ export function OverridesDrawer({
 
   const dirtyCount = useMemo(() => {
     if (!baseline || loading || loadError) return 0;
-    return countOverrideChanges({ preset, patch, customYaml }, baseline);
-  }, [baseline, loading, loadError, preset, patch, customYaml]);
+    return countOverrideChanges({ preset, patch, prependRules, customYaml }, baseline);
+  }, [baseline, loading, loadError, preset, patch, prependRules, customYaml]);
 
   const isDirty = dirtyCount > 0;
 
@@ -176,9 +211,41 @@ export function OverridesDrawer({
     if (!baseline) return;
     setPreset(baseline.preset);
     setPatch(clonePatch(baseline.patch));
+    setPrependRules([...baseline.prependRules]);
     setCustomYaml(baseline.customYaml);
+    setNewRuleInput('');
+    setNewRuleError(null);
     setError(null);
     setConfirmDiscardOpen(false);
+  };
+
+  const handleAddPrependRule = () => {
+    const trimmed = newRuleInput.trim();
+    if (!trimmed) return;
+    if (/[\r\n\0]/.test(trimmed)) {
+      setNewRuleError(tr('规则不能包含换行或控制字符', 'Rule must not contain newlines or control characters'));
+      return;
+    }
+    if (trimmed.split(',').length < 2) {
+      setNewRuleError(
+        tr(
+          '请输入有效规则格式，例如 DOMAIN-SUFFIX,example.com,DIRECT',
+          'Use a valid Mihomo rule format, e.g. DOMAIN-SUFFIX,example.com,DIRECT',
+        ),
+      );
+      return;
+    }
+    if (prependRules.includes(trimmed)) {
+      setNewRuleError(tr('该规则已存在', 'This rule already exists'));
+      return;
+    }
+    setPrependRules((prev) => [trimmed, ...prev]);
+    setNewRuleInput('');
+    setNewRuleError(null);
+  };
+
+  const handleRemovePrependRule = (rule: string) => {
+    setPrependRules((prev) => prev.filter((item) => item !== rule));
   };
 
   const requestClose = () => {
@@ -195,16 +262,26 @@ export function OverridesDrawer({
     setSavingAction(applyNow ? 'apply' : 'save');
     setError(null);
     try {
+      const nextPatch: ProfileTypedPatch = {
+        ...patch,
+        prepend_rules: prependRules,
+      };
       const res = await api.updateProfileOverrides(profile.id, {
         preset,
-        patch,
+        patch: nextPatch,
         custom_yaml: customYaml,
         apply: applyNow,
       });
       if (res.reload_error) {
-        toast.warning(`覆写已保存，但重载提示：${res.reload_error}`);
+        toast.warning(
+          tr(`覆写已保存，但重载提示：${res.reload_error}`, `Overrides saved, reload warning: ${res.reload_error}`),
+        );
       } else {
-        toast.success(applyNow ? '覆写已保存并重新编译生效' : '覆写规则已保存');
+        toast.success(
+          applyNow
+            ? tr('覆写已保存并重新编译生效', 'Overrides saved and applied')
+            : tr('覆写规则已保存', 'Overrides saved'),
+        );
       }
       setConfirmDiscardOpen(false);
       setBaseline(null);
@@ -245,21 +322,21 @@ export function OverridesDrawer({
               if (!saving) setConfirmDiscardOpen(true);
             }
           }}
-          className="fixed inset-y-0 right-0 z-drawer flex w-full max-w-[540px] flex-col border-l border-line-strong bg-overlay shadow-overlay focus:outline-none"
+          className="starline-glass-overlay fixed inset-y-0 right-0 z-drawer flex w-full max-w-[540px] flex-col border-l border-line-strong shadow-overlay focus:outline-none"
         >
           <div className="flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-4 shrink-0">
             <div className="min-w-0">
               <Dialog.Title className="text-base font-semibold text-text cjk-truncate">
-                覆写与优化 · {profile?.name}
+                {t('profiles.overridesDrawer.title')} · {profile?.name}
               </Dialog.Title>
               <p className="text-xs text-text-3 max-w-[68ch]">
-                声明式合并，无脚本风险；保存前自动校验并支持一键回滚。
+                {t('profiles.overridesDrawer.subtitle')}
               </p>
             </div>
             <Button
               variant="ghost"
               size="xs"
-              aria-label="关闭抽屉"
+              aria-label={t('common.closeDrawer')}
               disabled={saving}
               onClick={requestClose}
               className="h-7 w-7 px-0"
@@ -272,7 +349,7 @@ export function OverridesDrawer({
             {loading ? (
               <div className="flex items-center justify-center py-12 text-xs text-text-3 gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                正在读取覆写配置…
+                {t('common.loading')}
               </div>
             ) : loadError ? (
               <div className="rounded-md bg-err-soft px-3 py-3 text-xs text-err">
@@ -282,7 +359,9 @@ export function OverridesDrawer({
               <>
                 {/* Preset */}
                 <section className="space-y-2">
-                  <div className="text-xs font-semibold text-text">优化预设</div>
+                  <div className="text-xs font-semibold text-text">
+                    {t('profiles.overridesDrawer.preset')}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
@@ -295,9 +374,14 @@ export function OverridesDrawer({
                           : 'border-line bg-sunken hover:border-line-strong',
                       )}
                     >
-                      <div className="text-xs font-semibold text-text">均衡（Balanced）</div>
+                      <div className="text-xs font-semibold text-text">
+                        {t('profiles.overridesDrawer.presetBalanced')}
+                      </div>
                       <p className="text-xs text-text-3">
-                        并发握手、统一测速、基础保活与私网嗅探豁免。
+                        {tr(
+                          '并发握手、统一测速、基础保活与私网嗅探豁免。',
+                          'Concurrent handshake, unified delay, basic keep-alive, and LAN sniffing bypass.',
+                        )}
                       </p>
                     </button>
                     <button
@@ -312,19 +396,100 @@ export function OverridesDrawer({
                       )}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-xs font-semibold text-text">长连接稳定</span>
-                        <Badge tone="accent" size="xs">推荐</Badge>
+                        <span className="text-xs font-semibold text-text">
+                          {t('profiles.overridesDrawer.presetLongConn')}
+                        </span>
+                        <Badge tone="accent" size="xs">{tr('推荐', 'Recommended')}</Badge>
                       </div>
                       <p className="text-xs text-text-3">
-                        补充 gRPC 心跳与更严格的 DNS/前置防休眠策略。
+                        {tr(
+                          '补充 gRPC 心跳与更严格的 DNS/前置防休眠策略。',
+                          'Adds gRPC keep-alive and stricter DNS/proxy anti-idle tuning.',
+                        )}
                       </p>
                     </button>
                   </div>
                 </section>
 
+                {/* Prepend Custom Routing Rules */}
+                <section className="space-y-2.5 border-t border-line-subtle pt-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-text">
+                      {t('profiles.overridesDrawer.prependRules')}
+                    </div>
+                    <Badge tone="neutral" mono size="xs">
+                      {prependRules.length}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-text-3 max-w-[68ch]">
+                    {t('profiles.overridesDrawer.prependRulesHint')}
+                  </p>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newRuleInput}
+                      onChange={(e) => {
+                        setNewRuleInput(e.target.value);
+                        if (newRuleError) setNewRuleError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                          e.preventDefault();
+                          handleAddPrependRule();
+                        }
+                      }}
+                      placeholder={t('profiles.overridesDrawer.prependRulesPlaceholder')}
+                      aria-label={t('profiles.overridesDrawer.prependRules')}
+                      className="h-8 flex-1 min-w-0 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={!newRuleInput.trim()}
+                      onClick={handleAddPrependRule}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      {t('profiles.overridesDrawer.addRule')}
+                    </Button>
+                  </div>
+                  {newRuleError && <p className="text-micro text-err">{newRuleError}</p>}
+
+                  {prependRules.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-line bg-sunken/50 px-3 py-3 text-xs text-text-faint">
+                      {t('profiles.overridesDrawer.prependRulesEmpty')}
+                    </div>
+                  ) : (
+                    <ul className="divide-y divide-line-subtle rounded-lg border border-line bg-sunken/60 max-h-52 overflow-y-auto">
+                      {prependRules.map((rule, idx) => (
+                        <li
+                          key={`${rule}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2"
+                        >
+                          <code className="font-mono text-xs text-text break-all min-w-0 flex-1">
+                            {rule}
+                          </code>
+                          <button
+                            type="button"
+                            aria-label={t('profiles.overridesDrawer.removeRule')}
+                            title={t('profiles.overridesDrawer.removeRule')}
+                            onClick={() => handleRemovePrependRule(rule)}
+                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-3 hover:bg-err-soft/70 hover:text-err transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
                 {/* Node Filter Chips */}
                 <section className="space-y-3 border-t border-line-subtle pt-4">
-                  <div className="text-xs font-semibold text-text">节点过滤（排除不需要的节点）</div>
+                  <div className="text-xs font-semibold text-text">
+                    {tr('节点过滤（排除不需要的节点）', 'Node filters (exclude unwanted nodes)')}
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
@@ -339,7 +504,7 @@ export function OverridesDrawer({
                           : 'border-line bg-sunken text-text-2 hover:border-line-strong',
                       )}
                     >
-                      排除高倍率（≥2x）
+                      {tr('排除高倍率（≥2x）', 'Exclude high rate (≥2x)')}
                     </button>
                     <button
                       type="button"
@@ -354,12 +519,12 @@ export function OverridesDrawer({
                           : 'border-line bg-sunken text-text-2 hover:border-line-strong',
                       )}
                     >
-                      排除低倍率（0.x）
+                      {tr('排除低倍率（0.x）', 'Exclude low rate (0.x)')}
                     </button>
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="text-xs text-text-3">排除地区</div>
+                    <div className="text-xs text-text-3">{tr('排除地区', 'Exclude regions')}</div>
                     <div className="flex flex-wrap gap-1.5">
                       {REGION_CHIPS.map((r) => {
                         const active = (patch.exclude_regions ?? []).includes(r.id);
@@ -381,7 +546,7 @@ export function OverridesDrawer({
                                 : 'border-line bg-sunken text-text-2 hover:border-line-strong',
                             )}
                           >
-                            {r.label}
+                            {isEn ? r.en : r.zh}
                           </button>
                         );
                       })}
@@ -389,7 +554,7 @@ export function OverridesDrawer({
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="text-xs text-text-3">排除协议</div>
+                    <div className="text-xs text-text-3">{tr('排除协议', 'Exclude protocols')}</div>
                     <div className="flex flex-wrap gap-1.5">
                       {PROTOCOL_CHIPS.map((pr) => {
                         const active = (patch.exclude_protocols ?? []).includes(pr.id);
@@ -421,15 +586,19 @@ export function OverridesDrawer({
 
                 {/* Form-level Typed Patch */}
                 <section className="space-y-3 border-t border-line-subtle pt-4">
-                  <div className="text-xs font-semibold text-text">表单级参数覆写</div>
+                  <div className="text-xs font-semibold text-text">
+                    {tr('表单级参数覆写', 'Typed parameter overrides')}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <label className="space-y-1">
-                      <span className="text-xs text-text-3">本地代理端口</span>
+                      <span className="text-xs text-text-3">
+                        {tr('本地代理端口', 'Local proxy port')}
+                      </span>
                       <input
                         type="number"
                         min={1024}
                         max={65535}
-                        placeholder="留空沿用默认"
+                        placeholder={tr('留空沿用默认', 'Leave blank for default')}
                         value={patch.mixed_port ?? ''}
                         onChange={(e) =>
                           setPatch((p) => ({
@@ -441,7 +610,9 @@ export function OverridesDrawer({
                       />
                     </label>
                     <div className="space-y-1">
-                      <span className="block text-xs text-text-3">内核日志级别</span>
+                      <span className="block text-xs text-text-3">
+                        {tr('内核日志级别', 'Kernel log level')}
+                      </span>
                       <Select
                         value={patch.log_level ?? ''}
                         onValueChange={(val) =>
@@ -450,23 +621,30 @@ export function OverridesDrawer({
                             log_level: val ? (val as LogLevel) : undefined,
                           }))
                         }
-                        options={LOG_LEVEL_OPTIONS}
+                        options={logLevelOptions}
                         size="sm"
-                        ariaLabel="内核日志级别"
-                        placeholder="沿用预设"
+                        ariaLabel={tr('内核日志级别', 'Kernel log level')}
+                        placeholder={tr('沿用预设', 'Use preset')}
                       />
                     </div>
                   </div>
 
                   <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
                     <div>
-                      <div className="text-xs font-medium text-text">允许局域网连接</div>
-                      <div className="text-xs text-text-faint">开启后同局域网设备可接入本地代理端口</div>
+                      <div className="text-xs font-medium text-text">
+                        {tr('允许局域网连接', 'Allow LAN connections')}
+                      </div>
+                      <div className="text-xs text-text-faint">
+                        {tr(
+                          '开启后同局域网设备可接入本地代理端口',
+                          'Allows devices on the same LAN to connect to the local proxy port',
+                        )}
+                      </div>
                     </div>
                     <Switch.Root
                       checked={Boolean(patch.allow_lan)}
                       onCheckedChange={(v) => setPatch((p) => ({ ...p, allow_lan: v }))}
-                      aria-label="允许局域网连接"
+                      aria-label={tr('允许局域网连接', 'Allow LAN connections')}
                       className={cn(
                         'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
                         patch.allow_lan
@@ -487,13 +665,20 @@ export function OverridesDrawer({
 
                   <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
                     <div>
-                      <div className="text-xs font-medium text-text">启用 IPv6 路由</div>
-                      <div className="text-xs text-text-faint">如遇双栈泄漏或连接异常建议保持关闭</div>
+                      <div className="text-xs font-medium text-text">
+                        {tr('启用 IPv6 路由', 'Enable IPv6 routing')}
+                      </div>
+                      <div className="text-xs text-text-faint">
+                        {tr(
+                          '如遇双栈泄漏或连接异常建议保持关闭',
+                          'Keep disabled if you see dual-stack leaks or connectivity drops',
+                        )}
+                      </div>
                     </div>
                     <Switch.Root
                       checked={Boolean(patch.ipv6)}
                       onCheckedChange={(v) => setPatch((p) => ({ ...p, ipv6: v }))}
-                      aria-label="启用 IPv6 路由"
+                      aria-label={tr('启用 IPv6 路由', 'Enable IPv6 routing')}
                       className={cn(
                         'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
                         patch.ipv6
@@ -526,18 +711,24 @@ export function OverridesDrawer({
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5 text-text-3" />
                     )}
-                    高级：自定义 YAML 合并
+                    {t('profiles.overridesDrawer.customYaml')}
                   </button>
                   {yamlExpanded && (
                     <div className="space-y-1.5">
                       <p className="text-xs text-text-faint max-w-[68ch]">
-                        按 <code className="font-mono">name</code> 深度合并至基础配置；保存时将执行安全不变量校验，失败会自动回滚。
+                        {tr(
+                          '按 name 深度合并至基础配置；保存时将执行安全不变量校验，失败会自动回滚。',
+                          'Deep-merged by name into the base profile. Safety invariants are checked on save with automatic rollback.',
+                        )}
                       </p>
                       <textarea
                         rows={8}
                         value={customYaml}
                         onChange={(e) => setCustomYaml(e.target.value)}
-                        placeholder="# 仅编写需要追加或覆写的 YAML 片段&#10;rules:&#10;  - DOMAIN-SUFFIX,example.com,DIRECT"
+                        placeholder={tr(
+                          '# 仅编写需要追加或覆写的 YAML 片段\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT',
+                          '# Only write YAML snippets to append or override\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT',
+                        )}
                         className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
                       />
                     </div>
@@ -557,7 +748,7 @@ export function OverridesDrawer({
             {confirmDiscardOpen ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/60 px-3 py-2">
                 <span className="text-xs font-medium text-warn tabular-nums">
-                  放弃未保存的 {dirtyCount} 项修改？
+                  {t('profiles.overridesDrawer.unsavedTitle')} ({dirtyCount})
                 </span>
                 <div className="flex items-center gap-2">
                   <Button
@@ -566,7 +757,7 @@ export function OverridesDrawer({
                     onClick={() => setConfirmDiscardOpen(false)}
                     className="h-7 px-2.5 text-xs"
                   >
-                    继续编辑
+                    {tr('继续编辑', 'Keep editing')}
                   </Button>
                   <Button
                     variant="danger"
@@ -577,14 +768,14 @@ export function OverridesDrawer({
                     }}
                     className="h-7 px-2.5 text-xs"
                   >
-                    放弃并关闭
+                    {t('common.discard')}
                   </Button>
                 </div>
               </div>
             ) : isDirty ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/45 px-3 py-1.5">
                 <span className="text-xs font-medium text-warn tabular-nums">
-                  {dirtyCount} 项未保存更改
+                  {t('common.unsavedCount', { count: dirtyCount })}
                 </span>
                 <Button
                   variant="ghost"
@@ -593,14 +784,14 @@ export function OverridesDrawer({
                   onClick={handleDiscardDraft}
                   className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
                 >
-                  放弃
+                  {t('common.discard')}
                 </Button>
               </div>
             ) : null}
 
             <div className="flex items-center justify-end gap-2">
               <Button variant="ghost" size="sm" disabled={saving} onClick={requestClose}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="secondary"
@@ -609,7 +800,7 @@ export function OverridesDrawer({
                 disabled={saving || loading || Boolean(loadError)}
                 onClick={() => void handleSave(false)}
               >
-                仅保存
+                {t('common.saveOnly')}
               </Button>
               <Button
                 variant="solid"
@@ -619,7 +810,7 @@ export function OverridesDrawer({
                 onClick={() => void handleSave(true)}
               >
                 <Save className="h-3.5 w-3.5" />
-                保存并应用
+                {t('common.applyNow')}
               </Button>
             </div>
           </div>

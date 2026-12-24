@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
+import { useI18n } from '../../i18n';
 import type { AssetStatusItem, LogLevel, RuntimeConfigResponse } from '../../types';
 import { formatBytes } from '../../lib/format';
 import {
@@ -26,21 +27,25 @@ export interface AssetsCardProps {
   onRuntimeChanged: () => void;
 }
 
-const LOG_LEVEL_OPTIONS: Array<{ value: LogLevel; label: string }> = [
-  { value: 'debug', label: '详细' },
-  { value: 'info', label: '常规' },
-  { value: 'warn', label: '警告' },
-  { value: 'error', label: '仅错误' },
-];
-
-const LOG_LEVEL_LABELS: Record<LogLevel, string> = {
-  debug: '详细',
-  info: '常规',
-  warn: '警告',
-  error: '仅错误',
-};
-
 export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
+  const logLevelOptions: Array<{ value: LogLevel; label: string }> = [
+    { value: 'debug', label: tr('详细', 'Debug') },
+    { value: 'info', label: tr('常规', 'Info') },
+    { value: 'warn', label: tr('警告', 'Warn') },
+    { value: 'error', label: tr('仅错误', 'Error') },
+  ];
+
+  const logLevelLabels: Record<LogLevel, string> = {
+    debug: tr('详细', 'Debug'),
+    info: tr('常规', 'Info'),
+    warn: tr('警告', 'Warn'),
+    error: tr('仅错误', 'Error'),
+  };
+
   const [assets, setAssets] = useState<AssetStatusItem[]>([]);
   const [assetsDir, setAssetsDir] = useState('');
   const [assetsSyncing, setAssetsSyncing] = useState(false);
@@ -79,11 +84,15 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
     try {
       const res = await api.syncAssets();
       setAssets(res.assets ?? []);
-      toast.success('Geo 规则资产已同步更新');
+      toast.success(tr('Geo 规则资产已同步更新', 'Geo rule assets synced'));
     } catch (err) {
-      toast.error(`同步 Geo 资产失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-      });
+      toast.error(
+        tr(
+          `同步 Geo 资产失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to sync Geo assets: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { duration: Infinity },
+      );
     } finally {
       setAssetsSyncing(false);
     }
@@ -101,7 +110,9 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast.success(`已导出脱敏诊断包：${filename}`);
+      toast.success(
+        tr(`已导出脱敏诊断包：${filename}`, `Exported redacted diagnostics: ${filename}`),
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err), { duration: Infinity });
     } finally {
@@ -116,12 +127,21 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
     try {
       const res = await api.setLogLevel({ level: next, sync_mihomo: syncMihomo });
       setLogLevel(res.level);
-      toast.success(`日志级别已更新为「${LOG_LEVEL_LABELS[res.level] ?? res.level}」`);
+      toast.success(
+        tr(
+          `日志级别已更新为「${logLevelLabels[res.level] ?? res.level}」`,
+          `Log level updated to ${logLevelLabels[res.level] ?? res.level}`,
+        ),
+      );
     } catch (err) {
       setLogLevel(prev);
-      toast.error(`修改日志级别失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-      });
+      toast.error(
+        tr(
+          `修改日志级别失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to update log level: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { duration: Infinity },
+      );
     } finally {
       setSavingLevel(false);
     }
@@ -133,7 +153,12 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
     try {
       const res = await api.cleanupSystem();
       const totalDeleted = typeof res.total_deleted === 'number' ? res.total_deleted : 0;
-      toast.success(`已完成过期数据清理（删除 ${totalDeleted} 条记录）`);
+      toast.success(
+        tr(
+          `已完成过期数据清理（删除 ${totalDeleted} 条记录）`,
+          `Cleaned up ${totalDeleted} expired records`,
+        ),
+      );
       setCleanupOpen(false);
       onRuntimeChanged();
     } catch (err) {
@@ -149,8 +174,8 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
         <Panel padding="md" className="gap-3">
           <PanelHeader
             icon={<Globe className="h-4 w-4" />}
-            title="Geo 规则资产"
-            subtitle={assetsDir ? `目录：${assetsDir}` : '用于域名/IP 分流识别'}
+            title={tr('Geo 规则资产', 'Geo rule assets')}
+            subtitle={assetsDir ? tr(`目录：${assetsDir}`, `Dir: ${assetsDir}`) : tr('用于域名/IP 分流识别', 'Domain & IP geo databases')}
             actions={
               <Button
                 variant="secondary"
@@ -160,7 +185,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
                 className="h-7 px-2.5 text-xs"
               >
                 <RefreshCw className="h-3 w-3" />
-                同步更新
+                {t('settings.assets.sync')}
               </Button>
             }
           />
@@ -168,7 +193,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           <ul className="divide-y divide-line-subtle border-t border-line-subtle text-xs flex-1">
             {assets.length === 0 ? (
               <li className="py-4 text-center text-xs text-text-faint">
-                暂未读取到资产状态
+                {tr('暂未读取到资产状态', 'No asset status available')}
               </li>
             ) : (
               assets.map((a) => {
@@ -186,7 +211,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
                         </span>
                       )}
                       <Badge tone={present ? 'ok' : 'warn'} size="xs">
-                        {present ? '已就绪' : '待下载'}
+                        {present ? tr('已就绪', 'Ready') : tr('待下载', 'Missing')}
                       </Badge>
                     </div>
                   </li>
@@ -199,11 +224,14 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
         <Panel padding="md" className="gap-3">
           <PanelHeader
             icon={<Shield className="h-4 w-4" />}
-            title="脱敏诊断包"
-            subtitle="仅打包白名单健康摘要与脱敏日志"
+            title={t('settings.assets.exportDiag')}
+            subtitle={tr('仅打包白名单健康摘要与脱敏日志', 'Allow-listed health summaries and redacted logs only')}
           />
           <p className="text-xs text-text-3 leading-relaxed border-t border-line-subtle pt-3 max-w-[68ch]">
-            导出的压缩包会自动剔除订阅链接、令牌、原始配置与凭据，可放心用于反馈排障。
+            {tr(
+              '导出的压缩包会自动剔除订阅链接、令牌、原始配置与凭据，可放心用于反馈排障。',
+              'Subscription URLs, tokens, raw configs, and credentials are stripped automatically before export.',
+            )}
           </p>
           <div className="mt-auto flex flex-wrap items-center gap-2 pt-2">
             <Button
@@ -213,7 +241,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
               onClick={() => void handleExportDiag()}
             >
               <Download className="h-3.5 w-3.5" />
-              导出脱敏诊断包
+              {t('settings.assets.exportDiag')}
             </Button>
           </div>
         </Panel>
@@ -222,7 +250,8 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
       <Panel padding="md" className="h-auto space-y-4">
         <PanelHeader
           icon={<Database className="h-4 w-4" />}
-          title="日志与本地历史数据"
+          title={t('settings.assets.title')}
+          subtitle={t('settings.assets.subtitle')}
           actions={
             <Button
               variant="secondary"
@@ -234,7 +263,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
               className="h-7 px-2.5 text-xs border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
             >
               <Trash2 className="h-3 w-3" />
-              清理过期数据
+              {t('settings.assets.cleanup')}
             </Button>
           }
         />
@@ -242,15 +271,22 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
         <div className="space-y-2.5 py-2 border-t border-line-subtle">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-sm font-medium text-text">日志输出级别</div>
-              <p className="text-xs text-text-3 max-w-[68ch]">仅持久化警告和错误级别至本地历史数据。</p>
+              <div className="text-sm font-medium text-text">
+                {tr('日志输出级别', 'Log output level')}
+              </div>
+              <p className="text-xs text-text-3 max-w-[68ch]">
+                {tr(
+                  '仅持久化警告和错误级别至本地历史数据。',
+                  'Only warn and error levels are persisted to local history.',
+                )}
+              </p>
             </div>
             <SegmentedSwitch<LogLevel>
               value={logLevel}
               disabled={savingLevel}
               onChange={(lv) => void handleLogLevelChange(lv)}
-              ariaLabel="日志级别"
-              options={LOG_LEVEL_OPTIONS}
+              ariaLabel={tr('日志级别', 'Log level')}
+              options={logLevelOptions}
             />
           </div>
 
@@ -261,13 +297,18 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
               onChange={(e) => setSyncMihomo(e.target.checked)}
               className="h-4 w-4 rounded border-line bg-sunken accent-accent cursor-pointer"
             />
-            <span>同步修改 Mihomo 内存级别（仅当前运行时生效）</span>
+            <span>
+              {tr(
+                '同步修改 Mihomo 内存级别（仅当前运行时生效）',
+                'Sync Mihomo runtime log level (current session only)',
+              )}
+            </span>
           </label>
         </div>
 
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">本地历史数据占用</dt>
+            <dt className="text-micro text-text-3">{tr('本地历史数据占用', 'Local history size')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {typeof runtime?.db_size_bytes === 'number'
                 ? formatBytes(runtime.db_size_bytes)
@@ -275,10 +316,12 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
             </dd>
           </div>
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">保留策略（天）</dt>
+            <dt className="text-micro text-text-3">{tr('保留策略（天）', 'Retention (days)')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {runtime?.retention
-                ? `会话 ${runtime.retention.sessions_days} · 探活 ${runtime.retention.health_days} · 日志 ${runtime.retention.logs_days} · 审计 ${runtime.retention.audit_days}`
+                ? isEn
+                  ? `Sessions ${runtime.retention.sessions_days} · Health ${runtime.retention.health_days} · Logs ${runtime.retention.logs_days} · Audit ${runtime.retention.audit_days}`
+                  : `会话 ${runtime.retention.sessions_days} · 探活 ${runtime.retention.health_days} · 日志 ${runtime.retention.logs_days} · 审计 ${runtime.retention.audit_days}`
                 : '—'}
             </dd>
           </div>
@@ -288,13 +331,20 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
       <ConfirmAction
         open={cleanupOpen}
         onOpenChange={setCleanupOpen}
-        title="清理过期历史数据"
+        title={t('settings.assets.cleanup')}
         tone="warn"
         pending={cleanupPending}
         error={cleanupError}
-        confirmLabel="确认清理"
-        description="将按当前保留策略清理本地历史数据中的过期记录。"
-        impact="清理操作不可逆，当前活跃连接不受影响。"
+        confirmLabel={t('common.confirm')}
+        cancelLabel={t('common.cancel')}
+        description={tr(
+          '将按当前保留策略清理本地历史数据中的过期记录。',
+          'Removes expired records from local history according to the retention policy.',
+        )}
+        impact={tr(
+          '清理操作不可逆，当前活跃连接不受影响。',
+          'This cannot be undone. Active connections are not affected.',
+        )}
         onConfirm={handleCleanup}
       />
     </div>

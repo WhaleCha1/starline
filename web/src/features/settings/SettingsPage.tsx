@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { api } from '../../api';
+import { useI18n } from '../../i18n';
 import type {
   AutomationSettingsResponse,
   KernelStatusResponse,
@@ -17,15 +18,7 @@ import { DetectionCard } from './DetectionCard';
 import { AssetsCard } from './AssetsCard';
 import { AppearanceCard } from './AppearanceCard';
 
-const SETTINGS_SECTIONS = [
-  { id: 'kernel-ports', label: '内核与端口' },
-  { id: 'service-tun', label: '服务与 TUN' },
-  { id: 'detection', label: '断连检测' },
-  { id: 'assets', label: '数据与资产' },
-  { id: 'appearance', label: '外观与指南' },
-] as const;
-
-type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]['id'];
+type SettingsSectionId = 'appearance' | 'kernel-ports' | 'service-tun' | 'detection' | 'assets';
 
 export interface SettingsPageProps {
   theme: ThemeMode;
@@ -62,10 +55,22 @@ export function SettingsPage({
   onOpenWizard,
   onPortConflict,
 }: SettingsPageProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
   const [automation, setAutomation] = useState<AutomationSettingsResponse | null>(null);
   const [automationBusy, setAutomationBusy] = useState(false);
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('kernel-ports');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
+
+  const sections: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
+    { id: 'appearance', label: t('settings.anchor.appearance') },
+    { id: 'kernel-ports', label: t('settings.anchor.kernel') },
+    { id: 'service-tun', label: t('settings.anchor.service') },
+    { id: 'detection', label: t('settings.anchor.detection') },
+    { id: 'assets', label: t('settings.anchor.assets') },
+  ];
 
   const scrollToSection = useCallback((id: SettingsSectionId) => {
     setActiveSection(id);
@@ -96,19 +101,23 @@ export function SettingsPage({
       try {
         const res = await api.updateAutomationSettings(patch);
         setAutomation(res);
-        toast.success('自动策略已保存');
+        toast.success(tr('自动策略已保存', 'Automation settings saved'));
         if (patch.port_strategy !== undefined || patch.preferred_port !== undefined) {
           onRefreshGlobal();
         }
       } catch (err) {
-        toast.error(`保存自动策略失败：${err instanceof Error ? err.message : String(err)}`, {
-          duration: Infinity,
-        });
+        toast.error(
+          tr(
+            `保存自动策略失败：${err instanceof Error ? err.message : String(err)}`,
+            `Failed to save automation settings: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          { duration: Infinity },
+        );
       } finally {
         setAutomationBusy(false);
       }
     },
-    [onRefreshGlobal],
+    [onRefreshGlobal, isEn],
   );
 
   useEffect(() => {
@@ -124,16 +133,22 @@ export function SettingsPage({
       }, 60);
     } else if (window.location.hash === '#guide') {
       setActiveSection('appearance');
+    } else if (window.location.hash === '#kernel-ports') {
+      setActiveSection('kernel-ports');
+    } else if (window.location.hash === '#detection') {
+      setActiveSection('detection');
+    } else if (window.location.hash === '#assets') {
+      setActiveSection('assets');
     }
   }, []);
 
   return (
     <div className="space-y-4 max-w-[820px] min-w-0">
       <nav
-        aria-label="设置分区"
+        aria-label={tr('设置分区', 'Settings sections')}
         className="flex flex-wrap items-center gap-1 rounded-lg bg-sunken p-1"
       >
-        {SETTINGS_SECTIONS.map((sec) => {
+        {sections.map((sec) => {
           const active = activeSection === sec.id;
           return (
             <button
@@ -153,6 +168,21 @@ export function SettingsPage({
           );
         })}
       </nav>
+
+      <AppearanceCard
+        theme={theme}
+        density={density}
+        onThemeChange={onThemeChange}
+        onDensityChange={onDensityChange}
+        proMode={proMode}
+        onProModeChange={onProModeChange}
+        automation={automation}
+        automationBusy={automationBusy}
+        onUpdateAutomation={handleUpdateAutomation}
+        zashboardUrl={zashboardUrl}
+        runtime={runtime}
+        onOpenWizard={onOpenWizard}
+      />
 
       <KernelSettingsCard
         kernelStatus={kernelStatus}
@@ -175,21 +205,6 @@ export function SettingsPage({
       <DetectionCard />
 
       <AssetsCard runtime={runtime} onRuntimeChanged={() => void loadRuntime()} />
-
-      <AppearanceCard
-        theme={theme}
-        density={density}
-        onThemeChange={onThemeChange}
-        onDensityChange={onDensityChange}
-        proMode={proMode}
-        onProModeChange={onProModeChange}
-        automation={automation}
-        automationBusy={automationBusy}
-        onUpdateAutomation={handleUpdateAutomation}
-        zashboardUrl={zashboardUrl}
-        runtime={runtime}
-        onOpenWizard={onOpenWizard}
-      />
     </div>
   );
 }

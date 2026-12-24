@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, Loader2, ShieldAlert, X } from 'lucide-react';
+import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
 
 export type ConfirmTone = 'default' | 'warn' | 'danger';
@@ -36,14 +37,17 @@ export function ConfirmAction({
   description,
   impact,
   confirmWord,
-  confirmLabel = '确认执行',
-  cancelLabel = '取消',
+  confirmLabel,
+  cancelLabel,
   tone = 'default',
   pending = false,
   error = null,
   onConfirm,
 }: ConfirmActionProps) {
+  const { t } = useI18n();
   const [typed, setTyped] = useState('');
+  const resolvedConfirmLabel = confirmLabel ?? t('common.confirmExec');
+  const resolvedCancelLabel = cancelLabel ?? t('common.cancel');
 
   useEffect(() => {
     if (!open) setTyped('');
@@ -73,7 +77,7 @@ export function ConfirmAction({
           onPointerDownOutside={(e) => {
             if (pending) e.preventDefault();
           }}
-          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line bg-overlay p-5 shadow-overlay focus:outline-none"
+          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-xl border starline-glass-overlay p-5 focus:outline-none"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
@@ -90,7 +94,7 @@ export function ConfirmAction({
               <button
                 type="button"
                 disabled={pending}
-                aria-label="关闭对话框"
+                aria-label={t('common.closeDialog')}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
@@ -125,11 +129,11 @@ export function ConfirmAction({
                 htmlFor="confirm-word-input"
                 className="block text-xs text-text-3 mb-1.5"
               >
-                请输入{' '}
+                {t('common.typeToConfirm')}{' '}
                 <code className="rounded-sm bg-sunken border border-line-subtle px-1.5 py-0.5 font-mono text-text">
                   {confirmWord}
                 </code>{' '}
-                以确认：
+                {t('common.toConfirmSuffix')}
               </label>
               <input
                 id="confirm-word-input"
@@ -161,7 +165,7 @@ export function ConfirmAction({
                 disabled={pending}
                 className="inline-flex h-8 items-center rounded-md border border-line bg-raised px-3 text-xs font-medium text-text-2 hover:bg-hover hover:text-text cursor-pointer disabled:opacity-50"
               >
-                {cancelLabel}
+                {resolvedCancelLabel}
               </button>
             </Dialog.Close>
             <button
@@ -174,7 +178,7 @@ export function ConfirmAction({
               )}
             >
               {pending && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
-              <span>{confirmLabel}</span>
+              <span>{resolvedConfirmLabel}</span>
             </button>
           </div>
         </Dialog.Content>

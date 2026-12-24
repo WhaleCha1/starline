@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type {
   ActiveConnection,
   DetectionConfig,
@@ -32,6 +33,7 @@ import {
   Badge,
   Button,
   DataTable,
+  EmptyStateGlyph,
   GLOSSARY,
   HelpTip,
   Panel,
@@ -77,30 +79,11 @@ export interface DiagnosticsPageProps {
   initialCliffOnly?: boolean;
 }
 
-const SCOPE_OPTIONS: Array<{ value: DiagScope; label: string }> = [
-  { value: 'proxy', label: '代理' },
-  { value: 'all', label: '全部' },
-  { value: 'direct', label: '直连' },
-];
-
 const WINDOW_OPTIONS: Array<{ value: TimeWindow; label: string }> = [
   { value: '1h', label: '1h' },
   { value: '6h', label: '6h' },
   { value: '24h', label: '24h' },
   { value: '7d', label: '7d' },
-];
-
-const SCOPE_LABEL_MAP: Record<DiagScope, string> = {
-  proxy: '代理',
-  all: '全部',
-  direct: '直连',
-};
-
-const TABS: Array<{ id: DiagnosticsTab; label: string; icon: typeof Stethoscope }> = [
-  { id: 'drops', label: '断连诊断', icon: Stethoscope },
-  { id: 'connections', label: '实时连接', icon: Activity },
-  { id: 'rules', label: '规则与模拟', icon: ListFilter },
-  { id: 'logs', label: '日志', icon: ScrollText },
 ];
 
 function parseTab(raw: string | null): DiagnosticsTab {
@@ -131,6 +114,8 @@ export function DiagnosticsPage({
   initialCliffOnly = false,
 }: DiagnosticsPageProps) {
   const navigate = useNavigate();
+  const { locale, t } = useI18n();
+  const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = parseTab(searchParams.get('tab'));
   const [cliffOnly, setCliffOnly] = useState(initialCliffOnly);
@@ -171,6 +156,34 @@ export function DiagnosticsPage({
   const [probeSubmitting, setProbeSubmitting] = useState(false);
   const [probeSubmitError, setProbeSubmitError] = useState<string | null>(null);
 
+  const scopeOptions = useMemo<Array<{ value: DiagScope; label: string }>>(
+    () => [
+      { value: 'proxy', label: pick('代理', 'Proxied') },
+      { value: 'all', label: t('common.all') },
+      { value: 'direct', label: pick('直连', 'Direct') },
+    ],
+    [pick, t],
+  );
+
+  const scopeLabelMap = useMemo<Record<DiagScope, string>>(
+    () => ({
+      proxy: pick('代理', 'Proxied'),
+      all: t('common.all'),
+      direct: pick('直连', 'Direct'),
+    }),
+    [pick, t],
+  );
+
+  const tabs = useMemo<Array<{ id: DiagnosticsTab; label: string; icon: typeof Stethoscope }>>(
+    () => [
+      { id: 'drops', label: t('diag.tab.overview'), icon: Stethoscope },
+      { id: 'connections', label: t('diag.tab.connections'), icon: Activity },
+      { id: 'rules', label: t('diag.tab.rules'), icon: ListFilter },
+      { id: 'logs', label: t('diag.tab.logs'), icon: ScrollText },
+    ],
+    [t],
+  );
+
   const groupNameSet = useMemo(() => {
     const s = new Set<string>();
     for (const g of proxyGroups ?? []) {
@@ -203,6 +216,11 @@ export function DiagnosticsPage({
     }
     return { groupName: head.name, chain };
   }, [proxyGroups, defaultGroup]);
+
+  const totalAnomalyDrops = useMemo(
+    () => reliability.reduce((acc, n) => acc + (n.anomaly_drops ?? n.cliff_drops ?? 0), 0),
+    [reliability],
+  );
 
   useEffect(() => {
     if (activeTab !== 'drops') return;
@@ -299,17 +317,24 @@ export function DiagnosticsPage({
       setProbeSubmitError(null);
       try {
         await api.startProbe({ wait_seconds: waitSeconds, target_host: targetHost });
-        toast.success(`已发起 ${waitSeconds}s 静默保活探测（${targetHost}）`);
+        toast.success(
+          pick(
+            `已发起 ${waitSeconds}s 静默保活探测（${targetHost}）`,
+            `Started ${waitSeconds}s idle keepalive probe (${targetHost})`,
+          ),
+        );
         onRefresh();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setProbeSubmitError(msg);
-        toast.error(`探测启动失败：${msg}`, { duration: Infinity });
+        toast.error(pick(`探测启动失败：${msg}`, `Probe failed: ${msg}`), {
+          duration: Infinity,
+        });
       } finally {
         setProbeSubmitting(false);
       }
     },
-    [onRefresh],
+    [onRefresh, pick],
   );
 
   const handleSelectDangerBucket = useCallback(() => {
@@ -321,7 +346,7 @@ export function DiagnosticsPage({
     () => [
       {
         accessorKey: 'name',
-        header: '节点 / 出口',
+        header: pick('节点 / 出口', 'Node / Exit'),
         cell: ({ row }) => {
           const n = row.original;
           const targetGroup =
@@ -334,16 +359,23 @@ export function DiagnosticsPage({
           return (
             <div className="flex items-center gap-2 min-w-[180px] max-w-[300px]">
               {n.alive ? (
-                <span className="h-2 w-2 rounded-full bg-ok shrink-0" title="在线" />
+                <span
+                  className="h-2 w-2 rounded-full bg-ok shrink-0"
+                  title={pick('在线', 'Online')}
+                />
               ) : (
-                <span className="fail-cross text-err" title="离线/超时" aria-label="离线" />
+                <span
+                  className="fail-cross text-err"
+                  title={pick('离线/超时', 'Offline / Timeout')}
+                  aria-label={pick('离线', 'Offline')}
+                />
               )}
               <div className="min-w-0">
                 {canJump ? (
                   <button
                     type="button"
                     onClick={() => navigate(`/routing?group=${encodeURIComponent(targetGroup)}`)}
-                    title={`跳转至路由视图查看 ${targetGroup}`}
+                    title={pick(`跳转至路由视图查看 ${targetGroup}`, `Open ${targetGroup} in routing view`)}
                     className="group/node inline-flex items-center gap-1 max-w-full text-left text-text font-medium hover:text-accent transition-colors cursor-pointer"
                   >
                     <span className="cjk-truncate">{n.name}</span>
@@ -364,7 +396,7 @@ export function DiagnosticsPage({
       },
       {
         accessorKey: 'conn_count',
-        header: '会话',
+        header: pick('会话', 'Sessions'),
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span className="font-mono text-text-2 tabular-nums">
@@ -376,8 +408,11 @@ export function DiagnosticsPage({
         accessorKey: 'over_60s_survival_pct',
         header: () => (
           <span className="inline-flex items-center gap-1">
-            <span>&gt;60s 存活率</span>
-            <HelpTip text={GLOSSARY.over_60s_survival.summary} label="如何计算 >60s 存活率？" />
+            <span>{pick('>60s 存活率', '>60s Survival')}</span>
+            <HelpTip
+              text={GLOSSARY.over_60s_survival.summary}
+              label={pick('如何计算 >60s 存活率？', 'How is >60s survival calculated?')}
+            />
           </span>
         ),
         meta: { align: 'right' },
@@ -409,7 +444,7 @@ export function DiagnosticsPage({
       {
         id: 'anomaly_drops',
         accessorFn: (n) => n.anomaly_drops ?? n.cliff_drops,
-        header: '异常中断',
+        header: t('diag.kpi.anomalyCount'),
         meta: { align: 'right' },
         cell: ({ row }) => {
           const count = row.original.anomaly_drops ?? row.original.cliff_drops;
@@ -426,7 +461,7 @@ export function DiagnosticsPage({
       {
         id: 'idle_recycles',
         accessorFn: (n) => n.idle_recycles ?? 0,
-        header: '空闲回收',
+        header: t('diag.kpi.recycleCount'),
         meta: { align: 'right' },
         cell: ({ row }) => {
           const count = row.original.idle_recycles ?? 0;
@@ -439,7 +474,7 @@ export function DiagnosticsPage({
       },
       {
         accessorKey: 'avg_delay_ms',
-        header: '均值',
+        header: pick('均值', 'Avg'),
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span className="font-mono text-text-2 tabular-nums whitespace-nowrap">
@@ -459,7 +494,7 @@ export function DiagnosticsPage({
       },
       {
         id: 'traffic',
-        header: '上传 / 下载',
+        header: pick('上传 / 下载', 'Up / Down'),
         accessorFn: (n) => n.up_bytes + n.down_bytes,
         meta: { align: 'right' },
         cell: ({ row }) => (
@@ -472,8 +507,16 @@ export function DiagnosticsPage({
         ),
       },
     ],
-    [groupNameSet, navigate],
+    [groupNameSet, navigate, pick, t],
   );
+
+  const showCalmBanner =
+    !reliabilityLoading &&
+    !reliabilityError &&
+    !histogramLoading &&
+    !histogramError &&
+    reliability.length > 0 &&
+    totalAnomalyDrops === 0;
 
   return (
     <div className="space-y-4 min-w-0">
@@ -481,10 +524,10 @@ export function DiagnosticsPage({
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle pb-2.5">
         <div
           role="tablist"
-          aria-label="诊断视图"
+          aria-label={pick('诊断视图', 'Diagnostics view')}
           className="inline-flex flex-wrap items-center gap-1 rounded-lg seg-track p-1"
         >
-          {TABS.map((tab) => {
+          {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
@@ -514,14 +557,14 @@ export function DiagnosticsPage({
               value={scope}
               onChange={setScope}
               size="sm"
-              ariaLabel="流量范围筛选"
-              options={SCOPE_OPTIONS}
+              ariaLabel={pick('流量范围筛选', 'Traffic scope filter')}
+              options={scopeOptions}
             />
             <SegmentedSwitch<TimeWindow>
               value={windowRange}
               onChange={onWindowRangeChange}
               size="sm"
-              ariaLabel="诊断时间窗口"
+              ariaLabel={pick('诊断时间窗口', 'Diagnostics time window')}
               options={WINDOW_OPTIONS}
             />
           </div>
@@ -561,6 +604,20 @@ export function DiagnosticsPage({
             </div>
           </div>
 
+          {/* Calm zero-anomaly status strip */}
+          {showCalmBanner && (
+            <Panel padding="sm" className="h-auto flex-row items-center gap-3.5">
+              <EmptyStateGlyph variant="calm" className="h-10 w-10" />
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-ok">{t('diag.calm.title')}</div>
+                <p className="text-micro text-text-3 mt-0.5">{t('diag.calm.desc')}</p>
+              </div>
+              <Badge tone="ok" size="xs" mono>
+                0 {pick('异常', 'drops')}
+              </Badge>
+            </Panel>
+          )}
+
           {/* Correlation Timeline */}
           <CorrelationTimeline
             events={timeline}
@@ -576,7 +633,7 @@ export function DiagnosticsPage({
             selectedBucket={selectedBucket}
             onClearBucket={() => setSelectedBucket(null)}
             windowLabel={windowRange}
-            scopeLabel={SCOPE_LABEL_MAP[scope]}
+            scopeLabel={scopeLabelMap[scope]}
           />
 
           {/* Node Reliability Table */}
@@ -585,7 +642,7 @@ export function DiagnosticsPage({
               bordered
               padded
               icon={<ShieldCheck className="h-4 w-4" />}
-              title="节点可靠性"
+              title={pick('节点可靠性', 'Node reliability')}
               meta={
                 <Badge tone="neutral" size="xs" mono>
                   {reliability.length}
@@ -601,12 +658,18 @@ export function DiagnosticsPage({
               loading={reliabilityLoading}
               error={reliabilityError}
               onRetry={onRefresh}
-              emptyTitle="当前时间窗口内暂无节点会话统计"
-              emptyHint="发起一次连通性检测或浏览网页产生连接后，此处会自动汇总节点可靠性。"
+              emptyTitle={t('diag.calm.title')}
+              emptyHint={pick(
+                '当前时间窗口内暂无节点会话统计；产生流量后此处会自动汇总节点可靠性。',
+                'No node session telemetry in this window yet. Browse or run a check to collect stats.',
+              )}
               emptyAction={
-                <Button variant="primary" size="sm" onClick={() => navigate('/')}>
-                  前往首页发起连通性检测
-                </Button>
+                <div className="flex flex-col items-center gap-2.5">
+                  <EmptyStateGlyph variant="calm" />
+                  <Button variant="primary" size="sm" onClick={() => navigate('/')}>
+                    {pick('前往首页发起连通性检测', 'Go to Home to run a check')}
+                  </Button>
+                </div>
               }
               maxHeightClass="max-h-[420px]"
               className="border-0 rounded-none"
@@ -626,6 +689,8 @@ export function DiagnosticsPage({
           refreshTick={refreshTick}
           onRefresh={onRefresh}
           initialCliffOnly={cliffOnly}
+          proxyGroups={proxyGroups}
+          defaultGroup={defaultGroup}
         />
       )}
 

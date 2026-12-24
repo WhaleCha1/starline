@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { Link2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
+import { useI18n } from '../../i18n';
 import type { ProfileKind } from '../../types';
 import { Button, SegmentedSwitch } from '../../components/ui';
 
@@ -21,6 +22,10 @@ export function AddProfileDialog({
   onCreated,
   onPortConflict,
 }: AddProfileDialogProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [kind, setKind] = useState<ProfileKind>('remote');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
@@ -38,15 +43,20 @@ export function AddProfileDialog({
   const handleCreate = async () => {
     setError(null);
     if (!name.trim()) {
-      setError('请填写订阅名称');
+      setError(tr('请填写订阅名称', 'Please enter a profile name'));
       return;
     }
     if (kind === 'remote' && !/^https?:\/\//i.test(url.trim())) {
-      setError('请输入以 http:// 或 https:// 开头的订阅链接');
+      setError(
+        tr(
+          '请输入以 http:// 或 https:// 开头的订阅链接',
+          'Please enter a valid URL starting with http:// or https://',
+        ),
+      );
       return;
     }
     if (kind === 'local' && !yaml.trim()) {
-      setError('请粘贴有效的 YAML 配置内容');
+      setError(tr('请粘贴有效的 YAML 配置内容', 'Please paste valid YAML configuration content'));
       return;
     }
     setPending(true);
@@ -68,7 +78,7 @@ export function AddProfileDialog({
           if (conflictPort) onPortConflict?.(conflictPort);
         }
       }
-      toast.success('订阅已添加');
+      toast.success(tr('订阅已添加', 'Profile added'));
       onOpenChange(false);
       setName('');
       setUrl('');
@@ -87,14 +97,14 @@ export function AddProfileDialog({
         <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong bg-overlay p-5 shadow-overlay focus:outline-none space-y-4"
+          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong p-5 shadow-overlay focus:outline-none space-y-4"
         >
           <div className="flex items-center justify-between gap-2">
             <Dialog.Title className="text-base font-semibold text-text">
-              添加订阅
+              {t('profiles.addDialog.title')}
             </Dialog.Title>
             <Dialog.Close asChild>
-              <Button variant="ghost" size="xs" aria-label="关闭" className="h-7 w-7 px-0">
+              <Button variant="ghost" size="xs" aria-label={t('common.close')} className="h-7 w-7 px-0">
                 <X className="h-4 w-4" />
               </Button>
             </Dialog.Close>
@@ -106,21 +116,21 @@ export function AddProfileDialog({
               setKind(k);
               setError(null);
             }}
-            ariaLabel="订阅类型"
+            ariaLabel={t('profiles.addDialog.kind')}
             options={[
-              { value: 'remote', label: '远程订阅 URL' },
-              { value: 'local', label: '本地 YAML' },
+              { value: 'remote', label: t('profiles.kind.remote') },
+              { value: 'local', label: t('profiles.kind.local') },
             ]}
           />
 
           <div className="space-y-3">
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">名称</span>
+              <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.name')}</span>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：备用线路"
+                placeholder={t('profiles.addDialog.namePlaceholder')}
                 className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
               />
             </label>
@@ -128,36 +138,38 @@ export function AddProfileDialog({
             {kind === 'remote' ? (
               <>
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-text-2">订阅 URL</span>
+                  <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.url')}</span>
                   <div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-sunken px-3 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-focus">
                     <Link2 className="h-3.5 w-3.5 text-text-faint shrink-0" />
                     <input
                       type="url"
                       value={url}
                       onChange={(e) => setUrl(e.target.value)}
-                      placeholder="https://example.com/sub"
+                      placeholder={t('profiles.addDialog.urlPlaceholder')}
                       className="h-full flex-1 min-w-0 bg-transparent border-0 font-mono text-xs text-text placeholder:text-text-faint outline-none focus:outline-none focus-visible:outline-none focus:ring-0"
                     />
                   </div>
                 </label>
                 <div className="space-y-1.5">
-                  <span className="block text-xs font-medium text-text-2">自动更新频率</span>
+                  <span className="block text-xs font-medium text-text-2">
+                    {tr('自动更新频率', 'Auto-update interval')}
+                  </span>
                   <SegmentedSwitch<string>
                     value={interval}
                     onChange={setInterval}
-                    ariaLabel="自动更新频率"
+                    ariaLabel={t('profiles.addDialog.interval')}
                     options={[
                       { value: '360', label: '6h' },
                       { value: '720', label: '12h' },
                       { value: '1440', label: '24h' },
-                      { value: '0', label: '手动' },
+                      { value: '0', label: tr('手动', 'Manual') },
                     ]}
                   />
                 </div>
               </>
             ) : (
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-text-2">YAML 内容</span>
+                <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.yaml')}</span>
                 <textarea
                   rows={8}
                   value={yaml}
@@ -177,7 +189,7 @@ export function AddProfileDialog({
 
           <div className="flex items-center justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button
               variant="solid"
@@ -185,7 +197,7 @@ export function AddProfileDialog({
               loading={pending}
               onClick={() => void handleCreate()}
             >
-              保存订阅
+              {t('profiles.addDialog.submit')}
             </Button>
           </div>
         </Dialog.Content>

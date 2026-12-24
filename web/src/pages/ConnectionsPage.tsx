@@ -4,10 +4,12 @@ import type { ColumnDef } from '@tanstack/react-table';
 import { RefreshCw, Search, Trash2, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type {
   ActiveConnection,
   CloseConnectionsScope,
   ConnSession,
+  ProxyGroup,
   TimeWindow,
 } from '../types';
 import {
@@ -30,10 +32,80 @@ import {
   HelpTip,
   Panel,
   SegmentedSwitch,
+  Select,
 } from '../components/ui';
 
 type ConnTab = 'active' | 'sessions';
 type RouteScope = 'proxied' | 'all' | 'direct';
+
+const TERMINAL_PROXY_NAMES = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'GLOBAL',
+]);
+
+// Valid FQDN hostname (strictly excludes bare IPv4/IPv6, ports, whitespace, commas, control chars).
+const VALID_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i;
+const BARE_IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+function extractQuickRuleDomain(rawHost: string | undefined | null): string | null {
+  if (!rawHost) return null;
+  let host = rawHost.trim().replace(/\.$/, '');
+  if (!host || host.startsWith('[')) return null;
+  // Strip optional ":port" when there is exactly one colon (not IPv6).
+  const firstColon = host.indexOf(':');
+  if (firstColon !== -1) {
+    if (host.indexOf(':', firstColon + 1) !== -1) return null;
+    host = host.slice(0, firstColon);
+  }
+  if (!host || BARE_IPV4_RE.test(host) || !VALID_DOMAIN_RE.test(host)) {
+    return null;
+  }
+  return host.toLowerCase();
+}
+
+function resolveQuickRuleProxyOptions(
+  proxyGroups?: ProxyGroup[],
+  defaultGroup?: string,
+): { options: string[]; defaultTarget: string } {
+  const groups = proxyGroups ?? [];
+  const visible = groups.filter(
+    (g) => g.name && !g.hidden && !TERMINAL_PROXY_NAMES.has(g.name.trim().toUpperCase()),
+  );
+  const pool =
+    visible.length > 0
+      ? visible
+      : groups.filter((g) => g.name && !TERMINAL_PROXY_NAMES.has(g.name.trim().toUpperCase()));
+
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const push = (name: string | undefined) => {
+    const clean = name?.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    names.push(clean);
+  };
+
+  // Prefer configured default group, then business-tier groups, then remaining visible groups.
+  const preferred = defaultGroup?.trim();
+  if (preferred && pool.some((g) => g.name === preferred)) {
+    push(preferred);
+  }
+  for (const g of pool) {
+    if (g.tier === 'business') push(g.name);
+  }
+  for (const g of pool) {
+    push(g.name);
+  }
+
+  if (names.length === 0) {
+    return { options: ['PROXY'], defaultTarget: 'PROXY' };
+  }
+  return { options: names, defaultTarget: names[0] };
+}
 
 export interface ConnectionsPageProps {
   activeConns: ActiveConnection[];
@@ -46,6 +118,8 @@ export interface ConnectionsPageProps {
   onRefresh: () => void;
   defaultTab?: ConnTab;
   initialCliffOnly?: boolean;
+  proxyGroups?: ProxyGroup[];
+  defaultGroup?: string;
 }
 
 export function ConnectionsPage({
@@ -59,8 +133,12 @@ export function ConnectionsPage({
   onRefresh,
   defaultTab = 'active',
   initialCliffOnly = false,
+  proxyGroups,
+  defaultGroup,
 }: ConnectionsPageProps) {
   const navigate = useNavigate();
+  const { locale, t } = useI18n();
+  const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
   const [searchParams] = useSearchParams();
   const initialQuery = searchParams.get('q')?.trim() ?? '';
 
@@ -73,6 +151,23 @@ export function ConnectionsPage({
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [closingId, setClosingId] = useState<string | null>(null);
+  const [quickRulePendingRow, setQuickRulePendingRow] = useState<string | null>(null);
+
+  const { options: proxyTargetOptions, defaultTarget: defaultProxyTarget } = useMemo(
+    () => resolveQuickRuleProxyOptions(proxyGroups, defaultGroup),
+    [proxyGroups, defaultGroup],
+  );
+  const [selectedProxyTarget, setSelectedProxyTarget] = useState<string>(defaultProxyTarget);
+
+  useEffect(() => {
+    if (!proxyTargetOptions.includes(selectedProxyTarget)) {
+      setSelectedProxyTarget(defaultProxyTarget);
+    }
+  }, [proxyTargetOptions, selectedProxyTarget, defaultProxyTarget]);
+
+  const effectiveProxyTarget = proxyTargetOptions.includes(selectedProxyTarget)
+    ? selectedProxyTarget
+    : defaultProxyTarget;
 
   useEffect(() => {
     const qParam = searchParams.get('q')?.trim();
@@ -96,7 +191,7 @@ export function ConnectionsPage({
     }
   }, [initialCliffOnly]);
 
-  // Eagerly fetch total_count for the 历史会话 tab badge even before clicking it
+  // Eagerly fetch total_count for the History tab badge even before clicking it
   useEffect(() => {
     if (tab === 'sessions') return;
     let cancelled = false;
@@ -203,22 +298,64 @@ export function ConnectionsPage({
       setClosingId(id);
       try {
         await api.closeConnection(id);
-        toast.success('已中断该连接');
+        toast.success(pick('已中断该连接', 'Connection closed'));
         onRefresh();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`中断失败：${msg}`, { duration: Infinity });
+        toast.error(pick(`中断失败：${msg}`, `Failed to close: ${msg}`), {
+          duration: Infinity,
+        });
       } finally {
         setClosingId(null);
       }
     },
-    [onRefresh],
+    [onRefresh, pick],
+  );
+
+  const handleAddQuickRule = useCallback(
+    async (rowKey: string, domain: string, action: string) => {
+      if (quickRulePendingRow !== null) return;
+      setQuickRulePendingRow(rowKey);
+      try {
+        const res = await api.addQuickRule({
+          domain,
+          match_type: 'domain_suffix',
+          action,
+        });
+        const baseMsg = t('connections.quickRule.added', { rule: res.rule });
+        if (res.reloaded) {
+          toast.success(`${baseMsg}${t('connections.quickRule.reloaded')}`);
+        } else if (res.reload_error) {
+          toast.warning(
+            `${baseMsg}${t('connections.quickRule.reloadWarn', { error: res.reload_error })}`,
+          );
+        } else {
+          toast.success(
+            `${baseMsg} ${pick('（已保存至覆写，内核启动后生效）', '(Saved to override; applies on next core start)')}`,
+          );
+        }
+        onRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(t('connections.quickRule.failed', { error: msg }), {
+          duration: Infinity,
+        });
+      } finally {
+        setQuickRulePendingRow(null);
+      }
+    },
+    [onRefresh, pick, quickRulePendingRow, t],
   );
 
   const openBulkConfirm = async (scope: CloseConnectionsScope) => {
     const val = scope === 'all' ? undefined : query.trim();
     if (scope !== 'all' && !val) {
-      toast.warning('请先在搜索框输入匹配值（主机/组名/进程）');
+      toast.warning(
+        pick(
+          '请先在搜索框输入匹配值（主机/组名/进程）',
+          'Enter a host, group, or process filter first',
+        ),
+      );
       return;
     }
     setBulkScope(scope);
@@ -249,29 +386,97 @@ export function ConnectionsPage({
         value: bulkScope === 'all' ? undefined : query.trim(),
         confirm: bulkScope === 'all' ? 'close_all' : undefined,
       });
-      toast.success(`已关闭 ${res.closed_count ?? res.matched_count} 条连接`);
+      const closed = res.closed_count ?? res.matched_count;
+      toast.success(
+        pick(`已关闭 ${closed} 条连接`, `Closed ${closed} connection(s)`),
+      );
       setBulkOpen(false);
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setBulkError(msg);
-      toast.error(`批量关闭失败：${msg}`, { duration: Infinity });
+      toast.error(pick(`批量关闭失败：${msg}`, `Bulk close failed: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setBulkPending(false);
     }
   };
 
+  const renderQuickRuleControls = useCallback(
+    (rowKey: string, rawHost: string | undefined | null) => {
+      const domain = extractQuickRuleDomain(rawHost);
+      if (!domain) return null;
+      const busy = quickRulePendingRow === rowKey;
+      const anyBusy = quickRulePendingRow !== null;
+      return (
+        <div
+          className={cn(
+            'inline-flex items-center rounded-md border border-line-subtle bg-raised p-0.5 gap-0.5 shrink-0',
+            busy && 'opacity-65',
+          )}
+          role="group"
+          aria-label={t('connections.quickRule.aria', { host: domain })}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            disabled={anyBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleAddQuickRule(rowKey, domain, 'DIRECT');
+            }}
+            title={`DOMAIN-SUFFIX,${domain},DIRECT`}
+            className="h-5 rounded-sm px-1.5 text-micro font-medium text-text-2 hover:bg-ok-soft hover:text-ok transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('connections.quickRule.direct')}
+          </button>
+          <button
+            type="button"
+            disabled={anyBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleAddQuickRule(rowKey, domain, effectiveProxyTarget);
+            }}
+            title={`DOMAIN-SUFFIX,${domain},${effectiveProxyTarget}`}
+            className="h-5 rounded-sm px-1.5 text-micro font-medium text-text-2 hover:bg-accent-soft hover:text-accent transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('connections.quickRule.proxy')}
+          </button>
+          <button
+            type="button"
+            disabled={anyBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleAddQuickRule(rowKey, domain, 'REJECT');
+            }}
+            title={`DOMAIN-SUFFIX,${domain},REJECT`}
+            className="h-5 rounded-sm px-1.5 text-micro font-medium text-text-2 hover:bg-err-soft hover:text-err transition-colors cursor-pointer whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('connections.quickRule.reject')}
+          </button>
+        </div>
+      );
+    },
+    [effectiveProxyTarget, handleAddQuickRule, quickRulePendingRow, t],
+  );
+
+  const proxyTargetSelectOptions = useMemo(
+    () => proxyTargetOptions.map((name) => ({ value: name, label: name })),
+    [proxyTargetOptions],
+  );
+
   const activeColumns = useMemo<ColumnDef<ActiveConnection, unknown>[]>(
     () => [
       {
         accessorKey: 'host',
-        header: '主机 / 进程',
+        header: t('connections.col.host'),
         cell: ({ row }) => {
           const c = row.original;
           const host = c.host || `${c.dst_ip}:${c.dst_port}`;
           const tunnel = detectOuterTunnel(c);
           return (
-            <div className="min-w-[160px] max-w-[280px]">
+            <div className="min-w-[150px] max-w-[260px]">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="font-mono text-text cjk-truncate" title={host}>
                   {host}
@@ -283,11 +488,13 @@ export function ConnectionsPage({
                     title={tunnel.reason}
                     className="px-1 h-auto py-0"
                   >
-                    {tunnel.hasCompatible ? '旧连接残留' : '外层隧道'}
+                    {tunnel.hasCompatible
+                      ? pick('旧连接残留', 'Stale conn')
+                      : pick('外层隧道', 'Outer tunnel')}
                     {tunnel.hasCompatible && (
                       <HelpTip
                         text={GLOSSARY.compatible.summary}
-                        label="旧连接残留（建议关闭重连）"
+                        label={pick('旧连接残留（建议关闭重连）', 'Stale connection (close to reconnect)')}
                       />
                     )}
                   </Badge>
@@ -302,7 +509,7 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'network',
-        header: '协议',
+        header: t('connections.col.network'),
         cell: ({ row }) => (
           <Badge tone="neutral" size="xs" mono>
             {row.original.network}
@@ -311,7 +518,7 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'duration_ms',
-        header: '持续',
+        header: t('connections.col.duration'),
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span className="font-mono tabular-nums text-text whitespace-nowrap">
@@ -321,7 +528,7 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'idle_ms',
-        header: '静默',
+        header: pick('静默', 'Idle'),
         meta: { align: 'right' },
         cell: ({ row }) => {
           const liveIdle = row.original.idle_ms + elapsedMs;
@@ -341,7 +548,7 @@ export function ConnectionsPage({
       },
       {
         id: 'chain',
-        header: '代理链路',
+        header: t('connections.col.chains'),
         enableSorting: false,
         cell: ({ row }) => {
           const direct = isDirectChain(row.original.chain);
@@ -350,7 +557,7 @@ export function ConnectionsPage({
               DIRECT
             </Badge>
           ) : (
-            <div className="min-w-[180px] max-w-[280px]">
+            <div className="min-w-[160px] max-w-[260px]">
               <ChainBreadcrumb chain={row.original.chain} />
             </div>
           );
@@ -358,7 +565,7 @@ export function ConnectionsPage({
       },
       {
         id: 'traffic',
-        header: '流量 (↑/↓)',
+        header: `${t('connections.col.traffic')} (↑/↓)`,
         accessorFn: (c) => c.up_bytes + c.down_bytes,
         meta: { align: 'right' },
         cell: ({ row }) => (
@@ -372,35 +579,42 @@ export function ConnectionsPage({
       },
       {
         id: 'actions',
-        header: '操作',
+        header: t('connections.col.quickRule'),
         enableSorting: false,
         meta: { align: 'right' },
-        cell: ({ row }) => (
-          <Button
-            variant="secondary"
-            size="xs"
-            disabled={closingId === row.original.id}
-            onClick={(e) => {
-              e.stopPropagation();
-              void handleCloseOne(row.original.id);
-            }}
-            title="中断此连接"
-            className="hover:border-err-border hover:bg-err-soft hover:text-err"
-          >
-            <XCircle className="h-3 w-3" />
-            关闭
-          </Button>
-        ),
+        cell: ({ row }) => {
+          const c = row.original;
+          const rowKey = `active:${c.id}`;
+          return (
+            <div className="inline-flex items-center justify-end gap-1.5">
+              {renderQuickRuleControls(rowKey, c.host)}
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={closingId === c.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCloseOne(c.id);
+                }}
+                title={pick('中断此连接', 'Close this connection')}
+                aria-label={t('connections.closeOne')}
+                className="h-6 px-1.5 hover:border-err-border hover:bg-err-soft hover:text-err"
+              >
+                <XCircle className="h-3 w-3" />
+              </Button>
+            </div>
+          );
+        },
       },
     ],
-    [elapsedMs, closingId, handleCloseOne],
+    [elapsedMs, closingId, handleCloseOne, pick, renderQuickRuleControls, t],
   );
 
   const sessionColumns = useMemo<ColumnDef<ConnSession, unknown>[]>(
     () => [
       {
         accessorKey: 'close_ts',
-        header: '关闭时间',
+        header: pick('关闭时间', 'Closed'),
         cell: ({ row }) => (
           <span className="font-mono text-text-3 whitespace-nowrap tabular-nums">
             {formatDateTimeShort(row.original.close_ts)}
@@ -409,13 +623,13 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'host',
-        header: '主机 / 进程',
+        header: t('connections.col.host'),
         cell: ({ row }) => {
           const s = row.original;
           const host = s.host || `${s.dst_ip}:${s.dst_port}`;
           const tunnel = detectOuterTunnel(s);
           return (
-            <div className="min-w-[150px] max-w-[260px]">
+            <div className="min-w-[140px] max-w-[240px]">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="font-mono text-text cjk-truncate" title={host}>
                   {host}
@@ -427,11 +641,13 @@ export function ConnectionsPage({
                     title={tunnel.reason}
                     className="px-1 h-auto py-0"
                   >
-                    {tunnel.hasCompatible ? '旧连接残留' : '外层隧道'}
+                    {tunnel.hasCompatible
+                      ? pick('旧连接残留', 'Stale conn')
+                      : pick('外层隧道', 'Outer tunnel')}
                     {tunnel.hasCompatible && (
                       <HelpTip
                         text={GLOSSARY.compatible.summary}
-                        label="旧连接残留（建议关闭重连）"
+                        label={pick('旧连接残留（建议关闭重连）', 'Stale connection (close to reconnect)')}
                       />
                     )}
                   </Badge>
@@ -446,7 +662,7 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'cliff_bucket',
-        header: '状态',
+        header: t('common.status'),
         cell: ({ row }) => {
           const s = row.original;
           const reason = resolveCloseReason(s);
@@ -460,7 +676,7 @@ export function ConnectionsPage({
                 title={subtitle}
               >
                 <span className="fail-cross scale-75 text-err" aria-hidden="true" />
-                异常中断
+                {pick('异常中断', 'Anomaly drop')}
               </Badge>
             );
           }
@@ -472,16 +688,20 @@ export function ConnectionsPage({
                 className="rounded-full px-2"
                 title={subtitle}
               >
-                空闲回收
+                {pick('空闲回收', 'Idle recycle')}
               </Badge>
             );
           }
-          return <span className="text-micro text-text-faint">正常关闭</span>;
+          return (
+            <span className="text-micro text-text-faint">
+              {pick('正常关闭', 'Normal close')}
+            </span>
+          );
         },
       },
       {
         accessorKey: 'duration_ms',
-        header: '持续',
+        header: t('connections.col.duration'),
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span
@@ -498,7 +718,7 @@ export function ConnectionsPage({
       },
       {
         accessorKey: 'idle_before_close_ms',
-        header: '断前静默',
+        header: pick('断前静默', 'Pre-close idle'),
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span className="font-mono tabular-nums text-text-2 whitespace-nowrap">
@@ -508,17 +728,17 @@ export function ConnectionsPage({
       },
       {
         id: 'chain',
-        header: '代理链路',
+        header: t('connections.col.chains'),
         enableSorting: false,
         cell: ({ row }) => (
-          <div className="min-w-[170px] max-w-[260px]">
+          <div className="min-w-[160px] max-w-[240px]">
             <ChainBreadcrumb chain={row.original.chain} />
           </div>
         ),
       },
       {
         id: 'traffic',
-        header: '流量 (↑/↓)',
+        header: `${t('connections.col.traffic')} (↑/↓)`,
         accessorFn: (s) => s.up_bytes + s.down_bytes,
         meta: { align: 'right' },
         cell: ({ row }) => (
@@ -530,8 +750,28 @@ export function ConnectionsPage({
           </span>
         ),
       },
+      {
+        id: 'quick_rule',
+        header: t('connections.col.quickRule'),
+        enableSorting: false,
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const s = row.original;
+          const ctrl = renderQuickRuleControls(`session:${s.id}-${s.close_ts}`, s.host);
+          return (
+            ctrl ?? (
+              <span
+                className="text-micro text-text-faint"
+                title={t('connections.quickRule.noDomain')}
+              >
+                —
+              </span>
+            )
+          );
+        },
+      },
     ],
-    [],
+    [pick, renderQuickRuleControls, t],
   );
 
   return (
@@ -545,12 +785,16 @@ export function ConnectionsPage({
           <SegmentedSwitch<ConnTab>
             value={tab}
             onChange={setTab}
-            ariaLabel="连接视图"
+            ariaLabel={pick('连接视图', 'Connection view')}
             options={[
-              { value: 'active', label: '活跃连接', badge: activeConns.length },
+              {
+                value: 'active',
+                label: pick('活跃连接', 'Active'),
+                badge: activeConns.length,
+              },
               {
                 value: 'sessions',
-                label: '历史会话',
+                label: pick('历史会话', 'History'),
                 badge: sessionsTotalCount ?? (sessions.length > 0 ? sessions.length : undefined),
               },
             ]}
@@ -561,16 +805,16 @@ export function ConnectionsPage({
               value={routeScope}
               onChange={setRouteScope}
               size="sm"
-              ariaLabel="路由类型筛选"
+              ariaLabel={pick('路由类型筛选', 'Route filter')}
               options={[
-                { value: 'proxied', label: '代理', badge: activeCounts.proxied },
-                { value: 'all', label: '全部', badge: activeCounts.all },
-                { value: 'direct', label: '直连', badge: activeCounts.direct },
+                { value: 'proxied', label: pick('代理', 'Proxied'), badge: activeCounts.proxied },
+                { value: 'all', label: t('common.all'), badge: activeCounts.all },
+                { value: 'direct', label: pick('直连', 'Direct'), badge: activeCounts.direct },
               ]}
             />
           )}
 
-          <div className="relative w-56 sm:w-64">
+          <div className="relative w-52 sm:w-60">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
             <input
               type="text"
@@ -578,8 +822,8 @@ export function ConnectionsPage({
               onChange={(e) => setQuery(e.target.value)}
               placeholder={
                 tab === 'active'
-                  ? '搜索主机、进程或链路…'
-                  : '过滤 host，例如 api.example.com'
+                  ? t('connections.searchPlaceholder')
+                  : pick('过滤 host，例如 api.example.com', 'Filter host, e.g. api.example.com')
               }
               className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-2.5 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
             />
@@ -593,12 +837,28 @@ export function ConnectionsPage({
               onClick={() => setCliffOnly((v) => !v)}
             >
               {cliffOnly && <span className="fail-cross scale-75 text-err" aria-hidden="true" />}
-              仅看异常中断
+              {t('connections.cliffOnly')}
             </Button>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {proxyTargetOptions.length > 1 && (
+            <div className="inline-flex items-center gap-1.5">
+              <span className="hidden xl:inline text-micro text-text-3 whitespace-nowrap">
+                {pick('代理目标', 'Proxy target')}
+              </span>
+              <Select
+                value={effectiveProxyTarget}
+                onValueChange={setSelectedProxyTarget}
+                options={proxyTargetSelectOptions}
+                size="sm"
+                ariaLabel={pick('快捷分流默认代理组', 'Default proxy group for quick rules')}
+                className="min-w-[108px] max-w-[180px]"
+              />
+            </div>
+          )}
+
           {tab === 'active' && (
             <>
               <Button
@@ -608,7 +868,7 @@ export function ConnectionsPage({
                 disabled={!query.trim()}
                 className="border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
               >
-                按搜索关闭
+                {pick('按搜索关闭', 'Close matched')}
               </Button>
               <Button
                 variant="danger"
@@ -617,7 +877,7 @@ export function ConnectionsPage({
                 disabled={activeConns.length === 0}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                关闭全部
+                {t('connections.closeAll')}
               </Button>
             </>
           )}
@@ -626,14 +886,14 @@ export function ConnectionsPage({
             size="sm"
             onClick={onRefresh}
             className="w-8 px-0"
-            aria-label="刷新连接"
+            aria-label={t('common.refresh')}
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
         </div>
       </Panel>
 
-      {/* Tables */}
+      {/* Solid high-performance DataTables (no backdrop-filter on scroll area) */}
       {tab === 'active' ? (
         <DataTable<ActiveConnection>
           data={filteredActive}
@@ -644,8 +904,11 @@ export function ConnectionsPage({
           loading={activeLoading}
           error={activeError}
           onRetry={onRefresh}
-          emptyTitle="当前暂无匹配的活跃连接"
-          emptyHint="流量建立后将按 1s 轮询更新持续与静默时长。"
+          emptyTitle={t('connections.empty')}
+          emptyHint={pick(
+            '流量建立后将按 1s 轮询更新持续与静默时长。',
+            'Duration and idle counters refresh as new connections appear.',
+          )}
           maxHeightClass="max-h-[640px]"
         />
       ) : (
@@ -658,8 +921,11 @@ export function ConnectionsPage({
           loading={sessionsLoading}
           error={sessionsError}
           onRetry={onRefresh}
-          emptyTitle="当前筛选条件下暂无历史会话"
-          emptyHint={`时间窗口：${windowRange} · 连接关闭后自动落盘 SQLite。`}
+          emptyTitle={pick('当前筛选条件下暂无历史会话', 'No history sessions match current filters')}
+          emptyHint={pick(
+            `时间窗口：${windowRange} · 连接关闭后自动记录至本地历史数据。`,
+            `Window: ${windowRange} · Closed connections are recorded locally.`,
+          )}
           rowClassName={(s) =>
             resolveCloseReason(s) === 'anomaly_drop'
               ? 'bg-drift-soft/35 hover:bg-drift-soft/60'
@@ -673,35 +939,53 @@ export function ConnectionsPage({
       <ConfirmAction
         open={bulkOpen}
         onOpenChange={setBulkOpen}
-        title={bulkScope === 'all' ? '关闭全部活跃连接' : `批量关闭匹配连接（${bulkScope}）`}
+        title={
+          bulkScope === 'all'
+            ? pick('关闭全部活跃连接', 'Close all active connections')
+            : pick(`批量关闭匹配连接（${bulkScope}）`, `Close matched connections (${bulkScope})`)
+        }
         tone={bulkScope === 'all' ? 'danger' : 'warn'}
         confirmWord={bulkScope === 'all' ? 'close_all' : undefined}
-        confirmLabel={bulkScope === 'all' ? '确认全部关闭' : '确认关闭'}
+        confirmLabel={
+          bulkScope === 'all'
+            ? pick('确认全部关闭', 'Close all')
+            : pick('确认关闭', 'Confirm close')
+        }
         pending={bulkPending}
         error={bulkError}
         description={
           bulkLoadingPreview ? (
-            <span>正在执行 dry_run 预演统计影响范围…</span>
+            <span>
+              {pick('正在执行 dry_run 预演统计影响范围…', 'Running dry-run preview…')}
+            </span>
           ) : (
             <span>
-              预演命中{' '}
+              {pick('预演命中 ', 'Preview matched ')}
               <span className="font-mono font-semibold text-text tabular-nums">
                 {bulkPreviewCount ?? '—'}
-              </span>{' '}
-              条活跃连接
+              </span>
+              {pick(' 条活跃连接', ' active connection(s)')}
               {bulkScope !== 'all' ? (
                 <>
-                  （条件：<span className="font-mono text-accent">{query.trim()}</span>）
+                  {pick('（条件：', ' (filter: ')}
+                  <span className="font-mono text-accent">{query.trim()}</span>
+                  {pick('）', ')')}
                 </>
               ) : null}
-              。
+              {pick('。', '.')}
             </span>
           )
         }
         impact={
           bulkScope === 'all'
-            ? '所有进行中的长连接（含 AI 流式请求与下载）将被立即中断，客户端需自行重连。'
-            : '仅关闭命中当前筛选条件的活跃连接，不影响其他会话。'
+            ? pick(
+                '所有进行中的长连接（含 AI 流式请求与下载）将被立即中断，客户端需自行重连。',
+                'All active long connections (including streaming requests and downloads) will be terminated immediately.',
+              )
+            : pick(
+                '仅关闭命中当前筛选条件的活跃连接，不影响其他会话。',
+                'Only active connections matching the current filter will be closed.',
+              )
         }
         onConfirm={executeBulkClose}
       />

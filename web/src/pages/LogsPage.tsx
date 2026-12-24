@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Filter, Search } from 'lucide-react';
 import { api, LogStream as SseLogStream, type LogStreamStatus } from '../api';
+import { useI18n } from '../i18n';
 import type { LogEnvelope, LogLevel } from '../types';
 import { Badge, Button, Panel, Select } from '../components/ui';
 import { LogStream } from '../components/LogStream';
@@ -34,24 +35,6 @@ export interface LogsPageProps {
 
 const MAX_BUFFER = 2000;
 
-const SOURCE_OPTIONS = [
-  { value: '', label: '全部来源' },
-  { value: 'mihomo', label: 'mihomo' },
-  { value: 'collector', label: 'collector' },
-  { value: 'system', label: 'system' },
-  { value: 'probe', label: 'probe' },
-  { value: 'agy', label: 'agy' },
-  { value: 'audit', label: 'audit' },
-];
-
-const LEVEL_OPTIONS: Array<{ value: '' | LogLevel; label: string }> = [
-  { value: '', label: '全部级别' },
-  { value: 'debug', label: 'debug' },
-  { value: 'info', label: 'info' },
-  { value: 'warn', label: 'warn' },
-  { value: 'error', label: 'error' },
-];
-
 const LEVEL_RANK: Record<LogLevel, number> = {
   debug: 0,
   info: 1,
@@ -61,6 +44,33 @@ const LEVEL_RANK: Record<LogLevel, number> = {
 
 export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
   const navigate = useNavigate();
+  const { locale, t } = useI18n();
+  const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
+
+  const sourceOptions = useMemo(
+    () => [
+      { value: '', label: pick('全部来源', 'All sources') },
+      { value: 'mihomo', label: 'mihomo' },
+      { value: 'collector', label: 'collector' },
+      { value: 'system', label: 'system' },
+      { value: 'probe', label: 'probe' },
+      { value: 'agy', label: 'agy' },
+      { value: 'audit', label: 'audit' },
+    ],
+    [pick],
+  );
+
+  const levelOptions = useMemo<Array<{ value: '' | LogLevel; label: string }>>(
+    () => [
+      { value: '', label: t('logs.level.all') },
+      { value: 'debug', label: 'debug' },
+      { value: 'info', label: 'info' },
+      { value: 'warn', label: 'warn' },
+      { value: 'error', label: 'error' },
+    ],
+    [t],
+  );
+
   const [entries, setEntries] = useState<LogEnvelope[]>([]);
   const [streamStatus, setStreamStatus] = useState<LogStreamStatus>('connecting');
   const [droppedCount, setDroppedCount] = useState(0);
@@ -199,8 +209,8 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         <Select
           value={sourceFilter}
           onValueChange={setSourceFilter}
-          options={SOURCE_OPTIONS}
-          ariaLabel="来源筛选"
+          options={sourceOptions}
+          ariaLabel={pick('来源筛选', 'Filter by source')}
           size="md"
           className="min-w-[120px] font-mono"
         />
@@ -208,8 +218,8 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         <Select
           value={levelFilter}
           onValueChange={(v) => setLevelFilter(v as '' | LogLevel)}
-          options={LEVEL_OPTIONS}
-          ariaLabel="级别筛选"
+          options={levelOptions}
+          ariaLabel={pick('级别筛选', 'Filter by level')}
           size="md"
           className="min-w-[116px] font-mono"
         />
@@ -220,7 +230,7 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
             type="text"
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
-            placeholder="搜索日志关键词、组名…"
+            placeholder={t('logs.searchPlaceholder')}
             className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-2.5 font-mono text-xs text-text placeholder:text-text-faint"
           />
         </div>
@@ -233,16 +243,16 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
           className="ml-auto"
         >
           <Filter className="h-3.5 w-3.5 shrink-0" />
-          折叠拦截噪声
+          {pick('折叠拦截噪声', 'Fold reject noise')}
           {hideRejectNoise && foldedNoiseCount > 0 && (
             <Badge tone="accent" size="xs" mono className="h-4 bg-raised">
-              已折叠 {foldedNoiseCount} 条
+              {pick(`已折叠 ${foldedNoiseCount} 条`, `${foldedNoiseCount} folded`)}
             </Badge>
           )}
         </Button>
       </Panel>
 
-      {/* Virtualized SSE Log Stream */}
+      {/* Solid Virtualized SSE Log Stream (no backdrop-filter) */}
       <LogStream
         entries={filteredEntries}
         streamStatus={streamStatus}
@@ -253,8 +263,11 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         onClickGroup={(group) => navigate(`/routing?group=${encodeURIComponent(group)}`)}
         emptyHint={
           hideRejectNoise && foldedNoiseCount > 0
-            ? `已折叠 ${foldedNoiseCount} 条 REJECT / 噪声日志；关闭右上角「折叠拦截噪声」可查看原始记录`
-            : '当前筛选条件下暂无日志输出'
+            ? pick(
+                `已折叠 ${foldedNoiseCount} 条 REJECT / 噪声日志；关闭右上角「折叠拦截噪声」可查看原始记录`,
+                `${foldedNoiseCount} REJECT/noise log(s) folded; toggle "Fold reject noise" to inspect raw entries`,
+              )
+            : t('logs.empty')
         }
         onClear={() => {
           setEntries([]);

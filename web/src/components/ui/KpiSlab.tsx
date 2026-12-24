@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
 
 export type KpiTone = 'default' | 'ok' | 'warn' | 'err' | 'drift' | 'accent';
@@ -42,12 +43,13 @@ export function KpiSlab({
   compact = false,
   className,
 }: KpiSlabProps) {
+  const { t } = useI18n();
   return (
     <div
       className={cn('kpi-slab', className)}
       data-cols={columns}
       role="region"
-      aria-label="关键指标"
+      aria-label={t('common.keyMetrics')}
     >
       {items.map((item, idx) => {
         const tone = item.tone ?? 'default';

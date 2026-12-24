@@ -11,6 +11,10 @@
   --color-hover: var(--surface-hover);
   --color-selected: var(--surface-selected);
   --color-backdrop: var(--surface-backdrop);
+  --color-glass: var(--surface-glass);
+  --color-glass-strong: var(--surface-glass-strong);
+  --color-glass-topbar: var(--surface-glass-topbar);
+  --color-glass-overlay: var(--surface-glass-overlay);
 
   /* Border colors */
   --color-line-subtle: var(--border-subtle);
@@ -146,6 +150,115 @@ body {
   white-space: nowrap;
 }
 
+/* ==========================================================================
+   Three-Layer Optical Glass Material System (iOS / macOS Restraint)
+   Layer 1: .starline-ambient-mesh (subtle 4-6% orbital glow + optional bg)
+   Layer 2: .starline-glass-topbar / .starline-glass-panel / .starline-glass-overlay
+   Layer 3: .starline-specular-edge (opaque data panels/KPIs for 60fps reading)
+   ========================================================================== */
+.starline-ambient-mesh {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--surface-canvas);
+}
+
+.starline-ambient-mesh::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(640px circle at 14% 8%, var(--ambient-glow-1), transparent 62%),
+    radial-gradient(560px circle at 88% 82%, var(--ambient-glow-2), transparent 64%);
+}
+
+html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
+  background-image:
+    linear-gradient(var(--glass-bg-scrim), var(--glass-bg-scrim)),
+    radial-gradient(640px circle at 14% 8%, var(--ambient-glow-1), transparent 62%),
+    radial-gradient(560px circle at 88% 82%, var(--ambient-glow-2), transparent 64%),
+    var(--starline-custom-bg);
+  background-size: cover, auto, auto, cover;
+  background-position: center, center, center, center;
+  background-repeat: no-repeat;
+}
+
+.starline-glass-topbar {
+  background-color: var(--surface-glass-topbar);
+  backdrop-filter: blur(14px) saturate(145%);
+  -webkit-backdrop-filter: blur(14px) saturate(145%);
+  border-bottom-color: var(--glass-rim-border);
+}
+
+.starline-glass-panel {
+  background-color: var(--surface-glass);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  border-color: var(--glass-rim-border);
+  box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
+}
+
+.starline-glass-overlay {
+  background-color: var(--surface-glass-overlay);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border-color: var(--glass-rim-border);
+  box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--glass-rim-top);
+}
+
+.starline-specular-edge {
+  box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
+}
+
+[data-surface="solid"] .starline-ambient-mesh::before {
+  background-image: none;
+}
+
+[data-surface="solid"] .starline-glass-topbar,
+[data-surface="solid"] .starline-glass-panel,
+[data-surface="solid"] .starline-glass-overlay {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+[data-surface="solid"] .starline-glass-topbar {
+  background-color: var(--surface-canvas);
+}
+
+[data-surface="solid"] .starline-glass-panel {
+  background-color: var(--surface-raised);
+}
+
+[data-surface="solid"] .starline-glass-overlay {
+  background-color: var(--surface-overlay);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .starline-ambient-mesh::before {
+    background-image: none;
+  }
+
+  .starline-glass-topbar,
+  .starline-glass-panel,
+  .starline-glass-overlay {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .starline-glass-topbar {
+    background-color: var(--surface-canvas);
+  }
+
+  .starline-glass-panel {
+    background-color: var(--surface-raised);
+  }
+
+  .starline-glass-overlay {
+    background-color: var(--surface-overlay);
+  }
+}
+
 /* Subtle Starline orbital sheen strictly reserved for Home hero surface */
 .starline-hero-card {
   position: relative;
@@ -169,7 +282,7 @@ body {
   border-radius: var(--p-radius-lg);
   background-color: var(--surface-raised);
   border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
 
 .kpi-slab[data-cols="3"] {

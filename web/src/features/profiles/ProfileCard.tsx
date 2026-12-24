@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, Sliders, Trash2 } from 'lucide-react';
 import type { ProfileItem, ProfileKind } from '../../types';
+import { useI18n } from '../../i18n';
 import { cn, formatBytes, formatTimeShort } from '../../lib/format';
 import { Badge, Button, Panel } from '../../components/ui';
 
@@ -13,16 +14,10 @@ export interface ProfileCardProps {
   onDelete: (profile: ProfileItem) => void;
 }
 
-const KIND_LABELS: Record<ProfileKind, string> = {
-  remote: '远程订阅',
-  local: '本地配置',
-  clash_import: 'Clash Verge 导入',
-};
-
-function formatExpire(expireAt: string): string {
+function formatExpire(expireAt: string, locale: string): string {
   const d = new Date(expireAt);
   if (Number.isNaN(d.getTime())) return expireAt;
-  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+  return d.toLocaleDateString(locale, { year: 'numeric', month: '2-digit', day: '2-digit' });
 }
 
 export function ProfileCard({
@@ -34,6 +29,17 @@ export function ProfileCard({
   onEditOverrides,
   onDelete,
 }: ProfileCardProps) {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
+  const kindLabel = (kind: ProfileKind): string => {
+    if (kind === 'remote') return t('profiles.kind.remote');
+    if (kind === 'local') return t('profiles.kind.local');
+    if (kind === 'clash_import') return t('profiles.kind.clash_import');
+    return kind;
+  };
+
   const used = (profile.upload_bytes ?? 0) + (profile.download_bytes ?? 0);
   const total = profile.total_bytes ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
@@ -57,26 +63,32 @@ export function ProfileCard({
               {profile.name}
             </h3>
             <Badge tone="neutral" size="xs">
-              {KIND_LABELS[profile.kind] ?? profile.kind}
+              {kindLabel(profile.kind)}
             </Badge>
             {profile.active && (
               <Badge tone="ok" size="xs" dot>
-                当前生效
+                {t('profiles.active')}
               </Badge>
             )}
             {hasWarn && (
               <Badge tone="warn" size="xs">
                 <AlertTriangle className="h-3 w-3" />
-                含已拦截项
+                {tr('含已拦截项', 'Blocked items')}
               </Badge>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 font-mono tabular-nums">
             {profile.url_host && <span>{profile.url_host}</span>}
             <span>
-              更新：{profile.last_updated_at ? formatTimeShort(profile.last_updated_at) : '—'}
+              {t('profiles.updated', {
+                time: profile.last_updated_at ? formatTimeShort(profile.last_updated_at) : '—',
+              })}
             </span>
-            {hasExpire && <span>到期：{formatExpire(profile.expire_at!)}</span>}
+            {hasExpire && (
+              <span>
+                {t('profiles.expire')}: {formatExpire(profile.expire_at!, locale)}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -86,7 +98,7 @@ export function ProfileCard({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs text-text-3 font-mono tabular-nums">
             <span>
-              已用 {formatBytes(used)} / {formatBytes(total)}
+              {t('profiles.traffic')} {formatBytes(used)} / {formatBytes(total)}
             </span>
             <span>{pct}%</span>
           </div>
@@ -105,7 +117,8 @@ export function ProfileCard({
       {/* Errors & Script Intercept Warnings */}
       {profile.last_error && (
         <div className="rounded-md bg-err-soft/70 px-2.5 py-2 text-xs text-err">
-          最近错误：{profile.last_error}
+          {tr('最近错误：', 'Last error: ')}
+          {profile.last_error}
         </div>
       )}
 
@@ -113,8 +126,11 @@ export function ProfileCard({
         <details className="rounded-md bg-warn-soft/55 px-2.5 py-2 text-xs text-warn">
           <summary className="cursor-pointer font-medium select-none">
             {profile.has_unsupported_scripts
-              ? '检测到自动化脚本（已安全拦截，未执行）'
-              : `导入提示（${profile.warnings?.length ?? 0} 项）`}
+              ? t('profiles.scriptWarning')
+              : tr(
+                  `导入提示（${profile.warnings?.length ?? 0} 项）`,
+                  `Import notes (${profile.warnings?.length ?? 0})`,
+                )}
           </summary>
           {profile.warnings && profile.warnings.length > 0 && (
             <ul className="mt-1.5 list-disc pl-4 space-y-0.5 text-text-2">
@@ -138,7 +154,7 @@ export function ProfileCard({
               onClick={() => onActivate(profile)}
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              启用
+              {t('profiles.activate')}
             </Button>
           )}
           {profile.kind === 'remote' && (
@@ -150,7 +166,7 @@ export function ProfileCard({
               onClick={() => onRefresh(profile)}
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              更新
+              {t('common.refresh')}
             </Button>
           )}
           <Button
@@ -159,7 +175,7 @@ export function ProfileCard({
             onClick={() => onEditOverrides(profile)}
           >
             <Sliders className="h-3.5 w-3.5" />
-            覆写与优化
+            {t('profiles.overrides')}
           </Button>
         </div>
 
@@ -168,7 +184,7 @@ export function ProfileCard({
           size="sm"
           loading={busy && busyAction === 'delete'}
           disabled={busy}
-          aria-label={`删除 ${profile.name}`}
+          aria-label={`${t('profiles.delete')} ${profile.name}`}
           onClick={() => onDelete(profile)}
           className="text-text-3 hover:text-err"
         >

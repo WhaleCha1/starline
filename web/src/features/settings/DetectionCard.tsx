@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
+import { useI18n } from '../../i18n';
 import type {
   DetectionConfig,
   DetectionPreset,
@@ -88,13 +89,16 @@ function WindowTagInput({
   onChange,
   disabled,
   placeholder,
+  isEn,
 }: {
   id: string;
   values: number[];
   onChange: (next: number[]) => void;
   disabled?: boolean;
   placeholder: string;
+  isEn: boolean;
 }) {
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
   const [input, setInput] = useState('');
   const [err, setErr] = useState<string | null>(null);
 
@@ -103,15 +107,15 @@ function WindowTagInput({
     if (!raw) return;
     const num = Number(raw);
     if (!Number.isInteger(num) || num < 10 || num > 3600) {
-      setErr('请输入 10–3600 之间的整数秒');
+      setErr(tr('请输入 10–3600 之间的整数秒', 'Enter an integer between 10 and 3600 seconds'));
       return;
     }
     if (values.includes(num)) {
-      setErr('该窗口已存在');
+      setErr(tr('该窗口已存在', 'Window already exists'));
       return;
     }
     if (values.length >= 10) {
-      setErr('最多支持 10 个窗口');
+      setErr(tr('最多支持 10 个窗口', 'Maximum of 10 windows supported'));
       return;
     }
     setErr(null);
@@ -123,7 +127,7 @@ function WindowTagInput({
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-1.5">
         {values.length === 0 ? (
-          <span className="text-micro text-text-faint">未设置窗口</span>
+          <span className="text-micro text-text-faint">{tr('未设置窗口', 'No windows set')}</span>
         ) : (
           values.map((v) => (
             <Badge key={v} tone="neutral" mono size="sm" className="gap-1 pr-1">
@@ -131,7 +135,7 @@ function WindowTagInput({
               <button
                 type="button"
                 disabled={disabled}
-                aria-label={`移除 ${v} 秒`}
+                aria-label={tr(`移除 ${v} 秒`, `Remove ${v}s`)}
                 onClick={() => onChange(values.filter((item) => item !== v))}
                 className="rounded-sm p-0.5 text-text-faint hover:text-err cursor-pointer disabled:opacity-40"
               >
@@ -170,7 +174,7 @@ function WindowTagInput({
           onClick={handleAdd}
         >
           <Plus className="h-3.5 w-3.5" />
-          添加
+          {tr('添加', 'Add')}
         </Button>
       </div>
       {err && <p className="text-micro text-err">{err}</p>}
@@ -179,6 +183,10 @@ function WindowTagInput({
 }
 
 export function DetectionCard() {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
+  const tr = (zh: string, en: string) => (isEn ? en : zh);
+
   const [detection, setDetection] = useState<DetectionSettingsResponse | null>(null);
   const [detectionDraft, setDetectionDraft] = useState<DetectionConfig | null>(null);
   const [detectionExpanded, setDetectionExpanded] = useState(false);
@@ -221,14 +229,17 @@ export function DetectionCard() {
   const detectionValidationError = useMemo(() => {
     if (!detectionDraft) return null;
     if (detectionDraft.anomaly_windows_s.length > 10 || detectionDraft.recycle_windows_s.length > 10) {
-      return '每个窗口列表最多支持 10 项';
+      return tr('每个窗口列表最多支持 10 项', 'Each window list supports up to 10 items');
     }
     if (
       !Number.isInteger(detectionDraft.correlation_window_s) ||
       detectionDraft.correlation_window_s < 0 ||
       detectionDraft.correlation_window_s > 60
     ) {
-      return '报错关联窗需为 0–60 秒之间的整数';
+      return tr(
+        '报错关联窗需为 0–60 秒之间的整数',
+        'Error correlation window must be an integer between 0 and 60s',
+      );
     }
     if (
       !Number.isFinite(detectionDraft.delay_ok_ms) ||
@@ -236,10 +247,13 @@ export function DetectionCard() {
       detectionDraft.delay_ok_ms <= 0 ||
       detectionDraft.delay_ok_ms >= detectionDraft.delay_warn_ms
     ) {
-      return '延迟良好阈值须大于 0 且小于偏高阈值';
+      return tr(
+        '延迟良好阈值须大于 0 且小于偏高阈值',
+        'Good delay threshold must be > 0 and below the warning threshold',
+      );
     }
     return null;
-  }, [detectionDraft]);
+  }, [detectionDraft, isEn]);
 
   const handlePresetChange = (next: DetectionPreset) => {
     if (!detectionDraft) return;
@@ -288,11 +302,13 @@ export function DetectionCard() {
       setDetection(res);
       setDetectionDraft(cloneConfig(res.effective));
       setDetectionExpanded(res.preset === 'custom');
-      toast.success('检测与阈值偏好已保存并立即生效');
+      toast.success(tr('检测与阈值偏好已保存并立即生效', 'Detection thresholds saved and applied'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setDetectionError(msg);
-      toast.error(`保存检测设置失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`保存检测设置失败：${msg}`, `Failed to save detection settings: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setDetectionSaving(false);
     }
@@ -307,11 +323,13 @@ export function DetectionCard() {
       setDetectionDraft(cloneConfig(res.effective));
       setDetectionExpanded(res.preset === 'custom');
       setResetOpen(false);
-      toast.success('已恢复默认检测阈值');
+      toast.success(tr('已恢复默认检测阈值', 'Restored default detection thresholds'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setResetError(msg);
-      toast.error(`恢复默认失败：${msg}`, { duration: Infinity });
+      toast.error(tr(`恢复默认失败：${msg}`, `Failed to reset defaults: ${msg}`), {
+        duration: Infinity,
+      });
     } finally {
       setResetPending(false);
     }
@@ -322,20 +340,20 @@ export function DetectionCard() {
       <Panel id="detection" padding="md" className="h-auto space-y-4 scroll-mt-16">
         <PanelHeader
           icon={<SlidersHorizontal className="h-4 w-4" />}
-          title="异常中断检测阈值"
-          subtitle="决定哪些连接关闭归为「异常中断」，哪些归为正常的「空闲回收」。"
+          title={t('settings.detection.title')}
+          subtitle={t('settings.detection.subtitle')}
           meta={
             detection ? (
               <Badge tone={detection.source === 'ui' ? 'accent' : 'neutral'} size="xs">
                 {detection.source === 'ui'
-                  ? '已覆写（UI）'
+                  ? tr('已覆写（UI）', 'UI override')
                   : detection.source === 'profile'
                     ? 'Profile'
-                    : '默认'}
+                    : tr('默认', 'Default')}
               </Badge>
             ) : (
               <Badge tone="neutral" size="xs">
-                离线
+                {tr('离线', 'Offline')}
               </Badge>
             )
           }
@@ -343,20 +361,23 @@ export function DetectionCard() {
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="text-sm font-medium text-text">检测预设</div>
+            <div className="text-sm font-medium text-text">{tr('检测预设', 'Detection preset')}</div>
             <p className="text-xs text-text-3 max-w-[68ch]">
-              标准模式将 90s / 120s / 180s 无报错释放视为正常空闲回收（修改后需在底部保存）。
+              {tr(
+                '标准模式将 90s / 120s / 180s 无报错释放视为正常空闲回收（修改后需在底部保存）。',
+                'Standard treats silent closes around 90s/120s/180s as normal idle recycles (save below to apply).',
+              )}
             </p>
           </div>
           <SegmentedSwitch<DetectionPreset>
             value={detectionDraft?.preset ?? 'standard'}
             disabled={!detectionDraft || detectionSaving}
             onChange={handlePresetChange}
-            ariaLabel="检测预设"
+            ariaLabel={tr('检测预设', 'Detection preset')}
             options={[
-              { value: 'standard', label: '标准（推荐）' },
-              { value: 'long_conn', label: '长连接敏感' },
-              { value: 'custom', label: '自定义' },
+              { value: 'standard', label: tr('标准（推荐）', 'Standard') },
+              { value: 'long_conn', label: tr('长连接敏感', 'Long-conn') },
+              { value: 'custom', label: tr('自定义', 'Custom') },
             ]}
           />
         </div>
@@ -373,37 +394,41 @@ export function DetectionCard() {
             ) : (
               <ChevronRight className="h-3.5 w-3.5 text-text-3" />
             )}
-            高级阈值参数
+            {tr('高级阈值参数', 'Advanced threshold parameters')}
           </button>
 
           {detectionExpanded && detectionDraft && (
             <div className="space-y-3 rounded-lg bg-sunken/70 p-3.5">
               <div className="space-y-1.5 pb-3 border-b border-line-subtle">
                 <label htmlFor="det-anomaly-input" className="text-xs font-medium text-text">
-                  异常断连窗 (s)
+                  {tr('异常断连窗 (s)', 'Anomaly drop windows (s)')}
                 </label>
                 <WindowTagInput
                   id="det-anomaly-input"
                   values={detectionDraft.anomaly_windows_s}
                   disabled={detectionSaving}
-                  placeholder="例如 60"
+                  placeholder={tr('例如 60', 'e.g. 60')}
+                  isEn={isEn}
                   onChange={(next) => patchDetectionField('anomaly_windows_s', next)}
                 />
               </div>
               <div className="space-y-1.5 pb-3 border-b border-line-subtle">
                 <label htmlFor="det-recycle-input" className="text-xs font-medium text-text">
-                  空闲回收窗 (s)
+                  {tr('空闲回收窗 (s)', 'Idle recycle windows (s)')}
                 </label>
                 <WindowTagInput
                   id="det-recycle-input"
                   values={detectionDraft.recycle_windows_s}
                   disabled={detectionSaving}
-                  placeholder="例如 90"
+                  placeholder={tr('例如 90', 'e.g. 90')}
+                  isEn={isEn}
                   onChange={(next) => patchDetectionField('recycle_windows_s', next)}
                 />
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <span className="text-xs font-medium text-text">报错关联窗 (±s)</span>
+                <span className="text-xs font-medium text-text">
+                  {tr('报错关联窗 (±s)', 'Error correlation window (±s)')}
+                </span>
                 <input
                   type="number"
                   min={0}
@@ -430,7 +455,7 @@ export function DetectionCard() {
           {detectionDirty ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/50 px-3 py-2">
               <span className="text-xs font-medium text-warn tabular-nums">
-                {dirtyCount} 项未保存更改
+                {t('common.unsavedCount', { count: dirtyCount })}
               </span>
               <div className="flex items-center gap-2">
                 <Button
@@ -439,7 +464,7 @@ export function DetectionCard() {
                   disabled={detectionSaving}
                   onClick={handleDiscardDetection}
                 >
-                  放弃
+                  {t('common.discard')}
                 </Button>
                 <Button
                   variant="primary"
@@ -449,13 +474,15 @@ export function DetectionCard() {
                   onClick={() => void handleSaveDetection()}
                 >
                   <Save className="h-3.5 w-3.5" />
-                  保存
+                  {t('common.save')}
                 </Button>
               </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-text-3">当前阈值已生效，修改后需点击保存。</span>
+              <span className="text-xs text-text-3">
+                {tr('当前阈值已生效，修改后需点击保存。', 'Active thresholds shown. Save after making changes.')}
+              </span>
               <Button
                 variant="secondary"
                 size="sm"
@@ -466,7 +493,7 @@ export function DetectionCard() {
                 }}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                恢复默认
+                {t('common.restoreDefault')}
               </Button>
             </div>
           )}
@@ -476,13 +503,20 @@ export function DetectionCard() {
       <ConfirmAction
         open={resetOpen}
         onOpenChange={setResetOpen}
-        title="恢复默认检测阈值"
+        title={t('common.restoreDefault')}
         tone="warn"
         pending={resetPending}
         error={resetError}
-        confirmLabel="确认恢复默认"
-        description="将移除界面中保存的自定义检测覆写，回退至内置标准预设。"
-        impact="恢复后诊断统计与时间线分类会立即按默认阈值重新计算。"
+        confirmLabel={t('common.confirm')}
+        cancelLabel={t('common.cancel')}
+        description={tr(
+          '将移除界面中保存的自定义检测覆写，回退至内置标准预设。',
+          'Removes custom UI detection overrides and restores the built-in standard preset.',
+        )}
+        impact={tr(
+          '恢复后诊断统计与时间线分类会立即按默认阈值重新计算。',
+          'Diagnostics stats and timelines will immediately recalculate with default thresholds.',
+        )}
         onConfirm={handleResetDetection}
       />
     </>

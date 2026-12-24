@@ -16,6 +16,7 @@ import {
   Stethoscope,
   X,
 } from 'lucide-react';
+import { useI18n, type TranslationKey } from '../../i18n';
 import { cn } from '../../lib/format';
 import { StarlineMark } from './StarlineArtwork';
 
@@ -24,6 +25,7 @@ export type NavBadgeState = 'none' | 'running' | 'warn' | 'error';
 export interface NavItemConfig {
   to: string;
   label: string;
+  labelKey?: TranslationKey;
   icon: typeof Home;
   section: 'primary' | 'troubleshoot' | 'pro' | 'utility';
   badge?: NavBadgeState;
@@ -34,19 +36,19 @@ export interface NavItemConfig {
  * Starline MVP 5-page independent VPN navigation.
  * Legacy routes (/connections, /logs) live inside /diagnostics tabs;
  * /guide lives inside /settings; /routing and /rules are unlocked in the
- * collapsible "专业视图" group when proMode is enabled.
+ * collapsible "Pro Views" group when proMode is enabled.
  */
 export const DEFAULT_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
-  { to: '/', label: '首页', icon: Home, section: 'primary' },
-  { to: '/proxies', label: '线路', icon: Layers, section: 'primary' },
-  { to: '/profiles', label: '订阅', icon: Rss, section: 'primary' },
-  { to: '/diagnostics', label: '诊断', icon: Stethoscope, section: 'troubleshoot' },
-  { to: '/settings', label: '设置', icon: Settings, section: 'utility' },
+  { to: '/', label: '首页', labelKey: 'nav.home', icon: Home, section: 'primary' },
+  { to: '/proxies', label: '线路', labelKey: 'nav.proxies', icon: Layers, section: 'primary' },
+  { to: '/profiles', label: '订阅', labelKey: 'nav.profiles', icon: Rss, section: 'primary' },
+  { to: '/diagnostics', label: '诊断', labelKey: 'nav.diagnostics', icon: Stethoscope, section: 'troubleshoot' },
+  { to: '/settings', label: '设置', labelKey: 'nav.settings', icon: Settings, section: 'utility' },
 ];
 
 export const PRO_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
-  { to: '/routing', label: '路由', icon: GitBranch, section: 'pro' },
-  { to: '/rules', label: '规则', icon: ListFilter, section: 'pro' },
+  { to: '/routing', label: '路由', labelKey: 'nav.routing', icon: GitBranch, section: 'pro' },
+  { to: '/rules', label: '规则', labelKey: 'nav.rules', icon: ListFilter, section: 'pro' },
 ];
 
 export interface SidebarProps {
@@ -63,30 +65,34 @@ export interface SidebarProps {
 }
 
 function StatusDot({ state, title }: { state: NavBadgeState; title?: string }) {
+  const { t } = useI18n();
   if (state === 'none') return null;
   if (state === 'error') {
+    const label = title ?? t('nav.badge.error');
     return (
       <span
         className="h-1.5 w-1.5 rounded-full bg-err shrink-0"
-        title={title ?? '异常'}
-        aria-label={title ?? '异常'}
+        title={label}
+        aria-label={label}
       />
     );
   }
   if (state === 'warn') {
+    const label = title ?? t('nav.badge.warn');
     return (
       <span
         className="h-1.5 w-1.5 rounded-full bg-warn shrink-0"
-        title={title ?? '警告'}
-        aria-label={title ?? '警告'}
+        title={label}
+        aria-label={label}
       />
     );
   }
+  const label = title ?? t('nav.badge.running');
   return (
     <span
       className="h-1.5 w-1.5 rounded-full bg-accent dot-pulse shrink-0"
-      title={title ?? '运行中'}
-      aria-label={title ?? '运行中'}
+      title={label}
+      aria-label={label}
     />
   );
 }
@@ -104,13 +110,15 @@ function NavRow({
   badgeTitle?: string;
   onNavigate?: () => void;
 }) {
+  const { t } = useI18n();
   const Icon = item.icon;
+  const label = item.labelKey ? t(item.labelKey) : item.label;
   const link = (
     <NavLink
       to={item.to}
       end={item.to === '/'}
       onClick={onNavigate}
-      aria-label={collapsed ? item.label : undefined}
+      aria-label={collapsed ? label : undefined}
       className={({ isActive }) =>
         cn(
           'group relative flex items-center h-8 rounded-md text-xs font-medium transition-colors duration-150 select-none',
@@ -138,7 +146,7 @@ function NavRow({
           />
           {!collapsed && (
             <>
-              <span className="flex-1 min-w-0 cjk-truncate">{item.label}</span>
+              <span className="flex-1 min-w-0 cjk-truncate">{label}</span>
               <StatusDot state={badge} title={badgeTitle} />
             </>
           )}
@@ -161,9 +169,9 @@ function NavRow({
         <Tooltip.Content
           side="right"
           sideOffset={8}
-          className="z-popover rounded-md border border-line bg-overlay px-2.5 py-1 text-micro font-medium text-text shadow-float"
+          className="z-popover rounded-md border border-line starline-glass-overlay px-2.5 py-1 text-micro font-medium text-text shadow-float"
         >
-          {item.label}
+          {label}
           <Tooltip.Arrow className="fill-line" />
         </Tooltip.Content>
       </Tooltip.Portal>
@@ -192,6 +200,7 @@ function SidebarContent({
   onNavigate?: () => void;
   isMobile?: boolean;
 }) {
+  const { t } = useI18n();
   const [proExpanded, setProExpanded] = useState(true);
   const primary = items.filter((i) => i.section === 'primary');
   const troubleshoot = items.filter((i) => i.section === 'troubleshoot');
@@ -230,7 +239,7 @@ function SidebarContent({
           <button
             type="button"
             onClick={onNavigate}
-            aria-label="关闭导航菜单"
+            aria-label={t('nav.closeMenu')}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer"
           >
             <X className="h-4 w-4" />
@@ -239,8 +248,8 @@ function SidebarContent({
           <button
             type="button"
             onClick={onToggleCollapse}
-            title={collapsed ? '展开侧栏 (Ctrl+B)' : '收起侧栏 (Ctrl+B)'}
-            aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
+            title={collapsed ? t('nav.expandSidebarHint') : t('nav.collapseSidebarHint')}
+            aria-label={collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer shrink-0"
           >
             {collapsed ? (
@@ -254,13 +263,13 @@ function SidebarContent({
 
       {/* Navigation groups */}
       <nav
-        aria-label="主导航"
+        aria-label={t('nav.mainAria')}
         className="flex flex-1 min-h-0 flex-col overflow-y-auto px-2.5 py-3.5 gap-4"
       >
         <div className="space-y-1">
           {!collapsed && (
             <div className="px-3 pb-1 text-micro font-medium text-text-faint cjk-label">
-              连接管理
+              {t('nav.section.primary')}
             </div>
           )}
           {primary.map((item) => (
@@ -279,7 +288,7 @@ function SidebarContent({
           <div className="space-y-1">
             {!collapsed && (
               <div className="px-3 pb-1 text-micro font-medium text-text-faint cjk-label">
-                观测排障
+                {t('nav.section.troubleshoot')}
               </div>
             )}
             {troubleshoot.map((item) => (
@@ -304,7 +313,7 @@ function SidebarContent({
                 onClick={() => setProExpanded((v) => !v)}
                 className="flex w-full items-center justify-between px-3 pb-1 text-micro font-medium text-text-faint hover:text-text-2 transition-colors cursor-pointer cjk-label"
               >
-                <span>专业视图</span>
+                <span>{t('nav.section.pro')}</span>
                 {proExpanded ? (
                   <ChevronDown className="h-3 w-3 shrink-0" />
                 ) : (
@@ -358,6 +367,7 @@ export function Sidebar({
   brandSlot,
   className,
 }: SidebarProps) {
+  const { t } = useI18n();
   return (
     <>
       {/* Desktop rail */}
@@ -388,9 +398,9 @@ export function Sidebar({
           <Dialog.Overlay className="fixed inset-0 z-drawer bg-backdrop md:hidden" />
           <Dialog.Content
             aria-describedby={undefined}
-            className="fixed inset-y-0 left-0 z-drawer w-[var(--layout-sidebar-w)] border-r border-line bg-sidebar shadow-overlay md:hidden focus:outline-none"
+            className="fixed inset-y-0 left-0 z-drawer w-[var(--layout-sidebar-w)] border-r border-line starline-glass-overlay shadow-overlay md:hidden focus:outline-none"
           >
-            <Dialog.Title className="sr-only">导航菜单</Dialog.Title>
+            <Dialog.Title className="sr-only">{t('nav.menuTitle')}</Dialog.Title>
             <SidebarContent
               collapsed={false}
               onToggleCollapse={onToggleCollapse}

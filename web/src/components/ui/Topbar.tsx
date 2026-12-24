@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import * as Switch from '@radix-ui/react-switch';
 import { Loader2, Menu, Search } from 'lucide-react';
 import type { ProxyMode, SysProxyStatusResponse } from '../../types';
+import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
 import { PageShell } from './PageShell';
 import { SegmentedSwitch, type SegmentedOption } from './SegmentedSwitch';
@@ -60,12 +61,6 @@ export function sysProxyNeedsRecovery(
   return true;
 }
 
-const MODE_OPTIONS: ReadonlyArray<SegmentedOption<ProxyMode>> = [
-  { value: 'rule', label: '规则', title: 'Rule 规则分流' },
-  { value: 'global', label: '全局', title: 'Global 全局代理' },
-  { value: 'direct', label: '直连', title: 'Direct 直连' },
-];
-
 export interface TopbarProps {
   title: string;
   status: StatusPillState;
@@ -105,15 +100,22 @@ export function Topbar({
   extraRight,
   className,
 }: TopbarProps) {
+  const { t } = useI18n();
   const effectiveOwnership: SysProxyOwnership =
     sysProxyOwnership ?? (sysProxyEnabled ? 'self' : 'off');
   const isSelfActive = effectiveOwnership === 'self';
   const isExternalActive = effectiveOwnership === 'external';
+  const modeOptions: ReadonlyArray<SegmentedOption<ProxyMode>> = [
+    { value: 'rule', label: t('topbar.mode.rule'), title: t('topbar.mode.ruleTitle') },
+    { value: 'global', label: t('topbar.mode.global'), title: t('topbar.mode.globalTitle') },
+    { value: 'direct', label: t('topbar.mode.direct'), title: t('topbar.mode.directTitle') },
+  ];
+  const serverSuffix = sysProxyServer ? ` (${sysProxyServer})` : '';
 
   return (
     <header
       className={cn(
-        'sticky top-0 z-sticky h-[var(--layout-topbar-h)] border-b border-line-subtle bg-canvas/95 backdrop-blur-sm shrink-0',
+        'sticky top-0 z-sticky h-[var(--layout-topbar-h)] border-b border-line-subtle starline-glass-topbar shrink-0',
         className,
       )}
     >
@@ -123,7 +125,7 @@ export function Topbar({
             <button
               type="button"
               onClick={onOpenMobileMenu}
-              aria-label="打开导航菜单"
+              aria-label={t('nav.openMenu')}
               className="inline-flex md:hidden h-7 w-7 items-center justify-center rounded-md border border-line-subtle bg-raised text-text-2 hover:text-text hover:bg-hover cursor-pointer shrink-0"
             >
               <Menu className="h-4 w-4" />
@@ -135,7 +137,13 @@ export function Topbar({
           <StatusPill
             state={status}
             label={statusLabel}
-            reserveLabels={['内核运行中', '内核未启动', '外部接管', '控制口断开', '服务离线']}
+            reserveLabels={[
+              t('topbar.status.live'),
+              t('topbar.status.stopped'),
+              t('topbar.status.external'),
+              t('topbar.status.degraded'),
+              t('topbar.status.offline'),
+            ]}
           />
         </div>
 
@@ -155,12 +163,12 @@ export function Topbar({
               )}
               title={
                 !sysProxySupported
-                  ? '当前环境不支持自动配置系统代理'
+                  ? t('topbar.sysproxy.unsupported')
                   : isSelfActive
-                    ? `系统代理已由 Starline 接管${sysProxyServer ? ` (${sysProxyServer})` : ''}，点击关闭并还原网络`
+                    ? t('topbar.sysproxy.titleSelf', { server: serverSuffix })
                     : isExternalActive
-                      ? `当前系统代理正指向其他程序${sysProxyServer ? ` (${sysProxyServer})` : ''}，点击开关可切换由 Starline 接管`
-                      : '系统代理已关闭，点击开启'
+                      ? t('topbar.sysproxy.titleExternal', { server: serverSuffix })
+                      : t('topbar.sysproxy.titleOff')
               }
             >
               {sysProxyPending ? (
@@ -179,10 +187,16 @@ export function Topbar({
                 />
               )}
               <span className="whitespace-nowrap hidden sm:inline">
-                {isExternalActive ? '其他代理' : '系统代理'}
+                {isExternalActive ? t('topbar.sysproxy.external') : t('topbar.sysproxy')}
               </span>
               <span className="whitespace-nowrap font-mono text-micro tabular-nums">
-                {isSelfActive ? '开' : isExternalActive ? (sysProxyServer ? sysProxyServer.split(':').pop() || '外' : '外') : '关'}
+                {isSelfActive
+                  ? t('common.on')
+                  : isExternalActive
+                    ? sysProxyServer
+                      ? sysProxyServer.split(':').pop() || t('common.external')
+                      : t('common.external')
+                    : t('common.off')}
               </span>
               <Switch.Root
                 checked={isSelfActive}
@@ -190,10 +204,10 @@ export function Topbar({
                 onCheckedChange={onToggleSysProxy}
                 aria-label={
                   isSelfActive
-                    ? '关闭系统代理'
+                    ? t('topbar.sysproxy.ariaDisable')
                     : isExternalActive
-                      ? '接管系统代理'
-                      : '开启系统代理'
+                      ? t('topbar.sysproxy.ariaTakeover')
+                      : t('topbar.sysproxy.ariaEnable')
                 }
                 className="relative inline-flex h-6 w-8 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent disabled:cursor-not-allowed"
               >
@@ -222,15 +236,15 @@ export function Topbar({
           {mode && onModeChange && (
             <div
               className="hidden sm:inline-flex items-center"
-              title={modeDisabled ? '内核尚未启动，请先导入配置并启动内核' : undefined}
+              title={modeDisabled ? t('topbar.mode.disabled') : undefined}
             >
               <SegmentedSwitch<ProxyMode>
                 value={mode}
-                options={MODE_OPTIONS}
+                options={modeOptions}
                 onChange={onModeChange}
                 disabled={modePending || modeDisabled}
                 size="sm"
-                ariaLabel="运行模式"
+                ariaLabel={t('topbar.mode.aria')}
               />
             </div>
           )}
@@ -239,11 +253,11 @@ export function Topbar({
             <button
               type="button"
               onClick={onOpenCommand}
-              aria-label="打开命令面板 (Ctrl+K)"
+              aria-label={t('topbar.commandAria')}
               className="inline-flex items-center gap-1.5 h-7 rounded-md border border-line-subtle bg-raised px-2.5 text-micro text-text-2 hover:border-line-strong hover:text-text cursor-pointer whitespace-nowrap"
             >
               <Search className="h-3.5 w-3.5 text-text-3 shrink-0" />
-              <span className="hidden lg:inline">命令</span>
+              <span className="hidden lg:inline">{t('topbar.command')}</span>
               <kbd className="hidden sm:inline rounded-sm bg-sunken border border-line-subtle px-1 py-0 font-mono text-micro text-text-3">
                 Ctrl K
               </kbd>
