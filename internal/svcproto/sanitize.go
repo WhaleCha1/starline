@@ -338,6 +338,62 @@ func stripNestedScriptKeys(node any, loc string, warnings *[]string) {
 	}
 }
 
+func isNetworkTransportPath(childLoc string) bool {
+	l := strings.ToLower(strings.TrimSpace(childLoc))
+	for _, suffix := range []string{
+		".ws-opts.path",
+		".h2-opts.path",
+		".http-opts.path",
+		".xhttp-opts.path",
+		".plugin-opts.path",
+		".grpc-opts.path",
+		".ws-path",
+	} {
+		if strings.HasSuffix(l, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateControlFreeStringOrList(val any, field string) error {
+	checkStr := func(s string) error {
+		if strings.ContainsRune(s, '\x00') {
+			return fmt.Errorf("field %q contains null byte", field)
+		}
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("field %q contains control characters", field)
+			}
+		}
+		return nil
+	}
+	switch v := val.(type) {
+	case string:
+		return checkStr(v)
+	case []any:
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("field %q entries must be strings", field)
+			}
+			if err := checkStr(s); err != nil {
+				return err
+			}
+		}
+		return nil
+	case []string:
+		for _, s := range v {
+			if err := checkStr(s); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("field %q must be a string or list of strings", field)
+	}
+}
+
 func sanitizePathsAndProviders(node any, runDir, loc string) error {
 	switch v := node.(type) {
 	case map[string]any:
@@ -349,6 +405,14 @@ func sanitizePathsAndProviders(node any, runDir, loc string) error {
 				childLoc = loc + "." + k
 			}
 			if _, isPathKey := pathFieldKeys[kl]; isPathKey {
+				// HTTP/WebSocket/H2/XHTTP proxy transport paths (e.g. proxies[0].ws-opts.path: "/")
+				// are remote URL paths, never local OS filesystem paths.
+				if isNetworkTransportPath(childLoc) {
+					if err := validateControlFreeStringOrList(child, childLoc); err != nil {
+						return err
+					}
+					continue
+				}
 				rawStr, ok := child.(string)
 				if !ok {
 					return fmt.Errorf("field %q must be a string path", childLoc)

@@ -395,3 +395,68 @@ dns:
 		t.Fatal("expected disallowed tun key rejected even with ForceTUN=true")
 	}
 }
+
+func TestSanitizeYAMLAllowsProxyTransportPathsWhileBlockingFilesystemTraversal(t *testing.T) {
+	runDir := t.TempDir()
+	raw := []byte(`
+mixed-port: 7897
+proxies:
+  - name: ws-node
+    type: vmess
+    server: 198.51.100.1
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000001
+    alterId: 0
+    cipher: auto
+    network: ws
+    ws-opts:
+      path: "/"
+      headers:
+        Host: example.com
+  - name: http-node
+    type: vmess
+    server: 198.51.100.2
+    port: 80
+    uuid: 00000000-0000-0000-0000-000000000002
+    alterId: 0
+    cipher: auto
+    network: http
+    http-opts:
+      path:
+        - "/"
+        - "/api/v1"
+  - name: h2-node
+    type: vless
+    server: 198.51.100.3
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000003
+    network: h2
+    h2-opts:
+      path: "/h2ray"
+rule-providers:
+  safe_rules:
+    type: http
+    behavior: domain
+    url: https://example.com/rules.yaml
+    path: ./rules/safe.yaml
+`)
+	out, _, err := SanitizeYAML(raw, SanitizeOptions{RunDir: runDir})
+	if err != nil {
+		t.Fatalf("expected valid ws/http/h2 transport paths to pass SanitizeYAML, got: %v", err)
+	}
+	if !strings.Contains(string(out), "path: /") || !strings.Contains(string(out), "/h2ray") {
+		t.Fatalf("expected proxy transport paths preserved in sanitized YAML:\n%s", string(out))
+	}
+
+	// Control characters in transport path must still be rejected.
+	badCtrl := []byte("proxies:\n  - name: bad\n    type: vmess\n    ws-opts:\n      path: \"/ws\\x00bad\"\n")
+	if _, _, err := SanitizeYAML(badCtrl, SanitizeOptions{RunDir: runDir}); err == nil {
+		t.Fatal("expected null byte in ws-opts.path to be rejected")
+	}
+
+	// Absolute filesystem path in rule-providers must still be rejected.
+	badProvider := []byte("rule-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n")
+	if _, _, err := SanitizeYAML(badProvider, SanitizeOptions{RunDir: runDir}); err == nil {
+		t.Fatal("expected absolute path in rule-providers to be rejected")
+	}
+}

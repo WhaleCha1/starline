@@ -818,11 +818,13 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 }
 
 /* Tuck close button cleanly inside top-right instead of overhanging outside corner */
-[data-sonner-toast].starline-toast [data-close-button] {
-  left: auto;
-  right: 8px;
-  top: 8px;
-  transform: none;
+[data-sonner-toaster] [data-sonner-toast].starline-toast [data-close-button] {
+  inset-inline-start: auto !important;
+  inset-inline-end: 8px !important;
+  left: auto !important;
+  right: 8px !important;
+  top: 8px !important;
+  transform: none !important;
   width: 22px;
   height: 22px;
   border-radius: var(--p-radius-sm);
@@ -833,7 +835,7 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   transition: background-color var(--p-dur-instant), color var(--p-dur-instant), opacity var(--p-dur-instant);
 }
 
-[data-sonner-toast].starline-toast [data-close-button]:hover {
+[data-sonner-toaster] [data-sonner-toast].starline-toast [data-close-button]:hover {
   background-color: var(--surface-hover);
   border-color: var(--border-subtle);
   color: var(--text-primary);
