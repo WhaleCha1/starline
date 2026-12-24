@@ -4,12 +4,14 @@ import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
   ArrowRight,
-  BookOpen,
   CheckCircle2,
   GitBranch,
-  ListFilter,
+  Layers,
   Loader2,
   Play,
+  RotateCcw,
+  Rss,
+  Settings,
   Stethoscope,
   Terminal,
   X,
@@ -18,12 +20,16 @@ import {
 import { toast } from 'sonner';
 import { api } from '../api';
 import type {
+  ActiveConnection,
   HealthResponse,
+  KernelStatusResponse,
   OverviewResponse,
+  ProfileItem,
   ProxyGroup,
   ProxyMode,
   QuickProbeResponse,
   RuntimeConfigResponse,
+  SysProxyStatusResponse,
 } from '../types';
 import {
   cn,
@@ -42,86 +48,108 @@ import {
   Panel,
   PanelHeader,
   ShortcutCard,
-  StatusBanner,
-  type StatusBannerReason,
+  resolveSysProxyState,
 } from '../components/ui';
-import {
-  OnboardingCard,
-  readOnboardingDismissed,
-  writeOnboardingDismissed,
-} from '../components/OnboardingCard';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 
 export interface HomePageProps {
   health: HealthResponse | null;
   mihomoConnected: boolean;
+  kernelStatus: KernelStatusResponse | null;
+  sysProxy: SysProxyStatusResponse | null;
+  profiles: ProfileItem[];
   proxyGroups: ProxyGroup[];
+  activeConns?: ActiveConnection[];
   runtimeConfig: RuntimeConfigResponse | null;
   mode: ProxyMode;
   refreshTick: number;
-  onboardingOpenOverride?: boolean;
-  onOnboardingDismissedChange?: () => void;
+  onRefresh: () => void;
+  onOpenWizard: () => void;
+  onRecoverSysProxy: () => Promise<void>;
+  onStartKernel: () => Promise<void>;
+  onOpenPortConflict: (port: number) => void;
 }
 
-const HEALTH_COPY: Record<
-  'ok' | 'warn' | 'err' | 'offline',
+const SHORTCUTS = [
   {
-    title: string;
-    subtitle: string;
-  }
-> = {
-  ok: {
-    title: '网络畅通',
-    subtitle: 'Mihomo 连接正常，核心策略组运行稳定。',
+    to: '/proxies',
+    title: '切换线路与测速',
+    desc: '按策略组手动选线、批量延迟测试或解除固定锁定。',
+    icon: Layers,
   },
-  warn: {
-    title: '检测到待关注指标',
-    subtitle: '点击下方标签可直达对应页面排查：',
-  },
-  err: {
-    title: '部分线路异常',
-    subtitle: '检测到较高异常率或节点不可用，建议立即执行连通性检测或切换节点。',
-  },
-  offline: {
-    title: '未连接 Mihomo',
-    subtitle: '暂未连上本地控制口，请确认 Clash Verge Rev / Mihomo 已启动。',
-  },
-};
-
-const QUICK_LINKS = [
   {
-    to: '/connections',
-    title: '查看实时连接',
-    desc: '浏览活跃流量、耗时与代理链路，支持按主机筛选或中断。',
-    icon: Activity,
+    to: '/profiles',
+    title: '管理订阅与覆写',
+    desc: '导入订阅或迁移 Clash 配置，启用长连接预设与过滤芯片。',
+    icon: Rss,
   },
   {
     to: '/diagnostics',
-    title: '排查异常中断',
-    desc: '区分异常中断与空闲回收、发起静默保活探测与查看节点可靠性。',
+    title: '断连与实时诊断',
+    desc: '查看异常中断直方图、实时连接、规则模拟与 SSE 日志流。',
     icon: Stethoscope,
   },
   {
-    to: '/rules',
-    title: '测试域名分流',
-    desc: '零 DNS 副作用模拟域名命中哪条规则与最终出口。',
-    icon: ListFilter,
-  },
-  {
-    to: '/guide',
-    title: '使用指南与快捷键',
-    desc: '重新开启新手引导、查阅术语说明与复制终端代理命令。',
-    icon: BookOpen,
+    to: '/settings',
+    title: '内核与诊断包导出',
+    desc: '内核启停、端口切换、配置回滚与一键导出脱敏排障包。',
+    icon: Settings,
   },
 ] as const;
 
+/** Extremely restrained astronomical orbital arc overlay (token-driven CSS only). */
+function HeroOrbitMotif() {
+  return (
+    <svg
+      viewBox="0 0 360 180"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className="pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[55%] opacity-90"
+      aria-hidden="true"
+    >
+      <circle
+        cx="312"
+        cy="34"
+        r="128"
+        stroke="var(--accent-orbit-faint)"
+        strokeWidth="1"
+      />
+      <ellipse
+        cx="306"
+        cy="42"
+        rx="168"
+        ry="74"
+        transform="rotate(-14 306 42)"
+        stroke="var(--accent-orbit-line)"
+        strokeWidth="1"
+      />
+      <circle
+        cx="306"
+        cy="42"
+        r="54"
+        stroke="var(--accent-orbit-faint)"
+        strokeWidth="1"
+        strokeDasharray="3 5"
+      />
+      <circle cx="242" cy="96" r="2.5" fill="var(--accent-primary)" fillOpacity="0.6" />
+      <circle cx="312" cy="34" r="3" fill="var(--accent-primary)" fillOpacity="0.38" />
+    </svg>
+  );
+}
+
 export function HomePage({
   mihomoConnected,
+  kernelStatus,
+  sysProxy,
+  profiles,
   proxyGroups,
   runtimeConfig,
   mode,
   refreshTick,
-  onOnboardingDismissedChange,
+  onRefresh,
+  onOpenWizard,
+  onRecoverSysProxy,
+  onStartKernel,
 }: HomePageProps) {
   const navigate = useNavigate();
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -130,7 +158,8 @@ export function HomePage({
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
-  const [dismissed, setDismissed] = useState<boolean>(() => readOnboardingDismissed());
+  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -142,7 +171,7 @@ export function HomePage({
         if (cancelled) return;
         setOverview(res);
       } catch {
-        // leave existing snapshot intact
+        // keep last snapshot
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -155,11 +184,6 @@ export function HomePage({
       ctrl.abort();
       window.clearInterval(timer);
     };
-  }, [refreshTick]);
-
-  // Sync dismissed flag if reset from GuidePage
-  useEffect(() => {
-    setDismissed(readOnboardingDismissed());
   }, [refreshTick]);
 
   const handleRunQuickProbe = async () => {
@@ -185,38 +209,46 @@ export function HomePage({
     }
   };
 
-  const handleDismissOnboarding = () => {
-    writeOnboardingDismissed(true);
-    setDismissed(true);
-    onOnboardingDismissedChange?.();
+  const handleQuickSwitch = async (group: ProxyGroup, target: string) => {
+    if (target === group.now) return;
+    setSwitchingKey(`${group.name}::${target}`);
+    try {
+      const res = await api.switchProxy(group.name, { target, close_conns: false });
+      toast.success(`已切换 ${res.group} → ${res.now}`);
+      onRefresh();
+    } catch (err) {
+      toast.error(`切换失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setSwitchingKey(null);
+    }
   };
 
   const mixedProxyUrl =
+    kernelStatus?.mixed_proxy_url ||
+    kernelStatus?.proxy_url ||
     runtimeConfig?.mixed_proxy_url ||
-    overview?.onboarding?.mixed_proxy_url ||
     (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : 'http://127.0.0.1:7897');
 
-  const quickHealthKey: 'ok' | 'warn' | 'err' | 'offline' = !mihomoConnected
-    ? 'offline'
-    : overview?.quick_health ?? 'ok';
-  const heroCopy = HEALTH_COPY[quickHealthKey];
+  const todayUp = overview?.today_up_bytes ?? 0;
+  const todayDown = overview?.today_down_bytes ?? 0;
+  const todayAnomaly =
+    overview?.today_anomaly_drop_count ??
+    overview?.today_cliff_drop_count ??
+    overview?.anomaly_drop_count ??
+    overview?.cliff_drop_count ??
+    0;
+  const todayIdleRecycle =
+    overview?.today_idle_recycle_count ?? overview?.idle_recycle_count ?? 0;
 
-  const onboarding = overview?.onboarding;
-  const needsOnboarding = Boolean(
-    !dismissed &&
-      (!mihomoConnected ||
-        (onboarding &&
-          (!onboarding.mihomo_connected ||
-            !onboarding.profile_loaded ||
-            !onboarding.has_sessions))),
-  );
-
-  // Top 6 visible business groups (fallback to all visible groups if none classified as business)
   const businessGroups = useMemo(() => {
     const visible = proxyGroups.filter((g) => !g.hidden);
     const biz = visible.filter((g) => g.tier !== 'infra' && g.tier !== 'pool');
     return (biz.length > 0 ? biz : visible).slice(0, 6);
   }, [proxyGroups]);
+
+  const primaryGroup = businessGroups[0] ?? null;
 
   const fastest = useMemo(() => {
     if (overview?.fastest_business_group?.name) {
@@ -230,119 +262,213 @@ export function HomePage({
     return { name: f.name, now: f.now, delay_ms: f.delay_ms, alive: f.alive };
   }, [overview?.fastest_business_group, businessGroups]);
 
-  const todayUp = overview?.today_up_bytes ?? 0;
-  const todayDown = overview?.today_down_bytes ?? 0;
-  const todayClosed = overview?.today_closed_count ?? overview?.closed_count ?? 0;
-  const todayAnomaly =
-    overview?.today_anomaly_drop_count ??
-    overview?.today_cliff_drop_count ??
-    overview?.anomaly_drop_count ??
-    overview?.cliff_drop_count ??
-    0;
-  const todayIdleRecycle =
-    overview?.today_idle_recycle_count ?? overview?.idle_recycle_count ?? 0;
-  const profileLoaded = Boolean(
-    runtimeConfig?.profile_loaded ?? runtimeConfig?.ui?.profile_loaded ?? onboarding?.profile_loaded,
-  );
-  const profileName = runtimeConfig?.profile_name || runtimeConfig?.ui?.profile_name || '';
   const modeLabel = mode === 'rule' ? '规则分流' : mode === 'global' ? '全局代理' : '直连模式';
+  const activeProfile = profiles.find((p) => p.active) ?? null;
+  const sysProxyInfo = useMemo(
+    () => resolveSysProxyState(sysProxy, mixedProxyUrl),
+    [sysProxy, mixedProxyUrl],
+  );
 
-  const attentionReasons = useMemo<StatusBannerReason[]>(() => {
-    const out: StatusBannerReason[] = [];
+  // Determine hero status state in plain language
+  const heroState = useMemo(() => {
+    if (sysProxy?.dirty) {
+      return {
+        tone: 'warn' as const,
+        beaconClass: 'bg-warn',
+        badgeText: '需恢复网络',
+        title: '检测到上次异常退出残留的系统代理',
+        summary: '建议一键恢复网络设置，确保直连与代理流量不会中断。',
+        primaryAction: 'recover' as const,
+      };
+    }
+    if (kernelStatus?.state === 'degraded') {
+      return {
+        tone: 'err' as const,
+        beaconClass: 'bg-err',
+        badgeText: '内核已熔断',
+        title: '托管内核连续启动失败',
+        summary: '已自动暂停重试以保护系统稳定。可查看详情、回滚配置或重新启动。',
+        primaryAction: 'start' as const,
+      };
+    }
     if (!mihomoConnected) {
-      out.push({ label: '控制口未连接（127.0.0.1:9097）', to: '/settings', tone: 'err' });
-      return out;
+      return {
+        tone: 'offline' as const,
+        beaconClass: 'bg-text-faint',
+        badgeText: kernelStatus?.state === 'starting' ? '正在启动' : '内核未启动',
+        title: profiles.length === 0 ? '欢迎使用 Starline' : '内核尚未启动',
+        summary:
+          profiles.length === 0
+            ? '导入订阅或从 Clash Verge 迁入配置后，即可开启稳定代理与长连接观测。'
+            : '启动本地托管内核后，即可连接节点并开启系统代理。',
+        primaryAction: (profiles.length === 0 ? 'wizard' : 'start') as 'wizard' | 'start',
+      };
     }
-    if (todayAnomaly > 0) {
-      out.push({
-        label: `今日异常中断 ${todayAnomaly} 次`,
-        to: '/diagnostics',
-        tone: 'drift',
-      });
+    const qh = overview?.quick_health ?? 'ok';
+    if (qh === 'err') {
+      return {
+        tone: 'err' as const,
+        beaconClass: 'bg-err',
+        badgeText: '部分异常',
+        title: '部分线路当前不可达',
+        summary: '建议执行连通性检测或切换至备用线路。',
+        primaryAction: 'probe' as const,
+      };
     }
-    let lockedCount = 0;
-    let divergedCount = 0;
-    let errCount = 0;
-    for (const g of proxyGroups) {
-      if (g.hidden) continue;
-      if (g.fixed && g.fixed.trim() !== '') lockedCount += 1;
-      if (g.cache_diverged) divergedCount += 1;
-      if (!g.alive || g.delay_health === 'err') errCount += 1;
+    if (qh === 'warn' || todayAnomaly > 0) {
+      return {
+        tone: 'warn' as const,
+        beaconClass: 'bg-warn',
+        badgeText: '运行中 · 需关注',
+        title: '网络运行正常，存在稳定性提醒',
+        summary: `近 24h 长连接异常中断 ${todayAnomaly} 次，可前往诊断页查看详情与节点可靠性。`,
+        primaryAction: 'probe' as const,
+      };
     }
-    if (lockedCount > 0) {
-      out.push({
-        label: `${lockedCount} 个策略组已手动固定（自动切换暂停）`,
-        to: '/proxies',
-        tone: 'warn',
-      });
-    }
-    if (divergedCount > 0) {
-      out.push({
-        label: `${divergedCount} 个策略组偏离默认`,
-        to: '/proxies',
-        tone: 'warn',
-      });
-    }
-    if (errCount > 0) {
-      out.push({
-        label: `${errCount} 个策略组探测异常`,
-        to: '/proxies',
-        tone: 'err',
-      });
-    }
-    return out;
-  }, [mihomoConnected, todayAnomaly, proxyGroups]);
+    return {
+      tone: 'ok' as const,
+      beaconClass: 'bg-accent starline-beacon',
+      badgeText: kernelStatus?.state === 'external' ? '外部内核在线' : '星轨在线',
+      title: '网络畅通',
+      summary:
+        sysProxyInfo.state === 'self'
+          ? `系统代理已开启（${sysProxyInfo.actualServer}） · ${modeLabel}，近 24h 长连接稳定。`
+          : sysProxyInfo.state === 'external'
+            ? `当前系统代理正指向其他程序（${sysProxyInfo.actualServer}） · ${modeLabel}；顶部栏可切换由 Starline 接管。`
+            : `内核运行正常 · ${modeLabel}（顶部栏可一键开启系统代理）。`,
+      primaryAction: 'probe' as const,
+    };
+  }, [sysProxy, sysProxyInfo, kernelStatus, mihomoConnected, profiles.length, overview?.quick_health, todayAnomaly, modeLabel]);
 
-  const resolvedSummary =
-    quickHealthKey === 'warn' && attentionReasons.length === 0
-      ? '服务可正常使用，建议留意近期延迟与连接稳定性。'
-      : heroCopy.subtitle;
+  const handlePrimaryHeroAction = async () => {
+    if (heroState.primaryAction === 'wizard') {
+      onOpenWizard();
+      return;
+    }
+    if (heroState.primaryAction === 'recover') {
+      setActionBusy(true);
+      try {
+        await onRecoverSysProxy();
+      } finally {
+        setActionBusy(false);
+      }
+      return;
+    }
+    if (heroState.primaryAction === 'start') {
+      setActionBusy(true);
+      try {
+        await onStartKernel();
+      } finally {
+        setActionBusy(false);
+      }
+      return;
+    }
+    await handleRunQuickProbe();
+  };
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Optional 3-Step Onboarding Card */}
-      {needsOnboarding && (
-        <OnboardingCard
-          onboarding={onboarding}
-          mihomoConnected={mihomoConnected}
-          quickProbeResult={probeResult}
-          quickProbePending={probePending}
-          onRunQuickProbe={() => void handleRunQuickProbe()}
-          onDismiss={handleDismissOnboarding}
-        />
-      )}
+      {/* Starline Orbital Hero Status Card (NO TUN toggle in P2-A) */}
+      <section
+        role="status"
+        aria-live="polite"
+        className={cn(
+          'starline-hero-card rounded-xl border bg-raised shadow-card p-5 sm:p-6 min-w-0 space-y-4',
+          heroState.tone === 'warn' && 'border-warn-border',
+          heroState.tone === 'err' && 'border-err-border',
+          heroState.tone !== 'warn' && heroState.tone !== 'err' && 'border-line',
+        )}
+      >
+        <HeroOrbitMotif />
 
-      {/* Concrete Health StatusBanner & Balanced Quick Actions */}
-      <StatusBanner
-        tone={quickHealthKey}
-        title={heroCopy.title}
-        badge={
-          <Badge tone="neutral" mono size="xs">
-            {modeLabel}
-          </Badge>
-        }
-        summary={
-          <>
-            {resolvedSummary}
-            <span className="ml-1.5 text-text-faint">（顶部栏可切换模式）</span>
-          </>
-        }
-        reasons={attentionReasons}
-        actions={
-          <>
+        <div className="relative z-base flex flex-wrap items-start justify-between gap-4 min-w-0">
+          <div className="space-y-2 min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={cn('h-2.5 w-2.5 rounded-full shrink-0', heroState.beaconClass)}
+                aria-hidden="true"
+              />
+              <Badge
+                tone={
+                  heroState.tone === 'ok'
+                    ? 'accent'
+                    : heroState.tone === 'warn'
+                      ? 'warn'
+                      : heroState.tone === 'err'
+                        ? 'err'
+                        : 'neutral'
+                }
+                size="xs"
+              >
+                {heroState.badgeText}
+              </Badge>
+              <Badge tone="neutral" mono size="xs">
+                {modeLabel}
+              </Badge>
+              {activeProfile && (
+                <Badge tone="neutral" size="xs">
+                  {activeProfile.name}
+                </Badge>
+              )}
+            </div>
+
+            <h2 className="text-title font-semibold text-text cjk-label">
+              {heroState.title}
+            </h2>
+
+            <p className="text-xs text-text-2 leading-relaxed max-w-[600px]">
+              {heroState.summary}
+            </p>
+
+            {/* Human-readable 24h stability summary line */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => navigate('/diagnostics')}
+                className="inline-flex items-center gap-1.5 text-text-2 hover:text-accent transition-colors cursor-pointer"
+              >
+                <Activity className="h-3.5 w-3.5 text-accent shrink-0" />
+                <span className="tabular-nums">
+                  {todayAnomaly > 0
+                    ? `近 24h 长连接异常中断 ${todayAnomaly} 次`
+                    : '近 24h 长连接异常中断 0 次'}
+                </span>
+                <span className="text-accent font-medium">查详情</span>
+                <ArrowRight className="h-3 w-3 text-accent" />
+              </button>
+              {todayIdleRecycle > 0 && (
+                <span className="text-micro text-text-faint tabular-nums">
+                  另含 {todayIdleRecycle} 次正常空闲回收
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="relative z-base flex flex-wrap items-center gap-2 shrink-0">
             <Button
               variant="primary"
               size="md"
-              disabled={probePending}
-              onClick={() => void handleRunQuickProbe()}
+              disabled={probePending || actionBusy}
+              onClick={() => void handlePrimaryHeroAction()}
             >
-              {probePending ? (
+              {probePending || actionBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : heroState.primaryAction === 'recover' ? (
+                <RotateCcw className="h-3.5 w-3.5" />
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              {probePending ? '正在检测…' : '一键连通性检测'}
+              {heroState.primaryAction === 'wizard'
+                ? '开始 3 步配置'
+                : heroState.primaryAction === 'recover'
+                  ? '一键恢复网络'
+                  : heroState.primaryAction === 'start'
+                    ? '启动内核'
+                    : probePending
+                      ? '正在检测…'
+                      : '一键连通性检测'}
             </Button>
+
             <Button
               variant="secondary"
               size="md"
@@ -351,17 +477,26 @@ export function HomePage({
               <Terminal className="h-3.5 w-3.5 text-accent" />
               终端代理命令
             </Button>
-          </>
-        }
-      >
+          </div>
+        </div>
+
+        {/* Technical details collapsed for calm trust */}
+        {kernelStatus?.last_error && (
+          <details className="relative z-base rounded-lg border border-line-subtle bg-sunken/80 px-3 py-2 text-micro text-text-3">
+            <summary className="cursor-pointer font-medium text-text-2 select-none">
+              详情（内核状态信息）
+            </summary>
+            <p className="mt-1.5 font-mono text-err break-all">{kernelStatus.last_error}</p>
+          </details>
+        )}
+
         {(probeError || probeResult) && (
-          <div className="space-y-2">
+          <div className="relative z-base border-t border-line-subtle pt-3 space-y-2">
             {probeError && (
               <div className="rounded-lg bg-err-soft/70 px-3 py-2 text-xs text-err">
                 检测失败：{probeError}
               </div>
             )}
-
             {probeResult && (
               <div className="flex flex-wrap items-center gap-2">
                 {probeResult.results.map((item) => (
@@ -378,7 +513,7 @@ export function HomePage({
                     )}
                     <span className="font-medium text-text">{item.label}</span>
                     <span className="font-mono text-micro tabular-nums">
-                      {item.ok ? formatDelay(item.latency_ms) : item.error ? '不可达' : '失败'}
+                      {item.ok ? formatDelay(item.latency_ms) : '不可达'}
                     </span>
                   </Badge>
                 ))}
@@ -389,9 +524,9 @@ export function HomePage({
             )}
           </div>
         )}
-      </StatusBanner>
+      </section>
 
-      {/* 4-cell Today Overview KPI Slab */}
+      {/* 4-cell Telemetry KPI Slab */}
       <KpiSlab
         columns={4}
         loading={loading && !overview}
@@ -407,7 +542,7 @@ export function HomePage({
                   ? 'warn'
                   : 'err'
               : 'default',
-            hint: fastest ? `${fastest.name} · ${fastest.now}` : '暂无已测速可用线路',
+            hint: fastest ? `${fastest.name} · ${fastest.now}` : '暂无已测速线路',
             onClick: () => navigate('/proxies'),
           },
           {
@@ -420,65 +555,102 @@ export function HomePage({
           {
             label: (
               <span className="inline-flex items-center gap-1">
-                <span>今日连接 / 异常中断</span>
+                <span>异常中断 (24h)</span>
                 <HelpTip text={GLOSSARY.cliff_drop.summary} label="异常中断与空闲回收的区别" />
               </span>
             ),
-            value: overview ? todayClosed : '—',
-            unit: overview ? '条' : undefined,
-            tone: 'default',
-            hint: overview
-              ? (
-                <span>
-                  {todayAnomaly > 0 ? (
-                    <span className="text-drift font-medium">异常中断 {todayAnomaly} 次</span>
-                  ) : (
-                    <span className="text-ok">今日无异常中断</span>
-                  )}
-                  {todayIdleRecycle > 0 && (
-                    <span className="text-text-3"> · 另含 {todayIdleRecycle} 次空闲回收</span>
-                  )}
-                </span>
-              )
-              : '等待统计数据',
+            value: overview ? todayAnomaly : '—',
+            unit: overview ? '次' : undefined,
+            tone: todayAnomaly > 0 ? 'warn' : 'ok',
+            hint: todayAnomaly > 0 ? '点击前往诊断页查详情' : '近 24h 长连接保持稳定',
             onClick: () => navigate('/diagnostics'),
           },
           {
-            label: '系统状态',
-            value: mihomoConnected ? '在线' : '离线',
-            tone: mihomoConnected ? 'ok' : 'err',
-            hint: profileLoaded
-              ? `已加载 Profile${profileName ? `：${profileName}` : ''}`
-              : '通用零配置模式运行中',
+            label: '系统代理',
+            value:
+              sysProxyInfo.state === 'self'
+                ? '已开启'
+                : sysProxyInfo.state === 'external'
+                  ? '其他代理'
+                  : '未开启',
+            tone:
+              sysProxyInfo.state === 'self'
+                ? 'ok'
+                : sysProxyInfo.state === 'external'
+                  ? 'warn'
+                  : 'default',
+            hint:
+              sysProxyInfo.state === 'external'
+                ? `${sysProxyInfo.actualServer || '未知地址'}（非本机 ${sysProxyInfo.expectedServer || mixedProxyUrl.replace(/^https?:\/\//, '')}）`
+                : sysProxyInfo.state === 'self'
+                  ? sysProxyInfo.actualServer || mixedProxyUrl.replace(/^https?:\/\//, '')
+                  : sysProxyInfo.expectedServer || mixedProxyUrl.replace(/^https?:\/\//, ''),
             onClick: () => navigate('/settings'),
           },
         ]}
       />
 
-      {/* Equal-height BentoGrid: Business Groups Preview + 2x2 ShortcutCards */}
+      {/* Equal-height BentoGrid: Quick Line Switch + 2x2 Shortcuts */}
       <BentoGrid columns="hero-split">
         <Panel className="h-full gap-3" padding="md">
           <PanelHeader
             icon={<GitBranch className="h-4 w-4" />}
-            title="常用策略组速览"
+            title="常用线路快切"
             actions={
               <Button
                 variant="ghost"
                 size="xs"
-                onClick={() => navigate('/routing')}
+                onClick={() => navigate('/proxies')}
                 className="text-accent hover:text-accent-hover"
               >
-                查看完整路由拓扑
+                全部线路
                 <ArrowRight className="h-3 w-3" />
               </Button>
             }
           />
 
+          {/* Quick pills for primary group's first few candidates */}
+          {primaryGroup && (primaryGroup.all ?? []).length > 0 && (
+            <div className="space-y-2 rounded-lg bg-sunken/70 p-3">
+              <div className="flex items-center justify-between gap-2 text-micro text-text-3">
+                <span className="font-medium text-text-2 cjk-truncate">
+                  {primaryGroup.name}
+                </span>
+                <span className="font-mono tabular-nums shrink-0">
+                  {formatDelay(primaryGroup.delay_ms)}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(primaryGroup.all ?? []).slice(0, 6).map((member) => {
+                  const active = member === primaryGroup.now;
+                  const busy = switchingKey === `${primaryGroup.name}::${member}`;
+                  return (
+                    <button
+                      key={member}
+                      type="button"
+                      disabled={active || busy}
+                      onClick={() => void handleQuickSwitch(primaryGroup, member)}
+                      className={cn(
+                        'inline-flex h-7 items-center gap-1 rounded-md border px-2.5 font-mono text-micro transition-colors max-w-full',
+                        active
+                          ? 'border-accent-border bg-selected text-accent font-medium cursor-default'
+                          : 'border-line-subtle bg-raised text-text-2 hover:border-line-strong hover:text-text cursor-pointer',
+                      )}
+                    >
+                      {busy && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
+                      <span className="cjk-truncate max-w-[180px]">{member}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {businessGroups.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center rounded-lg bg-sunken/70 px-4 py-8 text-center text-xs text-text-3 gap-2">
-              <p>当前暂无可展示的业务策略组</p>
-              <Button variant="secondary" size="xs" onClick={() => navigate('/proxies')}>
-                前往代理页刷新
+              <p>暂无可展示的策略组</p>
+              <Button variant="secondary" size="xs" onClick={() => navigate('/profiles')}>
+                前往订阅页导入
               </Button>
             </div>
           ) : (
@@ -489,7 +661,7 @@ export function HomePage({
                   <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
                     <button
                       type="button"
-                      onClick={() => navigate(`/routing?group=${encodeURIComponent(g.name)}`)}
+                      onClick={() => navigate('/proxies')}
                       className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2 py-2.5 text-left hover:bg-hover/45 transition-colors cursor-pointer min-w-0"
                     >
                       <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
@@ -504,15 +676,13 @@ export function HomePage({
                             {g.name}
                           </div>
                           <div className="font-mono text-micro text-text-3 cjk-truncate">
-                            当前：{g.now || '—'}
+                            {g.now || '—'}
                           </div>
                         </div>
                       </div>
-                      <div className="flex justify-start">
-                        <Badge tone="neutral" mono size="xs" data-role="group-type-badge">
-                          {g.type}
-                        </Badge>
-                      </div>
+                      <Badge tone="neutral" mono size="xs">
+                        {g.type}
+                      </Badge>
                       <span
                         className={cn(
                           'font-mono text-xs tabular-nums whitespace-nowrap text-right',
@@ -531,7 +701,7 @@ export function HomePage({
         </Panel>
 
         <div className="grid h-full grid-cols-1 sm:grid-cols-2 sm:grid-rows-2 gap-4 min-w-0">
-          {QUICK_LINKS.map((item) => (
+          {SHORTCUTS.map((item) => (
             <ShortcutCard
               key={item.to}
               to={item.to}

@@ -1,11 +1,15 @@
 package api
 
 import (
+	"starline/internal/assets"
+	"starline/internal/cfgcheck"
 	"starline/internal/collector"
+	"starline/internal/compiler"
 	"starline/internal/config"
 	"starline/internal/kernel"
 	"starline/internal/probe"
 	"starline/internal/rules"
+	"starline/internal/sysproxy"
 )
 
 type HealthResponse struct {
@@ -630,4 +634,176 @@ type DetectionSettingsResponse struct {
 	Base           config.DetectionConfig `json:"base"`
 	OverriddenKeys []string               `json:"overridden_keys"`
 	Source         string                 `json:"source"` // "default" | "profile" | "ui"
+}
+
+/* --------------------------------------------------------------------------
+   P2-A Managed VPN Control-Plane DTOs
+   -------------------------------------------------------------------------- */
+
+// ProfileDTO is the sanitized public representation of a subscription profile.
+// Raw subscription URLs, tokens, DPAPI ciphertext, and YAML bodies are NEVER returned.
+type ProfileDTO struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Kind              string   `json:"kind"` // "remote" | "local" | "clash_import"
+	HasURL            bool     `json:"has_url"`
+	URLHost           string   `json:"url_host,omitempty"`
+	HasContent        bool     `json:"has_content"`
+	UserAgent         string   `json:"user_agent,omitempty"`
+	UpdateIntervalMin int      `json:"update_interval_min"`
+	LastUpdatedAt     string   `json:"last_updated_at,omitempty"`
+	LastError         string   `json:"last_error,omitempty"`
+	UploadBytes       int64    `json:"upload_bytes"`
+	DownloadBytes     int64    `json:"download_bytes"`
+	TotalBytes        int64    `json:"total_bytes"`
+	ExpireAt          string   `json:"expire_at,omitempty"`
+	Active            bool     `json:"active"`
+	Warnings          []string `json:"warnings"`
+	CreatedAt         string   `json:"created_at,omitempty"`
+	UpdatedAt         string   `json:"updated_at,omitempty"`
+}
+
+type ProfilesListResponse struct {
+	Profiles []ProfileDTO `json:"profiles"`
+}
+
+type CreateProfileRequest struct {
+	Name              string `json:"name"`
+	Kind              string `json:"kind"` // "remote" | "local"
+	URL               string `json:"url"`
+	ContentYAML       string `json:"content_yaml"`
+	UserAgent         string `json:"user_agent"`
+	UpdateIntervalMin int    `json:"update_interval_min"`
+	FetchNow          *bool  `json:"fetch_now"`
+}
+
+type UpdateProfileRequest struct {
+	Name              *string `json:"name"`
+	URL               *string `json:"url"`
+	ContentYAML       *string `json:"content_yaml"`
+	UserAgent         *string `json:"user_agent"`
+	UpdateIntervalMin *int    `json:"update_interval_min"`
+}
+
+type ImportClashRequest struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	Activate bool   `json:"activate"`
+}
+
+type ImportClashResponse struct {
+	Profile               ProfileDTO `json:"profile"`
+	ImportedCount         int        `json:"imported_count"`
+	HasUnsupportedScripts bool       `json:"has_unsupported_scripts"`
+	Warnings              []string   `json:"warnings"`
+	Activated             bool       `json:"activated"`
+	ReloadError           string     `json:"reload_error,omitempty"`
+}
+
+type ProfileActivateResponse struct {
+	OK               bool                  `json:"ok"`
+	ProfileID        string                `json:"profile_id"`
+	ActiveConfigPath string                `json:"active_config_path,omitempty"`
+	Warnings         []string              `json:"warnings"`
+	Invariants       *cfgcheck.CheckResult `json:"invariants,omitempty"`
+	FilteredCount    int                   `json:"filtered_count"`
+	Reloaded         bool                  `json:"reloaded"`
+	ReloadError      string                `json:"reload_error,omitempty"`
+}
+
+type ProfileRefreshResponse struct {
+	Profile     ProfileDTO `json:"profile"`
+	NotModified bool       `json:"not_modified"`
+	Warnings    []string   `json:"warnings"`
+	Reloaded    bool       `json:"reloaded"`
+	ReloadError string     `json:"reload_error,omitempty"`
+}
+
+type ProfileOverrideDTO struct {
+	ProfileID  string              `json:"profile_id"`
+	Preset     string              `json:"preset"`
+	Patch      compiler.TypedPatch `json:"patch"`
+	CustomYAML string              `json:"custom_yaml"`
+	UpdatedAt  string              `json:"updated_at,omitempty"`
+}
+
+type UpdateProfileOverrideRequest struct {
+	Preset     *string              `json:"preset"`
+	Patch      *compiler.TypedPatch `json:"patch"`
+	CustomYAML *string              `json:"custom_yaml"`
+	Apply      bool                 `json:"apply"`
+}
+
+type UpdateProfileOverrideResponse struct {
+	Override      ProfileOverrideDTO    `json:"override"`
+	Applied       bool                  `json:"applied"`
+	Warnings      []string              `json:"warnings"`
+	Invariants    *cfgcheck.CheckResult `json:"invariants,omitempty"`
+	FilteredCount int                   `json:"filtered_count"`
+	ReloadError   string                `json:"reload_error,omitempty"`
+}
+
+type KernelStatusResponse struct {
+	kernel.Status
+	MixedProxyURL string              `json:"mixed_proxy_url,omitempty"`
+	Capabilities  kernel.Capabilities `json:"capabilities"`
+}
+
+type KernelReloadRequest struct {
+	Path string `json:"path"`
+}
+
+type KernelSwitchPortRequest struct {
+	Port    int  `json:"port"`
+	Confirm bool `json:"confirm"`
+}
+
+type KernelSwitchPortResponse struct {
+	OK              bool   `json:"ok"`
+	Port            int    `json:"port"`
+	MixedProxyURL   string `json:"mixed_proxy_url"`
+	SysProxyUpdated bool   `json:"sysproxy_updated"`
+}
+
+type PortInUseErrorResponse struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+	Port  int    `json:"port"`
+}
+
+type SysProxyStatusResponse struct {
+	sysproxy.Status
+	ExpectedServer string `json:"expected_server,omitempty"`
+}
+
+type SysProxyActionRequest struct {
+	Action string `json:"action"` // "enable" | "disable" | "recover"
+	Server string `json:"server"`
+	Bypass string `json:"bypass"`
+}
+
+type SysProxyActionResponse struct {
+	OK        bool   `json:"ok"`
+	Action    string `json:"action"`
+	Recovered *bool  `json:"recovered,omitempty"`
+	sysproxy.Status
+	ExpectedServer string `json:"expected_server,omitempty"`
+}
+
+type RollbackResponse struct {
+	OK               bool          `json:"ok"`
+	ActiveConfigPath string        `json:"active_config_path,omitempty"`
+	LastGoodPath     string        `json:"last_good_path,omitempty"`
+	Status           kernel.Status `json:"status"`
+}
+
+type AssetsStatusResponse struct {
+	Assets []assets.AssetStatus `json:"assets"`
+	Dir    string               `json:"dir,omitempty"`
+}
+
+type AssetsSyncResponse struct {
+	OK     bool                 `json:"ok"`
+	Assets []assets.AssetStatus `json:"assets"`
+	Dir    string               `json:"dir,omitempty"`
 }

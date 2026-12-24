@@ -716,3 +716,222 @@ export interface ConfigPublishResult {
   rule_count: number;
   audit_id?: number | string;
 }
+
+/* --------------------------------------------------------------------------
+   P2-A Independent Client Endpoints: Profiles, Overrides, Kernel, SysProxy
+   -------------------------------------------------------------------------- */
+
+export type ProfileKind = 'remote' | 'local' | 'clash_import';
+export type OverridePreset = 'balanced' | 'long_conn';
+
+export interface ProfileItem {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  has_url?: boolean;
+  url_host?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+  etag?: string;
+  last_updated_at?: string;
+  last_error?: string;
+  upload_bytes?: number;
+  download_bytes?: number;
+  total_bytes?: number;
+  expire_at?: string;
+  active: boolean;
+  warnings?: string[];
+  has_unsupported_scripts?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ProfilesListResponse {
+  profiles: ProfileItem[];
+}
+
+export interface CreateProfileRequest {
+  name: string;
+  kind: ProfileKind;
+  url?: string;
+  content_yaml?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+  fetch_now?: boolean;
+}
+
+export interface UpdateProfileRequest {
+  name?: string;
+  url?: string;
+  content_yaml?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+}
+
+export interface ImportClashRequest {
+  path: string;
+  name?: string;
+  activate?: boolean;
+}
+
+export interface ImportClashResponse {
+  profile: ProfileItem;
+  imported_count?: number;
+  warnings?: string[];
+  has_unsupported_scripts?: boolean;
+}
+
+export interface ProfileTypedPatch {
+  mixed_port?: number;
+  allow_lan?: boolean;
+  mode?: ProxyMode;
+  log_level?: string;
+  ipv6?: boolean;
+  tcp_concurrent?: boolean;
+  unified_delay?: boolean;
+  keep_alive_idle?: number;
+  keep_alive_interval?: number;
+  exclude_high_rate?: boolean;
+  exclude_low_rate?: boolean;
+  exclude_regions?: string[];
+  exclude_protocols?: string[];
+  extra_exclude?: string[];
+  disable_default_info_exclude?: boolean;
+}
+
+export interface ProfileOverride {
+  profile_id: string;
+  preset: OverridePreset;
+  patch: ProfileTypedPatch;
+  custom_yaml?: string;
+  updated_at?: string;
+}
+
+export interface UpdateProfileOverrideRequest {
+  preset: OverridePreset;
+  patch: ProfileTypedPatch;
+  custom_yaml?: string;
+  apply?: boolean;
+}
+
+export interface ProfileActivateResult {
+  ok: boolean;
+  profile_id?: string;
+  active_config_path?: string;
+  warnings?: string[];
+  invariants?: ConfigCheckResult;
+  filtered_count?: number;
+  reloaded?: boolean;
+  reload_error?: string;
+  error?: string;
+}
+
+export interface ProfileRefreshResult {
+  profile: ProfileItem;
+  warnings?: string[];
+  reloaded?: boolean;
+  reload_error?: string;
+}
+
+export interface ProfileOverrideSaveResult {
+  override: ProfileOverride;
+  applied?: boolean;
+  warnings?: string[];
+  invariants?: ConfigCheckResult;
+  filtered_count?: number;
+  reload_error?: string;
+}
+
+export type KernelState = 'stopped' | 'starting' | 'running' | 'degraded' | 'external';
+
+export interface KernelStatusResponse {
+  state: KernelState;
+  mode?: string;
+  connected?: boolean;
+  version?: string;
+  meta?: boolean;
+  url?: string;
+  mixed_port?: number;
+  mixed_proxy_url?: string;
+  controller_addr?: string;
+  proxy_url?: string;
+  restart_count?: number;
+  last_error?: string;
+  error?: string;
+  active_config_path?: string;
+  last_good_path?: string;
+  has_last_good?: boolean;
+  binary_available?: boolean;
+  pid?: number;
+  capabilities?: {
+    manage_lifecycle: boolean;
+    manage_tun: boolean;
+    reload_config: boolean;
+  };
+}
+
+export interface KernelActionResponse {
+  ok: boolean;
+  status?: KernelStatusResponse;
+  port?: number;
+  mixed_port?: number;
+  mixed_proxy_url?: string;
+  proxy_url?: string;
+  sysproxy_updated?: boolean;
+  port_in_use?: number;
+  code?: string;
+  error?: string;
+  rolled_back?: boolean;
+}
+
+export interface SysProxyStatusResponse {
+  enabled: boolean;
+  server?: string;
+  bypass?: string;
+  expected_server?: string;
+  dirty?: boolean;
+  recovered?: boolean;
+  recovered_at?: string;
+  supported: boolean;
+  ok?: boolean;
+  action?: string;
+  error?: string;
+}
+
+export interface SysProxyActionRequest {
+  action: 'enable' | 'disable' | 'recover';
+  server?: string;
+  bypass?: string;
+}
+
+export interface AssetStatusItem {
+  name: string;
+  path?: string;
+  exists?: boolean;
+  installed?: boolean;
+  size_bytes?: number;
+  updated_at?: string;
+  sha256_ok?: boolean;
+  error?: string;
+}
+
+export interface AssetsStatusResponse {
+  assets: AssetStatusItem[];
+  dir?: string;
+  core_dir?: string;
+}
+
+export interface AssetsSyncResponse {
+  ok: boolean;
+  assets: AssetStatusItem[];
+  error?: string;
+}
+
+export interface RollbackResponse {
+  ok: boolean;
+  active_config_path?: string;
+  last_good_path?: string;
+  restored_from?: string;
+  status?: KernelStatusResponse;
+  error?: string;
+}

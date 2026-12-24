@@ -454,7 +454,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             </span>
           )
         }
-        impact="切换后将设为已手动固定（自动切换暂停）；受 store-selected: true 影响，该选择会保存在 Clash Verge 运行态缓存中。可随时点击「解除锁定」恢复。"
+        impact="切换后将设为已手动固定（自动切换暂停）；受 store-selected: true 影响，该选择会保存在内核运行态缓存中。可随时点击「解除锁定」恢复。"
         onConfirm={() => {
           if (pendingSwitch) {
             return executeSwitch(pendingSwitch.group.name, pendingSwitch.target);

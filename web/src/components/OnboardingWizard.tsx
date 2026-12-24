@@ -1,0 +1,583 @@
+import { useEffect, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  FolderInput,
+  Globe,
+  Link2,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { api, extractPortInUse } from '../api';
+import type { OverridePreset, ProfileItem, QuickProbeResponse } from '../types';
+import { cn, formatDelay } from '../lib/format';
+import { Badge, Button, StarlineMark } from './ui';
+
+export interface OnboardingWizardProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCompleted: () => void;
+  onPortConflict?: (port: number) => void;
+}
+
+type ImportMode = 'remote' | 'clash';
+
+export function OnboardingWizard({
+  open,
+  onOpenChange,
+  onCompleted,
+  onPortConflict,
+}: OnboardingWizardProps) {
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+
+  // Step 1: Import
+  const [importMode, setImportMode] = useState<ImportMode>('remote');
+  const [name, setName] = useState('');
+  const [url, setUrl] = useState('');
+  const [clashPath, setClashPath] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [createdProfile, setCreatedProfile] = useState<ProfileItem | null>(null);
+  const [importWarnings, setImportWarnings] = useState<string[]>([]);
+
+  // Step 2: Check & Preset
+  const [preset, setPreset] = useState<OverridePreset>('long_conn');
+  const [applyingPreset, setApplyingPreset] = useState(false);
+  const [probePending, setProbePending] = useState(false);
+  const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  // Step 3: SysProxy
+  const [enablingProxy, setEnablingProxy] = useState(false);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setImportError(null);
+      setProbeError(null);
+      setProxyError(null);
+    }
+  }, [open]);
+
+  const handleImport = async () => {
+    setImportError(null);
+    setImportWarnings([]);
+    if (importMode === 'remote') {
+      const trimmedUrl = url.trim();
+      if (!trimmedUrl) {
+        setImportError('请输入订阅链接（支持 http:// 或 https://）');
+        return;
+      }
+      if (!/^https?:\/\//i.test(trimmedUrl)) {
+        setImportError('订阅链接须以 http:// 或 https:// 开头');
+        return;
+      }
+      setImporting(true);
+      try {
+        const created = await api.createProfile({
+          name: name.trim() || '我的订阅',
+          kind: 'remote',
+          url: trimmedUrl,
+          fetch_now: true,
+        });
+        setCreatedProfile(created);
+        if (created.warnings && created.warnings.length > 0) setImportWarnings(created.warnings);
+        try {
+          const act = await api.activateProfile(created.id);
+          if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
+        } catch (actErr) {
+          const conflictPort = extractPortInUse(actErr);
+          if (conflictPort) {
+            onPortConflict?.(conflictPort);
+          } else {
+            setImportWarnings((prev) => [
+              ...prev,
+              actErr instanceof Error ? actErr.message : String(actErr),
+            ]);
+          }
+        }
+        toast.success('订阅已导入并设为当前配置');
+        setStep(2);
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+
+    const trimmedPath = clashPath.trim();
+    if (!trimmedPath) {
+      setImportError('请填写 Clash Verge 配置目录或 YAML 文件完整路径');
+      return;
+    }
+    setImporting(true);
+    try {
+      const res = await api.importClashProfile({
+        path: trimmedPath,
+        name: name.trim() || undefined,
+        activate: true,
+      });
+      setCreatedProfile(res.profile);
+      setImportWarnings(res.warnings ?? []);
+      if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
+        toast.warning('已导入配置（部分 JS 脚本已安全拦截）');
+      } else {
+        toast.success('已从 Clash Verge 导入配置');
+      }
+      setStep(2);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleRunProbe = async () => {
+    setProbePending(true);
+    setProbeError(null);
+    try {
+      const res = await api.quickProbe();
+      setProbeResult(res);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbePending(false);
+    }
+  };
+
+  const handleApplyPresetAndNext = async () => {
+    if (!createdProfile) {
+      setStep(3);
+      return;
+    }
+    setApplyingPreset(true);
+    try {
+      const res = await api.updateProfileOverrides(createdProfile.id, {
+        preset,
+        patch: {},
+        apply: true,
+      });
+      if (res.reload_error) {
+        toast.warning(`预设已保存，但重载提示：${res.reload_error}`);
+      } else {
+        toast.success(
+          preset === 'long_conn' ? '已启用「长连接稳定」优化预设' : '已启用「均衡」预设',
+        );
+      }
+      setStep(3);
+    } catch (err) {
+      const conflictPort = extractPortInUse(err);
+      if (conflictPort) {
+        onPortConflict?.(conflictPort);
+        setStep(3);
+        return;
+      }
+      toast.error(`应用预设失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setApplyingPreset(false);
+    }
+  };
+
+  const handleFinish = async (enableSysProxy: boolean) => {
+    if (!enableSysProxy) {
+      onCompleted();
+      onOpenChange(false);
+      return;
+    }
+    setEnablingProxy(true);
+    setProxyError(null);
+    try {
+      await api.setSysProxy({ action: 'enable' });
+      toast.success('系统代理已开启，Starline 已就绪');
+      onCompleted();
+      onOpenChange(false);
+    } catch (err) {
+      setProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnablingProxy(false);
+    }
+  };
+
+  const steps = [
+    { num: 1, label: '导入订阅' },
+    { num: 2, label: '体检与预设' },
+    { num: 3, label: '开启代理' },
+  ] as const;
+
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[3px]" />
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong bg-overlay shadow-overlay focus:outline-none"
+        >
+          {/* Header with subtle orbital wash */}
+          <div className="starline-hero-card border-b border-line-subtle px-5 py-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent shrink-0">
+                  <StarlineMark className="h-6 w-6" />
+                </span>
+                <div className="min-w-0">
+                  <Dialog.Title className="text-base font-semibold text-text cjk-label">
+                    欢迎使用 Starline
+                  </Dialog.Title>
+                  <p className="text-xs text-text-3">
+                    3 步完成配置导入、稳定性优化与系统代理接管
+                  </p>
+                </div>
+              </div>
+              <Dialog.Close asChild>
+                <Button variant="ghost" size="xs" aria-label="关闭向导" className="h-7 w-7 px-0">
+                  <X className="h-4 w-4" />
+                </Button>
+              </Dialog.Close>
+            </div>
+
+            {/* Stepper */}
+            <div className="mt-4 flex items-center gap-2">
+              {steps.map((s, idx) => {
+                const done = step > s.num;
+                const active = step === s.num;
+                return (
+                  <div key={s.num} className="flex items-center gap-2 flex-1 min-w-0">
+                    <div
+                      className={cn(
+                        'inline-flex h-6 w-6 items-center justify-center rounded-full border text-micro font-mono font-semibold shrink-0 transition-colors',
+                        done && 'border-ok-border bg-ok-soft text-ok',
+                        active && 'border-accent-border bg-accent-soft text-accent',
+                        !done && !active && 'border-line bg-sunken text-text-faint',
+                      )}
+                    >
+                      {done ? <CheckCircle2 className="h-3.5 w-3.5" /> : s.num}
+                    </div>
+                    <span
+                      className={cn(
+                        'text-xs whitespace-nowrap',
+                        active ? 'font-medium text-text' : 'text-text-3',
+                      )}
+                    >
+                      {s.label}
+                    </span>
+                    {idx < steps.length - 1 && (
+                      <div className="h-px flex-1 bg-line-subtle min-w-3" aria-hidden="true" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Body */}
+          <div className="px-5 py-5 space-y-4">
+            {step === 1 && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportMode('remote');
+                      setImportError(null);
+                    }}
+                    className={cn(
+                      'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                      importMode === 'remote'
+                        ? 'border-accent-border bg-selected text-text'
+                        : 'border-line bg-sunken text-text-2 hover:border-line-strong',
+                    )}
+                  >
+                    <Link2 className="h-4 w-4 text-accent shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium">粘贴订阅链接</div>
+                      <div className="text-micro text-text-3">远程 YAML 自动加密存储</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportMode('clash');
+                      setImportError(null);
+                    }}
+                    className={cn(
+                      'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                      importMode === 'clash'
+                        ? 'border-accent-border bg-selected text-text'
+                        : 'border-line bg-sunken text-text-2 hover:border-line-strong',
+                    )}
+                  >
+                    <FolderInput className="h-4 w-4 text-accent shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium">从 Clash Verge 导入</div>
+                      <div className="text-micro text-text-3">显式指定路径，零后台扫描</div>
+                    </div>
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-text-2">配置名称（可选）</span>
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder={importMode === 'remote' ? '例如：主力订阅' : '留空则沿用原名'}
+                      className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                    />
+                  </label>
+
+                  {importMode === 'remote' ? (
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-text-2">订阅链接</span>
+                      <input
+                        type="url"
+                        value={url}
+                        onChange={(e) => {
+                          setUrl(e.target.value);
+                          if (importError) setImportError(null);
+                        }}
+                        placeholder="https://example.com/subscribe?..."
+                        className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                      />
+                    </label>
+                  ) : (
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-text-2">
+                        Clash Verge 配置目录或 YAML 文件路径
+                      </span>
+                      <input
+                        type="text"
+                        value={clashPath}
+                        onChange={(e) => {
+                          setClashPath(e.target.value);
+                          if (importError) setImportError(null);
+                        }}
+                        placeholder="例如：C:\Users\<你>\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev"
+                        className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                      />
+                      <span className="block text-micro text-text-faint">
+                        出于安全考量，Starline 不会自动扫描磁盘。检测到 JS 脚本覆写时将安全拦截并给出提示。
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                {importError && (
+                  <div className="rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
+                    {importError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {step === 2 && (
+              <div className="space-y-4">
+                {importWarnings.length > 0 && (
+                  <div className="flex items-start gap-2 rounded-lg border border-warn-border bg-warn-soft px-3 py-2.5 text-xs text-warn">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-medium">导入时已安全拦截部分不支持的内容</div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-micro">
+                        {importWarnings.map((w, i) => (
+                          <li key={i}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-text-2">选择推荐优化预设</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setPreset('long_conn')}
+                      className={cn(
+                        'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                        preset === 'long_conn'
+                          ? 'border-accent-border bg-selected'
+                          : 'border-line bg-sunken hover:border-line-strong',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-text">长连接稳定</span>
+                        <Badge tone="accent" size="xs">推荐</Badge>
+                      </div>
+                      <p className="text-micro text-text-3 leading-relaxed">
+                        启用保活心跳、统一测速、关键前置防休眠，减少对话/流式连接意外断连。
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPreset('balanced')}
+                      className={cn(
+                        'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                        preset === 'balanced'
+                          ? 'border-accent-border bg-selected'
+                          : 'border-line bg-sunken hover:border-line-strong',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-text">均衡日常</span>
+                        <Badge tone="neutral" size="xs">轻量</Badge>
+                      </div>
+                      <p className="text-micro text-text-3 leading-relaxed">
+                        并发握手与基础保活，适合日常浏览、下载与多终端办公场景。
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-line-subtle bg-sunken p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-text flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 text-accent" />
+                      连通性快速体检（可选）
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={probePending}
+                      onClick={() => void handleRunProbe()}
+                    >
+                      {probePending && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {probePending ? '体检中…' : '立即检测'}
+                    </Button>
+                  </div>
+                  {probeError && (
+                    <p className="text-micro text-err">{probeError}</p>
+                  )}
+                  {probeResult && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {probeResult.results.map((r) => (
+                        <Badge key={r.preset} tone={r.ok ? 'ok' : 'err'} size="xs" mono>
+                          {r.label} {r.ok ? formatDelay(r.latency_ms) : '不可达'}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  {!probeResult && !probeError && (
+                    <p className="text-micro text-text-faint">
+                      可在导入后直接检测常用目标连通性，也可跳过稍后在首页执行。
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {step === 3 && (
+              <div className="space-y-4 py-1">
+                <div className="flex items-start gap-3.5 rounded-xl border border-ok-border bg-ok-soft/60 p-4">
+                  <ShieldCheck className="h-5 w-5 text-ok shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="text-sm font-semibold text-text">配置已准备就绪</div>
+                    <p className="text-xs text-text-2 leading-relaxed">
+                      开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流。若程序异常退出，下次启动会自动检测并协助恢复原始网络设置。
+                    </p>
+                  </div>
+                </div>
+
+                {createdProfile && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2.5 text-xs">
+                    <span className="text-text-3">当前配置</span>
+                    <span className="font-medium text-text cjk-truncate">{createdProfile.name}</span>
+                  </div>
+                )}
+
+                {proxyError && (
+                  <div className="rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
+                    开启系统代理失败：{proxyError}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Footer */}
+          <div className="flex items-center justify-between gap-2 border-t border-line-subtle bg-sunken/70 px-5 py-3">
+            <div>
+              {step === 1 ? (
+                <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+                  稍后再说
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setStep(step === 3 ? 2 : 1)}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  上一步
+                </Button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {step === 1 && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={importing}
+                  onClick={() => void handleImport()}
+                >
+                  {importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {importing ? '导入中…' : '导入并继续'}
+                  {!importing && <ArrowRight className="h-3.5 w-3.5" />}
+                </Button>
+              )}
+
+              {step === 2 && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={applyingPreset}
+                  onClick={() => void handleApplyPresetAndNext()}
+                >
+                  {applyingPreset && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  应用预设并继续
+                  {!applyingPreset && <ArrowRight className="h-3.5 w-3.5" />}
+                </Button>
+              )}
+
+              {step === 3 && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={enablingProxy}
+                    onClick={() => void handleFinish(false)}
+                  >
+                    暂不开启
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={enablingProxy}
+                    onClick={() => void handleFinish(true)}
+                  >
+                    {enablingProxy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Globe className="h-3.5 w-3.5" />
+                    )}
+                    开启系统代理并完成
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}

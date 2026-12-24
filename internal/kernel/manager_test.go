@@ -41,17 +41,22 @@ func TestExternalMihomoAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if !st.Connected || st.Mode != "external" || st.Version != "v1.19.35" || !st.Meta {
+	if !st.Connected || st.Mode != "external" || st.State != StateExternal || st.Version != "v1.19.35" || !st.Meta || st.MixedPort != 7897 {
 		t.Fatalf("unexpected status: %+v", st)
+	}
+	if adapter.MixedPort() != 7897 || adapter.ActiveConfigPath() != "" || adapter.LastGoodPath() != "" {
+		t.Fatalf("unexpected accessors: port=%d active=%q lastGood=%q", adapter.MixedPort(), adapter.ActiveConfigPath(), adapter.LastGoodPath())
 	}
 
 	ctx := context.Background()
 	for name, err := range map[string]error{
-		"Start":        adapter.Start(ctx),
-		"Stop":         adapter.Stop(ctx),
-		"Reload":       adapter.Reload(ctx, "x.yaml"),
-		"ReloadConfig": adapter.ReloadConfig(ctx, "x.yaml"),
-		"SetTUN":       adapter.SetTUN(ctx, true),
+		"Start":           adapter.Start(ctx),
+		"Stop":            adapter.Stop(ctx),
+		"Reload":          adapter.Reload(ctx, "x.yaml"),
+		"ReloadConfig":    adapter.ReloadConfig(ctx, "x.yaml"),
+		"SetTUN":          adapter.SetTUN(ctx, true),
+		"Rollback":        adapter.Rollback(ctx),
+		"SwitchMixedPort": adapter.SwitchMixedPort(ctx, 17897),
 	} {
 		if !errors.Is(err, ErrUnsupported) {
 			t.Errorf("%s expected ErrUnsupported, got %v", name, err)

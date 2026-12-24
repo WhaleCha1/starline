@@ -96,6 +96,7 @@ type RunnerFunc func(ctx context.Context, name string, args ...string) (stdout s
 // Checker coordinates singleflight config validation and mutex-serialized publishing.
 type Checker struct {
 	cfg      config.Config
+	clientMu sync.RWMutex
 	client   *mihomo.Client
 	cooldown time.Duration
 	runCmd   RunnerFunc
@@ -118,6 +119,20 @@ func NewChecker(cfg config.Config, client *mihomo.Client) *Checker {
 		runCmd:   defaultExecRunner,
 		nowFunc:  time.Now,
 	}
+}
+
+// SetClient updates the live Mihomo client used for diff summaries.
+func (c *Checker) SetClient(mc *mihomo.Client) {
+	c.clientMu.Lock()
+	c.client = mc
+	c.clientMu.Unlock()
+}
+
+func (c *Checker) getClient() *mihomo.Client {
+	c.clientMu.RLock()
+	mc := c.client
+	c.clientMu.RUnlock()
+	return mc
 }
 
 // HasValidateScript reports whether an optional validation script is configured.
@@ -677,14 +692,15 @@ func (c *Checker) buildDiffSummary(ctx context.Context, meta config.PolicyMeta, 
 		RepoGroupCount: len(meta.ProxyGroups),
 		RuleDiff:       rules.DiffRules(nil, repoRules),
 	}
-	if c.client == nil {
+	client := c.getClient()
+	if client == nil {
 		return ds
 	}
 	liveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	liveRules, rErr := c.client.GetRules(liveCtx)
-	liveProxies, pErr := c.client.Proxies(liveCtx)
+	liveRules, rErr := client.GetRules(liveCtx)
+	liveProxies, pErr := client.Proxies(liveCtx)
 	if rErr != nil || pErr != nil {
 		return ds
 	}

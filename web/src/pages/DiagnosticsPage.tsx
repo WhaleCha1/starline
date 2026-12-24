@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
-import { ArrowUpRight, ShieldCheck } from 'lucide-react';
+import {
+  Activity,
+  ArrowUpRight,
+  ListFilter,
+  ScrollText,
+  ShieldCheck,
+  Stethoscope,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api';
 import type {
+  ActiveConnection,
   DetectionConfig,
   DiagScope,
   HistogramBucket,
@@ -39,6 +47,11 @@ import {
   CorrelationTimeline,
   type TimelineFilter,
 } from '../components/CorrelationTimeline';
+import { ConnectionsPage } from './ConnectionsPage';
+import { RulesPage } from './RulesPage';
+import { LogsPage } from './LogsPage';
+
+export type DiagnosticsTab = 'drops' | 'connections' | 'rules' | 'logs';
 
 export interface DiagnosticsPageProps {
   windowRange: TimeWindow;
@@ -55,6 +68,13 @@ export interface DiagnosticsPageProps {
   proxyGroups?: ProxyGroup[];
   defaultGroup?: string;
   mixedProxyUrl?: string;
+  activeConns: ActiveConnection[];
+  activeLoading: boolean;
+  activeError: string | null;
+  lastActiveFetchMs: number;
+  noiseGroups?: string[];
+  noiseHosts?: string[];
+  initialCliffOnly?: boolean;
 }
 
 const SCOPE_OPTIONS: Array<{ value: DiagScope; label: string }> = [
@@ -76,6 +96,18 @@ const SCOPE_LABEL_MAP: Record<DiagScope, string> = {
   direct: '直连',
 };
 
+const TABS: Array<{ id: DiagnosticsTab; label: string; icon: typeof Stethoscope }> = [
+  { id: 'drops', label: '断连诊断', icon: Stethoscope },
+  { id: 'connections', label: '实时连接', icon: Activity },
+  { id: 'rules', label: '规则与模拟', icon: ListFilter },
+  { id: 'logs', label: '日志', icon: ScrollText },
+];
+
+function parseTab(raw: string | null): DiagnosticsTab {
+  if (raw === 'connections' || raw === 'rules' || raw === 'logs') return raw;
+  return 'drops';
+}
+
 export function DiagnosticsPage({
   windowRange,
   onWindowRangeChange,
@@ -85,14 +117,38 @@ export function DiagnosticsPage({
   nowMs,
   refreshTick,
   onRefresh,
-  onJumpToCliffSessions,
   hostFilterChips,
   probeTargets,
   proxyGroups,
   defaultGroup,
   mixedProxyUrl,
+  activeConns,
+  activeLoading,
+  activeError,
+  lastActiveFetchMs,
+  noiseGroups,
+  noiseHosts,
+  initialCliffOnly = false,
 }: DiagnosticsPageProps) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = parseTab(searchParams.get('tab'));
+  const [cliffOnly, setCliffOnly] = useState(initialCliffOnly);
+
+  useEffect(() => {
+    if (initialCliffOnly) setCliffOnly(true);
+  }, [initialCliffOnly]);
+
+  const setActiveTab = useCallback(
+    (tab: DiagnosticsTab) => {
+      const next = new URLSearchParams(searchParams);
+      if (tab === 'drops') next.delete('tab');
+      else next.set('tab', tab);
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams],
+  );
+
   const [scope, setScope] = useState<DiagScope>('proxy');
   const [detectionConfig, setDetectionConfig] = useState<DetectionConfig | null>(null);
 
@@ -149,6 +205,7 @@ export function DiagnosticsPage({
   }, [proxyGroups, defaultGroup]);
 
   useEffect(() => {
+    if (activeTab !== 'drops') return;
     let cancelled = false;
     const ctrl = new AbortController();
 
@@ -187,9 +244,10 @@ export function DiagnosticsPage({
       ctrl.abort();
       window.clearInterval(timer);
     };
-  }, [windowRange, scope, refreshTick]);
+  }, [activeTab, windowRange, scope, refreshTick]);
 
   useEffect(() => {
+    if (activeTab !== 'drops') return;
     let cancelled = false;
     const ctrl = new AbortController();
     const hostParam =
@@ -233,7 +291,7 @@ export function DiagnosticsPage({
       ctrl.abort();
       window.clearInterval(timer);
     };
-  }, [windowRange, timelineFilter, scope, selectedProcess, selectedBucket, refreshTick]);
+  }, [activeTab, windowRange, timelineFilter, scope, selectedProcess, selectedBucket, refreshTick]);
 
   const handleStartProbe = useCallback(
     async (waitSeconds: number, targetHost: string) => {
@@ -253,6 +311,11 @@ export function DiagnosticsPage({
     },
     [onRefresh],
   );
+
+  const handleSelectDangerBucket = useCallback(() => {
+    setCliffOnly(true);
+    setActiveTab('connections');
+  }, [setActiveTab]);
 
   const reliabilityColumns = useMemo<ColumnDef<NodeReliability, unknown>[]>(
     () => [
@@ -414,111 +477,168 @@ export function DiagnosticsPage({
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Window & scope toolbar */}
-      <Panel
-        padding="sm"
-        className="h-auto flex-row flex-wrap items-center justify-between gap-2.5"
-      >
-        <span className="text-xs text-text-2">
-          诊断采样窗口（时长分布、异常中断与空闲回收时间线、节点可靠性）
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <SegmentedSwitch<DiagScope>
-            value={scope}
-            onChange={setScope}
-            size="sm"
-            ariaLabel="流量范围筛选"
-            options={SCOPE_OPTIONS}
-          />
-          <SegmentedSwitch<TimeWindow>
-            value={windowRange}
-            onChange={onWindowRangeChange}
-            size="sm"
-            ariaLabel="诊断时间窗口"
-            options={WINDOW_OPTIONS}
-          />
+      {/* Compact 4-View Diagnostics Tab Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle pb-2.5">
+        <div
+          role="tablist"
+          aria-label="诊断视图"
+          className="inline-flex flex-wrap items-center gap-1 rounded-lg seg-track p-1"
+        >
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.id)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-7 rounded-md px-3 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                  active
+                    ? 'seg-thumb text-text'
+                    : 'text-text-3 hover:text-text-2',
+                )}
+              >
+                <Icon className={cn('h-3.5 w-3.5 shrink-0', active && 'text-accent')} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
-      </Panel>
 
-      {/* Histogram + Idle Probe */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-        <div className="xl:col-span-7 min-w-0 h-full">
-          <DurationHistogram
-            buckets={histogram}
-            loading={histogramLoading}
-            error={histogramError}
-            onSelectDanger={onJumpToCliffSessions}
-            windowLabel={windowRange}
-            detectionConfig={detectionConfig}
-            selectedBucket={selectedBucket}
-            onSelectBucket={setSelectedBucket}
-          />
-        </div>
-        <div className="xl:col-span-5 min-w-0 h-full">
-          <IdleProbeCard
-            probes={probes}
-            loading={probesLoading}
-            error={probesError}
-            onStartProbe={handleStartProbe}
-            submitting={probeSubmitting}
-            submitError={probeSubmitError}
-            nowMs={nowMs}
-            probeTargets={probeTargets}
-            activeChainSummary={activeChainInfo.chain}
-            activeChainGroup={activeChainInfo.groupName}
-            mixedProxyUrl={mixedProxyUrl}
-          />
-        </div>
+        {activeTab === 'drops' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedSwitch<DiagScope>
+              value={scope}
+              onChange={setScope}
+              size="sm"
+              ariaLabel="流量范围筛选"
+              options={SCOPE_OPTIONS}
+            />
+            <SegmentedSwitch<TimeWindow>
+              value={windowRange}
+              onChange={onWindowRangeChange}
+              size="sm"
+              ariaLabel="诊断时间窗口"
+              options={WINDOW_OPTIONS}
+            />
+          </div>
+        )}
       </div>
 
-      {/* Correlation Timeline */}
-      <CorrelationTimeline
-        events={timeline}
-        loading={timelineLoading}
-        error={timelineError}
-        filter={timelineFilter}
-        onFilterChange={setTimelineFilter}
-        hostFilterChips={hostFilterChips}
-        onSelectConn={(connId) => navigate(`/routing?conn_id=${encodeURIComponent(connId)}`)}
-        availableProcesses={availableProcesses}
-        selectedProcess={selectedProcess}
-        onProcessChange={setSelectedProcess}
-        selectedBucket={selectedBucket}
-        onClearBucket={() => setSelectedBucket(null)}
-        windowLabel={windowRange}
-        scopeLabel={SCOPE_LABEL_MAP[scope]}
-      />
+      {activeTab === 'drops' && (
+        <div className="space-y-4 min-w-0">
+          {/* Histogram + Idle Probe */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+            <div className="xl:col-span-7 min-w-0 h-full">
+              <DurationHistogram
+                buckets={histogram}
+                loading={histogramLoading}
+                error={histogramError}
+                onSelectDanger={handleSelectDangerBucket}
+                windowLabel={windowRange}
+                detectionConfig={detectionConfig}
+                selectedBucket={selectedBucket}
+                onSelectBucket={setSelectedBucket}
+              />
+            </div>
+            <div className="xl:col-span-5 min-w-0 h-full">
+              <IdleProbeCard
+                probes={probes}
+                loading={probesLoading}
+                error={probesError}
+                onStartProbe={handleStartProbe}
+                submitting={probeSubmitting}
+                submitError={probeSubmitError}
+                nowMs={nowMs}
+                probeTargets={probeTargets}
+                activeChainSummary={activeChainInfo.chain}
+                activeChainGroup={activeChainInfo.groupName}
+                mixedProxyUrl={mixedProxyUrl}
+              />
+            </div>
+          </div>
 
-      {/* Node Reliability Table */}
-      <Panel padding="md" className="h-auto space-y-3">
-        <PanelHeader
-          icon={<ShieldCheck className="h-4 w-4" />}
-          title="节点可靠性"
-          meta={
-            <Badge tone="neutral" size="xs" mono>
-              {reliability.length}
-            </Badge>
-          }
-        />
+          {/* Correlation Timeline */}
+          <CorrelationTimeline
+            events={timeline}
+            loading={timelineLoading}
+            error={timelineError}
+            filter={timelineFilter}
+            onFilterChange={setTimelineFilter}
+            hostFilterChips={hostFilterChips}
+            onSelectConn={(connId) => navigate(`/routing?conn_id=${encodeURIComponent(connId)}`)}
+            availableProcesses={availableProcesses}
+            selectedProcess={selectedProcess}
+            onProcessChange={setSelectedProcess}
+            selectedBucket={selectedBucket}
+            onClearBucket={() => setSelectedBucket(null)}
+            windowLabel={windowRange}
+            scopeLabel={SCOPE_LABEL_MAP[scope]}
+          />
 
-        <DataTable<NodeReliability>
-          data={reliability}
-          columns={reliabilityColumns}
-          getRowId={(n) => `${n.name}-${n.chain_head}`}
-          initialSorting={[{ id: 'over_60s_survival_pct', desc: true }]}
-          loading={reliabilityLoading}
-          error={reliabilityError}
-          onRetry={onRefresh}
-          emptyTitle="当前时间窗口内暂无节点会话统计"
-          emptyHint="发起一次连通性检测或浏览网页产生连接后，此处会自动汇总节点可靠性。"
-          emptyAction={
-            <Button variant="primary" size="sm" onClick={() => navigate('/')}>
-              前往概览发起连通性检测
-            </Button>
-          }
-          maxHeightClass="max-h-[420px]"
+          {/* Node Reliability Table */}
+          <Panel padding="md" className="h-auto space-y-3">
+            <PanelHeader
+              icon={<ShieldCheck className="h-4 w-4" />}
+              title="节点可靠性"
+              meta={
+                <Badge tone="neutral" size="xs" mono>
+                  {reliability.length}
+                </Badge>
+              }
+            />
+
+            <DataTable<NodeReliability>
+              data={reliability}
+              columns={reliabilityColumns}
+              getRowId={(n) => `${n.name}-${n.chain_head}`}
+              initialSorting={[{ id: 'over_60s_survival_pct', desc: true }]}
+              loading={reliabilityLoading}
+              error={reliabilityError}
+              onRetry={onRefresh}
+              emptyTitle="当前时间窗口内暂无节点会话统计"
+              emptyHint="发起一次连通性检测或浏览网页产生连接后，此处会自动汇总节点可靠性。"
+              emptyAction={
+                <Button variant="primary" size="sm" onClick={() => navigate('/')}>
+                  前往首页发起连通性检测
+                </Button>
+              }
+              maxHeightClass="max-h-[420px]"
+            />
+          </Panel>
+        </div>
+      )}
+
+      {activeTab === 'connections' && (
+        <ConnectionsPage
+          activeConns={activeConns}
+          activeLoading={activeLoading}
+          activeError={activeError}
+          lastActiveFetchMs={lastActiveFetchMs}
+          nowMs={nowMs}
+          windowRange={windowRange}
+          refreshTick={refreshTick}
+          onRefresh={onRefresh}
+          initialCliffOnly={cliffOnly}
         />
-      </Panel>
+      )}
+
+      {activeTab === 'rules' && (
+        <RulesPage
+          hostFilterChips={hostFilterChips}
+          activeConns={activeConns}
+        />
+      )}
+
+      {activeTab === 'logs' && (
+        <LogsPage
+          noiseGroups={noiseGroups}
+          noiseHosts={noiseHosts}
+        />
+      )}
     </div>
   );
 }

@@ -49,12 +49,18 @@ var (
 )
 
 const (
-	wmNull         = 0x0000
-	wmDestroy      = 0x0002
-	wmClose        = 0x0010
-	wmApp          = 0x8000
-	wmTrayCallback = wmApp + 1
-	wmTrayTip      = wmApp + 2
+	wmNull            = 0x0000
+	wmDestroy         = 0x0002
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmPowerBroadcast  = 0x0218
+	wmApp             = 0x8000
+	wmTrayCallback    = wmApp + 1
+	wmTrayTip         = wmApp + 2
+
+	pbtAPMResumeSuspend   = 0x0007
+	pbtAPMResumeAutomatic = 0x0012
 
 	wmLButtonUp     = 0x0202
 	wmLButtonDblClk = 0x0203
@@ -82,21 +88,41 @@ const (
 
 	idiApplication = 32512
 
-	hwndMessage = ^uintptr(2) // (HWND)-3
+	// Hidden top-level window styles (no WS_VISIBLE, zero flash, receives
+	// WM_POWERBROADCAST and WM_QUERYENDSESSION / WM_ENDSESSION broadcasts).
+	wsPopup        = 0x80000000
+	wsExToolWindow = 0x00000080
 
 	biRGB       = 0
 	dibRGBColor = 0
 
 	trayIconID = 1
 
-	cmdOpenDashboard = 1001
-	cmdModeRule      = 1002
-	cmdModeGlobal    = 1003
-	cmdModeDirect    = 1004
-	cmdHealthCheck   = 1005
-	cmdOpenLogs      = 1006
-	cmdQuit          = 1007
+	cmdOpenDashboard  = 1001
+	cmdModeRule       = 1002
+	cmdModeGlobal     = 1003
+	cmdModeDirect     = 1004
+	cmdHealthCheck    = 1005
+	cmdOpenLogs       = 1006
+	cmdQuit           = 1007
+	cmdToggleSysProxy = 1008
 )
+
+// TrayConfig configures a Tray icon, menu actions, and OS lifecycle callbacks.
+// Callbacks run off the Win32 message-loop thread except OnShutdown, which runs
+// synchronously during WM_ENDSESSION so cleanup completes before process exit.
+type TrayConfig struct {
+	OnOpenDashboard  func()
+	OnSwitchMode     func(mode string)
+	OnHealthCheck    func()
+	OnOpenLogs       func()
+	OnQuit           func()
+	OnShutdown       func()
+	OnResume         func()
+	OnToggleSysProxy func()
+	CurrentMode      func() string
+	SysProxyEnabled  func() bool
+}
 
 type wndClassExW struct {
 	CbSize        uint32
@@ -197,8 +223,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			ev := uint32(lParam & 0xFFFF)
 			switch ev {
 			case wmLButtonDblClk, wmLButtonUp:
-				if t.cb.OnOpenDashboard != nil {
-					go t.cb.OnOpenDashboard()
+				if fn := t.config().OnOpenDashboard; fn != nil {
+					go fn()
 				}
 			case wmRButtonUp, wmContextMenu:
 				t.showMenu()
@@ -210,6 +236,21 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			t.mu.Unlock()
 			t.modifyTip(tip)
 			return 0
+		case wmQueryEndSession:
+			return 1
+		case wmEndSession:
+			if wParam != 0 {
+				t.invokeShutdown()
+			}
+			return 0
+		case wmPowerBroadcast:
+			if wParam == pbtAPMResumeAutomatic || wParam == pbtAPMResumeSuspend {
+				if fn := t.config().OnResume; fn != nil {
+					go fn()
+				}
+				return 1
+			}
+			return 1
 		case wmClose:
 			procDestroyWindow.Call(hwnd)
 			return 0
@@ -228,9 +269,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 }
 
 // Tray hosts a pure-Go Win32 Shell_NotifyIconW system tray icon on a dedicated
-// LockOSThread goroutine.
+// LockOSThread goroutine backed by a hidden top-level HWND for OS broadcasts.
 type Tray struct {
-	cb                TrayCallbacks
 	hwnd              uintptr
 	hIcon             uintptr
 	ownsIcon          bool
@@ -238,22 +278,63 @@ type Tray struct {
 	className         string
 	taskbarCreatedMsg uint32
 
-	mu         sync.Mutex
-	tooltip    string
-	pendingTip string
-	started    bool
-	stopped    bool
-	doneCh     chan struct{}
+	mu           sync.Mutex
+	cfg          TrayConfig
+	shutdownDone bool
+	tooltip      string
+	pendingTip   string
+	started      bool
+	stopped      bool
+	doneCh       chan struct{}
 }
 
-// NewTray creates a new Tray controller with initial tooltip text.
+// NewTray creates a new Tray controller with initial tooltip text and legacy TrayCallbacks.
 func NewTray(tooltip string, cb TrayCallbacks) *Tray {
+	return NewTrayWithConfig(tooltip, TrayConfig{
+		OnOpenDashboard: cb.OnOpenDashboard,
+		OnSwitchMode:    cb.OnSwitchMode,
+		OnHealthCheck:   cb.OnHealthCheck,
+		OnOpenLogs:      cb.OnOpenLogs,
+		OnQuit:          cb.OnQuit,
+		CurrentMode:     cb.CurrentMode,
+	})
+}
+
+// NewTrayWithConfig creates a new Tray controller with full lifecycle callbacks.
+func NewTrayWithConfig(tooltip string, cfg TrayConfig) *Tray {
 	if tooltip == "" {
 		tooltip = "starline — Clash / Mihomo 观测工作台"
 	}
 	return &Tray{
-		cb:      cb,
+		cfg:     cfg,
 		tooltip: tooltip,
+	}
+}
+
+// SetConfig replaces the tray callbacks safely at runtime.
+func (t *Tray) SetConfig(cfg TrayConfig) {
+	t.mu.Lock()
+	t.cfg = cfg
+	t.mu.Unlock()
+}
+
+func (t *Tray) config() TrayConfig {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cfg
+}
+
+func (t *Tray) invokeShutdown() {
+	t.mu.Lock()
+	if t.shutdownDone {
+		t.mu.Unlock()
+		return
+	}
+	t.shutdownDone = true
+	fn := t.cfg.OnShutdown
+	t.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -342,12 +423,12 @@ func (t *Tray) run(readyCh chan<- error) {
 
 	titlePtr, _ := windows.UTF16PtrFromString("starline-tray")
 	hwnd, _, createErr := procCreateWindowExW.Call(
-		0,
+		wsExToolWindow,
 		uintptr(unsafe.Pointer(classPtr)),
 		uintptr(unsafe.Pointer(titlePtr)),
-		0,
+		wsPopup,
 		0, 0, 0, 0,
-		hwndMessage,
+		0,
 		0,
 		hInst,
 		0,
@@ -458,14 +539,23 @@ func (t *Tray) showMenu() {
 		defer procDestroyMenu.Call(hModeMenu)
 	}
 
+	cfg := t.config()
 	curMode := ""
-	if t.cb.CurrentMode != nil {
-		curMode = t.cb.CurrentMode()
+	if cfg.CurrentMode != nil {
+		curMode = cfg.CurrentMode()
 	}
 
 	appendItem(hMenu, mfString, cmdOpenDashboard, "打开工作台")
 	procSetMenuDefaultItem.Call(hMenu, cmdOpenDashboard, 0)
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+
+	if cfg.OnToggleSysProxy != nil {
+		flags := uintptr(mfString)
+		if cfg.SysProxyEnabled != nil && cfg.SysProxyEnabled() {
+			flags |= mfChecked
+		}
+		appendItem(hMenu, flags, cmdToggleSysProxy, "系统代理")
+	}
 
 	if hModeMenu != 0 {
 		appendModeItem(hModeMenu, cmdModeRule, "rule", curMode)
@@ -498,32 +588,36 @@ func (t *Tray) showMenu() {
 
 	switch uint32(cmd) {
 	case cmdOpenDashboard:
-		if t.cb.OnOpenDashboard != nil {
-			go t.cb.OnOpenDashboard()
+		if cfg.OnOpenDashboard != nil {
+			go cfg.OnOpenDashboard()
+		}
+	case cmdToggleSysProxy:
+		if cfg.OnToggleSysProxy != nil {
+			go cfg.OnToggleSysProxy()
 		}
 	case cmdModeRule:
-		if t.cb.OnSwitchMode != nil {
-			go t.cb.OnSwitchMode("rule")
+		if cfg.OnSwitchMode != nil {
+			go cfg.OnSwitchMode("rule")
 		}
 	case cmdModeGlobal:
-		if t.cb.OnSwitchMode != nil {
-			go t.cb.OnSwitchMode("global")
+		if cfg.OnSwitchMode != nil {
+			go cfg.OnSwitchMode("global")
 		}
 	case cmdModeDirect:
-		if t.cb.OnSwitchMode != nil {
-			go t.cb.OnSwitchMode("direct")
+		if cfg.OnSwitchMode != nil {
+			go cfg.OnSwitchMode("direct")
 		}
 	case cmdHealthCheck:
-		if t.cb.OnHealthCheck != nil {
-			go t.cb.OnHealthCheck()
+		if cfg.OnHealthCheck != nil {
+			go cfg.OnHealthCheck()
 		}
 	case cmdOpenLogs:
-		if t.cb.OnOpenLogs != nil {
-			go t.cb.OnOpenLogs()
+		if cfg.OnOpenLogs != nil {
+			go cfg.OnOpenLogs()
 		}
 	case cmdQuit:
-		if t.cb.OnQuit != nil {
-			go t.cb.OnQuit()
+		if cfg.OnQuit != nil {
+			go cfg.OnQuit()
 		}
 	}
 }

@@ -3,13 +3,34 @@ package kernel
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
 
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 )
 
+// Kernel lifecycle states reported in Status.State.
+const (
+	StateStopped  = "stopped"
+	StateStarting = "starting"
+	StateRunning  = "running"
+	StateDegraded = "degraded"
+	StateExternal = "external"
+)
+
 // ErrUnsupported is returned when an adapter does not support a lifecycle or TUN operation.
 var ErrUnsupported = errors.New("operation not supported by external mihomo adapter")
+
+// ErrPortInUse reports that a required local TCP port (such as mixed-port) is already occupied.
+type ErrPortInUse struct {
+	Port int
+}
+
+func (e ErrPortInUse) Error() string {
+	return fmt.Sprintf("port %d is already in use", e.Port)
+}
 
 // Capabilities describes what kernel-level actions a Manager implementation supports.
 type Capabilities struct {
@@ -18,14 +39,20 @@ type Capabilities struct {
 	ReloadConfig    bool `json:"reload_config"`
 }
 
-// Status reports the current connectivity and metadata of the Mihomo kernel.
+// Status reports the current connectivity, lifecycle state, and metadata of the Mihomo kernel.
 type Status struct {
-	Mode      string `json:"mode"`
-	Connected bool   `json:"connected"`
-	Version   string `json:"version,omitempty"`
-	Meta      bool   `json:"meta,omitempty"`
-	URL       string `json:"url"`
-	Error     string `json:"error,omitempty"`
+	Mode             string `json:"mode"`
+	State            string `json:"state"`
+	Connected        bool   `json:"connected"`
+	Version          string `json:"version,omitempty"`
+	Meta             bool   `json:"meta,omitempty"`
+	URL              string `json:"url"`
+	MixedPort        int    `json:"mixed_port,omitempty"`
+	RestartCount     int    `json:"restart_count,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
+	ActiveConfigPath string `json:"active_config_path,omitempty"`
+	LastGoodPath     string `json:"last_good_path,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 // Manager abstracts an external (Phase 1) or managed (Phase 2) Mihomo kernel.
@@ -40,6 +67,11 @@ type Manager interface {
 	Reload(ctx context.Context, configPath string) error
 	ReloadConfig(ctx context.Context, configPath string) error
 	SetTUN(ctx context.Context, enabled bool) error
+	MixedPort() int
+	ActiveConfigPath() string
+	LastGoodPath() string
+	Rollback(ctx context.Context) error
+	SwitchMixedPort(ctx context.Context, port int) error
 }
 
 // ExternalMihomoAdapter wraps an externally managed Mihomo controller (e.g., Clash Verge Rev).
@@ -72,6 +104,29 @@ func (a *ExternalMihomoAdapter) ProxyURL() string {
 	return a.proxyURL
 }
 
+func (a *ExternalMihomoAdapter) MixedPort() int {
+	if a.proxyURL == "" {
+		return 0
+	}
+	u, err := url.Parse(a.proxyURL)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func (a *ExternalMihomoAdapter) ActiveConfigPath() string {
+	return ""
+}
+
+func (a *ExternalMihomoAdapter) LastGoodPath() string {
+	return ""
+}
+
 func (a *ExternalMihomoAdapter) Capabilities() Capabilities {
 	return Capabilities{
 		ManageLifecycle: false,
@@ -82,16 +137,20 @@ func (a *ExternalMihomoAdapter) Capabilities() Capabilities {
 
 func (a *ExternalMihomoAdapter) Status(ctx context.Context) (Status, error) {
 	st := Status{
-		Mode: "external",
-		URL:  a.baseURL,
+		Mode:      "external",
+		State:     StateExternal,
+		URL:       a.baseURL,
+		MixedPort: a.MixedPort(),
 	}
 	if a.client == nil {
 		st.Error = "mihomo client is nil"
+		st.LastError = st.Error
 		return st, errors.New(st.Error)
 	}
 	v, err := a.client.Version(ctx)
 	if err != nil {
 		st.Error = redact.Text(err.Error())
+		st.LastError = st.Error
 		return st, err
 	}
 	st.Connected = true
@@ -121,5 +180,13 @@ func (a *ExternalMihomoAdapter) ReloadConfig(context.Context, string) error {
 }
 
 func (a *ExternalMihomoAdapter) SetTUN(context.Context, bool) error {
+	return ErrUnsupported
+}
+
+func (a *ExternalMihomoAdapter) Rollback(context.Context) error {
+	return ErrUnsupported
+}
+
+func (a *ExternalMihomoAdapter) SwitchMixedPort(context.Context, int) error {
 	return ErrUnsupported
 }

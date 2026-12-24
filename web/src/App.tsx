@@ -10,15 +10,18 @@ import {
 import { Toaster, toast } from 'sonner';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { AlertTriangle, WifiOff } from 'lucide-react';
-import { api } from './api';
+import { api, extractPortInUse } from './api';
 import type {
   ActiveConnection,
   HealthResponse,
+  KernelStatusResponse,
   ProbeRecord,
+  ProfileItem,
   ProxyGroup,
   ProxyMode,
   RuntimeConfigResponse,
   RuntimeUIConfig,
+  SysProxyStatusResponse,
   TimeWindow,
 } from './types';
 import { usePreferences } from './lib/preferences';
@@ -27,64 +30,50 @@ import {
   Badge,
   Button,
   CommandPalette,
+  ConfirmAction,
   PageShell,
   Sidebar,
   StatusBanner,
   Topbar,
+  resolveSysProxyState,
   type NavBadgeState,
   type StatusPillState,
 } from './components/ui';
+import { OnboardingWizard } from './components/OnboardingWizard';
 import { HomePage } from './pages/HomePage';
 import { RoutingPage } from './pages/RoutingPage';
 import { ProxiesPage } from './pages/ProxiesPage';
-import { ConnectionsPage } from './pages/ConnectionsPage';
+import { ProfilesPage } from './pages/ProfilesPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
-import { RulesPage } from './pages/RulesPage';
-import { LogsPage } from './pages/LogsPage';
-import { ConfigPage } from './pages/ConfigPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { GuidePage } from './pages/GuidePage';
 
 const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
+const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': '概览',
-  '/proxies': '代理',
-  '/routing': '路由',
-  '/rules': '规则',
-  '/connections': '连接',
+  '/': '首页',
+  '/proxies': '线路',
+  '/profiles': '订阅',
   '/diagnostics': '诊断',
-  '/logs': '日志',
-  '/config': '配置',
   '/settings': '设置',
-  '/guide': '使用指南',
+  '/routing': '路由拓扑',
 };
 
-function HomeOrRoutingRedirect(props: {
-  health: HealthResponse | null;
-  mihomoConnected: boolean;
-  proxyGroups: ProxyGroup[];
-  runtimeConfig: RuntimeConfigResponse | null;
-  mode: ProxyMode;
-  refreshTick: number;
-  onRefresh: () => void;
-}) {
-  const location = useLocation();
-  const params = new URLSearchParams(location.search);
-  if (params.get('conn_id') || params.get('group')) {
-    return <Navigate to={`/routing${location.search}`} replace />;
+function readWizardDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(WIZARD_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
   }
-  return (
-    <HomePage
-      health={props.health}
-      mihomoConnected={props.mihomoConnected}
-      proxyGroups={props.proxyGroups}
-      runtimeConfig={props.runtimeConfig}
-      mode={props.mode}
-      refreshTick={props.refreshTick}
-      onOnboardingDismissedChange={props.onRefresh}
-    />
-  );
+}
+
+function writeWizardDismissed(val: boolean): void {
+  try {
+    if (val) window.localStorage.setItem(WIZARD_DISMISSED_KEY, '1');
+    else window.localStorage.removeItem(WIZARD_DISMISSED_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function useNowTicker(intervalMs = 1000) {
@@ -111,10 +100,18 @@ function WorkspaceShell() {
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardAutoChecked, setWizardAutoChecked] = useState(false);
   const [windowRange, setWindowRange] = useState<TimeWindow>('24h');
   const [refreshTick, setRefreshTick] = useState(0);
   const [jumpCliffFlag, setJumpCliffFlag] = useState(false);
   const [lastSyncMs, setLastSyncMs] = useState(0);
+
+  // Port conflict confirmation dialog
+  const [conflictPort, setConflictPort] = useState<number | null>(null);
+  const [suggestedPort, setSuggestedPort] = useState<string>('17897');
+  const [switchPortPending, setSwitchPortPending] = useState(false);
+  const [switchPortError, setSwitchPortError] = useState<string | null>(null);
 
   // Core shared slices polled quietly across routes
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -123,6 +120,15 @@ function WorkspaceShell() {
   const [modePending, setModePending] = useState(false);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigResponse | null>(null);
   const [runtimeUi, setRuntimeUi] = useState<RuntimeUIConfig | undefined>(undefined);
+
+  // P2-A slices
+  const [kernelStatus, setKernelStatus] = useState<KernelStatusResponse | null>(null);
+  const [sysProxy, setSysProxy] = useState<SysProxyStatusResponse | null>(null);
+  const [sysProxyPending, setSysProxyPending] = useState(false);
+  const [profiles, setProfiles] = useState<ProfileItem[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profilesError, setProfilesError] = useState<string | null>(null);
 
   const [proxyGroups, setProxyGroups] = useState<ProxyGroup[]>([]);
   const [proxiesLoading, setProxiesLoading] = useState(true);
@@ -162,22 +168,25 @@ function WorkspaceShell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [toggleSidebar]);
 
-  // Clear one-shot cliff jump flag when leaving /connections
+  // Clear one-shot cliff jump flag when leaving /diagnostics
   useEffect(() => {
-    if (location.pathname !== '/connections' && jumpCliffFlag) {
+    if (location.pathname !== '/diagnostics' && jumpCliffFlag) {
       setJumpCliffFlag(false);
     }
   }, [location.pathname, jumpCliffFlag]);
 
-  // Poll health, runtime mode, active connections, proxies, and probes every 3s
+  // Poll health, runtime, kernel, sysproxy, profiles, active conns, proxies, and probes
   useEffect(() => {
     let cancelled = false;
     const ctrl = new AbortController();
 
     const fetchCore = async () => {
-      const [hRes, rRes, aRes, pRes, prRes] = await Promise.allSettled([
+      const [hRes, rRes, kRes, spRes, pfRes, aRes, pRes, prRes] = await Promise.allSettled([
         api.health(ctrl.signal),
         api.runtimeConfig(ctrl.signal),
+        api.kernelStatus(ctrl.signal),
+        api.sysProxy(ctrl.signal),
+        api.profiles(ctrl.signal),
         api.active(ctrl.signal),
         api.proxies(ctrl.signal),
         api.probes(ctrl.signal),
@@ -197,6 +206,23 @@ function WorkspaceShell() {
         if (rRes.value.mode) setMode(rRes.value.mode);
         if (rRes.value.ui) setRuntimeUi(rRes.value.ui);
       }
+
+      if (kRes.status === 'fulfilled') {
+        setKernelStatus(kRes.value);
+      }
+
+      if (spRes.status === 'fulfilled') {
+        setSysProxy(spRes.value);
+      }
+
+      if (pfRes.status === 'fulfilled') {
+        setProfiles(pfRes.value.profiles ?? []);
+        setProfilesError(null);
+        setProfilesLoaded(true);
+      } else {
+        setProfilesError(pfRes.reason instanceof Error ? pfRes.reason.message : String(pfRes.reason));
+      }
+      setProfilesLoading(false);
 
       if (aRes.status === 'fulfilled') {
         setActiveConns(aRes.value.connections ?? []);
@@ -233,11 +259,102 @@ function WorkspaceShell() {
     };
   }, [refreshTick]);
 
+  const daemonHealthy = Boolean(health?.ok && !daemonOffline);
+  const mihomoConnected = Boolean(
+    daemonHealthy && (health?.mihomo_connected || kernelStatus?.connected),
+  );
+
+  // Auto-open 3-step onboarding wizard ONLY when profiles.length === 0 AND no active external Mihomo
+  useEffect(() => {
+    if (wizardAutoChecked || !daemonHealthy || !profilesLoaded) return;
+    setWizardAutoChecked(true);
+    if (profiles.length === 0 && !mihomoConnected && !readWizardDismissed()) {
+      setWizardOpen(true);
+    }
+  }, [wizardAutoChecked, daemonHealthy, profilesLoaded, profiles.length, mihomoConnected]);
+
   const handleRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
   }, []);
 
-  // Wait for authoritative backend readback (no fake optimistic switch!)
+  const handleOpenPortConflict = useCallback((port: number) => {
+    setConflictPort(port);
+    setSuggestedPort(String(port === 7897 ? 17897 : port + 10));
+    setSwitchPortError(null);
+  }, []);
+
+  const handleConfirmPortSwitch = useCallback(async () => {
+    const nextPort = Math.trunc(Number(suggestedPort));
+    if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+      setSwitchPortError('请输入 1024–65535 之间的有效端口号');
+      return;
+    }
+    setSwitchPortPending(true);
+    setSwitchPortError(null);
+    try {
+      const res = await api.kernelSwitchPort(nextPort);
+      toast.success(
+        `代理端口已切换为 ${res.port ?? nextPort}${res.sysproxy_updated ? '（已同步系统代理）' : ''}`,
+      );
+      setConflictPort(null);
+      handleRefresh();
+    } catch (err) {
+      setSwitchPortError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchPortPending(false);
+    }
+  }, [suggestedPort, handleRefresh]);
+
+  const handleToggleSysProxy = useCallback(
+    async (enable: boolean) => {
+      setSysProxyPending(true);
+      try {
+        const res = await api.setSysProxy({ action: enable ? 'enable' : 'disable' });
+        if (mountedRef.current) setSysProxy(res);
+        toast.success(enable ? '系统代理已开启' : '系统代理已关闭并还原网络');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(`切换系统代理失败：${msg}`, { duration: Infinity });
+      } finally {
+        if (mountedRef.current) setSysProxyPending(false);
+      }
+    },
+    [],
+  );
+
+  const handleRecoverSysProxy = useCallback(async () => {
+    setSysProxyPending(true);
+    try {
+      const res = await api.setSysProxy({ action: 'recover' });
+      if (mountedRef.current) setSysProxy(res);
+      toast.success('已一键恢复原始网络代理设置');
+      handleRefresh();
+    } catch (err) {
+      toast.error(`恢复网络失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      if (mountedRef.current) setSysProxyPending(false);
+    }
+  }, [handleRefresh]);
+
+  const handleStartKernel = useCallback(async () => {
+    try {
+      await api.kernelStart();
+      toast.success('托管内核已启动');
+      handleRefresh();
+    } catch (err) {
+      const p = extractPortInUse(err);
+      if (p) {
+        handleOpenPortConflict(p);
+        return;
+      }
+      toast.error(`启动内核失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    }
+  }, [handleRefresh, handleOpenPortConflict]);
+
   const handleModeChange = useCallback(async (nextMode: ProxyMode) => {
     setModePending(true);
     try {
@@ -254,63 +371,62 @@ function WorkspaceShell() {
 
   const handleJumpToCliffSessions = useCallback(() => {
     setJumpCliffFlag(true);
-    navigate('/connections');
+    navigate('/diagnostics?tab=connections');
   }, [navigate]);
 
-  const daemonHealthy = Boolean(health?.ok && !daemonOffline);
-  const mihomoConnected = Boolean(daemonHealthy && health?.mihomo_connected);
   const statusState: StatusPillState = !daemonHealthy
     ? 'offline'
     : mihomoConnected
       ? 'live'
       : 'degraded';
 
-  // Dynamic proxy badge reasons aligned with backend attention_reasons (fallback to local flags)
+  const statusLabel = !daemonHealthy
+    ? '服务离线'
+    : mihomoConnected
+      ? kernelStatus?.state === 'external'
+        ? '外部接管'
+        : '内核运行中'
+      : kernelStatus?.state === 'stopped'
+        ? '内核未启动'
+        : '控制口断开';
+
   const proxyBadgeSummary = useMemo(() => {
-    const detailed: string[] = [];
     let lockedCount = 0;
     let divergedCount = 0;
     let errCount = 0;
     for (const g of proxyGroups) {
       if (g.hidden) continue;
-      if (g.attention_reasons && g.attention_reasons.length > 0) {
-        detailed.push(`${g.name}: ${g.attention_reasons.join('、')}`);
-        continue;
-      }
       if (g.fixed && g.fixed.trim() !== '') lockedCount += 1;
       if (g.cache_diverged) divergedCount += 1;
       if (!g.alive || g.delay_health === 'err') errCount += 1;
     }
-    const reasons: string[] = [...detailed];
-    if (lockedCount > 0) reasons.push(`锁定 ${lockedCount} 组`);
-    if (divergedCount > 0) reasons.push(`偏离默认 ${divergedCount} 组`);
-    if (errCount > 0) reasons.push(`探测异常 ${errCount} 组`);
-    return {
-      hasIssue: reasons.length > 0,
-      title: reasons.slice(0, 6).join(' · ') + (reasons.length > 6 ? ` 等 ${reasons.length} 项` : ''),
-    };
+    const parts: string[] = [];
+    if (lockedCount > 0) parts.push(`锁定 ${lockedCount} 组`);
+    if (divergedCount > 0) parts.push(`偏离默认 ${divergedCount} 组`);
+    if (errCount > 0) parts.push(`异常 ${errCount} 组`);
+    return { hasIssue: parts.length > 0, title: parts.join(' · ') };
   }, [proxyGroups]);
 
-  // Only show sidebar status dots on active running/warn/error conditions
   const navBadges = useMemo<Partial<Record<string, NavBadgeState>>>(() => {
     const out: Partial<Record<string, NavBadgeState>> = {};
-    if (probes.some((p) => p.status === 'running')) {
-      out['/diagnostics'] = 'running';
-    }
-    if (proxyBadgeSummary.hasIssue) {
-      out['/proxies'] = 'warn';
-    }
-    if (statusState === 'offline') {
-      out['/'] = 'error';
-    }
+    if (probes.some((p) => p.status === 'running')) out['/diagnostics'] = 'running';
+    if (proxyBadgeSummary.hasIssue) out['/proxies'] = 'warn';
+    if (profiles.some((p) => p.has_unsupported_scripts || p.last_error)) out['/profiles'] = 'warn';
+    if (statusState === 'offline') out['/'] = 'error';
     return out;
-  }, [probes, proxyBadgeSummary.hasIssue, statusState]);
+  }, [probes, proxyBadgeSummary.hasIssue, profiles, statusState]);
 
   const zashboardUrl = runtimeUi?.zashboard_url || DEFAULT_ZASHBOARD_URL;
   const mixedProxyUrl =
+    kernelStatus?.mixed_proxy_url ||
+    kernelStatus?.proxy_url ||
     runtimeConfig?.mixed_proxy_url ||
     (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : 'http://127.0.0.1:7897');
-  const pageTitle = ROUTE_TITLES[location.pathname] ?? '概览';
+  const sysProxyInfo = useMemo(
+    () => resolveSysProxyState(sysProxy, mixedProxyUrl),
+    [sysProxy, mixedProxyUrl],
+  );
+  const pageTitle = ROUTE_TITLES[location.pathname] ?? '首页';
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-canvas text-text">
@@ -322,8 +438,9 @@ function WorkspaceShell() {
         badges={navBadges}
         badgeTitles={{
           '/diagnostics': '静默探测运行中',
-          '/proxies': proxyBadgeSummary.title || '策略组存在异常状态',
-          '/': '守护进程离线',
+          '/proxies': proxyBadgeSummary.title || '策略组存在需关注项',
+          '/profiles': '部分订阅含警告或更新错误',
+          '/': '服务离线',
         }}
       />
 
@@ -331,12 +448,18 @@ function WorkspaceShell() {
         <Topbar
           title={pageTitle}
           status={statusState}
+          statusLabel={statusLabel}
+          sysProxyEnabled={sysProxyInfo.state === 'self'}
+          sysProxyOwnership={sysProxyInfo.state}
+          sysProxyServer={sysProxyInfo.actualServer}
+          sysProxySupported={sysProxy?.supported ?? true}
+          sysProxyPending={sysProxyPending}
+          onToggleSysProxy={(next) => void handleToggleSysProxy(next)}
           mode={mode}
           modePending={modePending}
           onModeChange={(m) => void handleModeChange(m)}
           onOpenCommand={() => setCmdOpen(true)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          zashboardUrl={zashboardUrl}
         />
 
         <main className="flex flex-1 flex-col py-3 sm:py-4">
@@ -345,8 +468,7 @@ function WorkspaceShell() {
               <StatusBanner
                 tone="offline"
                 icon={<WifiOff className="h-5 w-5" />}
-                title="无法连接守护进程"
-                badge={<Badge tone="err" mono size="xs">127.0.0.1:9099</Badge>}
+                title="无法连接 Starline 本地服务"
                 summary={daemonOffline}
                 actions={
                   <Button variant="danger" size="xs" onClick={handleRefresh}>
@@ -356,13 +478,22 @@ function WorkspaceShell() {
               />
             )}
 
-            {!daemonOffline && health && !health.mihomo_connected && (
+            {!daemonOffline && sysProxy?.dirty && (
               <StatusBanner
                 tone="warn"
                 icon={<AlertTriangle className="h-5 w-5" />}
-                title="暂未连接 Mihomo 控制口"
-                badge={<Badge tone="warn" mono size="xs">127.0.0.1:9097</Badge>}
-                summary="守护进程正常，当前保留最近可用快照。"
+                title="检测到上次异常退出残留的系统代理"
+                summary="为避免断网，建议立即还原系统原始代理设置。"
+                actions={
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={sysProxyPending}
+                    onClick={() => void handleRecoverSysProxy()}
+                  >
+                    一键恢复网络
+                  </Button>
+                }
               />
             )}
 
@@ -370,27 +501,25 @@ function WorkspaceShell() {
               <Route
                 path="/"
                 element={
-                  <HomeOrRoutingRedirect
+                  <HomePage
                     health={health}
                     mihomoConnected={mihomoConnected}
+                    kernelStatus={kernelStatus}
+                    sysProxy={sysProxy}
+                    profiles={profiles}
                     proxyGroups={proxyGroups}
+                    activeConns={activeConns}
                     runtimeConfig={runtimeConfig}
                     mode={mode}
                     refreshTick={refreshTick}
                     onRefresh={handleRefresh}
-                  />
-                }
-              />
-              <Route
-                path="/routing"
-                element={
-                  <RoutingPage
-                    groups={proxyGroups}
-                    activeConns={activeConns}
-                    windowRange={windowRange}
-                    onRefreshGlobal={handleRefresh}
-                    sidebarCollapsed={sidebarCollapsed}
-                    defaultGroup={runtimeUi?.default_group}
+                    onOpenWizard={() => {
+                      writeWizardDismissed(false);
+                      setWizardOpen(true);
+                    }}
+                    onRecoverSysProxy={handleRecoverSysProxy}
+                    onStartKernel={handleStartKernel}
+                    onOpenPortConflict={handleOpenPortConflict}
                   />
                 }
               />
@@ -406,18 +535,18 @@ function WorkspaceShell() {
                 }
               />
               <Route
-                path="/connections"
+                path="/profiles"
                 element={
-                  <ConnectionsPage
-                    activeConns={activeConns}
-                    activeLoading={activeLoading}
-                    activeError={activeError}
-                    lastActiveFetchMs={lastActiveFetchMs}
-                    nowMs={nowMs}
-                    windowRange={windowRange}
-                    refreshTick={refreshTick}
+                  <ProfilesPage
+                    profiles={profiles}
+                    loading={profilesLoading}
+                    error={profilesError}
                     onRefresh={handleRefresh}
-                    initialCliffOnly={jumpCliffFlag}
+                    onPortConflict={handleOpenPortConflict}
+                    onOpenWizard={() => {
+                      writeWizardDismissed(false);
+                      setWizardOpen(true);
+                    }}
                   />
                 }
               />
@@ -439,28 +568,16 @@ function WorkspaceShell() {
                     proxyGroups={proxyGroups}
                     defaultGroup={runtimeUi?.default_group}
                     mixedProxyUrl={mixedProxyUrl}
-                  />
-                }
-              />
-              <Route
-                path="/rules"
-                element={
-                  <RulesPage
-                    hostFilterChips={runtimeUi?.host_filter_chips}
                     activeConns={activeConns}
-                  />
-                }
-              />
-              <Route
-                path="/logs"
-                element={
-                  <LogsPage
+                    activeLoading={activeLoading}
+                    activeError={activeError}
+                    lastActiveFetchMs={lastActiveFetchMs}
                     noiseGroups={runtimeUi?.noise_groups}
                     noiseHosts={runtimeUi?.noise_hosts}
+                    initialCliffOnly={jumpCliffFlag}
                   />
                 }
               />
-              <Route path="/config" element={<ConfigPage runtimeUi={runtimeUi} />} />
               <Route
                 path="/settings"
                 element={
@@ -469,37 +586,109 @@ function WorkspaceShell() {
                     density={density}
                     onThemeChange={setTheme}
                     onDensityChange={setDensity}
+                    kernelStatus={kernelStatus}
+                    sysProxy={sysProxy}
+                    zashboardUrl={zashboardUrl}
+                    onRefreshGlobal={handleRefresh}
+                    onOpenWizard={() => {
+                      writeWizardDismissed(false);
+                      setWizardOpen(true);
+                    }}
+                    onPortConflict={handleOpenPortConflict}
                   />
                 }
               />
+
+              {/* Deep-link compatible route (not in default top-5 sidebar) */}
               <Route
-                path="/guide"
+                path="/routing"
                 element={
-                  <GuidePage
-                    runtimeConfig={runtimeConfig}
-                    onReopenOnboarding={handleRefresh}
+                  <RoutingPage
+                    groups={proxyGroups}
+                    activeConns={activeConns}
+                    windowRange={windowRange}
+                    onRefreshGlobal={handleRefresh}
+                    sidebarCollapsed={sidebarCollapsed}
+                    defaultGroup={runtimeUi?.default_group}
                   />
                 }
               />
+
+              {/* Legacy route redirects into Diagnostics tabs & Settings */}
+              <Route path="/connections" element={<Navigate to="/diagnostics?tab=connections" replace />} />
+              <Route path="/rules" element={<Navigate to="/diagnostics?tab=rules" replace />} />
+              <Route path="/logs" element={<Navigate to="/diagnostics?tab=logs" replace />} />
+              <Route path="/config" element={<Navigate to="/profiles" replace />} />
+              <Route path="/guide" element={<Navigate to="/settings#guide" replace />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
 
             <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-4 text-micro text-text-faint font-mono tabular-nums">
               <span>
-                starline {health?.version ?? '—'} · 采样 {health?.sample_count ?? 0} · 运行{' '}
+                Starline {health?.version ?? '—'} · 采样 {health?.sample_count ?? 0} · 运行{' '}
                 {formatUptime(health?.uptime_s)}
               </span>
-              <span>
+              <span className="inline-flex items-center gap-2">
+                <Badge tone="neutral" mono size="xs">
+                  {mixedProxyUrl.replace(/^https?:\/\//, '')}
+                </Badge>
                 {lastSyncMs > 0
-                  ? `上次同步 ${formatTimeShort(new Date(lastSyncMs).toISOString())}`
-                  : '127.0.0.1:9099'}
+                  ? `同步 ${formatTimeShort(new Date(lastSyncMs).toISOString())}`
+                  : '等待同步'}
               </span>
             </footer>
           </PageShell>
         </main>
       </div>
 
-      {/* Command Palette (strictly excludes high-risk config publish) */}
+      {/* 3-Step First-Run Onboarding Wizard */}
+      <OnboardingWizard
+        open={wizardOpen}
+        onOpenChange={(open) => {
+          setWizardOpen(open);
+          if (!open) writeWizardDismissed(true);
+        }}
+        onCompleted={() => {
+          writeWizardDismissed(true);
+          handleRefresh();
+        }}
+        onPortConflict={handleOpenPortConflict}
+      />
+
+      {/* Mixed-port Conflict Confirmation Dialog */}
+      <ConfirmAction
+        open={conflictPort !== null}
+        onOpenChange={(open) => {
+          if (!open) setConflictPort(null);
+        }}
+        title={`端口 ${conflictPort ?? ''} 已被其他程序占用`}
+        tone="warn"
+        pending={switchPortPending}
+        error={switchPortError}
+        confirmLabel="确认切换端口"
+        description={
+          <div className="space-y-2.5">
+            <p>
+              可能已有其他代理软件正在监听该端口。为避免冲突，你可以退出占用程序，或确认将 Starline 切换至以下空闲端口：
+            </p>
+            <label className="inline-flex items-center gap-2 text-xs text-text-2">
+              <span>目标端口</span>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                value={suggestedPort}
+                onChange={(e) => setSuggestedPort(e.target.value)}
+                className="h-8 w-28 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text tabular-nums"
+              />
+            </label>
+          </div>
+        }
+        impact="确认后将同步更新配置、本地代理地址及已开启的系统代理。"
+        onConfirm={handleConfirmPortSwitch}
+      />
+
+      {/* Command Palette (strictly excludes high-risk publish actions) */}
       <CommandPalette
         open={cmdOpen}
         onOpenChange={setCmdOpen}
@@ -511,7 +700,7 @@ function WorkspaceShell() {
         zashboardUrl={zashboardUrl}
       />
 
-      {/* Sonner Toasts — errors persist with Infinity duration by call-site */}
+      {/* Sonner Toasts */}
       <Toaster
         position="bottom-right"
         theme={theme}

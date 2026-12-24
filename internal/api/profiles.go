@@ -1,0 +1,860 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"starline/internal/compiler"
+	"starline/internal/kernel"
+	"starline/internal/netguard"
+	"starline/internal/profile"
+	"starline/internal/redact"
+	"starline/internal/store"
+)
+
+const (
+	maxProfileYAMLBytes = 10 << 20
+	maxCustomYAMLBytes  = 512 << 10
+)
+
+func defaultFetcherOptions() netguard.Options {
+	return netguard.Options{}
+}
+
+func newProfileID() string {
+	var b [8]byte
+	if _, err := randRead(b[:]); err != nil {
+		// Reuse middleware fail-closed CSPRNG contract.
+		panic(fmt.Sprintf("starline: crypto/rand.Read failed: %v", err))
+	}
+	return "prof-" + hex.EncodeToString(b[:])
+}
+
+// isMaliciousImportPath rejects null bytes, Windows device namespaces, and DOS reserved names.
+func isMaliciousImportPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsRune(s, 0) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, `\\.\`) || strings.HasPrefix(lower, `\\?\`) || strings.HasPrefix(lower, `//./`) || strings.HasPrefix(lower, `//?/`) {
+		return true
+	}
+	// Check each path segment for Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+	cleaned := strings.ReplaceAll(s, `\`, "/")
+	for _, seg := range strings.Split(cleaned, "/") {
+		base := strings.ToUpper(seg)
+		if dot := strings.IndexByte(base, '.'); dot >= 0 {
+			base = base[:dot]
+		}
+		switch base {
+		case "CON", "PRN", "AUX", "NUL",
+			"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+			"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+			return true
+		}
+	}
+	return false
+}
+
+func extractURLHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.Host)
+}
+
+// validateSubscriptionURL validates scheme, host, and blocks literal non-public IPs
+// without performing DNS lookups on save (full DNS-rebinding & redirect SSRF checks
+// run inside profile.Fetcher via netguard.NewSafeHTTPClient when fetching).
+func validateSubscriptionURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return errors.New("malformed URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("only http and https URLs are allowed")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("missing URL host")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return errors.New("loopback host is not allowed")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if netguard.IsBlockedIP(net.IP(addr.AsSlice()), false) {
+			return errors.New("private or reserved IP address is not allowed")
+		}
+	}
+	return nil
+}
+
+func (s *Server) encryptBytes(plain []byte) ([]byte, error) {
+	if len(plain) == 0 {
+		return nil, nil
+	}
+	return s.protectFn(plain)
+}
+
+func (s *Server) decryptBytes(enc []byte) ([]byte, error) {
+	if len(enc) == 0 {
+		return nil, nil
+	}
+	return s.unprotectFn(enc)
+}
+
+func (s *Server) toProfileDTO(rec store.ProfileRecord) ProfileDTO {
+	warnings := rec.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	urlHost := ""
+	if len(rec.URLEnc) > 0 {
+		if plain, err := s.decryptBytes(rec.URLEnc); err == nil {
+			urlHost = extractURLHost(string(plain))
+		}
+	}
+	dto := ProfileDTO{
+		ID:                rec.ID,
+		Name:              rec.Name,
+		Kind:              rec.Kind,
+		HasURL:            len(rec.URLEnc) > 0,
+		URLHost:           urlHost,
+		HasContent:        len(rec.ContentYAMLEnc) > 0,
+		UserAgent:         rec.UserAgent,
+		UpdateIntervalMin: rec.UpdateIntervalMin,
+		LastError:         redact.Text(rec.LastError),
+		UploadBytes:       rec.UploadBytes,
+		DownloadBytes:     rec.DownloadBytes,
+		TotalBytes:        rec.TotalBytes,
+		Active:            rec.Active,
+		Warnings:          warnings,
+	}
+	if !rec.LastUpdatedAt.IsZero() {
+		dto.LastUpdatedAt = store.FormatTime(rec.LastUpdatedAt)
+	}
+	if !rec.ExpireAt.IsZero() {
+		dto.ExpireAt = store.FormatTime(rec.ExpireAt)
+	}
+	if !rec.CreatedAt.IsZero() {
+		dto.CreatedAt = store.FormatTime(rec.CreatedAt)
+	}
+	if !rec.UpdatedAt.IsZero() {
+		dto.UpdatedAt = store.FormatTime(rec.UpdatedAt)
+	}
+	return dto
+}
+
+func (s *Server) toOverrideDTO(rec store.ProfileOverrideRecord) ProfileOverrideDTO {
+	preset := strings.ToLower(strings.TrimSpace(rec.Preset))
+	if preset == "" {
+		preset = compiler.PresetBalanced
+	}
+	var patch compiler.TypedPatch
+	if strings.TrimSpace(rec.PatchJSON) != "" {
+		_ = json.Unmarshal([]byte(rec.PatchJSON), &patch)
+	}
+	dto := ProfileOverrideDTO{
+		ProfileID:  rec.ProfileID,
+		Preset:     preset,
+		Patch:      patch,
+		CustomYAML: rec.CustomYAML,
+	}
+	if !rec.UpdatedAt.IsZero() {
+		dto.UpdatedAt = store.FormatTime(rec.UpdatedAt)
+	}
+	return dto
+}
+
+func isValidPreset(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", compiler.PresetBalanced, compiler.PresetLongConn:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) getProfileOr404(w http.ResponseWriter, r *http.Request, id string) (store.ProfileRecord, bool) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not configured")
+		return store.ProfileRecord{}, false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "profile id is required")
+		return store.ProfileRecord{}, false
+	}
+	rec, err := s.store.GetProfile(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "profile not found")
+			return store.ProfileRecord{}, false
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return store.ProfileRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *Server) resolveConfigDir() string {
+	if strings.TrimSpace(s.configDir) != "" {
+		return s.configDir
+	}
+	if strings.TrimSpace(s.dataDir) != "" {
+		return filepath.Join(s.dataDir, "config")
+	}
+	return os.TempDir()
+}
+
+func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord) (compiler.CompileResult, error) {
+	if len(rec.ContentYAMLEnc) == 0 {
+		return compiler.CompileResult{}, errors.New("profile has no YAML content yet; refresh or upload content first")
+	}
+	baseYAML, err := s.decryptBytes(rec.ContentYAMLEnc)
+	if err != nil {
+		return compiler.CompileResult{}, fmt.Errorf("decrypt profile content: %w", err)
+	}
+	preset := strings.ToLower(strings.TrimSpace(ov.Preset))
+	if preset == "" {
+		preset = compiler.PresetBalanced
+	}
+	var patch compiler.TypedPatch
+	if strings.TrimSpace(ov.PatchJSON) != "" {
+		if err := json.Unmarshal([]byte(ov.PatchJSON), &patch); err != nil {
+			return compiler.CompileResult{}, fmt.Errorf("invalid override patch JSON: %w", err)
+		}
+	}
+	ctrlAddr := "127.0.0.1:9097"
+	if s.kernel != nil && s.kernel.MixedPort() > 0 && patch.MixedPort == 0 {
+		// Preserve kernel's configured mixed-port if patch didn't override it.
+		patch.MixedPort = s.kernel.MixedPort()
+	}
+	return compiler.Compile(baseYAML, compiler.Options{
+		Preset:         preset,
+		Patch:          patch,
+		CustomYAML:     []byte(ov.CustomYAML),
+		ControllerAddr: ctrlAddr,
+		Isolation:      s.profile.Isolation,
+	})
+}
+
+func (s *Server) compileAndApplyProfile(ctx context.Context, rec store.ProfileRecord) (ProfileActivateResponse, int, error) {
+	ov, err := s.store.GetProfileOverride(ctx, rec.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ProfileActivateResponse{}, http.StatusInternalServerError, err
+	}
+	compiled, err := s.compileProfile(ctx, rec, ov)
+	if err != nil {
+		return ProfileActivateResponse{}, http.StatusUnprocessableEntity, err
+	}
+	warnings := compiled.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	resp := ProfileActivateResponse{
+		OK:            true,
+		ProfileID:     rec.ID,
+		Warnings:      warnings,
+		Invariants:    compiled.Invariants,
+		FilteredCount: compiled.FilteredCount,
+	}
+
+	if s.kernel != nil && s.kernel.Capabilities().ReloadConfig {
+		cfgDir := s.resolveConfigDir()
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			return resp, http.StatusInternalServerError, fmt.Errorf("create config dir: %w", err)
+		}
+		tmpFile, err := os.CreateTemp(cfgDir, ".compile-*.yaml")
+		if err != nil {
+			return resp, http.StatusInternalServerError, fmt.Errorf("create temp compiled yaml: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if _, err := tmpFile.Write(compiled.YAML); err != nil {
+			_ = tmpFile.Close()
+			return resp, http.StatusInternalServerError, fmt.Errorf("write temp compiled yaml: %w", err)
+		}
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return resp, http.StatusInternalServerError, err
+		}
+		if err := tmpFile.Close(); err != nil {
+			return resp, http.StatusInternalServerError, err
+		}
+
+		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
+			var portErr kernel.ErrPortInUse
+			if errors.As(err, &portErr) {
+				resp.OK = false
+				resp.ReloadError = err.Error()
+				return resp, http.StatusConflict, portErr
+			}
+			resp.OK = false
+			resp.ReloadError = redact.Text(err.Error())
+			return resp, http.StatusUnprocessableEntity, err
+		}
+		resp.Reloaded = true
+		resp.ActiveConfigPath = s.kernel.ActiveConfigPath()
+		s.refreshCollectorsFromKernel(ctx)
+	} else {
+		resp.Reloaded = false
+		if s.kernel != nil {
+			resp.ReloadError = "current kernel adapter does not support config reload"
+		}
+	}
+
+	if err := s.store.SetActiveProfile(ctx, rec.ID); err != nil {
+		return resp, http.StatusInternalServerError, err
+	}
+	return resp, http.StatusOK, nil
+}
+
+// GET /api/profiles
+func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not configured")
+		return
+	}
+	recs, err := s.store.ListProfiles(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]ProfileDTO, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, s.toProfileDTO(rec))
+	}
+	writeJSON(w, http.StatusOK, ProfilesListResponse{Profiles: out})
+}
+
+// GET /api/profiles/{id}
+func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.toProfileDTO(rec))
+}
+
+// POST /api/profiles
+func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not configured")
+		return
+	}
+	var req CreateProfileRequest
+	if err := decodeJSONBody(w, r, maxProfileYAMLBytes+64<<10, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if kind != store.ProfileKindRemote && kind != store.ProfileKindLocal {
+		writeError(w, http.StatusBadRequest, "kind must be remote or local")
+		return
+	}
+	if req.UpdateIntervalMin < 0 {
+		writeError(w, http.StatusBadRequest, "update_interval_min must be >= 0")
+		return
+	}
+
+	rec := store.ProfileRecord{
+		ID:                newProfileID(),
+		Name:              name,
+		Kind:              kind,
+		UserAgent:         strings.TrimSpace(req.UserAgent),
+		UpdateIntervalMin: req.UpdateIntervalMin,
+		Warnings:          []string{},
+	}
+
+	ctx := r.Context()
+	if kind == store.ProfileKindRemote {
+		rawURL := strings.TrimSpace(req.URL)
+		if rawURL == "" {
+			writeError(w, http.StatusBadRequest, "url is required for remote profile")
+			return
+		}
+		if err := validateSubscriptionURL(rawURL); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid subscription URL: "+redact.Text(err.Error()))
+			return
+		}
+		encURL, err := s.encryptBytes([]byte(rawURL))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt subscription URL: "+err.Error())
+			return
+		}
+		rec.URLEnc = encURL
+
+		fetchNow := true
+		if req.FetchNow != nil {
+			fetchNow = *req.FetchNow
+		}
+		if fetchNow && s.fetcher != nil {
+			fres, ferr := s.fetcher.Fetch(ctx, rawURL, "", rec.UserAgent)
+			if ferr != nil {
+				rec.LastError = redact.Text(ferr.Error())
+			} else {
+				encBody, encErr := s.encryptBytes(fres.Body)
+				if encErr != nil {
+					writeError(w, http.StatusInternalServerError, "failed to encrypt profile content: "+encErr.Error())
+					return
+				}
+				rec.ContentYAMLEnc = encBody
+				rec.ETag = fres.ETag
+				rec.LastUpdatedAt = fres.FetchedAt
+				rec.UploadBytes = fres.Userinfo.UploadBytes
+				rec.DownloadBytes = fres.Userinfo.DownloadBytes
+				rec.TotalBytes = fres.Userinfo.TotalBytes
+				rec.ExpireAt = fres.Userinfo.ExpireAt
+			}
+		}
+	} else {
+		if strings.TrimSpace(req.ContentYAML) == "" {
+			writeError(w, http.StatusBadRequest, "content_yaml is required for local profile")
+			return
+		}
+		if len(req.ContentYAML) > maxProfileYAMLBytes {
+			writeError(w, http.StatusBadRequest, "content_yaml exceeds 10 MiB limit")
+			return
+		}
+		encBody, err := s.encryptBytes([]byte(req.ContentYAML))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt profile content: "+err.Error())
+			return
+		}
+		rec.ContentYAMLEnc = encBody
+		rec.LastUpdatedAt = time.Now().UTC()
+	}
+
+	if err := s.store.UpsertProfile(ctx, rec); err != nil {
+		s.writeAudit(ctx, r, "profile.create", rec.ID, nil, map[string]any{"name": rec.Name, "kind": rec.Kind}, "err", started, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dto := s.toProfileDTO(rec)
+	s.writeAudit(ctx, r, "profile.create", rec.ID, nil, map[string]any{"name": dto.Name, "kind": dto.Kind, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
+	writeJSON(w, http.StatusCreated, dto)
+}
+
+// PUT /api/profiles/{id}
+func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	var req UpdateProfileRequest
+	if err := decodeJSONBody(w, r, maxProfileYAMLBytes+64<<10, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "name cannot be empty")
+			return
+		}
+		rec.Name = name
+	}
+	if req.UserAgent != nil {
+		rec.UserAgent = strings.TrimSpace(*req.UserAgent)
+	}
+	if req.UpdateIntervalMin != nil {
+		if *req.UpdateIntervalMin < 0 {
+			writeError(w, http.StatusBadRequest, "update_interval_min must be >= 0")
+			return
+		}
+		rec.UpdateIntervalMin = *req.UpdateIntervalMin
+	}
+	if req.URL != nil && strings.TrimSpace(*req.URL) != "" {
+		rawURL := strings.TrimSpace(*req.URL)
+		if err := validateSubscriptionURL(rawURL); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid subscription URL: "+redact.Text(err.Error()))
+			return
+		}
+		encURL, err := s.encryptBytes([]byte(rawURL))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt subscription URL: "+err.Error())
+			return
+		}
+		rec.URLEnc = encURL
+		rec.ETag = ""
+	}
+	if req.ContentYAML != nil && strings.TrimSpace(*req.ContentYAML) != "" {
+		if len(*req.ContentYAML) > maxProfileYAMLBytes {
+			writeError(w, http.StatusBadRequest, "content_yaml exceeds 10 MiB limit")
+			return
+		}
+		encBody, err := s.encryptBytes([]byte(*req.ContentYAML))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt profile content: "+err.Error())
+			return
+		}
+		rec.ContentYAMLEnc = encBody
+		rec.LastUpdatedAt = time.Now().UTC()
+	}
+
+	ctx := r.Context()
+	if err := s.store.UpsertProfile(ctx, rec); err != nil {
+		s.writeAudit(ctx, r, "profile.update", rec.ID, nil, map[string]any{"name": rec.Name}, "err", started, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dto := s.toProfileDTO(rec)
+	s.writeAudit(ctx, r, "profile.update", rec.ID, nil, map[string]any{"name": dto.Name, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// DELETE /api/profiles/{id}
+func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	if err := s.store.DeleteProfile(ctx, rec.ID); err != nil {
+		s.writeAudit(ctx, r, "profile.delete", rec.ID, map[string]any{"name": rec.Name}, nil, "err", started, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeAudit(ctx, r, "profile.delete", rec.ID, map[string]any{"name": rec.Name}, map[string]any{"deleted": true}, "ok", started, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": rec.ID})
+}
+
+// POST /api/profiles/{id}/activate
+func (s *Server) handleActivateProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	resp, status, err := s.compileAndApplyProfile(ctx, rec)
+	if err != nil {
+		var portErr kernel.ErrPortInUse
+		if errors.As(err, &portErr) {
+			s.writeAudit(ctx, r, "profile.activate", rec.ID, nil, map[string]any{"port_in_use": portErr.Port}, "err", started, err.Error())
+			writeJSON(w, http.StatusConflict, PortInUseErrorResponse{
+				Error: err.Error(),
+				Code:  "port_in_use",
+				Port:  portErr.Port,
+			})
+			return
+		}
+		s.writeAudit(ctx, r, "profile.activate", rec.ID, nil, nil, "err", started, err.Error())
+		writeError(w, status, redact.Text(err.Error()))
+		return
+	}
+	s.writeAudit(ctx, r, "profile.activate", rec.ID, nil, map[string]any{"reloaded": resp.Reloaded, "filtered_count": resp.FilteredCount}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/profiles/{id}/refresh
+func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if rec.Kind != store.ProfileKindRemote || len(rec.URLEnc) == 0 {
+		writeError(w, http.StatusBadRequest, "only remote profiles with a subscription URL can be refreshed")
+		return
+	}
+	rawURLBytes, err := s.decryptBytes(rec.URLEnc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to decrypt subscription URL: "+err.Error())
+		return
+	}
+	ctx := r.Context()
+	fres, ferr := s.fetcher.Fetch(ctx, string(rawURLBytes), rec.ETag, rec.UserAgent)
+	if ferr != nil {
+		rec.LastError = redact.Text(ferr.Error())
+		_ = s.store.UpsertProfile(ctx, rec)
+		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, ferr.Error())
+		writeError(w, http.StatusBadGateway, redact.Text(ferr.Error()))
+		return
+	}
+
+	resp := ProfileRefreshResponse{
+		NotModified: fres.NotModified,
+		Warnings:    []string{},
+	}
+	if !fres.NotModified {
+		encBody, encErr := s.encryptBytes(fres.Body)
+		if encErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt fetched YAML: "+encErr.Error())
+			return
+		}
+		rec.ContentYAMLEnc = encBody
+		rec.ETag = fres.ETag
+		rec.LastUpdatedAt = fres.FetchedAt
+		rec.LastError = ""
+		if fres.Userinfo.TotalBytes > 0 || fres.Userinfo.UploadBytes > 0 || fres.Userinfo.DownloadBytes > 0 {
+			rec.UploadBytes = fres.Userinfo.UploadBytes
+			rec.DownloadBytes = fres.Userinfo.DownloadBytes
+			rec.TotalBytes = fres.Userinfo.TotalBytes
+		}
+		if !fres.Userinfo.ExpireAt.IsZero() {
+			rec.ExpireAt = fres.Userinfo.ExpireAt
+		}
+		if err := s.store.UpsertProfile(ctx, rec); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if rec.Active {
+			actResp, _, actErr := s.compileAndApplyProfile(ctx, rec)
+			resp.Warnings = actResp.Warnings
+			resp.Reloaded = actResp.Reloaded
+			if actErr != nil {
+				resp.ReloadError = redact.Text(actErr.Error())
+			}
+		}
+	}
+	resp.Profile = s.toProfileDTO(rec)
+	s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": resp.NotModified, "reloaded": resp.Reloaded}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/profiles/import-clash
+func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not configured")
+		return
+	}
+	var req ImportClashRequest
+	if err := decodeJSONBody(w, r, 16<<10, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	targetPath := strings.TrimSpace(req.Path)
+	if isMaliciousImportPath(targetPath) {
+		writeError(w, http.StatusBadRequest, "invalid or forbidden import path")
+		return
+	}
+	bundle, err := profile.ImportClashDir(targetPath)
+	if err != nil {
+		s.writeAudit(r.Context(), r, "profile.import_clash", redact.Text(filepath.Base(targetPath)), nil, nil, "err", started, err.Error())
+		writeError(w, http.StatusBadRequest, redact.Text(err.Error()))
+		return
+	}
+	if len(bundle.Profiles) == 0 {
+		writeError(w, http.StatusBadRequest, "no valid YAML profiles found at the specified path")
+		return
+	}
+
+	first := bundle.Profiles[0]
+	warnings := make([]string, 0, len(bundle.Warnings)+len(first.Warnings))
+	seen := make(map[string]bool)
+	for _, msg := range append(append([]string(nil), bundle.Warnings...), first.Warnings...) {
+		if m := redact.Text(strings.TrimSpace(msg)); m != "" && !seen[m] {
+			seen[m] = true
+			warnings = append(warnings, m)
+		}
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = strings.TrimSpace(first.Name)
+	}
+	if name == "" {
+		name = "Imported Profile"
+	}
+
+	encBody, err := s.encryptBytes(first.ContentYAML)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt imported profile: "+err.Error())
+		return
+	}
+	rec := store.ProfileRecord{
+		ID:             newProfileID(),
+		Name:           name,
+		Kind:           store.ProfileKindClashImport,
+		ContentYAMLEnc: encBody,
+		Warnings:       warnings,
+		LastUpdatedAt:  time.Now().UTC(),
+	}
+	ctx := r.Context()
+	if err := s.store.UpsertProfile(ctx, rec); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	resp := ImportClashResponse{
+		ImportedCount:         len(bundle.Profiles),
+		HasUnsupportedScripts: bundle.HasUnsupportedScripts,
+		Warnings:              warnings,
+	}
+	if req.Activate {
+		actResp, _, actErr := s.compileAndApplyProfile(ctx, rec)
+		if actErr != nil {
+			resp.ReloadError = redact.Text(actErr.Error())
+		} else {
+			resp.Activated = true
+			rec.Active = true
+			if len(actResp.Warnings) > 0 {
+				resp.Warnings = append(resp.Warnings, actResp.Warnings...)
+			}
+		}
+	}
+	resp.Profile = s.toProfileDTO(rec)
+	s.writeAudit(ctx, r, "profile.import_clash", rec.ID, nil, map[string]any{
+		"name":                    rec.Name,
+		"imported_count":          resp.ImportedCount,
+		"has_unsupported_scripts": resp.HasUnsupportedScripts,
+		"activated":               resp.Activated,
+	}, "ok", started, "")
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+// GET /api/profiles/{id}/overrides
+func (s *Server) handleGetProfileOverrides(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	ov, err := s.store.GetProfileOverride(r.Context(), rec.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ov.ProfileID = rec.ID
+	writeJSON(w, http.StatusOK, s.toOverrideDTO(ov))
+}
+
+// PUT /api/profiles/{id}/overrides
+func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	var req UpdateProfileOverrideRequest
+	if err := decodeJSONBody(w, r, maxCustomYAMLBytes+64<<10, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	ctx := r.Context()
+	ov, err := s.store.GetProfileOverride(ctx, rec.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ov.ProfileID = rec.ID
+	if req.Preset != nil {
+		if !isValidPreset(*req.Preset) {
+			writeError(w, http.StatusBadRequest, "preset must be balanced or long_conn")
+			return
+		}
+		p := strings.ToLower(strings.TrimSpace(*req.Preset))
+		if p == "" {
+			p = compiler.PresetBalanced
+		}
+		ov.Preset = p
+	} else if ov.Preset == "" {
+		ov.Preset = compiler.PresetBalanced
+	}
+	if req.Patch != nil {
+		b, err := json.Marshal(req.Patch)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid patch payload")
+			return
+		}
+		ov.PatchJSON = string(b)
+	}
+	if req.CustomYAML != nil {
+		if len(*req.CustomYAML) > maxCustomYAMLBytes {
+			writeError(w, http.StatusBadRequest, "custom_yaml exceeds 512 KiB limit")
+			return
+		}
+		ov.CustomYAML = *req.CustomYAML
+	}
+
+	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	resp := UpdateProfileOverrideResponse{
+		Override: s.toOverrideDTO(ov),
+		Warnings: []string{},
+	}
+	if req.Apply && rec.Active {
+		actResp, status, actErr := s.compileAndApplyProfile(ctx, rec)
+		resp.Warnings = actResp.Warnings
+		resp.Invariants = actResp.Invariants
+		resp.FilteredCount = actResp.FilteredCount
+		if actErr != nil {
+			var portErr kernel.ErrPortInUse
+			if errors.As(actErr, &portErr) {
+				s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())
+				writeJSON(w, http.StatusConflict, PortInUseErrorResponse{
+					Error: actErr.Error(),
+					Code:  "port_in_use",
+					Port:  portErr.Port,
+				})
+				return
+			}
+			resp.ReloadError = redact.Text(actErr.Error())
+			s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())
+			writeError(w, status, redact.Text(actErr.Error()))
+			return
+		}
+		resp.Applied = actResp.Reloaded
+	}
+	s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "applied": resp.Applied}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) currentProxyURL() string {
+	s.proxyURLMu.RLock()
+	pu := s.proxyURL
+	s.proxyURLMu.RUnlock()
+	if pu != "" {
+		return pu
+	}
+	if s.kernel != nil {
+		if mp := s.kernel.MixedPort(); mp > 0 {
+			return fmt.Sprintf("http://127.0.0.1:%d", mp)
+		}
+		if kpu := s.kernel.ProxyURL(); kpu != "" {
+			return kpu
+		}
+	}
+	if s.probeRun != nil {
+		return s.probeRun.ProxyURL()
+	}
+	return ""
+}
+
+func (s *Server) setCurrentProxyURL(pu string) {
+	s.proxyURLMu.Lock()
+	s.proxyURL = pu
+	s.proxyURLMu.Unlock()
+}
+
+// CompileProfileForTest is unused in production; kept internal.
+var _ = context.Background

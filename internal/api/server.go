@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"starline/internal/assets"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/config"
@@ -21,9 +22,12 @@ import (
 	"starline/internal/logging"
 	"starline/internal/mihomo"
 	"starline/internal/probe"
+	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/rules"
+	"starline/internal/secret"
 	"starline/internal/store"
+	"starline/internal/sysproxy"
 )
 
 // ServerOptions configures HTTP control-plane authentication and CORS behavior.
@@ -52,6 +56,12 @@ type Deps struct {
 	Checker       *cfgcheck.Checker
 	Profile       *config.Profile
 	ProfileLoaded bool
+	SysProxy      *sysproxy.Manager
+	Assets        *assets.Manager
+	Fetcher       *profile.Fetcher
+	DataDir       string
+	ConfigDir     string
+	OnSwitchPort  func(ctx context.Context, port int) error
 	Options       ServerOptions
 }
 
@@ -74,8 +84,20 @@ type Server struct {
 	checker       *cfgcheck.Checker
 	profile       config.Profile
 	profileLoaded bool
+	sysProxy      *sysproxy.Manager
+	assets        *assets.Manager
+	fetcher       *profile.Fetcher
+	dataDir       string
+	configDir     string
+	onSwitchPort  func(ctx context.Context, port int) error
 	webDistDir    string
 	mux           *http.ServeMux
+
+	proxyURLMu sync.RWMutex
+	proxyURL   string
+
+	protectFn   func([]byte) ([]byte, error)
+	unprotectFn func([]byte) ([]byte, error)
 
 	liveTargetsMu  sync.Mutex
 	liveTargets    map[string]bool
@@ -128,8 +150,22 @@ func NewServerWithDeps(deps Deps) *Server {
 		checker:       deps.Checker,
 		profile:       prof,
 		profileLoaded: deps.ProfileLoaded,
+		sysProxy:      deps.SysProxy,
+		assets:        deps.Assets,
+		fetcher:       deps.Fetcher,
+		dataDir:       deps.DataDir,
+		configDir:     deps.ConfigDir,
+		onSwitchPort:  deps.OnSwitchPort,
 		webDistDir:    deps.WebDistDir,
+		protectFn:     secret.Protect,
+		unprotectFn:   secret.Unprotect,
 		mux:           http.NewServeMux(),
+	}
+	if s.fetcher == nil {
+		s.fetcher = profile.NewFetcher(defaultFetcherOptions(), profile.DefaultMaxBodyBytes)
+	}
+	if s.kernel != nil {
+		s.proxyURL = s.kernel.ProxyURL()
 	}
 	if s.mihomo == nil && s.kernel != nil {
 		s.mihomo = s.kernel.Client()
@@ -186,8 +222,50 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/settings/detection", s.handlePutDetectionSettings)
 	s.mux.HandleFunc("DELETE /api/settings/detection", s.handleDeleteDetectionSettings)
 
+	// P2-A managed VPN control-plane endpoints (all protected by withSecurity Bearer/Cookie+CSRF middleware)
+	s.mux.HandleFunc("GET /api/profiles", s.handleListProfiles)
+	s.mux.HandleFunc("POST /api/profiles", s.handleCreateProfile)
+	s.mux.HandleFunc("POST /api/profiles/import-clash", s.handleImportClashProfile)
+	s.mux.HandleFunc("GET /api/profiles/{id}", s.handleGetProfile)
+	s.mux.HandleFunc("PUT /api/profiles/{id}", s.handleUpdateProfile)
+	s.mux.HandleFunc("DELETE /api/profiles/{id}", s.handleDeleteProfile)
+	s.mux.HandleFunc("POST /api/profiles/{id}/activate", s.handleActivateProfile)
+	s.mux.HandleFunc("POST /api/profiles/{id}/refresh", s.handleRefreshProfile)
+	s.mux.HandleFunc("GET /api/profiles/{id}/overrides", s.handleGetProfileOverrides)
+	s.mux.HandleFunc("PUT /api/profiles/{id}/overrides", s.handlePutProfileOverrides)
+
+	s.mux.HandleFunc("GET /api/kernel/status", s.handleKernelStatus)
+	s.mux.HandleFunc("POST /api/kernel/start", s.handleKernelStart)
+	s.mux.HandleFunc("POST /api/kernel/stop", s.handleKernelStop)
+	s.mux.HandleFunc("POST /api/kernel/restart", s.handleKernelRestart)
+	s.mux.HandleFunc("POST /api/kernel/reload", s.handleKernelReload)
+	s.mux.HandleFunc("POST /api/kernel/switch-port", s.handleKernelSwitchPort)
+
+	s.mux.HandleFunc("GET /api/sysproxy", s.handleGetSysProxy)
+	s.mux.HandleFunc("POST /api/sysproxy", s.handlePostSysProxy)
+
+	s.mux.HandleFunc("POST /api/rollback", s.handleRollback)
+	s.mux.HandleFunc("POST /api/diag/export", s.handleDiagExport)
+
+	s.mux.HandleFunc("GET /api/assets/status", s.handleGetAssetsStatus)
+	s.mux.HandleFunc("POST /api/assets/sync", s.handleSyncAssets)
+
 	// SPA / static assets
 	s.mux.HandleFunc("/", s.handleStatic)
+}
+
+func (s *Server) isMihomoConnected(ctx context.Context) bool {
+	if s.tracker != nil && s.tracker.Connected() {
+		return true
+	}
+	if s.kernel != nil && s.kernel.Client() != nil {
+		cctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		defer cancel()
+		if st, err := s.kernel.Status(cctx); err == nil && st.Connected {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +277,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	count, _ := s.store.SampleCount(r.Context())
 	resp := HealthResponse{
 		OK:              true,
-		MihomoConnected: s.tracker.Connected(),
+		MihomoConnected: s.isMihomoConnected(r.Context()),
 		DBPath:          s.store.Path(),
 		UptimeS:         int64(time.Since(s.startedAt).Seconds()),
 		SampleCount:     count,
@@ -277,7 +355,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	mihomoConnected := s.tracker != nil && s.tracker.Connected()
+	mihomoConnected := s.isMihomoConnected(ctx)
 	hasSessions, _ := s.store.HasAnySessions(ctx)
 	hasProbes, _ := s.store.HasAnyProbes(ctx)
 	mixedProxyURL := s.resolveMixedProxyURL(ctx)
@@ -797,7 +875,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"service": "starline",
 			"status":  "running",
-			"hint":    "Frontend build (web/dist) not found; run `pnpm build` in monitor/web or query /api/health.",
+			"hint":    "Frontend build (web/dist) not found; run `pnpm build` in web or query /api/health.",
 		})
 		return
 	}

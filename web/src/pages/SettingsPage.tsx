@@ -1,29 +1,42 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as Switch from '@radix-ui/react-switch';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
+  Cpu,
   Database,
-  FileCode2,
+  Download,
+  ExternalLink,
+  Globe,
+  HardDrive,
+  Loader2,
   Monitor,
   Moon,
+  Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Shield,
   SlidersHorizontal,
+  Sparkles,
+  Square,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../api';
+import { api, extractPortInUse } from '../api';
 import type {
+  AssetStatusItem,
   DetectionConfig,
   DetectionPreset,
   DetectionSettingsResponse,
+  KernelStatusResponse,
   LogLevel,
   RuntimeConfigResponse,
+  SysProxyStatusResponse,
 } from '../types';
 import type { DensityMode, ThemeMode } from '../lib/preferences';
 import { cn, formatBytes } from '../lib/format';
@@ -31,19 +44,24 @@ import {
   Badge,
   Button,
   ConfirmAction,
-  GLOSSARY,
-  HelpTip,
   Panel,
   PanelHeader,
   SegmentedSwitch,
 } from '../components/ui';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
+import { GuidePage } from './GuidePage';
 
 export interface SettingsPageProps {
   theme: ThemeMode;
   density: DensityMode;
   onThemeChange: (t: ThemeMode) => void;
   onDensityChange: (d: DensityMode) => void;
+  kernelStatus: KernelStatusResponse | null;
+  sysProxy: SysProxyStatusResponse | null;
+  zashboardUrl?: string;
+  onRefreshGlobal: () => void;
+  onOpenWizard: () => void;
+  onPortConflict: (port: number) => void;
 }
 
 const LOG_LEVEL_OPTIONS: Array<{ value: LogLevel; label: string }> = [
@@ -111,21 +129,19 @@ function cloneConfig(cfg: DetectionConfig): DetectionConfig {
   };
 }
 
-interface WindowTagInputProps {
-  id: string;
-  values: number[];
-  onChange: (next: number[]) => void;
-  disabled?: boolean;
-  placeholder: string;
-}
-
 function WindowTagInput({
   id,
   values,
   onChange,
   disabled,
   placeholder,
-}: WindowTagInputProps) {
+}: {
+  id: string;
+  values: number[];
+  onChange: (next: number[]) => void;
+  disabled?: boolean;
+  placeholder: string;
+}) {
   const [input, setInput] = useState('');
   const [err, setErr] = useState<string | null>(null);
 
@@ -209,21 +225,53 @@ function WindowTagInput({
   );
 }
 
+const KERNEL_STATE_META: Record<
+  string,
+  { label: string; tone: 'ok' | 'warn' | 'err' | 'neutral' | 'accent' }
+> = {
+  running: { label: '运行中', tone: 'ok' },
+  starting: { label: '启动中', tone: 'accent' },
+  stopped: { label: '未启动', tone: 'neutral' },
+  degraded: { label: '已熔断', tone: 'err' },
+  external: { label: '外部接管', tone: 'accent' },
+};
+
 export function SettingsPage({
   theme,
   density,
   onThemeChange,
   onDensityChange,
+  kernelStatus,
+  sysProxy,
+  zashboardUrl = 'https://board.zash.run.place/',
+  onRefreshGlobal,
+  onOpenWizard,
+  onPortConflict,
 }: SettingsPageProps) {
   const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
   const [logLevel, setLogLevel] = useState<LogLevel>('info');
   const [syncMihomo, setSyncMihomo] = useState(false);
   const [savingLevel, setSavingLevel] = useState(false);
 
+  // Kernel & Assets & Export
+  const [kernelBusy, setKernelBusy] = useState<string | null>(null);
+  const [portInput, setPortInput] = useState('');
+  const [portConfirmOpen, setPortConfirmOpen] = useState(false);
+  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [rollbackPending, setRollbackPending] = useState(false);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+
+  const [assets, setAssets] = useState<AssetStatusItem[]>([]);
+  const [assetsDir, setAssetsDir] = useState('');
+  const [assetsSyncing, setAssetsSyncing] = useState(false);
+
+  // Cleanup
   const [cleanupOpen, setCleanupOpen] = useState(false);
   const [cleanupPending, setCleanupPending] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
 
+  // Detection Settings
   const [detection, setDetection] = useState<DetectionSettingsResponse | null>(null);
   const [detectionDraft, setDetectionDraft] = useState<DetectionConfig | null>(null);
   const [detectionExpanded, setDetectionExpanded] = useState(false);
@@ -233,13 +281,26 @@ export function SettingsPage({
   const [resetPending, setResetPending] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
 
+  // Embedded guide disclosure
+  const [guideOpen, setGuideOpen] = useState(false);
+
   const loadRuntime = useCallback(async () => {
     try {
       const res = await api.runtimeConfig();
       setRuntime(res);
       if (res.log_level) setLogLevel(res.log_level);
     } catch {
-      // leave read-only defaults visible when daemon offline
+      // keep fallback
+    }
+  }, []);
+
+  const loadAssets = useCallback(async () => {
+    try {
+      const res = await api.assetsStatus();
+      setAssets(res.assets ?? []);
+      setAssetsDir(res.dir || res.core_dir || '');
+    } catch {
+      // ignore when offline
     }
   }, []);
 
@@ -251,14 +312,144 @@ export function SettingsPage({
       setDetectionExpanded(res.preset === 'custom');
       setDetectionError(null);
     } catch {
-      // leave detection panel disabled when daemon offline
+      // offline
     }
   }, []);
 
   useEffect(() => {
     void loadRuntime();
+    void loadAssets();
     void loadDetection();
-  }, [loadRuntime, loadDetection]);
+  }, [loadRuntime, loadAssets, loadDetection]);
+
+  useEffect(() => {
+    if (typeof kernelStatus?.mixed_port === 'number' && kernelStatus.mixed_port > 0 && !portInput) {
+      setPortInput(String(kernelStatus.mixed_port));
+    }
+  }, [kernelStatus?.mixed_port, portInput]);
+
+  useEffect(() => {
+    if (window.location.hash === '#guide') {
+      setGuideOpen(true);
+    }
+  }, []);
+
+  const handleKernelAction = async (action: 'start' | 'stop' | 'restart' | 'reload') => {
+    setKernelBusy(action);
+    try {
+      if (action === 'start') await api.kernelStart();
+      else if (action === 'stop') await api.kernelStop();
+      else if (action === 'restart') await api.kernelRestart();
+      else await api.kernelReload();
+      const labelMap = {
+        start: '内核已启动',
+        stop: '内核已停止',
+        restart: '内核已重启',
+        reload: '配置已重载',
+      };
+      toast.success(labelMap[action]);
+      onRefreshGlobal();
+    } catch (err) {
+      const conflictPort = extractPortInUse(err);
+      if (conflictPort) {
+        onPortConflict(conflictPort);
+        return;
+      }
+      toast.error(`内核操作失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setKernelBusy(null);
+    }
+  };
+
+  const handleSwitchPort = async () => {
+    const port = Math.trunc(Number(portInput));
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      toast.error('请输入 1024–65535 之间的有效端口号');
+      return;
+    }
+    setKernelBusy('port');
+    try {
+      const res = await api.kernelSwitchPort(port);
+      toast.success(
+        `端口已切换至 ${res.port ?? port}${res.sysproxy_updated ? '（已同步更新系统代理）' : ''}`,
+      );
+      setPortConfirmOpen(false);
+      onRefreshGlobal();
+    } catch (err) {
+      toast.error(`切换端口失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setKernelBusy(null);
+    }
+  };
+
+  const handleRollback = async () => {
+    setRollbackPending(true);
+    setRollbackError(null);
+    try {
+      await api.rollbackConfig();
+      toast.success('已回滚至最近可用配置并重载');
+      setRollbackOpen(false);
+      onRefreshGlobal();
+    } catch (err) {
+      setRollbackError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRollbackPending(false);
+    }
+  };
+
+  const handleSyncAssets = async () => {
+    setAssetsSyncing(true);
+    try {
+      const res = await api.syncAssets();
+      setAssets(res.assets ?? []);
+      toast.success('Geo 规则资产已同步更新');
+    } catch (err) {
+      toast.error(`同步 Geo 资产失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setAssetsSyncing(false);
+    }
+  };
+
+  const handleExportDiag = async () => {
+    setExportingDiag(true);
+    try {
+      const { blob, filename } = await api.exportDiagBundle();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(`已导出脱敏诊断包：${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err), { duration: Infinity });
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
+  const handleRecoverSysProxy = async () => {
+    setKernelBusy('recover');
+    try {
+      await api.setSysProxy({ action: 'recover' });
+      toast.success('已恢复原始网络代理设置');
+      onRefreshGlobal();
+    } catch (err) {
+      toast.error(`恢复失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
+    } finally {
+      setKernelBusy(null);
+    }
+  };
 
   const detectionDirty = useMemo(() => {
     if (!detection || !detectionDraft) return false;
@@ -306,11 +497,7 @@ export function SettingsPage({
   ) => {
     setDetectionDraft((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        preset: 'custom',
-        [key]: value,
-      };
+      return { ...prev, preset: 'custom', [key]: value };
     });
     setDetectionError(null);
   };
@@ -368,39 +555,17 @@ export function SettingsPage({
     }
   };
 
-  const fieldOverridden = (keys: Array<keyof DetectionConfig>): boolean => {
-    if (!detection || !detectionDraft) return false;
-    const base = detection.base ?? detection.defaults;
-    return keys.some((k) => {
-      const a = detectionDraft[k];
-      const b = base[k];
-      if (Array.isArray(a) && Array.isArray(b)) {
-        return !sameNumList(a, b);
-      }
-      return a !== b;
-    });
-  };
-
   const handleCleanup = async () => {
     setCleanupPending(true);
     setCleanupError(null);
     try {
       const res = await api.cleanupSystem();
-      const totalDeleted =
-        typeof res.total_deleted === 'number' ? res.total_deleted : 0;
-      const sizeNote =
-        typeof res.db_size_bytes === 'number'
-          ? `，当前库大小 ${formatBytes(res.db_size_bytes)}`
-          : '';
-      toast.success(
-        `已完成过期数据清理（删除 ${totalDeleted} 条记录${sizeNote}）`,
-      );
+      const totalDeleted = typeof res.total_deleted === 'number' ? res.total_deleted : 0;
+      toast.success(`已完成过期数据清理（删除 ${totalDeleted} 条记录）`);
       setCleanupOpen(false);
       await loadRuntime();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCleanupError(msg);
-      toast.error(`清理失败：${msg}`, { duration: Infinity });
+      setCleanupError(err instanceof Error ? err.message : String(err));
     } finally {
       setCleanupPending(false);
     }
@@ -413,30 +578,293 @@ export function SettingsPage({
     try {
       const res = await api.setLogLevel({ level: next, sync_mihomo: syncMihomo });
       setLogLevel(res.level);
-      toast.success(
-        `日志级别已更新为 ${res.level}${res.sync_mihomo ? '（已同步至 Mihomo）' : ''}`,
-      );
+      toast.success(`日志级别已更新为 ${res.level}`);
     } catch (err) {
       setLogLevel(prev);
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`修改日志级别失败：${msg}`, { duration: Infinity });
+      toast.error(`修改日志级别失败：${err instanceof Error ? err.message : String(err)}`, {
+        duration: Infinity,
+      });
     } finally {
       setSavingLevel(false);
     }
   };
 
+  const kMeta = KERNEL_STATE_META[kernelStatus?.state ?? 'stopped'] ?? {
+    label: kernelStatus?.state ?? '未知',
+    tone: 'neutral' as const,
+  };
+  const canManageLifecycle = Boolean(kernelStatus?.capabilities?.manage_lifecycle);
+  const proxyUrl =
+    kernelStatus?.mixed_proxy_url ||
+    kernelStatus?.proxy_url ||
+    runtime?.mixed_proxy_url ||
+    (runtime?.mixed_port ? `http://127.0.0.1:${runtime.mixed_port}` : 'http://127.0.0.1:7897');
+
   return (
-    <div className="space-y-4 max-w-[820px] min-w-0">
-      {/* Appearance */}
+    <div className="space-y-4 max-w-[920px] min-w-0">
+      {/* 1. Kernel Lifecycle, Port & Rollback */}
       <Panel padding="md" className="h-auto space-y-4">
-        <PanelHeader icon={<Monitor className="h-4 w-4" />} title="界面外观" />
+        <PanelHeader
+          icon={<Cpu className="h-4 w-4" />}
+          title="托管内核与网络"
+          subtitle="启停本地内核、切换代理端口或一键回滚至最近可用配置。"
+          meta={
+            <Badge tone={kMeta.tone} size="xs" dot>
+              {kMeta.label}
+            </Badge>
+          }
+          actions={
+            <div className="flex flex-wrap items-center gap-1.5">
+              {canManageLifecycle && (
+                <>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={kernelBusy !== null || kernelStatus?.state === 'running'}
+                    onClick={() => void handleKernelAction('start')}
+                    className="h-7 px-2.5"
+                  >
+                    {kernelBusy === 'start' ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    启动
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={kernelBusy !== null || kernelStatus?.state === 'stopped'}
+                    onClick={() => void handleKernelAction('stop')}
+                    className="h-7 px-2.5"
+                  >
+                    <Square className="h-3 w-3" />
+                    停止
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={kernelBusy !== null}
+                    onClick={() => void handleKernelAction('restart')}
+                    className="h-7 px-2.5"
+                  >
+                    <RefreshCw className={cn('h-3 w-3', kernelBusy === 'restart' && 'animate-spin')} />
+                    重启
+                  </Button>
+                </>
+              )}
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={kernelBusy !== null}
+                onClick={() => void handleKernelAction('reload')}
+                className="h-7 px-2.5"
+              >
+                重载
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={kernelBusy !== null}
+                onClick={() => {
+                  setRollbackError(null);
+                  setRollbackOpen(true);
+                }}
+                className="h-7 px-2.5"
+              >
+                <RotateCcw className="h-3 w-3" />
+                回滚配置
+              </Button>
+            </div>
+          }
+        />
+
+        <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-line-subtle pt-3 text-xs">
+          <div className="rounded-lg bg-sunken px-3 py-2.5">
+            <dt className="text-micro text-text-3">内核版本</dt>
+            <dd className="mt-0.5 font-mono text-text tabular-nums">
+              {kernelStatus?.version || '—'}
+            </dd>
+          </div>
+          <div className="rounded-lg bg-sunken px-3 py-2.5">
+            <dt className="text-micro text-text-3">Mixed 代理地址</dt>
+            <dd className="mt-0.5 font-mono text-text tabular-nums cjk-truncate">
+              {proxyUrl}
+            </dd>
+          </div>
+          <div className="rounded-lg bg-sunken px-3 py-2.5">
+            <dt className="text-micro text-text-3">异常重启计数</dt>
+            <dd className="mt-0.5 font-mono text-text tabular-nums">
+              {kernelStatus?.restart_count ?? 0}
+            </dd>
+          </div>
+        </dl>
+
+        {/* Mixed Port Switch */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
+          <div>
+            <div className="text-xs font-medium text-text">Mixed 代理端口</div>
+            <div className="text-micro text-text-3">
+              修改前需确认，确认后同步更新配置与系统代理设置（绝不静默漂移）。
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              value={portInput}
+              onChange={(e) => setPortInput(e.target.value)}
+              placeholder="7897"
+              className="h-8 w-24 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text tabular-nums"
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!portInput.trim() || kernelBusy !== null}
+              onClick={() => setPortConfirmOpen(true)}
+            >
+              切换端口
+            </Button>
+          </div>
+        </div>
+
+        {/* SysProxy Recovery Row */}
+        {sysProxy?.dirty && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft px-3.5 py-2.5 text-xs text-warn">
+            <span>检测到异常退出残留的系统代理标记，可一键还原。</span>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={kernelBusy !== null}
+              onClick={() => void handleRecoverSysProxy()}
+            >
+              一键恢复网络
+            </Button>
+          </div>
+        )}
+
+        {/* Honest P2-B TUN note */}
+        <div className="rounded-lg border border-info-border bg-info-soft/45 px-3.5 py-2.5 text-xs text-text-2 leading-relaxed">
+          <span className="font-semibold text-info">关于 TUN 虚拟网卡模式：</span>
+          当前 P2-A 版本专注零管理员权限的「托管内核 + 系统代理」稳定运行；免 UAC 增强服务与 TUN 模式将在{' '}
+          <span className="font-mono">P2-B</span> 桌面安装版提供。
+        </div>
+
+        {kernelStatus?.last_error && (
+          <details className="rounded-lg border border-line-subtle bg-sunken px-3 py-2 text-micro text-text-3">
+            <summary className="cursor-pointer font-medium text-text-2 select-none">
+              详情（最近内核错误）
+            </summary>
+            <p className="mt-1.5 font-mono text-err break-all">{kernelStatus.last_error}</p>
+          </details>
+        )}
+
+        <div className="border-t border-line-subtle pt-3">
+          <ProxyEnvCopy compact proxyUrl={proxyUrl} />
+        </div>
+      </Panel>
+
+      {/* 2. Geo Assets & Redacted Diagnostics Bundle */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+        <Panel padding="md" className="gap-3">
+          <PanelHeader
+            icon={<Globe className="h-4 w-4" />}
+            title="Geo 规则资产"
+            subtitle={assetsDir ? `目录：${assetsDir}` : '用于域名/IP 分流识别'}
+            actions={
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={assetsSyncing}
+                onClick={() => void handleSyncAssets()}
+                className="h-7 px-2.5"
+              >
+                {assetsSyncing ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                {assetsSyncing ? '同步中…' : '同步更新'}
+              </Button>
+            }
+          />
+
+          <ul className="divide-y divide-line-subtle border-t border-line-subtle text-xs flex-1">
+            {assets.length === 0 ? (
+              <li className="py-4 text-center text-micro text-text-faint">
+                暂未读取到资产状态
+              </li>
+            ) : (
+              assets.map((a) => {
+                const present = Boolean(a.exists ?? a.installed);
+                return (
+                  <li key={a.name} className="flex items-center justify-between gap-2 py-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <HardDrive className="h-3.5 w-3.5 text-text-3 shrink-0" />
+                      <span className="font-mono text-text cjk-truncate">{a.name}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {typeof a.size_bytes === 'number' && a.size_bytes > 0 && (
+                        <span className="font-mono text-micro text-text-3 tabular-nums">
+                          {formatBytes(a.size_bytes)}
+                        </span>
+                      )}
+                      <Badge tone={present ? 'ok' : 'warn'} size="xs">
+                        {present ? '已就绪' : '待下载'}
+                      </Badge>
+                    </div>
+                  </li>
+                );
+              })
+            )}
+          </ul>
+        </Panel>
+
+        <Panel padding="md" className="gap-3">
+          <PanelHeader
+            icon={<Shield className="h-4 w-4" />}
+            title="脱敏诊断包"
+            subtitle="仅打包白名单健康摘要与二次脱敏日志"
+          />
+          <p className="text-xs text-text-3 leading-relaxed border-t border-line-subtle pt-3">
+            生成的 <code className="font-mono">.zip</code> 严格剔除订阅 URL、令牌、原始 YAML 与加密凭据，可放心用于反馈排障。
+          </p>
+          <div className="mt-auto flex flex-wrap items-center gap-2 pt-2">
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={exportingDiag}
+              onClick={() => void handleExportDiag()}
+            >
+              {exportingDiag ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exportingDiag ? '打包中…' : '导出脱敏诊断包'}
+            </Button>
+          </div>
+        </Panel>
+      </div>
+
+      {/* 3. Appearance & Onboarding */}
+      <Panel padding="md" className="h-auto space-y-4">
+        <PanelHeader
+          icon={<Monitor className="h-4 w-4" />}
+          title="界面外观"
+          actions={
+            <Button variant="secondary" size="xs" onClick={onOpenWizard} className="h-7 px-2.5">
+              <Sparkles className="h-3 w-3 text-accent" />
+              重开首次向导
+            </Button>
+          }
+        />
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div>
             <div className="text-sm font-medium text-text">主题</div>
-            <div className="text-xs text-text-3">
-              暗色 / 亮色双主题实时切换。
-            </div>
+            <div className="text-xs text-text-3">深邃星图暗色 / 晨光纸感亮色双主题。</div>
           </div>
           <SegmentedSwitch<ThemeMode>
             value={theme}
@@ -468,9 +896,7 @@ export function SettingsPage({
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div>
             <div className="text-sm font-medium text-text">信息密度</div>
-            <div className="text-xs text-text-3">
-              调整表格行高、卡片内边距与栅格间距。
-            </div>
+            <div className="text-xs text-text-3">调整表格行高、卡片内边距与栅格间距。</div>
           </div>
           <SegmentedSwitch<DensityMode>
             value={density}
@@ -484,18 +910,15 @@ export function SettingsPage({
         </div>
       </Panel>
 
-      {/* Detection & Threshold Preferences (progressive disclosure) */}
+      {/* 4. Detection Threshold Overrides */}
       <Panel padding="md" className="h-auto space-y-4">
         <PanelHeader
           icon={<SlidersHorizontal className="h-4 w-4" />}
-          title="检测与阈值偏好"
+          title="异常中断检测阈值"
           subtitle="决定哪些连接关闭归为「异常中断」，哪些归为正常的「空闲回收」。"
           meta={
             detection ? (
-              <Badge
-                tone={detection.source === 'ui' ? 'accent' : 'neutral'}
-                size="xs"
-              >
+              <Badge tone={detection.source === 'ui' ? 'accent' : 'neutral'} size="xs">
                 {detection.source === 'ui'
                   ? '已覆写（UI）'
                   : detection.source === 'profile'
@@ -530,50 +953,27 @@ export function SettingsPage({
           />
         </div>
 
-        {/* Progressive disclosure toggle */}
         <div className="border-t border-line-subtle pt-3 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              aria-expanded={detectionExpanded}
-              onClick={() => setDetectionExpanded((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-text-2 hover:text-text cursor-pointer"
-            >
-              {detectionExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 text-text-3" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-text-3" />
-              )}
-              高级阈值
-              {detection && detection.overridden_keys.length > 0 && (
-                <Badge tone="accent" size="xs" mono>
-                  {detection.overridden_keys.length} 已覆写
-                </Badge>
-              )}
-            </button>
-
-            {detectionDirty && (
-              <Badge tone="warn" size="xs">
-                未保存改动
-              </Badge>
+          <button
+            type="button"
+            aria-expanded={detectionExpanded}
+            onClick={() => setDetectionExpanded((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-text-2 hover:text-text cursor-pointer"
+          >
+            {detectionExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-text-3" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-text-3" />
             )}
-          </div>
+            高级阈值参数
+          </button>
 
           {detectionExpanded && detectionDraft && (
             <div className="space-y-3 rounded-lg bg-sunken/70 p-3.5">
-              {/* Anomaly windows */}
-              <div className="flex flex-col gap-2 pb-3 border-b border-line-subtle">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="det-anomaly-input" className="text-xs font-medium text-text">
-                    异常断连窗 (s)
-                  </label>
-                  <Badge
-                    tone={fieldOverridden(['anomaly_windows_s']) ? 'accent' : 'neutral'}
-                    size="xs"
-                  >
-                    {fieldOverridden(['anomaly_windows_s']) ? '已覆写' : '默认'}
-                  </Badge>
-                </div>
+              <div className="space-y-1.5 pb-3 border-b border-line-subtle">
+                <label htmlFor="det-anomaly-input" className="text-xs font-medium text-text">
+                  异常断连窗 (s)
+                </label>
                 <WindowTagInput
                   id="det-anomaly-input"
                   values={detectionDraft.anomaly_windows_s}
@@ -582,20 +982,10 @@ export function SettingsPage({
                   onChange={(next) => patchDetectionField('anomaly_windows_s', next)}
                 />
               </div>
-
-              {/* Recycle windows */}
-              <div className="flex flex-col gap-2 pb-3 border-b border-line-subtle">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="det-recycle-input" className="text-xs font-medium text-text">
-                    空闲回收窗 (s)
-                  </label>
-                  <Badge
-                    tone={fieldOverridden(['recycle_windows_s']) ? 'accent' : 'neutral'}
-                    size="xs"
-                  >
-                    {fieldOverridden(['recycle_windows_s']) ? '已覆写' : '默认'}
-                  </Badge>
-                </div>
+              <div className="space-y-1.5 pb-3 border-b border-line-subtle">
+                <label htmlFor="det-recycle-input" className="text-xs font-medium text-text">
+                  空闲回收窗 (s)
+                </label>
                 <WindowTagInput
                   id="det-recycle-input"
                   values={detectionDraft.recycle_windows_s}
@@ -604,92 +994,21 @@ export function SettingsPage({
                   onChange={(next) => patchDetectionField('recycle_windows_s', next)}
                 />
               </div>
-
-              {/* Correlation window */}
-              <div className="flex flex-col gap-2 pb-3 border-b border-line-subtle">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="det-corr-input" className="text-xs font-medium text-text">
-                    报错关联窗 (±s)
-                  </label>
-                  <Badge
-                    tone={fieldOverridden(['correlation_window_s']) ? 'accent' : 'neutral'}
-                    size="xs"
-                  >
-                    {fieldOverridden(['correlation_window_s']) ? '已覆写' : '默认'}
-                  </Badge>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-micro text-text-3">
-                    回收窗口前后多少秒内出现客户端报错，即升级为异常中断。
-                  </p>
-                  <input
-                    id="det-corr-input"
-                    type="number"
-                    min={0}
-                    max={60}
-                    step={1}
-                    disabled={detectionSaving}
-                    value={detectionDraft.correlation_window_s}
-                    onChange={(e) =>
-                      patchDetectionField(
-                        'correlation_window_s',
-                        e.target.value === '' ? 0 : Math.trunc(Number(e.target.value)),
-                      )
-                    }
-                    className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums"
-                  />
-                </div>
-              </div>
-
-              {/* Delay health thresholds */}
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-text">延迟健康阈值 (ms)</span>
-                  <Badge
-                    tone={fieldOverridden(['delay_ok_ms', 'delay_warn_ms']) ? 'accent' : 'neutral'}
-                    size="xs"
-                  >
-                    {fieldOverridden(['delay_ok_ms', 'delay_warn_ms']) ? '已覆写' : '默认'}
-                  </Badge>
-                </div>
-                <div className="flex flex-wrap items-center gap-3 text-xs text-text-2">
-                  <label className="inline-flex items-center gap-2">
-                    <span className="text-micro text-text-3">良好上限</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10000}
-                      step={10}
-                      disabled={detectionSaving}
-                      value={detectionDraft.delay_ok_ms}
-                      onChange={(e) =>
-                        patchDetectionField(
-                          'delay_ok_ms',
-                          e.target.value === '' ? 0 : Math.trunc(Number(e.target.value)),
-                        )
-                      }
-                      className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums"
-                    />
-                  </label>
-                  <label className="inline-flex items-center gap-2">
-                    <span className="text-micro text-text-3">偏高上限</span>
-                    <input
-                      type="number"
-                      min={2}
-                      max={20000}
-                      step={10}
-                      disabled={detectionSaving}
-                      value={detectionDraft.delay_warn_ms}
-                      onChange={(e) =>
-                        patchDetectionField(
-                          'delay_warn_ms',
-                          e.target.value === '' ? 0 : Math.trunc(Number(e.target.value)),
-                        )
-                      }
-                      className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums"
-                    />
-                  </label>
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs font-medium text-text">报错关联窗 (±s)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={detectionDraft.correlation_window_s}
+                  onChange={(e) =>
+                    patchDetectionField(
+                      'correlation_window_s',
+                      e.target.value === '' ? 0 : Math.trunc(Number(e.target.value)),
+                    )
+                  }
+                  className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums"
+                />
               </div>
             </div>
           )}
@@ -700,7 +1019,7 @@ export function SettingsPage({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button
               variant="secondary"
               size="sm"
@@ -731,16 +1050,31 @@ export function SettingsPage({
         </div>
       </Panel>
 
-      {/* Logging Control */}
+      {/* 5. Log Level & Storage Cleanup */}
       <Panel padding="md" className="h-auto space-y-4">
-        <PanelHeader title="日志级别" />
+        <PanelHeader
+          icon={<Database className="h-4 w-4" />}
+          title="日志与本地数据"
+          actions={
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => {
+                setCleanupError(null);
+                setCleanupOpen(true);
+              }}
+              className="h-7 px-2.5 border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
+            >
+              <Trash2 className="h-3 w-3" />
+              清理过期数据
+            </Button>
+          }
+        />
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div>
-            <div className="text-sm font-medium text-text">实时采集 / 输出级别</div>
-            <div className="text-xs text-text-3">
-              SQLite 仍仅持久化 warn/error，避免日志刷爆磁盘。
-            </div>
+            <div className="text-sm font-medium text-text">日志输出级别</div>
+            <div className="text-xs text-text-3">仅持久化 warn/error 到本地数据库。</div>
           </div>
           <SegmentedSwitch<LogLevel>
             value={logLevel}
@@ -754,9 +1088,7 @@ export function SettingsPage({
         <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div>
             <div className="text-sm font-medium text-text">同步修改 Mihomo 内存级别</div>
-            <div className="text-xs text-text-3">
-              开启后将同时调用 <span className="font-mono">PATCH /configs</span>（仅内存生效）。
-            </div>
+            <div className="text-xs text-text-3">仅在当前内核运行时内存中生效。</div>
           </div>
           <Switch.Root
             checked={syncMihomo}
@@ -771,85 +1103,15 @@ export function SettingsPage({
           >
             <Switch.Thumb
               className={cn(
-                'block h-3.5 w-3.5 rounded-full bg-raised shadow-float transition-transform',
-                syncMihomo ? 'translate-x-[18px]' : 'translate-x-[2px]',
+                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                syncMihomo ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
               )}
             />
           </Switch.Root>
         </div>
-      </Panel>
-
-      {/* Sidebar Indicator Legend */}
-      <Panel padding="md" className="h-auto space-y-2.5">
-        <PanelHeader
-          title="侧栏状态指示说明"
-          actions={
-            <Badge tone="warn" size="xs" dot>
-              代理页琥珀圆点
-            </Badge>
-          }
-        />
-        <p className="text-xs text-text-3 leading-relaxed border-t border-line-subtle pt-2.5">
-          当任一策略组满足以下任一状态时，左侧「代理」导航项会显示琥珀色提醒点（悬停可查看实时计数明细）：
-          <span className="text-text-2 font-medium"> 已手动固定</span>（自动切换暂停）、
-          <span className="text-text-2 font-medium"> 偏离默认</span>（<span className="font-mono">store-selected</span> 缓存偏离配置首选项）或
-          <span className="text-text-2 font-medium"> 探测异常</span>（节点不可达 / 延迟超限）。
-        </p>
-      </Panel>
-
-      {/* Profile Status */}
-      <Panel padding="md" className="h-auto space-y-3">
-        <PanelHeader icon={<FileCode2 className="h-4 w-4" />} title="Profile 状态" />
 
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">加载状态</dt>
-            <dd className="mt-0.5 flex items-center gap-2 font-mono text-text">
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 rounded-full shrink-0',
-                  (runtime?.profile_loaded ?? runtime?.ui?.profile_loaded)
-                    ? 'bg-ok'
-                    : 'bg-text-faint',
-                )}
-              />
-              {(runtime?.profile_loaded ?? runtime?.ui?.profile_loaded)
-                ? '已加载本地 Profile'
-                : '通用模式（未加载 Profile）'}
-            </dd>
-          </div>
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">Profile 名称</dt>
-            <dd className="mt-0.5 font-mono text-text">
-              {runtime?.profile_name || runtime?.ui?.profile_name || '—'}
-            </dd>
-          </div>
-        </dl>
-      </Panel>
-
-      {/* Database & Retention */}
-      <Panel padding="md" className="h-auto space-y-3">
-        <PanelHeader
-          icon={<Database className="h-4 w-4" />}
-          title="数据库与保留策略"
-          actions={
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setCleanupError(null);
-                setCleanupOpen(true);
-              }}
-              className="border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              立即清理过期数据
-            </Button>
-          }
-        />
-
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
+          <div className="rounded-lg bg-sunken px-3 py-2.5">
             <dt className="text-micro text-text-3">SQLite 数据库大小</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {typeof runtime?.db_size_bytes === 'number'
@@ -857,7 +1119,7 @@ export function SettingsPage({
                 : '—'}
             </dd>
           </div>
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
+          <div className="rounded-lg bg-sunken px-3 py-2.5">
             <dt className="text-micro text-text-3">保留策略（天）</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {runtime?.retention
@@ -868,60 +1130,81 @@ export function SettingsPage({
         </dl>
       </Panel>
 
-      {/* Read-only Ports & Phase 2 Ownership Notes */}
+      {/* 6. Advanced External Tools (Zashboard moved out of Topbar!) */}
       <Panel padding="md" className="h-auto space-y-3">
         <PanelHeader
-          icon={<Shield className="h-4 w-4" />}
-          title="端口与内核归属（只读）"
+          icon={<ExternalLink className="h-4 w-4" />}
+          title="高级工具与外链"
+          subtitle="低频进阶调试入口（也可随时按 Ctrl+K 呼出）"
         />
-
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">starline 监听地址</dt>
-            <dd className="mt-0.5 font-mono text-text">127.0.0.1:9099</dd>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3 text-xs">
+          <div>
+            <div className="font-medium text-text">Zashboard 外部控制台</div>
+            <div className="text-micro text-text-3">第三方 Web 仪表盘，仅按需新标签打开。</div>
           </div>
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">Mihomo 控制口</dt>
-            <dd className="mt-0.5 font-mono text-text">
-              {runtime?.controller_addr ?? '127.0.0.1:9097'}
-            </dd>
-          </div>
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">Mixed 代理端口</dt>
-            <dd className="mt-0.5 font-mono text-text">
-              {runtime?.mixed_port ? `127.0.0.1:${runtime.mixed_port}` : '127.0.0.1:7897'}
-            </dd>
-          </div>
-          <div className="rounded-lg border border-line-subtle bg-sunken px-3 py-2.5">
-            <dt className="inline-flex items-center gap-1 text-micro text-text-3">
-              <span>store-selected 状态</span>
-              <HelpTip text={GLOSSARY.store_selected.summary} label="什么是 store-selected？" />
-            </dt>
-            <dd className="mt-0.5 font-mono text-text">
-              {runtime?.store_selected === undefined
-                ? 'true（沿用 UI 缓存）'
-                : String(runtime.store_selected)}
-            </dd>
-          </div>
-        </dl>
-
-        <div className="border-t border-line-subtle pt-3">
-          <ProxyEnvCopy
-            compact
-            proxyUrl={
-              runtime?.mixed_proxy_url ||
-              (runtime?.mixed_port ? `http://127.0.0.1:${runtime.mixed_port}` : 'http://127.0.0.1:7897')
-            }
-          />
-        </div>
-
-        <div className="rounded-lg border border-info-border bg-info-soft/40 px-3.5 py-2.5 text-xs text-text-2 leading-relaxed">
-          <span className="font-semibold text-info">Phase 1 运行边界：</span>
-          当前由 <span className="font-mono">ExternalMihomoAdapter</span> 接管宿主机 Clash Verge Rev 内核，
-          <span className="font-mono">manage_lifecycle / manage_tun / reload_config</span> 均为{' '}
-          <span className="font-mono">false</span>；内核生命周期与 TUN 开关托管计划在 Phase 2 演进。
+          <a
+            href={zashboardUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 h-8 rounded-md border border-line bg-sunken px-3 text-xs font-medium text-text-2 hover:border-line-strong hover:text-text"
+          >
+            <span>打开 Zashboard</span>
+            <ExternalLink className="h-3.5 w-3.5 text-text-3" />
+          </a>
         </div>
       </Panel>
+
+      {/* 7. Embedded User Guide */}
+      <Panel id="guide" padding="md" className="h-auto space-y-3">
+        <button
+          type="button"
+          aria-expanded={guideOpen}
+          onClick={() => setGuideOpen((v) => !v)}
+          className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <BookOpen className="h-4 w-4 text-accent shrink-0" />
+            <span className="text-sm font-semibold text-text">使用指南、术语表与快捷键</span>
+          </div>
+          {guideOpen ? (
+            <ChevronDown className="h-4 w-4 text-text-3 shrink-0" />
+          ) : (
+            <ChevronRight className="h-4 w-4 text-text-3 shrink-0" />
+          )}
+        </button>
+
+        {guideOpen && (
+          <div className="border-t border-line-subtle pt-4">
+            <GuidePage runtimeConfig={runtime} onReopenOnboarding={onOpenWizard} />
+          </div>
+        )}
+      </Panel>
+
+      {/* Confirm Modals */}
+      <ConfirmAction
+        open={portConfirmOpen}
+        onOpenChange={setPortConfirmOpen}
+        title={`确认切换 Mixed 端口为 ${portInput}`}
+        tone="warn"
+        pending={kernelBusy === 'port'}
+        confirmLabel="确认切换端口"
+        description="切换后将同步更新内核配置、本地 API 代理地址与已开启的系统代理。"
+        impact="正在经由旧端口的长连接将短暂中断并自动重连。"
+        onConfirm={handleSwitchPort}
+      />
+
+      <ConfirmAction
+        open={rollbackOpen}
+        onOpenChange={setRollbackOpen}
+        title="回滚至最近可用配置"
+        tone="warn"
+        pending={rollbackPending}
+        error={rollbackError}
+        confirmLabel="确认回滚"
+        description="将用备份的 last_good.yaml 覆盖当前 active.yaml 并立即重载内核。"
+        impact="仅恢复配置内容，不影响历史统计数据库。"
+        onConfirm={handleRollback}
+      />
 
       <ConfirmAction
         open={cleanupOpen}
@@ -931,21 +1214,8 @@ export function SettingsPage({
         pending={cleanupPending}
         error={cleanupError}
         confirmLabel="确认清理"
-        description={
-          <span>
-            将按当前保留策略
-            {runtime?.retention ? (
-              <>
-                （会话 <span className="font-mono text-text">{runtime.retention.sessions_days}</span> 天、
-                探活 <span className="font-mono text-text">{runtime.retention.health_days}</span> 天、
-                日志 <span className="font-mono text-text">{runtime.retention.logs_days}</span> 天、
-                审计 <span className="font-mono text-text">{runtime.retention.audit_days}</span> 天）
-              </>
-            ) : null}{' '}
-            清理 SQLite 中的过期记录。
-          </span>
-        }
-        impact="清理操作不可逆，正在活跃的连接与窗口内诊断数据不受影响。"
+        description="将按当前保留策略清理 SQLite 中的过期历史记录。"
+        impact="清理操作不可逆，当前活跃连接不受影响。"
         onConfirm={handleCleanup}
       />
 
@@ -957,7 +1227,7 @@ export function SettingsPage({
         pending={resetPending}
         error={resetError}
         confirmLabel="确认恢复默认"
-        description="将移除界面中保存的自定义检测覆写，回退至当前 Profile 或内置标准（推荐）预设。"
+        description="将移除界面中保存的自定义检测覆写，回退至内置标准预设。"
         impact="恢复后诊断统计与时间线分类会立即按默认阈值重新计算。"
         onConfirm={handleResetDetection}
       />

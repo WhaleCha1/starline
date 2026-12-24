@@ -83,6 +83,33 @@ func NewConnTracker(client *mihomo.Client, st *store.Store, interval time.Durati
 	}
 }
 
+// SetClient updates the Mihomo API client atomically (safe for dynamic managed kernel starts).
+func (t *ConnTracker) SetClient(c *mihomo.Client) {
+	t.mu.Lock()
+	t.client = c
+	if c == nil {
+		t.connected = false
+	}
+	t.mu.Unlock()
+	if c == nil {
+		t.mihomoVersionMu.Lock()
+		t.mihomoVersion = ""
+		t.mihomoVersionMu.Unlock()
+	}
+}
+
+func (t *ConnTracker) getClient() *mihomo.Client {
+	t.mu.RLock()
+	c := t.client
+	t.mu.RUnlock()
+	return c
+}
+
+// PollOnce triggers a single connection poll tick immediately (no-op when client is nil).
+func (t *ConnTracker) PollOnce(ctx context.Context) {
+	t.tick(ctx, time.Now().UTC())
+}
+
 // SetLogger attaches the unified structured logger (optional).
 func (t *ConnTracker) SetLogger(logs *logging.Manager) {
 	t.mu.Lock()
@@ -126,7 +153,14 @@ func (t *ConnTracker) Run(ctx context.Context) {
 }
 
 func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
-	snap, err := t.client.Connections(ctx)
+	client := t.getClient()
+	if client == nil {
+		t.mu.Lock()
+		t.connected = false
+		t.mu.Unlock()
+		return
+	}
+	snap, err := client.Connections(ctx)
 	if err != nil {
 		t.mu.Lock()
 		wasConnected := t.connected
@@ -140,7 +174,7 @@ func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
 	}
 
 	if t.GetMihomoVersion() == "" {
-		if v, verr := t.client.Version(ctx); verr == nil && v.Version != "" {
+		if v, verr := client.Version(ctx); verr == nil && v.Version != "" {
 			t.mihomoVersionMu.Lock()
 			t.mihomoVersion = v.Version
 			t.mihomoVersionMu.Unlock()

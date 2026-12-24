@@ -1,0 +1,281 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"starline/internal/kernel"
+	"starline/internal/redact"
+)
+
+const appStateMixedPortKey = "mixed_port"
+
+func (s *Server) buildKernelStatusResponse(r *http.Request) KernelStatusResponse {
+	if s.kernel == nil {
+		return KernelStatusResponse{
+			Status: kernel.Status{
+				State: kernel.StateStopped,
+				Error: "kernel manager not configured",
+			},
+		}
+	}
+	st, _ := s.kernel.Status(r.Context())
+	st.Error = redact.Text(st.Error)
+	st.LastError = redact.Text(st.LastError)
+	proxyURL := s.currentProxyURL()
+	if st.MixedPort > 0 {
+		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", st.MixedPort)
+	}
+	return KernelStatusResponse{
+		Status:        st,
+		MixedProxyURL: proxyURL,
+		Capabilities:  s.kernel.Capabilities(),
+	}
+}
+
+func (s *Server) writeKernelErr(w http.ResponseWriter, err error) {
+	var portErr kernel.ErrPortInUse
+	if errors.As(err, &portErr) {
+		writeJSON(w, http.StatusConflict, PortInUseErrorResponse{
+			Error: redact.Text(err.Error()),
+			Code:  "port_in_use",
+			Port:  portErr.Port,
+		})
+		return
+	}
+	if errors.Is(err, kernel.ErrUnsupported) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, kernel.ErrKernelNotFound) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeError(w, http.StatusInternalServerError, redact.Text(err.Error()))
+}
+
+// GET /api/kernel/status
+func (s *Server) handleKernelStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildKernelStatusResponse(r))
+}
+
+// POST /api/kernel/start
+func (s *Server) handleKernelStart(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := s.kernel.Start(ctx); err != nil {
+		s.writeAudit(ctx, r, "kernel.start", "managed", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	resp := s.buildKernelStatusResponse(r)
+	if resp.MixedProxyURL != "" {
+		s.setCurrentProxyURL(resp.MixedProxyURL)
+	}
+	s.refreshCollectorsFromKernel(ctx)
+	s.writeAudit(ctx, r, "kernel.start", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) refreshCollectorsFromKernel(ctx context.Context) {
+	if s.kernel == nil {
+		return
+	}
+	mc := s.kernel.Client()
+	if s.tracker != nil {
+		s.tracker.SetClient(mc)
+	}
+	if s.proxies != nil {
+		s.proxies.SetClient(mc)
+	}
+	if s.checker != nil {
+		s.checker.SetClient(mc)
+	}
+	if mc == nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if s.tracker != nil {
+		s.tracker.PollOnce(pctx)
+	}
+	if s.proxies != nil {
+		s.proxies.PollOnce(pctx)
+	}
+}
+
+// POST /api/kernel/stop
+func (s *Server) handleKernelStop(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := s.kernel.Stop(ctx); err != nil {
+		s.writeAudit(ctx, r, "kernel.stop", "managed", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	resp := s.buildKernelStatusResponse(r)
+	s.refreshCollectorsFromKernel(ctx)
+	s.writeAudit(ctx, r, "kernel.stop", "managed", nil, map[string]any{"state": resp.State}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/kernel/restart
+func (s *Server) handleKernelRestart(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := s.kernel.Stop(ctx); err != nil && !errors.Is(err, kernel.ErrUnsupported) {
+		s.writeAudit(ctx, r, "kernel.restart", "managed", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	if err := s.kernel.Start(ctx); err != nil {
+		s.writeAudit(ctx, r, "kernel.restart", "managed", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	resp := s.buildKernelStatusResponse(r)
+	if resp.MixedProxyURL != "" {
+		s.setCurrentProxyURL(resp.MixedProxyURL)
+	}
+	s.refreshCollectorsFromKernel(ctx)
+	s.writeAudit(ctx, r, "kernel.restart", "managed", nil, map[string]any{"state": resp.State, "mixed_port": resp.MixedPort}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/kernel/reload
+func (s *Server) handleKernelReload(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	var req KernelReloadRequest
+	if err := decodeJSONBody(w, r, 4096, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	targetPath := strings.TrimSpace(req.Path)
+	if targetPath != "" && isMaliciousImportPath(targetPath) {
+		writeError(w, http.StatusBadRequest, "invalid or forbidden config path")
+		return
+	}
+	if targetPath == "" {
+		targetPath = s.kernel.ActiveConfigPath()
+	}
+	if targetPath == "" {
+		writeError(w, http.StatusBadRequest, "no active configuration available to reload")
+		return
+	}
+	ctx := r.Context()
+	if err := s.kernel.ReloadConfig(ctx, targetPath); err != nil {
+		s.writeAudit(ctx, r, "kernel.reload", "active", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	resp := s.buildKernelStatusResponse(r)
+	s.refreshCollectorsFromKernel(ctx)
+	s.writeAudit(ctx, r, "kernel.reload", "active", nil, map[string]any{"state": resp.State}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/kernel/switch-port
+func (s *Server) handleKernelSwitchPort(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	var req KernelSwitchPortRequest
+	if err := decodeJSONBody(w, r, 4096, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if !req.Confirm {
+		writeError(w, http.StatusBadRequest, "switching mixed-port requires explicit confirm=true")
+		return
+	}
+	if req.Port < 1 || req.Port > 65535 {
+		writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
+		return
+	}
+	ctx := r.Context()
+	prevPort := s.kernel.MixedPort()
+	if err := s.kernel.SwitchMixedPort(ctx, req.Port); err != nil {
+		s.writeAudit(ctx, r, "kernel.switch_port", strconv.Itoa(req.Port), map[string]any{"port": prevPort}, map[string]any{"port": req.Port}, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+
+	newProxyURL := fmt.Sprintf("http://127.0.0.1:%d", req.Port)
+	s.setCurrentProxyURL(newProxyURL)
+
+	if s.store != nil {
+		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(req.Port))
+	}
+
+	sysProxyUpdated := false
+	if s.sysProxy != nil {
+		if st, err := s.sysProxy.Status(); err == nil && st.Dirty {
+			newServer := fmt.Sprintf("127.0.0.1:%d", req.Port)
+			if err := s.sysProxy.Enable(newServer, st.Bypass); err == nil {
+				sysProxyUpdated = true
+			}
+		}
+	}
+	if s.onSwitchPort != nil {
+		_ = s.onSwitchPort(ctx, req.Port)
+	}
+
+	resp := KernelSwitchPortResponse{
+		OK:              true,
+		Port:            req.Port,
+		MixedProxyURL:   newProxyURL,
+		SysProxyUpdated: sysProxyUpdated,
+	}
+	s.writeAudit(ctx, r, "kernel.switch_port", strconv.Itoa(req.Port), map[string]any{"port": prevPort}, resp, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/rollback
+func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.kernel == nil {
+		writeError(w, http.StatusServiceUnavailable, "kernel manager not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := s.kernel.Rollback(ctx); err != nil {
+		s.writeAudit(ctx, r, "config.rollback", "last_good", nil, nil, "err", started, err.Error())
+		s.writeKernelErr(w, err)
+		return
+	}
+	s.refreshCollectorsFromKernel(ctx)
+	st, _ := s.kernel.Status(ctx)
+	st.Error = redact.Text(st.Error)
+	st.LastError = redact.Text(st.LastError)
+	resp := RollbackResponse{
+		OK:               true,
+		ActiveConfigPath: st.ActiveConfigPath,
+		LastGoodPath:     st.LastGoodPath,
+		Status:           st,
+	}
+	s.writeAudit(ctx, r, "config.rollback", "last_good", nil, map[string]any{"ok": true}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}

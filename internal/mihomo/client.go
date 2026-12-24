@@ -369,6 +369,36 @@ func (c *Client) PatchLogLevel(ctx context.Context, level string) error {
 	return c.doRequest(ctx, c.http, http.MethodPatch, "/configs", map[string]string{"log-level": lvl}, nil)
 }
 
+// ReloadConfig triggers a full configuration reload via PUT /configs?force=true.
+func (c *Client) ReloadConfig(ctx context.Context, path string) error {
+	clean := strings.TrimSpace(path)
+	if clean == "" {
+		return fmt.Errorf("mihomo reload config path cannot be empty")
+	}
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	return c.doRequest(callCtx, c.stream, http.MethodPut, "/configs?force=true", map[string]string{"path": clean}, nil)
+}
+
+// PatchTUN toggles Mihomo's runtime TUN enable flag via PATCH /configs.
+func (c *Client) PatchTUN(ctx context.Context, enabled bool) error {
+	return c.doRequest(ctx, c.http, http.MethodPatch, "/configs", map[string]any{
+		"tun": map[string]bool{"enable": enabled},
+	}, nil)
+}
+
+// PatchMixedPort updates Mihomo's runtime mixed-port via PATCH /configs.
+func (c *Client) PatchMixedPort(ctx context.Context, port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("invalid mixed-port: %d (must be 1..65535)", port)
+	}
+	return c.doRequest(ctx, c.http, http.MethodPatch, "/configs", map[string]int{"mixed-port": port}, nil)
+}
+
 // StreamLogs connects to GET /logs?level=<level> and invokes onLine for every JSON entry
 // until ctx is cancelled or the server closes the stream.
 func (c *Client) StreamLogs(ctx context.Context, level string, onLine func(LogLine)) error {

@@ -38,6 +38,29 @@ func NewProxyPoller(client *mihomo.Client, st *store.Store, interval time.Durati
 	}
 }
 
+// SetClient updates the Mihomo API client atomically (safe for dynamic managed kernel starts).
+func (p *ProxyPoller) SetClient(c *mihomo.Client) {
+	p.mu.Lock()
+	p.client = c
+	if c == nil {
+		p.latest = make(map[string]mihomo.ProxyInfo)
+		p.lastNow = make(map[string]string)
+	}
+	p.mu.Unlock()
+}
+
+func (p *ProxyPoller) getClient() *mihomo.Client {
+	p.mu.RLock()
+	c := p.client
+	p.mu.RUnlock()
+	return c
+}
+
+// PollOnce triggers a single /proxies snapshot immediately (no-op when client is nil).
+func (p *ProxyPoller) PollOnce(ctx context.Context) {
+	p.tick(ctx, time.Now().UTC())
+}
+
 // SetLogger attaches the unified structured logger (optional).
 func (p *ProxyPoller) SetLogger(logs *logging.Manager) {
 	p.mu.Lock()
@@ -80,8 +103,12 @@ func (p *ProxyPoller) Run(ctx context.Context) {
 }
 
 func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
+	client := p.getClient()
+	if client == nil {
+		return
+	}
 	startedAt := time.Now().UTC()
-	proxies, err := p.client.Proxies(ctx)
+	proxies, err := client.Proxies(ctx)
 	if err != nil {
 		msg := fmt.Sprintf("mihomo /proxies poll failed: %s", redact.Text(err.Error()))
 		p.emitLog("warn", msg, "")

@@ -1,0 +1,786 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+)
+
+/* --------------------------------------------------------------------------
+   profile {list|add|get|activate|refresh|delete|import-clash}
+   -------------------------------------------------------------------------- */
+
+func newProfileCmd(opts *cliOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "profile",
+		Short: "管理订阅 Profile（remote / local / clash_import）",
+	}
+	cmd.AddCommand(
+		newProfileListCmd(opts),
+		newProfileGetCmd(opts),
+		newProfileAddCmd(opts),
+		newProfileActivateCmd(opts),
+		newProfileRefreshCmd(opts),
+		newProfileDeleteCmd(opts),
+		newProfileImportClashCmd(opts),
+	)
+	return cmd
+}
+
+func newProfileListCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "列出全部订阅（脱敏，无明文 URL/token/YAML）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles", nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				profiles := asSlice(res, "profiles")
+				if len(profiles) == 0 {
+					fmt.Fprintln(opts.out, "no profiles")
+					return nil
+				}
+				for _, it := range profiles {
+					m, ok := it.(map[string]any)
+					if !ok {
+						continue
+					}
+					mark := " "
+					if asBool(m, "active") {
+						mark = "*"
+					}
+					fmt.Fprintf(opts.out, "%s %-18s %-12s %-20s has_url=%-5v host=%s\n",
+						mark,
+						asString(m, "id"),
+						asString(m, "kind"),
+						asString(m, "name"),
+						asBool(m, "has_url"),
+						asString(m, "url_host"),
+					)
+				}
+				return nil
+			})
+		},
+	}
+}
+
+func newProfileGetCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <id>",
+		Short: "查看单个订阅详情（脱敏）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0]), nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "id=%s name=%s kind=%s active=%v has_url=%v host=%s\n",
+					asString(res, "id"), asString(res, "name"), asString(res, "kind"),
+					asBool(res, "active"), asBool(res, "has_url"), asString(res, "url_host"))
+				if le := asString(res, "last_error"); le != "" {
+					fmt.Fprintf(opts.out, "last_error: %s\n", le)
+				}
+				return nil
+			})
+		},
+	}
+}
+
+func newProfileAddCmd(opts *cliOptions) *cobra.Command {
+	var name, kind, subURL, filePath, userAgent string
+	var intervalMin int
+	var fetchNow bool
+	cmd := &cobra.Command{
+		Use:   "add",
+		Short: "新增 remote 或 local 订阅",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			kind = strings.ToLower(strings.TrimSpace(kind))
+			if strings.TrimSpace(name) == "" {
+				return validateArgsErr("--name is required")
+			}
+			if kind != "remote" && kind != "local" {
+				return validateArgsErr("--kind must be remote or local")
+			}
+			body := map[string]any{
+				"name":                strings.TrimSpace(name),
+				"kind":                kind,
+				"user_agent":          userAgent,
+				"update_interval_min": intervalMin,
+			}
+			if kind == "remote" {
+				if strings.TrimSpace(subURL) == "" {
+					return validateArgsErr("--url is required for --kind remote")
+				}
+				body["url"] = strings.TrimSpace(subURL)
+				body["fetch_now"] = fetchNow
+			} else {
+				if strings.TrimSpace(filePath) == "" {
+					return validateArgsErr("--file is required for --kind local")
+				}
+				data, err := os.ReadFile(filePath)
+				if err != nil {
+					return wrapExitErr(ExitBadArgs, "read local yaml file", err)
+				}
+				body["content_yaml"] = string(data)
+			}
+
+			if opts.dryRun {
+				// Never print subscription URL or raw YAML in dry-run preview.
+				preview := map[string]any{
+					"dry_run":  true,
+					"action":   "profile.add",
+					"name":     name,
+					"kind":     kind,
+					"has_url":  kind == "remote",
+					"has_file": kind == "local",
+				}
+				return opts.writeObj(preview, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/profiles name=%q kind=%s\n", name, kind)
+					return nil
+				})
+			}
+
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "added profile: id=%s name=%s kind=%s\n",
+					asString(res, "id"), asString(res, "name"), asString(res, "kind"))
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "", "profile display name")
+	cmd.Flags().StringVar(&kind, "kind", "remote", "profile kind (remote|local)")
+	cmd.Flags().StringVar(&subURL, "url", "", "subscription URL (never logged or echoed)")
+	cmd.Flags().StringVar(&filePath, "file", "", "local YAML file path for --kind local")
+	cmd.Flags().StringVar(&userAgent, "user-agent", "", "optional User-Agent header")
+	cmd.Flags().IntVar(&intervalMin, "interval-min", 0, "auto update interval in minutes")
+	cmd.Flags().BoolVar(&fetchNow, "fetch", true, "fetch remote subscription immediately")
+	return cmd
+}
+
+func newProfileActivateCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "activate <id>",
+		Short: "编译、预检并原子激活指定订阅",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "profile.activate", "id": id}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/profiles/%s/activate\n", id)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/activate", nil, map[string]any{}, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "activated profile %s (reloaded=%v filtered=%d)\n",
+					asString(res, "profile_id"), asBool(res, "reloaded"), asInt(res, "filtered_count"))
+				for _, w := range asStringSlice(res, "warnings") {
+					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				return nil
+			})
+		},
+	}
+}
+
+func newProfileRefreshCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "refresh <id>",
+		Short: "刷新远端订阅",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "profile.refresh", "id": id}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/profiles/%s/refresh\n", id)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/refresh", nil, map[string]any{}, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "refreshed profile %s\n", id)
+				return nil
+			})
+		},
+	}
+}
+
+func newProfileDeleteCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "delete <id>",
+		Short: "删除订阅（需 --yes）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "profile.delete", "id": id}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] DELETE /api/profiles/%s\n", id)
+					return nil
+				})
+			}
+			if !opts.yes {
+				return exitErr(ExitConfirmRefused, "deleting profile %s requires --yes", id)
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodDelete, "/api/profiles/"+url.PathEscape(id), nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "deleted profile %s\n", id)
+				return nil
+			})
+		},
+	}
+}
+
+func newProfileImportClashCmd(opts *cliOptions) *cobra.Command {
+	var name string
+	var activate bool
+	cmd := &cobra.Command{
+		Use:   "import-clash <path>",
+		Short: "从用户显式指定的 Clash 配置路径/目录导入（绝不后台盲扫）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p := strings.TrimSpace(args[0])
+			if p == "" {
+				return validateArgsErr("explicit path argument is required")
+			}
+			body := map[string]any{"path": p, "activate": activate}
+			if strings.TrimSpace(name) != "" {
+				body["name"] = strings.TrimSpace(name)
+			}
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "profile.import-clash", "path": p, "activate": activate}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/profiles/import-clash path=%q\n", p)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/import-clash", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				prof := asMap(res, "profile")
+				fmt.Fprintf(opts.out, "imported profile: id=%s name=%s unsupported_scripts=%v\n",
+					asString(prof, "id"), asString(prof, "name"), asBool(res, "has_unsupported_scripts"))
+				for _, w := range asStringSlice(res, "warnings") {
+					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "", "optional profile display name")
+	cmd.Flags().BoolVar(&activate, "activate", false, "activate immediately after import")
+	return cmd
+}
+
+/* --------------------------------------------------------------------------
+   override {get|set}
+   -------------------------------------------------------------------------- */
+
+func newOverrideCmd(opts *cliOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "override",
+		Short: "管理订阅的声明式覆写（预设/过滤芯片/patch/custom_yaml）",
+	}
+	cmd.AddCommand(newOverrideGetCmd(opts), newOverrideSetCmd(opts))
+	return cmd
+}
+
+func newOverrideGetCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <profile_id>",
+		Short: "读取订阅覆写配置",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0])+"/overrides", nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "profile_id=%s preset=%s updated_at=%s\n",
+					asString(res, "profile_id"), asString(res, "preset"), asString(res, "updated_at"))
+				return nil
+			})
+		},
+	}
+}
+
+func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
+	var preset, patchJSON, customYAMLFile string
+	var apply bool
+	cmd := &cobra.Command{
+		Use:   "set <profile_id>",
+		Short: "更新订阅覆写配置",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			body := map[string]any{"apply": apply}
+			if cmd.Flags().Changed("preset") {
+				p := strings.ToLower(strings.TrimSpace(preset))
+				if p != "balanced" && p != "long_conn" {
+					return validateArgsErr("--preset must be balanced or long_conn")
+				}
+				body["preset"] = p
+			}
+			if cmd.Flags().Changed("patch") {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(patchJSON), &parsed); err != nil {
+					return wrapExitErr(ExitBadArgs, "invalid --patch JSON", err)
+				}
+				body["patch"] = parsed
+			}
+			if cmd.Flags().Changed("custom-yaml") {
+				data, err := os.ReadFile(customYAMLFile)
+				if err != nil {
+					return wrapExitErr(ExitBadArgs, "read --custom-yaml file", err)
+				}
+				body["custom_yaml"] = string(data)
+			}
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "override.set", "profile_id": id, "preset": preset, "apply": apply}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] PUT /api/profiles/%s/overrides (apply=%v)\n", id, apply)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPut, "/api/profiles/"+url.PathEscape(id)+"/overrides", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "updated overrides for %s (applied=%v)\n", id, asBool(res, "applied"))
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&preset, "preset", "", "override preset (balanced|long_conn)")
+	cmd.Flags().StringVar(&patchJSON, "patch", "", "typed patch JSON object")
+	cmd.Flags().StringVar(&customYAMLFile, "custom-yaml", "", "path to custom YAML merge file")
+	cmd.Flags().BoolVar(&apply, "apply", true, "recompile and reload if active")
+	return cmd
+}
+
+/* --------------------------------------------------------------------------
+   kernel {status|start|stop|restart|reload|switch-port}
+   -------------------------------------------------------------------------- */
+
+func newKernelCmd(opts *cliOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "kernel",
+		Short: "控制托管 Mihomo 内核生命周期与端口",
+	}
+	cmd.AddCommand(
+		newKernelStatusCmd(opts),
+		newKernelActionCmd(opts, "start", "启动托管内核", "/api/kernel/start"),
+		newKernelActionCmd(opts, "stop", "停止托管内核", "/api/kernel/stop"),
+		newKernelActionCmd(opts, "restart", "重启托管内核", "/api/kernel/restart"),
+		newKernelActionCmd(opts, "reload", "重载当前激活配置", "/api/kernel/reload"),
+		newKernelSwitchPortCmd(opts),
+	)
+	return cmd
+}
+
+func newKernelStatusCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "查看内核状态与能力",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/kernel/status", nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "state=%s mode=%s connected=%v version=%s mixed_port=%d restarts=%d\n",
+					asString(res, "state"), asString(res, "mode"), asBool(res, "connected"),
+					asString(res, "version"), asInt(res, "mixed_port"), asInt(res, "restart_count"))
+				if le := asString(res, "last_error"); le != "" {
+					fmt.Fprintf(opts.out, "last_error: %s\n", le)
+				}
+				return nil
+			})
+		},
+	}
+}
+
+func newKernelActionCmd(opts *cliOptions, use, short, endpoint string) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "kernel." + use}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST %s\n", endpoint)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, endpoint, nil, map[string]any{}, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "kernel %s ok (state=%s)\n", use, asString(res, "state"))
+				return nil
+			})
+		},
+	}
+}
+
+func newKernelSwitchPortCmd(opts *cliOptions) *cobra.Command {
+	var port int
+	cmd := &cobra.Command{
+		Use:   "switch-port",
+		Short: "显式切换 mixed-port（需 --yes 确认）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if port < 1 || port > 65535 {
+				return validateArgsErr("--port must be between 1 and 65535")
+			}
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "kernel.switch-port", "port": port}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/kernel/switch-port port=%d\n", port)
+					return nil
+				})
+			}
+			if !opts.yes {
+				return exitErr(ExitConfirmRefused, "switching mixed-port to %d requires --yes", port)
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/kernel/switch-port", nil, map[string]any{
+				"port":    port,
+				"confirm": true,
+			}, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "mixed-port switched to %d (%s, sysproxy_updated=%v)\n",
+					asInt(res, "port"), asString(res, "mixed_proxy_url"), asBool(res, "sysproxy_updated"))
+				return nil
+			})
+		},
+	}
+	cmd.Flags().IntVar(&port, "port", 0, "target mixed-port (1..65535)")
+	return cmd
+}
+
+/* --------------------------------------------------------------------------
+   sysproxy {status|enable|disable|recover}
+   -------------------------------------------------------------------------- */
+
+func newSysproxyCmd(opts *cliOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "sysproxy",
+		Short: "管理系统代理与崩溃残留恢复",
+	}
+	cmd.AddCommand(
+		newSysproxyStatusCmd(opts),
+		newSysproxyActionCmd(opts, "enable", "开启系统代理"),
+		newSysproxyActionCmd(opts, "disable", "关闭系统代理并还原快照"),
+		newSysproxyActionCmd(opts, "recover", "恢复异常退出残留的系统代理"),
+	)
+	return cmd
+}
+
+func newSysproxyStatusCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "查看当前系统代理状态",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/sysproxy", nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "supported=%v enabled=%v server=%s dirty=%v\n",
+					asBool(res, "supported"), asBool(res, "enabled"), asString(res, "server"), asBool(res, "dirty"))
+				return nil
+			})
+		},
+	}
+}
+
+func newSysproxyActionCmd(opts *cliOptions, action, short string) *cobra.Command {
+	var bypass, server string
+	cmd := &cobra.Command{
+		Use:   action,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			body := map[string]any{"action": action}
+			if bypass != "" {
+				body["bypass"] = bypass
+			}
+			if server != "" {
+				body["server"] = server
+			}
+			if opts.dryRun {
+				body["dry_run"] = true
+				return opts.writeObj(body, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/sysproxy action=%s\n", action)
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/sysproxy", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "sysproxy %s ok (enabled=%v dirty=%v)\n",
+					action, asBool(res, "enabled"), asBool(res, "dirty"))
+				return nil
+			})
+		},
+	}
+	if action == "enable" {
+		cmd.Flags().StringVar(&bypass, "bypass", "", "optional bypass list")
+		cmd.Flags().StringVar(&server, "server", "", "optional loopback proxy server host:port")
+	}
+	return cmd
+}
+
+/* --------------------------------------------------------------------------
+   rollback / export-diag / assets
+   -------------------------------------------------------------------------- */
+
+func newRollbackCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "rollback",
+		Short: "回滚到 last_good.yaml 并重载内核",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "rollback"}, func() error {
+					fmt.Fprintln(opts.out, "[dry-run] POST /api/rollback")
+					return nil
+				})
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/rollback", nil, map[string]any{}, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "rollback ok (active=%s)\n", asString(res, "active_config_path"))
+				return nil
+			})
+		},
+	}
+}
+
+func newExportDiagCmd(opts *cliOptions) *cobra.Command {
+	var outPath string
+	cmd := &cobra.Command{
+		Use:   "export-diag",
+		Short: "导出白名单脱敏诊断包（.zip）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := strings.TrimSpace(outPath)
+			if target == "" {
+				target = fmt.Sprintf("starline-diag-%s.zip", time.Now().UTC().Format("20060102-150405"))
+			}
+			if opts.dryRun {
+				return opts.writeObj(map[string]any{"dry_run": true, "action": "export-diag", "output": target}, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] POST /api/diag/export -> %s\n", target)
+					return nil
+				})
+			}
+			if _, err := os.Stat(target); err == nil && !opts.yes {
+				return exitErr(ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			if dir := filepath.Dir(target); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return wrapExitErr(ExitRuntimeErr, "create output directory", err)
+				}
+			}
+			tmpPath := target + ".tmp"
+			f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			if err != nil {
+				return wrapExitErr(ExitRuntimeErr, "create temp zip file", err)
+			}
+			n, _, dlErr := c.downloadZIP(cmd.Context(), http.MethodPost, "/api/diag/export", map[string]any{}, f)
+			closeErr := f.Close()
+			if dlErr != nil {
+				_ = os.Remove(tmpPath)
+				return dlErr
+			}
+			if closeErr != nil {
+				_ = os.Remove(tmpPath)
+				return wrapExitErr(ExitRuntimeErr, "close diagnostic zip file", closeErr)
+			}
+			if err := os.Rename(tmpPath, target); err != nil {
+				_ = os.Remove(tmpPath)
+				return wrapExitErr(ExitRuntimeErr, "finalize diagnostic zip file", err)
+			}
+			return opts.writeObj(map[string]any{"ok": true, "output": target, "bytes": n}, func() error {
+				fmt.Fprintf(opts.out, "exported diagnostic bundle: %s (%d bytes)\n", target, n)
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVarP(&outPath, "output", "o", "", "output .zip file path")
+	return cmd
+}
+
+func newAssetsCmd(opts *cliOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "assets",
+		Short: "查看或同步 Geo 规则资产",
+	}
+	cmd.AddCommand(
+		&cobra.Command{
+			Use:   "status",
+			Short: "查看 Geo 资产状态",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				c, err := opts.client()
+				if err != nil {
+					return err
+				}
+				var res map[string]any
+				_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/assets/status", nil, nil, &res)
+				if err != nil {
+					return err
+				}
+				return opts.writeJSONOr(raw, func() error {
+					for _, it := range asSlice(res, "assets") {
+						if m, ok := it.(map[string]any); ok {
+							fmt.Fprintf(opts.out, "%-22s exists=%-5v size=%d\n",
+								asString(m, "name"), asBool(m, "exists"), asInt(m, "size_bytes"))
+						}
+					}
+					return nil
+				})
+			},
+		},
+		&cobra.Command{
+			Use:   "sync",
+			Short: "同步 Geo 规则资产",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if opts.dryRun {
+					return opts.writeObj(map[string]any{"dry_run": true, "action": "assets.sync"}, func() error {
+						fmt.Fprintln(opts.out, "[dry-run] POST /api/assets/sync")
+						return nil
+					})
+				}
+				c, err := opts.client()
+				if err != nil {
+					return err
+				}
+				var res map[string]any
+				_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/assets/sync", nil, map[string]any{}, &res)
+				if err != nil {
+					return err
+				}
+				return opts.writeJSONOr(raw, func() error {
+					fmt.Fprintf(opts.out, "assets synced: ok=%v\n", asBool(res, "ok"))
+					return nil
+				})
+			},
+		},
+	)
+	return cmd
+}

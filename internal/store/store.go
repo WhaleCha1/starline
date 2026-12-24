@@ -39,7 +39,7 @@ func ParseTime(s string) (time.Time, error) {
 }
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version managed by this binary.
-const CurrentSchemaVersion = 1
+const CurrentSchemaVersion = 2
 
 // Retention policy constants (days).
 const (
@@ -589,6 +589,9 @@ CREATE INDEX IF NOT EXISTS idx_idle_probes_started ON idle_probes(started_at DES
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
 	if err := s.migratePhase1(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateV2(ctx); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", CurrentSchemaVersion)); err != nil {

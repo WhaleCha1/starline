@@ -31,6 +31,9 @@
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
   --color-accent-border: var(--accent-border);
+  --color-accent-glow: var(--accent-glow);
+  --color-orbit-line: var(--accent-orbit-line);
+  --color-orbit-faint: var(--accent-orbit-faint);
 
   /* Paired semantic statuses */
   --color-ok: var(--status-ok-fg);
@@ -82,8 +85,6 @@
   --text-base: var(--fs-base);
   --text-title: var(--fs-title);
   --text-kpi: var(--fs-kpi);
-
-  /* Z-index (defined as @utility below for Tailwind v4 compatibility) */
 }
 
 @utility z-base {
@@ -138,6 +139,21 @@ body {
   overflow: clip visible;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Subtle Starline orbital sheen strictly reserved for Home hero surface */
+.starline-hero-card {
+  position: relative;
+  overflow: hidden;
+  background-image: radial-gradient(
+    420px circle at 92% -10%,
+    var(--accent-hero-sheen),
+    transparent 70%
+  );
+}
+
+.starline-beacon {
+  box-shadow: 0 0 0 3px var(--accent-glow);
 }
 
 /* Single-slab KPI grid with hairline internal dividers */
@@ -200,13 +216,13 @@ body {
     transform: scale(1);
   }
   50% {
-    opacity: 0.4;
+    opacity: 0.45;
     transform: scale(0.88);
   }
 }
 
 .dot-pulse {
-  animation: live-pulse 1.4s ease-in-out infinite;
+  animation: live-pulse 1.8s ease-in-out infinite;
 }
 
 /* Colorblind-safe cross mark for failed/dropped indicators */

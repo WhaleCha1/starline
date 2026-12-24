@@ -14,7 +14,7 @@ import (
 func TestClientControlAndStreaming(t *testing.T) {
 	const testSecret = "unit-secret-xyz"
 	var gotMethod, gotPath, gotAuth string
-	var gotBody map[string]string
+	var gotBody map[string]any
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
@@ -63,6 +63,8 @@ func TestClientControlAndStreaming(t *testing.T) {
 				"tun":            map[string]any{"enable": true},
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/configs":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut && r.URL.Path == "/configs":
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/logs":
 			w.Header().Set("Content-Type", "application/json")
@@ -142,6 +144,37 @@ func TestClientControlAndStreaming(t *testing.T) {
 	}
 	if gotBody["log-level"] != "warning" {
 		t.Fatalf("expected warn normalized to warning, got %+v", gotBody)
+	}
+
+	if err := c.ReloadConfig(ctx, "/tmp/active.yaml"); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/configs?force=true" || gotBody["path"] != "/tmp/active.yaml" {
+		t.Fatalf("unexpected ReloadConfig req: %s %s %+v", gotMethod, gotPath, gotBody)
+	}
+	if err := c.ReloadConfig(ctx, "   "); err == nil {
+		t.Fatalf("expected empty ReloadConfig path error")
+	}
+
+	if err := c.PatchTUN(ctx, true); err != nil {
+		t.Fatalf("PatchTUN: %v", err)
+	}
+	tunMap, ok := gotBody["tun"].(map[string]any)
+	if gotMethod != http.MethodPatch || gotPath != "/configs" || !ok || tunMap["enable"] != true {
+		t.Fatalf("unexpected PatchTUN req: %s %s %+v", gotMethod, gotPath, gotBody)
+	}
+
+	if err := c.PatchMixedPort(ctx, 17897); err != nil {
+		t.Fatalf("PatchMixedPort: %v", err)
+	}
+	if gotMethod != http.MethodPatch || gotPath != "/configs" || gotBody["mixed-port"] != float64(17897) {
+		t.Fatalf("unexpected PatchMixedPort req: %s %s %+v", gotMethod, gotPath, gotBody)
+	}
+	if err := c.PatchMixedPort(ctx, 0); err == nil {
+		t.Fatalf("expected invalid mixed-port error")
+	}
+	if err := c.PatchMixedPort(ctx, 70000); err == nil {
+		t.Fatalf("expected out-of-range mixed-port error")
 	}
 
 	sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

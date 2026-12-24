@@ -2,27 +2,41 @@ export * from './types';
 
 import type {
   ActiveResponse,
+  AssetsStatusResponse,
+  AssetsSyncResponse,
   CloseConnectionsRequest,
   CloseConnectionsResponse,
   ConfigCheckResult,
   ConfigPublishRequest,
   ConfigPublishResult,
+  CreateProfileRequest,
   DelayTestRequest,
   DelayTestResponse,
   DetectionSettingsResponse,
   DiagScope,
   HealthResponse,
   HistogramResponse,
+  ImportClashRequest,
+  ImportClashResponse,
+  KernelActionResponse,
+  KernelStatusResponse,
   LogEnvelope,
   LogLevel,
   LogsResponse,
   OverviewResponse,
   ProbesResponse,
+  ProfileActivateResult,
   ProfileDiscoverResponse,
+  ProfileItem,
+  ProfileOverride,
+  ProfileOverrideSaveResult,
+  ProfileRefreshResult,
+  ProfilesListResponse,
   ProxiesResponse,
   QuickProbePreset,
   QuickProbeResponse,
   ReliabilityResponse,
+  RollbackResponse,
   RoutingResponse,
   RuleMatchResult,
   RulesResponse,
@@ -37,11 +51,15 @@ import type {
   StartProbeResponse,
   SwitchProxyRequest,
   SwitchProxyResponse,
+  SysProxyActionRequest,
+  SysProxyStatusResponse,
   SystemCleanupResponse,
   TimeWindow,
   TimelineResponse,
   UnpinProxyResponse,
   UpdateDetectionRequest,
+  UpdateProfileOverrideRequest,
+  UpdateProfileRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -53,6 +71,16 @@ export class ApiError extends Error {
     this.status = status;
     this.payload = payload;
   }
+}
+
+export function extractPortInUse(err: unknown): number | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.status !== 409) return null;
+  const p = err.payload as { code?: string; port?: number } | undefined;
+  if (p && (p.code === 'port_in_use' || typeof p.port === 'number') && typeof p.port === 'number') {
+    return p.port;
+  }
+  return null;
 }
 
 let cachedCsrfToken: string | null = null;
@@ -368,6 +396,129 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  /* P2-A Profiles & Declarative Overrides */
+  profiles: (signal?: AbortSignal) =>
+    fetchJson<ProfilesListResponse>('/api/profiles', { signal }),
+  profile: (id: string, signal?: AbortSignal) =>
+    fetchJson<ProfileItem>(`/api/profiles/${encodeURIComponent(id)}`, { signal }),
+  createProfile: (body: CreateProfileRequest) =>
+    fetchJson<ProfileItem>('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateProfile: (id: string, body: UpdateProfileRequest) =>
+    fetchJson<ProfileItem>(`/api/profiles/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteProfile: (id: string) =>
+    fetchJson<{ ok: boolean }>(`/api/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  activateProfile: (id: string) =>
+    fetchJson<ProfileActivateResult>(`/api/profiles/${encodeURIComponent(id)}/activate`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  refreshProfile: (id: string) =>
+    fetchJson<ProfileRefreshResult>(`/api/profiles/${encodeURIComponent(id)}/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  importClashProfile: (body: ImportClashRequest) =>
+    fetchJson<ImportClashResponse>('/api/profiles/import-clash', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  profileOverrides: (id: string, signal?: AbortSignal) =>
+    fetchJson<ProfileOverride>(`/api/profiles/${encodeURIComponent(id)}/overrides`, { signal }),
+  updateProfileOverrides: (id: string, body: UpdateProfileOverrideRequest) =>
+    fetchJson<ProfileOverrideSaveResult>(`/api/profiles/${encodeURIComponent(id)}/overrides`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  /* P2-A Kernel Lifecycle & Port Control */
+  kernelStatus: (signal?: AbortSignal) =>
+    fetchJson<KernelStatusResponse>('/api/kernel/status', { signal }),
+  kernelStart: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelStop: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelRestart: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/restart', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelReload: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/reload', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelSwitchPort: (port: number) =>
+    fetchJson<KernelActionResponse>('/api/kernel/switch-port', {
+      method: 'POST',
+      body: JSON.stringify({ port, confirm: true }),
+    }),
+
+  /* P2-A System Proxy */
+  sysProxy: (signal?: AbortSignal) =>
+    fetchJson<SysProxyStatusResponse>('/api/sysproxy', { signal }),
+  setSysProxy: (body: SysProxyActionRequest) =>
+    fetchJson<SysProxyStatusResponse>('/api/sysproxy', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /* P2-A Rollback & Assets */
+  rollbackConfig: () =>
+    fetchJson<RollbackResponse>('/api/rollback', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  assetsStatus: (signal?: AbortSignal) =>
+    fetchJson<AssetsStatusResponse>('/api/assets/status', { signal }),
+  syncAssets: () =>
+    fetchJson<AssetsSyncResponse>('/api/assets/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  /* P2-A Redacted Diagnostic Bundle Export */
+  exportDiagBundle: async (): Promise<{ blob: Blob; filename: string }> => {
+    const token = await fetchSessionToken(false);
+    const res = await fetch('/api/diag/export', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Starline-CSRF': token,
+      },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      let detail = `导出诊断包失败 (${res.status})`;
+      try {
+        const body = await res.json();
+        if (body?.error) detail = body.error;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new ApiError(detail, res.status);
+    }
+    const cd = res.headers.get('Content-Disposition') ?? '';
+    const match = cd.match(/filename="?([^";]+)"?/i);
+    const filename = match?.[1] || `starline-diag-${new Date().toISOString().slice(0, 10)}.zip`;
+    const blob = await res.blob();
+    return { blob, filename };
+  },
 };
 
 /* --------------------------------------------------------------------------
