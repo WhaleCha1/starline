@@ -17,6 +17,7 @@ import (
 
 type trayWiring struct {
 	dashboardURL        string
+	dataDir             string
 	logDir              string
 	fallbackProxyURL    string
 	kernelMgr           kernel.Manager
@@ -32,7 +33,7 @@ func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 	var tray *winapp.Tray
 	tray = winapp.NewTrayWithConfig("Starline — 网络路由工作台", winapp.TrayConfig{
 		OnOpenDashboard: func() {
-			if err := winapp.OpenAppWindow(w.dashboardURL); err != nil {
+			if err := winapp.OpenNativeWindow(w.dashboardURL, w.dataDir); err != nil {
 				w.logMgr.Warn("system", fmt.Sprintf("open dashboard failed: %v", err))
 			}
 		},

@@ -159,6 +159,10 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		if opts.serveCfg.noTray {
 			return apiclient.ExitErr(apiclient.ExitBusy, "starline is already running (single-instance lock held)")
 		}
+		if winapp.ShowExistingWindow() {
+			fmt.Fprintf(opts.out, "starline already running; focused existing window\n")
+			return nil
+		}
 		fmt.Fprintf(opts.out, "starline already running; opening dashboard window\n")
 		if openErr := winapp.OpenAppWindow(dashboardURL); openErr != nil {
 			fmt.Fprintf(opts.err, "warning: failed to open dashboard window: %v\n", openErr)
@@ -582,6 +586,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if !opts.serveCfg.noTray {
 		tray = startTray(ctx, trayWiring{
 			dashboardURL:        dashboardURL,
+			dataDir:             dataDir,
 			logDir:              cfg.LogDir,
 			fallbackProxyURL:    cfg.ProxyURL,
 			kernelMgr:           kernelMgr,
@@ -597,7 +602,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	shouldOpen := opts.serveCfg.open || (!opts.serveCfg.noTray && !opts.serveCfg.silent)
 	if shouldOpen {
 		go func() {
-			if err := winapp.OpenAppWindow(dashboardURL); err != nil {
+			if err := winapp.OpenNativeWindow(dashboardURL, dataDir); err != nil {
 				logMgr.Warn("system", fmt.Sprintf("auto-open dashboard failed: %v", err))
 			}
 		}()
@@ -618,6 +623,8 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = httpSrv.Shutdown(shutdownCtx)
 	cancel()
+
+	winapp.CloseNativeWindow()
 
 	if tray != nil {
 		tray.Stop()

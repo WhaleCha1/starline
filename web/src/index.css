@@ -165,7 +165,7 @@ body {
   background-color: var(--surface-canvas);
 }
 
-/* Primary optical light layer: crisp upper-right diagonal silver-blue prism shaft spanning Topbar -> Hero -> KPI (方案 C) */
+/* Primary optical light layer: crisp upper-right diagonal silver-white prism shaft spanning Topbar -> Hero -> KPI (方案 C) */
 .starline-ambient-mesh::before {
   content: "";
   position: fixed;
@@ -174,24 +174,24 @@ body {
   pointer-events: none;
   background-image:
     linear-gradient(
-      138deg,
-      transparent 44%,
-      var(--prism-beam-halo) 50%,
+      136deg,
+      transparent 49%,
+      var(--prism-beam-halo) 52.5%,
       var(--prism-beam-core) 54.5%,
-      var(--prism-beam-core) 57%,
-      var(--prism-beam-halo) 62.5%,
-      transparent 70%
+      var(--prism-beam-core) 56%,
+      var(--prism-beam-halo) 58.2%,
+      transparent 62.5%
     ),
     linear-gradient(
-      135deg,
-      transparent 34%,
-      var(--prism-beam-accent) 49%,
-      var(--prism-beam-halo) 59%,
-      transparent 78%
+      134deg,
+      transparent 42%,
+      var(--prism-beam-accent) 52%,
+      var(--prism-beam-halo) 56%,
+      transparent 67%
     ),
-    radial-gradient(760px 580px at 96% -4%, var(--ambient-glow-1), transparent 70%);
-  mask-image: radial-gradient(148% 132% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 48%, transparent 96%);
-  -webkit-mask-image: radial-gradient(148% 132% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 48%, transparent 96%);
+    radial-gradient(620px 460px at 95% -6%, var(--ambient-glow-1), transparent 68%);
+  mask-image: radial-gradient(128% 118% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 42%, transparent 90%);
+  -webkit-mask-image: radial-gradient(128% 118% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 42%, transparent 90%);
 }
 
 /* Secondary volumetric refraction / multi-layer glacial silk ribbon layer (方案 B Light / 方案 A Aurora) */
@@ -286,23 +286,23 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 
 .starline-glass-sidebar {
   background-color: var(--surface-glass-sidebar);
-  backdrop-filter: blur(26px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(26px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(26px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
 }
 
 .starline-glass-topbar {
   background-color: var(--surface-glass-topbar);
-  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(24px) saturate(var(--glass-saturate));
-  border-bottom-color: var(--glass-rim-border);
+  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
+  border-bottom-color: var(--border-subtle);
 }
 
 .starline-glass-panel {
   position: relative;
   background-color: var(--surface-glass);
-  backdrop-filter: blur(28px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(28px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(28px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
@@ -378,8 +378,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 .starline-glass-card {
   position: relative;
   background-color: var(--surface-glass);
-  backdrop-filter: blur(22px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(22px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(22px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
@@ -393,8 +393,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 .starline-glass-overlay {
   position: relative;
   background-color: var(--surface-glass-overlay);
-  backdrop-filter: blur(30px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(30px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(30px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--glass-rim-top);
 }
@@ -434,6 +434,25 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   border-color: var(--border-default);
 }
 
+@layer components {
+  .starline-glass-control {
+    background-color: var(--surface-glass-control);
+    border: 1px solid var(--border-default);
+    -webkit-backdrop-filter: blur(12px) saturate(var(--glass-saturate));
+    backdrop-filter: blur(12px) saturate(var(--glass-saturate));
+  }
+
+  .starline-glass-control-hover:hover:not(:disabled) {
+    background-color: var(--surface-glass-control-hover);
+    border-color: var(--border-strong);
+  }
+
+  .starline-glass-control-active {
+    background-color: var(--surface-glass-control-active);
+    box-shadow: var(--seg-thumb-shadow);
+  }
+}
+
 .starline-cta-crystal {
   background-image: var(--cta-surface);
   border: 1px solid var(--cta-border);
@@ -447,8 +466,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 .starline-specular-edge {
   position: relative;
   background-color: var(--surface-glass);
-  backdrop-filter: blur(20px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(20px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(20px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
@@ -478,8 +497,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 [data-surface="solid"] .starline-glass-overlay,
 [data-surface="solid"] .starline-specular-edge,
 [data-surface="solid"] .kpi-slab {
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 [data-surface="solid"] .starline-glass-sidebar {
@@ -510,6 +529,12 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   background-color: var(--surface-raised);
 }
 
+[data-surface="solid"] .starline-glass-control {
+  background-color: var(--surface-raised);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .starline-ambient-mesh::before,
   .starline-ambient-mesh::after {
@@ -536,8 +561,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   .starline-glass-overlay,
   .starline-specular-edge,
   .kpi-slab {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .starline-glass-sidebar {
@@ -567,6 +592,12 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   .starline-glass-chip {
     background-color: var(--surface-raised);
   }
+
+  .starline-glass-control {
+    background-color: var(--surface-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 /* Subtle diagonal optical sheen strictly reserved for Home hero surface */
@@ -575,10 +606,10 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   overflow: hidden;
   background-image: linear-gradient(
     136deg,
-    transparent 34%,
-    var(--prism-beam-halo) 52%,
-    var(--prism-beam-core) 58%,
-    transparent 74%
+    transparent 42%,
+    var(--prism-beam-halo) 53%,
+    var(--prism-beam-core) 56%,
+    transparent 67%
   );
 }
 
@@ -614,8 +645,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   overflow: hidden;
   border-radius: var(--p-radius-lg);
   background-color: var(--surface-glass);
-  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(24px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
   border: 1px solid var(--glass-rim-border);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }

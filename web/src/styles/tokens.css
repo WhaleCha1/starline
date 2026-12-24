@@ -163,6 +163,9 @@
   --surface-glass-nav-active: rgba(224, 234, 248, 0.088);
   --surface-glass-chip: rgba(255, 255, 255, 0.045);
   --surface-glass-chip-hover: rgba(255, 255, 255, 0.09);
+  --surface-glass-control: rgba(18, 20, 25, 0.56);
+  --surface-glass-control-hover: rgba(34, 38, 46, 0.68);
+  --surface-glass-control-active: rgba(232, 238, 248, 0.14);
 
   /* Optical Prism Light Shaft & Directional Specular Glint */
   --glass-saturate: 145%;
@@ -171,11 +174,11 @@
   --glass-glint-peak: rgba(240, 248, 255, 0.84);
   --glass-glint-soft: rgba(190, 214, 248, 0.24);
   --glass-bg-scrim: rgba(10, 11, 14, 0.74);
-  --prism-beam-core: rgba(212, 230, 255, 0.27);
-  --prism-beam-halo: rgba(158, 190, 236, 0.105);
-  --prism-beam-accent: rgba(142, 176, 228, 0.065);
-  --ambient-glow-1: rgba(206, 226, 255, 0.16);
-  --ambient-glow-2: rgba(138, 170, 218, 0.045);
+  --prism-beam-core: rgba(232, 238, 248, 0.22);
+  --prism-beam-halo: rgba(196, 208, 228, 0.075);
+  --prism-beam-accent: rgba(182, 198, 222, 0.038);
+  --ambient-glow-1: rgba(226, 234, 246, 0.115);
+  --ambient-glow-2: rgba(176, 190, 214, 0.03);
   --glass-ribbon-1: transparent;
   --glass-ribbon-2: transparent;
   --glass-ribbon-3: transparent;
@@ -303,6 +306,9 @@
   --surface-glass-nav-active: rgba(219, 234, 254, 0.74);
   --surface-glass-chip: rgba(255, 255, 255, 0.58);
   --surface-glass-chip-hover: rgba(255, 255, 255, 0.88);
+  --surface-glass-control: rgba(255, 255, 255, 0.64);
+  --surface-glass-control-hover: rgba(255, 255, 255, 0.88);
+  --surface-glass-control-active: rgba(15, 23, 42, 0.08);
 
   /* Optical Glass Rim & Glacial Prismatic Silk Ribbons */
   --glass-saturate: 185%;
@@ -671,6 +677,9 @@
   --surface-glass-nav-active: var(--surface-selected);
   --surface-glass-chip: var(--surface-raised);
   --surface-glass-chip-hover: var(--surface-hover);
+  --surface-glass-control: var(--surface-raised);
+  --surface-glass-control-hover: var(--surface-hover);
+  --surface-glass-control-active: var(--surface-selected);
   --glass-rim-border: var(--border-default);
 }
 
@@ -687,6 +696,9 @@
     --surface-glass-nav-active: var(--surface-selected);
     --surface-glass-chip: var(--surface-raised);
     --surface-glass-chip-hover: var(--surface-hover);
+    --surface-glass-control: var(--surface-raised);
+    --surface-glass-control-hover: var(--surface-hover);
+    --surface-glass-control-active: var(--surface-selected);
     --glass-rim-border: var(--border-default);
   }
 }

@@ -1,0 +1,145 @@
+//go:build windows && amd64
+
+package winapp
+
+import (
+	"testing"
+	"unsafe"
+)
+
+func TestNativeWindowStructSizes(t *testing.T) {
+	if got := unsafe.Sizeof(winRect{}); got != 16 {
+		t.Errorf("RECT size = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(ncCalcSizeParams{}); got != 56 {
+		t.Errorf("NCCALCSIZE_PARAMS size = %d, want 56", got)
+	}
+	if got := unsafe.Sizeof(monitorInfo{}); got != 40 {
+		t.Errorf("MONITORINFO size = %d, want 40", got)
+	}
+	if got := unsafe.Sizeof(minMaxInfo{}); got != 40 {
+		t.Errorf("MINMAXINFO size = %d, want 40", got)
+	}
+	if got := unsafe.Sizeof(dwmMargins{}); got != 16 {
+		t.Errorf("MARGINS size = %d, want 16", got)
+	}
+}
+
+func TestParseWindowCommandAllowlist(t *testing.T) {
+	valid := []struct {
+		raw  string
+		cmd  string
+		edge string
+	}{
+		{`{"cmd":"drag"}`, "drag", ""},
+		{`{"cmd":"minimize"}`, "minimize", ""},
+		{`{"cmd":"toggle_maximize"}`, "toggle_maximize", ""},
+		{`{"cmd":"close"}`, "close", ""},
+		{`{"cmd":"query_state"}`, "query_state", ""},
+		{`{"cmd":"resize","edge":"n"}`, "resize", "n"},
+		{`{"cmd":"resize","edge":"se"}`, "resize", "se"},
+		{`{"cmd":"resize","edge":"nw"}`, "resize", "nw"},
+	}
+	for _, tc := range valid {
+		got, ok := parseWindowCommand(tc.raw)
+		if !ok {
+			t.Errorf("parseWindowCommand(%q) rejected, want accepted", tc.raw)
+			continue
+		}
+		if got.Cmd != tc.cmd || got.Edge != tc.edge {
+			t.Errorf("parseWindowCommand(%q) = %+v, want cmd=%q edge=%q", tc.raw, got, tc.cmd, tc.edge)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"not-json",
+		`{}`,
+		`{"cmd":"eval","code":"alert(1)"}`,
+		`{"cmd":"exec"}`,
+		`{"cmd":"resize"}`,
+		`{"cmd":"resize","edge":"center"}`,
+		`{"cmd":"resize","edge":"N"}`,
+	}
+	for _, raw := range invalid {
+		if got, ok := parseWindowCommand(raw); ok {
+			t.Errorf("parseWindowCommand(%q) accepted as %+v, want rejected", raw, got)
+		}
+	}
+}
+
+func TestResizeEdgeHitTest(t *testing.T) {
+	cases := map[string]uintptr{
+		"n":  htTop,
+		"s":  htBottom,
+		"e":  htRight,
+		"w":  htLeft,
+		"ne": htTopRight,
+		"nw": htTopLeft,
+		"se": htBottomRight,
+		"sw": htBottomLeft,
+	}
+	for edge, want := range cases {
+		got, ok := resizeEdgeHitTest(edge)
+		if !ok || got != want {
+			t.Errorf("resizeEdgeHitTest(%q) = (%d, %v), want (%d, true)", edge, got, ok, want)
+		}
+	}
+	if _, ok := resizeEdgeHitTest("invalid"); ok {
+		t.Errorf("resizeEdgeHitTest(invalid) returned ok=true")
+	}
+}
+
+func TestBridgeOriginAndURLChecks(t *testing.T) {
+	if !isAllowedBridgeOrigin("http://127.0.0.1:9099/", "http://127.0.0.1:9099") {
+		t.Errorf("expected same origin to be allowed")
+	}
+	if !isAllowedBridgeOrigin("http://127.0.0.1:9099/settings?tab=core", "http://127.0.0.1:9099") {
+		t.Errorf("expected sub-path of same origin to be allowed")
+	}
+	if isAllowedBridgeOrigin("http://127.0.0.1:9999/", "http://127.0.0.1:9099") {
+		t.Errorf("expected mismatched port to be rejected")
+	}
+	if isAllowedBridgeOrigin("https://evil.example/", "http://127.0.0.1:9099") {
+		t.Errorf("expected external origin to be rejected")
+	}
+	if isAllowedBridgeOrigin("javascript:alert(1)", "http://127.0.0.1:9099") {
+		t.Errorf("expected javascript scheme to be rejected")
+	}
+
+	if !isValidHTTPURL("http://127.0.0.1:9099") || !isValidHTTPURL("https://example.com/a") {
+		t.Errorf("expected http/https URLs to be valid")
+	}
+	for _, bad := range []string{"", "file:///C:/windows/win.ini", "javascript:alert(1)", "ms-settings:about", "http://"} {
+		if isValidHTTPURL(bad) {
+			t.Errorf("expected %q to be rejected", bad)
+		}
+	}
+}
+
+func TestScaleDPI(t *testing.T) {
+	if got := scaleDPI(1280, 96); got != 1280 {
+		t.Errorf("scaleDPI(1280, 96) = %d, want 1280", got)
+	}
+	if got := scaleDPI(1280, 144); got != 1920 {
+		t.Errorf("scaleDPI(1280, 144) = %d, want 1920", got)
+	}
+	if got := scaleDPI(960, 0); got != 960 {
+		t.Errorf("scaleDPI(960, 0) = %d, want 960", got)
+	}
+}
+
+func TestNCCalcSizeAndMinMaxInfo(t *testing.T) {
+	const fakeHWND uintptr = 0x12345678
+	if got := mainWndProc(fakeHWND, wmNCCalcSize, 1, 0); got != 0 {
+		t.Errorf("WM_NCCALCSIZE(wParam=1) = %d, want 0", got)
+	}
+
+	var mmi minMaxInfo
+	if got := mainWndProc(fakeHWND, wmGetMinMaxInfo, 0, uintptr(unsafe.Pointer(&mmi))); got != 0 {
+		t.Errorf("WM_GETMINMAXINFO = %d, want 0", got)
+	}
+	if mmi.PtMinTrackSize.X < windowMinWidth || mmi.PtMinTrackSize.Y < windowMinHeight {
+		t.Errorf("unexpected min track size: %+v", mmi.PtMinTrackSize)
+	}
+}

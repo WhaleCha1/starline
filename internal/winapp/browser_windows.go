@@ -46,6 +46,12 @@ func FindAppBrowser() string {
 // OpenAppWindow launches targetURL in an Edge/Chrome `--app=` standalone window,
 // falling back to the system default browser via ShellExecuteW.
 func OpenAppWindow(targetURL string) error {
+	return OpenBrowserAppWindow(targetURL)
+}
+
+// OpenBrowserAppWindow launches targetURL in an Edge/Chrome `--app=` standalone window,
+// falling back to the system default browser via ShellExecuteW.
+func OpenBrowserAppWindow(targetURL string) error {
 	targetURL = strings.TrimSpace(targetURL)
 	if targetURL == "" {
 		return fmt.Errorf("empty target URL")

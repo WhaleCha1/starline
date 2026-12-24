@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Tooltip from '@radix-ui/react-tooltip';
@@ -61,6 +61,8 @@ export interface SidebarProps {
   items?: ReadonlyArray<NavItemConfig>;
   proMode?: boolean;
   brandSlot?: ReactNode;
+  onHeaderDragMouseDown?: (e: ReactMouseEvent<HTMLElement>) => void;
+  onHeaderDragDoubleClick?: (e: ReactMouseEvent<HTMLElement>) => void;
   className?: string;
 }
 
@@ -181,6 +183,8 @@ function SidebarContent({
   items,
   proMode = false,
   brandSlot,
+  onHeaderDragMouseDown,
+  onHeaderDragDoubleClick,
   onNavigate,
   isMobile = false,
 }: {
@@ -191,6 +195,8 @@ function SidebarContent({
   items: ReadonlyArray<NavItemConfig>;
   proMode?: boolean;
   brandSlot?: ReactNode;
+  onHeaderDragMouseDown?: (e: ReactMouseEvent<HTMLElement>) => void;
+  onHeaderDragDoubleClick?: (e: ReactMouseEvent<HTMLElement>) => void;
   onNavigate?: () => void;
   isMobile?: boolean;
 }) {
@@ -211,10 +217,12 @@ function SidebarContent({
         aria-hidden="true"
         className="pointer-events-none absolute inset-y-0 right-0 z-base w-px bg-line/75"
       />
-      {/* Brand / Collapse header */}
+      {/* Brand / Collapse header (no bottom hairline so top band merges seamlessly) */}
       <div
+        onMouseDown={!isMobile ? onHeaderDragMouseDown : undefined}
+        onDoubleClick={!isMobile ? onHeaderDragDoubleClick : undefined}
         className={cn(
-          'flex h-[var(--layout-topbar-h)] items-center border-b border-line/50 shrink-0',
+          'flex h-[var(--layout-topbar-h)] items-center shrink-0',
           collapsed ? 'justify-center px-2' : 'justify-between px-3.5',
         )}
       >
@@ -263,7 +271,7 @@ function SidebarContent({
       {/* Navigation groups */}
       <nav
         aria-label={t('nav.mainAria')}
-        className="flex flex-1 min-h-0 flex-col overflow-y-auto px-2.5 py-4 gap-5"
+        className="flex flex-1 min-h-0 flex-col overflow-y-auto px-2.5 py-2.5"
       >
         <div className="space-y-1">
           {primary.map((item) => (
@@ -279,22 +287,27 @@ function SidebarContent({
         </div>
 
         {troubleshoot.length > 0 && (
-          <div className="space-y-1 pt-2 border-t border-line/40">
-            {troubleshoot.map((item) => (
-              <NavRow
-                key={item.to}
-                item={item}
-                collapsed={collapsed}
-                badge={resolveBadge(item)}
-                badgeTitle={badgeTitles?.[item.to] ?? item.badgeTitle}
-                onNavigate={onNavigate}
-              />
-            ))}
-          </div>
+          <>
+            <div className="my-2 mx-2.5 h-px bg-line-subtle shrink-0" role="separator" />
+            <div className="space-y-1">
+              {troubleshoot.map((item) => (
+                <NavRow
+                  key={item.to}
+                  item={item}
+                  collapsed={collapsed}
+                  badge={resolveBadge(item)}
+                  badgeTitle={badgeTitles?.[item.to] ?? item.badgeTitle}
+                  onNavigate={onNavigate}
+                />
+              ))}
+            </div>
+          </>
         )}
 
         {proItems.length > 0 && (
-          <div className="space-y-1">
+          <>
+            <div className="my-2 mx-2.5 h-px bg-line-subtle shrink-0" role="separator" />
+            <div className="space-y-1">
             {!collapsed && (
               <button
                 type="button"
@@ -321,7 +334,8 @@ function SidebarContent({
                   onNavigate={onNavigate}
                 />
               ))}
-          </div>
+            </div>
+          </>
         )}
       </nav>
 
@@ -354,6 +368,8 @@ export function Sidebar({
   items = DEFAULT_NAV_ITEMS,
   proMode = false,
   brandSlot,
+  onHeaderDragMouseDown,
+  onHeaderDragDoubleClick,
   className,
 }: SidebarProps) {
   const { t } = useI18n();
@@ -378,6 +394,8 @@ export function Sidebar({
           items={items}
           proMode={proMode}
           brandSlot={brandSlot}
+          onHeaderDragMouseDown={onHeaderDragMouseDown}
+          onHeaderDragDoubleClick={onHeaderDragDoubleClick}
         />
       </aside>
 

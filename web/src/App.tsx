@@ -29,6 +29,12 @@ import { I18nProvider, useI18n, type TranslationKey } from './i18n';
 import { usePreferences } from './lib/preferences';
 import { formatTimeShort, formatUptime } from './lib/format';
 import {
+  handleDragDoubleClick,
+  handleDragMouseDown,
+  useNativeWindow,
+  type WindowResizeEdge,
+} from './lib/nativeWindow';
+import {
   Button,
   CommandPalette,
   ConfirmAction,
@@ -40,6 +46,7 @@ import {
   sysProxyNeedsRecovery,
   type NavBadgeState,
   type StatusPillState,
+  type TopbarWindowControls,
 } from './components/ui';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { HomePage } from './pages/HomePage';
@@ -133,11 +140,25 @@ function useNowTicker(intervalMs = 1000) {
   return now;
 }
 
+const RESIZE_HANDLES: ReadonlyArray<{ edge: WindowResizeEdge; className: string }> = [
+  { edge: 'n', className: 'top-0 left-[6px] right-[6px] h-[6px] cursor-ns-resize' },
+  { edge: 's', className: 'bottom-0 left-[6px] right-[6px] h-[6px] cursor-ns-resize' },
+  { edge: 'w', className: 'left-0 top-[6px] bottom-[6px] w-[6px] cursor-ew-resize' },
+  { edge: 'e', className: 'right-0 top-[6px] bottom-[6px] w-[6px] cursor-ew-resize' },
+  { edge: 'nw', className: 'top-0 left-0 h-[6px] w-[6px] cursor-nwse-resize' },
+  { edge: 'ne', className: 'top-0 right-0 h-[6px] w-[6px] cursor-nesw-resize' },
+  { edge: 'sw', className: 'bottom-0 left-0 h-[6px] w-[6px] cursor-nesw-resize' },
+  { edge: 'se', className: 'bottom-0 right-0 h-[6px] w-[6px] cursor-nwse-resize' },
+];
+
 function WorkspaceShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const nowMs = useNowTicker(1000);
   const { t } = useI18n();
+  const nativeWindow = useNativeWindow();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const [topbarScrolled, setTopbarScrolled] = useState(false);
   const {
     theme,
     effectiveTheme,
@@ -253,6 +274,14 @@ function WorkspaceShell() {
       setJumpCliffFlag(false);
     }
   }, [location.pathname, jumpCliffFlag]);
+
+  // Reset scroll state on route change so Topbar opens transparently at page top
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+    setTopbarScrolled(false);
+  }, [location.pathname]);
 
   // Poll health, runtime, kernel, sysproxy, profiles, active conns, proxies, and probes
   useEffect(() => {
@@ -594,15 +623,52 @@ function WorkspaceShell() {
     [sysProxy, mixedProxyUrl],
   );
   const pageTitle = t(ROUTE_TITLE_KEYS[location.pathname] ?? 'nav.home');
+  const windowControls = useMemo<TopbarWindowControls | undefined>(() => {
+    if (!nativeWindow.isNative) return undefined;
+    return {
+      maximized: nativeWindow.maximized,
+      onMinimize: nativeWindow.minimize,
+      onToggleMaximize: nativeWindow.toggleMaximize,
+      onClose: nativeWindow.closeToTray,
+      onDragMouseDown: handleDragMouseDown,
+      onDragDoubleClick: handleDragDoubleClick,
+    };
+  }, [
+    nativeWindow.isNative,
+    nativeWindow.maximized,
+    nativeWindow.minimize,
+    nativeWindow.toggleMaximize,
+    nativeWindow.closeToTray,
+  ]);
 
   return (
-    <div className="flex h-screen w-full overflow-hidden starline-ambient-mesh text-text">
+    <div className="relative flex h-screen w-full overflow-hidden starline-ambient-mesh text-text">
+      {nativeWindow.isNative && !nativeWindow.maximized && (
+        <div className="pointer-events-none fixed inset-0 z-toast" aria-hidden="true">
+          {RESIZE_HANDLES.map(({ edge, className }) => (
+            <div
+              key={edge}
+              data-no-drag
+              onMouseDown={(e) => {
+                if (e.button === 0) {
+                  e.preventDefault();
+                  nativeWindow.startResize(edge);
+                }
+              }}
+              className={`pointer-events-auto fixed ${className}`}
+            />
+          ))}
+        </div>
+      )}
+
       <Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={toggleSidebar}
         mobileOpen={mobileMenuOpen}
         onMobileOpenChange={setMobileMenuOpen}
         proMode={proMode}
+        onHeaderDragMouseDown={nativeWindow.isNative ? handleDragMouseDown : undefined}
+        onHeaderDragDoubleClick={nativeWindow.isNative ? handleDragDoubleClick : undefined}
         badges={navBadges}
         badgeTitles={{
           '/diagnostics': t('nav.badge.probeRunning'),
@@ -612,11 +678,13 @@ function WorkspaceShell() {
         }}
       />
 
-      <div className="flex flex-1 flex-col min-w-0 overflow-y-auto">
+      <div className="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden">
         <Topbar
           title={pageTitle}
           status={statusState}
           statusLabel={statusLabel}
+          scrolled={topbarScrolled}
+          windowControls={windowControls}
           sysProxyEnabled={sysProxyInfo.state === 'self'}
           sysProxyOwnership={sysProxyInfo.state}
           sysProxyServer={sysProxyInfo.actualServer}
@@ -631,8 +699,15 @@ function WorkspaceShell() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
 
-        <main className="flex flex-1 flex-col py-4 sm:py-5">
-          <PageShell className="flex flex-1 flex-col gap-5">
+        <main
+          ref={mainRef}
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 8;
+            setTopbarScrolled((prev) => (prev === next ? prev : next));
+          }}
+          className="flex flex-1 flex-col min-h-0 overflow-y-auto py-3.5 sm:py-4"
+        >
+          <PageShell className="flex flex-1 flex-col gap-4">
             {safeTheme && (
               <StatusBanner
                 tone="info"
@@ -829,7 +904,7 @@ function WorkspaceShell() {
               </Routes>
             </Suspense>
 
-            <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-5 text-micro text-text-faint font-mono tabular-nums">
+            <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-1 pt-3 text-micro text-text-faint font-mono tabular-nums">
               <span>
                 {t('footer.stats', {
                   version: health?.version ?? '—',

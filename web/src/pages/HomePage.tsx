@@ -536,13 +536,13 @@ export function HomePage({
     : heroState.summary;
 
   return (
-    <div className="space-y-4 min-w-0">
+    <div className="space-y-3.5 min-w-0">
       {/* Starline Orbital Hero Status Card (optical glass surface, graceful solid fallback) */}
       <section
         role="status"
         aria-live="polite"
         className={cn(
-          'starline-hero-card starline-glass-panel starline-glint-strong rounded-xl border p-6 min-w-0 space-y-5',
+          'starline-hero-card starline-glass-panel starline-glint-strong rounded-xl border p-4 sm:px-5 sm:py-4 min-w-0 space-y-3',
           heroState.tone === 'warn' && 'border-warn-border',
           heroState.tone === 'err' && 'border-err-border',
         )}
@@ -708,7 +708,7 @@ export function HomePage({
         )}
 
         {/* Band 3: Slim horizontal utility strip (TUN + anomaly notice + terminal env) */}
-        <div className="relative z-base flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3.5">
+        <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-2.5">
           <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
             {serviceAvailable ? (
               <div className="inline-flex min-h-7 items-center gap-2 text-xs">
@@ -908,6 +908,7 @@ export function HomePage({
       {/* 3-cell Telemetry KPI Slab (system proxy lives solely in Topbar) */}
       <KpiSlab
         columns={3}
+        className="[&_.kpi-cell]:py-3.5"
         loading={loading && !overview}
         items={[
           {
@@ -961,7 +962,7 @@ export function HomePage({
       />
 
       {/* Full-width Quick Line Switch */}
-      <Panel className="starline-glint-soft h-auto gap-3" padding="md">
+      <Panel className="starline-glint-soft h-auto gap-2.5" padding="md">
         <PanelHeader
           icon={<GitBranch className="h-4 w-4" />}
           title={t('home.quickSwitch.title')}
@@ -980,7 +981,7 @@ export function HomePage({
 
         {/* Quick pills for primary measured business group (pinned nodes first) */}
         {showPrimaryQuickCard && primaryGroup && (
-          <div className="space-y-3 rounded-lg starline-glass-trough p-3.5">
+          <div className="space-y-2.5 rounded-lg starline-glass-trough p-3">
             <div className="flex items-center justify-between gap-2 text-xs text-text-3">
               <button
                 type="button"
@@ -1122,7 +1123,7 @@ export function HomePage({
                   <button
                     type="button"
                     onClick={() => navigate(`/proxies?group=${encodeURIComponent(g.name)}`)}
-                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2.5 py-3 text-left hover:bg-hover/35 transition-colors cursor-pointer min-w-0"
+                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2.5 py-2 text-left hover:bg-hover/35 transition-colors cursor-pointer min-w-0"
                   >
                     <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
                       <span

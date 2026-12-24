@@ -1,6 +1,6 @@
-import type { ReactNode } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import * as Switch from '@radix-ui/react-switch';
-import { Loader2, Menu, Search } from 'lucide-react';
+import { Copy, Loader2, Menu, Minus, Search, Square, X } from 'lucide-react';
 import type { ProxyMode, SysProxyStatusResponse } from '../../types';
 import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
@@ -61,10 +61,21 @@ export function sysProxyNeedsRecovery(
   return true;
 }
 
+export interface TopbarWindowControls {
+  maximized: boolean;
+  onMinimize: () => void;
+  onToggleMaximize: () => void;
+  onClose: () => void;
+  onDragMouseDown: (e: ReactMouseEvent<HTMLElement>) => void;
+  onDragDoubleClick: (e: ReactMouseEvent<HTMLElement>) => void;
+}
+
 export interface TopbarProps {
   title: string;
   status: StatusPillState;
   statusLabel?: string;
+  scrolled?: boolean;
+  windowControls?: TopbarWindowControls;
   sysProxyEnabled?: boolean;
   sysProxyOwnership?: SysProxyOwnership;
   sysProxyServer?: string;
@@ -85,6 +96,8 @@ export function Topbar({
   title,
   status,
   statusLabel,
+  scrolled = false,
+  windowControls,
   sysProxyEnabled = false,
   sysProxyOwnership,
   sysProxyServer,
@@ -100,7 +113,8 @@ export function Topbar({
   extraRight,
   className,
 }: TopbarProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en-US';
   const effectiveOwnership: SysProxyOwnership =
     sysProxyOwnership ?? (sysProxyEnabled ? 'self' : 'off');
   const isSelfActive = effectiveOwnership === 'self';
@@ -114,19 +128,30 @@ export function Topbar({
 
   return (
     <header
+      onMouseDown={windowControls?.onDragMouseDown}
+      onDoubleClick={windowControls?.onDragDoubleClick}
       className={cn(
-        'sticky top-0 z-sticky h-[var(--layout-topbar-h)] border-b border-line-subtle starline-glass-topbar shrink-0',
+        'sticky top-0 z-sticky flex h-[var(--layout-topbar-h)] shrink-0 items-center transition-[background-color,border-color,backdrop-filter] duration-200',
+        scrolled
+          ? 'starline-glass-topbar border-b border-line-subtle'
+          : 'bg-transparent border-b border-transparent backdrop-blur-none',
+        windowControls && 'select-none',
         className,
       )}
     >
-      <PageShell className="flex h-full items-center justify-between gap-3">
+      <PageShell
+        className={cn(
+          'flex h-full flex-1 items-center justify-between gap-3',
+          windowControls && 'pr-1.5 sm:pr-2',
+        )}
+      >
         <div className="flex items-center gap-2.5 min-w-0">
           {onOpenMobileMenu && (
             <button
               type="button"
               onClick={onOpenMobileMenu}
               aria-label={t('nav.openMenu')}
-              className="inline-flex md:hidden h-7 w-7 items-center justify-center rounded-md border border-line-subtle bg-overlay/25 shadow-inset-highlight text-text-2 hover:text-text hover:border-line-strong hover:bg-hover/45 transition-colors cursor-pointer shrink-0"
+              className="inline-flex md:hidden h-7 w-7 items-center justify-center rounded-md starline-glass-control starline-glass-control-hover text-text-2 hover:text-text transition-colors cursor-pointer shrink-0"
             >
               <Menu className="h-4 w-4" />
             </button>
@@ -147,18 +172,18 @@ export function Topbar({
           />
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {extraRight}
 
           {onToggleSysProxy && (
             <div
               className={cn(
-                'inline-flex items-center gap-2 h-7 rounded-md border px-2.5 text-xs font-medium shadow-inset-highlight transition-colors',
+                'inline-flex items-center gap-2 h-7 rounded-md px-2.5 text-xs font-medium starline-glass-control transition-colors',
                 isSelfActive
-                  ? 'border-accent-border/65 bg-accent-soft/45 text-accent'
+                  ? 'border-accent-border/45 bg-accent-soft/25 text-accent'
                   : isExternalActive
-                    ? 'border-warn-border/35 bg-warn-soft/20 text-warn'
-                    : 'border-line-subtle bg-overlay/25 text-text-2',
+                    ? 'border-warn-border/40 bg-warn-soft/15 text-warn'
+                    : 'text-text-2',
                 !sysProxySupported && 'opacity-55',
               )}
               title={
@@ -217,7 +242,7 @@ export function Topbar({
                     'inline-flex h-4 w-7 items-center rounded-full border transition-colors',
                     isSelfActive
                       ? 'bg-accent border-accent-border'
-                      : 'bg-overlay/45 border-line-strong/60',
+                      : 'bg-overlay/45 border-line-strong/55',
                   )}
                 >
                   <Switch.Thumb
@@ -244,6 +269,7 @@ export function Topbar({
                 onChange={onModeChange}
                 disabled={modePending || modeDisabled}
                 size="sm"
+                variant="glass"
                 ariaLabel={t('topbar.mode.aria')}
               />
             </div>
@@ -254,17 +280,76 @@ export function Topbar({
               type="button"
               onClick={onOpenCommand}
               aria-label={t('topbar.commandAria')}
-              className="inline-flex items-center gap-1.5 h-7 rounded-md border border-line-subtle bg-overlay/25 shadow-inset-highlight px-2.5 text-micro text-text-2 hover:border-line-strong hover:bg-hover/45 hover:text-text transition-colors cursor-pointer whitespace-nowrap"
+              title={t('topbar.commandAria')}
+              className="inline-flex items-center gap-1.5 h-7 rounded-md starline-glass-control starline-glass-control-hover px-2 text-micro text-text-2 hover:text-text transition-colors cursor-pointer whitespace-nowrap"
             >
               <Search className="h-3.5 w-3.5 text-text-3 shrink-0" />
-              <span className="hidden lg:inline">{t('topbar.command')}</span>
-              <kbd className="hidden sm:inline rounded-sm bg-canvas/30 border border-line-subtle px-1 py-0 font-mono text-micro text-text-3">
+              <kbd className="hidden sm:inline rounded-sm bg-canvas/25 border border-line-subtle px-1 py-0 font-mono text-micro leading-4 text-text-3">
                 Ctrl K
               </kbd>
             </button>
           )}
         </div>
       </PageShell>
+
+      {windowControls && (
+        <div
+          className="inline-flex items-center pr-2 shrink-0"
+          data-no-drag
+        >
+          <span
+            className="h-3.5 w-px bg-line-subtle mx-1 shrink-0"
+            aria-hidden="true"
+          />
+          <button
+            type="button"
+            onClick={windowControls.onMinimize}
+            aria-label={isEn ? 'Minimize window' : '最小化窗口'}
+            title={isEn ? 'Minimize' : '最小化'}
+            className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-hover/45 hover:text-text transition-colors cursor-pointer"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={windowControls.onToggleMaximize}
+            aria-label={
+              windowControls.maximized
+                ? isEn
+                  ? 'Restore window'
+                  : '还原窗口'
+                : isEn
+                  ? 'Maximize window'
+                  : '最大化窗口'
+            }
+            title={
+              windowControls.maximized
+                ? isEn
+                  ? 'Restore'
+                  : '还原'
+                : isEn
+                  ? 'Maximize'
+                  : '最大化'
+            }
+            className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-hover/45 hover:text-text transition-colors cursor-pointer"
+          >
+            {windowControls.maximized ? (
+              <Copy className="h-3 w-3" />
+            ) : (
+              <Square className="h-3 w-3" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={windowControls.onClose}
+            aria-label={isEn ? 'Close to system tray' : '关闭至系统托盘'}
+            title={isEn ? 'Close to tray' : '关闭至托盘'}
+            className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-err-soft/90 hover:text-err transition-colors cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </header>
   );
 }

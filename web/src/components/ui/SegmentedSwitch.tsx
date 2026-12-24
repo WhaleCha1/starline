@@ -16,6 +16,7 @@ export interface SegmentedSwitchProps<T extends string> {
   onChange: (value: T) => void;
   ariaLabel: string;
   size?: 'sm' | 'md';
+  variant?: 'default' | 'glass';
   disabled?: boolean;
   className?: string;
 }
@@ -26,15 +27,18 @@ export function SegmentedSwitch<T extends string>({
   onChange,
   ariaLabel,
   size = 'md',
+  variant = 'default',
   disabled = false,
   className,
 }: SegmentedSwitchProps<T>) {
+  const isGlass = variant === 'glass';
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex items-center gap-0.5 rounded-md seg-track p-0.5 shrink-0',
+        'inline-flex items-center gap-0.5 rounded-md p-0.5 shrink-0',
+        isGlass ? 'starline-glass-control h-7' : 'seg-track',
         className,
       )}
     >
@@ -56,9 +60,13 @@ export function SegmentedSwitch<T extends string>({
             }}
             className={cn(
               'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium transition-[background-color,color,box-shadow] duration-150 whitespace-nowrap shrink-0 cursor-pointer',
-              size === 'sm' ? 'h-6 px-2 text-micro' : 'h-7 px-2.5 text-xs',
+              isGlass
+                ? 'h-full px-2 text-micro'
+                : size === 'sm'
+                  ? 'h-6 px-2 text-micro'
+                  : 'h-7 px-2.5 text-xs',
               selected
-                ? 'seg-thumb text-text'
+                ? cn(isGlass ? 'starline-glass-control-active' : 'seg-thumb', 'text-text')
                 : 'text-text-2 hover:text-text',
               isDisabled && 'opacity-50 cursor-not-allowed hover:text-text-2',
             )}
