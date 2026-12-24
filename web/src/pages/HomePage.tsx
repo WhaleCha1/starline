@@ -85,7 +85,7 @@ function HeroOrbitMotif() {
       viewBox="0 0 360 180"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className="pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[55%] opacity-90"
+      className="pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[52%] opacity-60"
       aria-hidden="true"
     >
       <circle
@@ -439,14 +439,34 @@ export function HomePage({
     heroState.primaryAction === 'start' &&
     Boolean(coexistence?.conflict_detected && coexistence.suggested_parallel_port > 0);
 
+  const conflictTags = useMemo(() => {
+    if (!coexistence?.conflict_detected) return [];
+    const tags: string[] = [];
+    if (coexistence.port_in_use) tags.push(`端口 ${coexistence.default_port}`);
+    if (coexistence.has_wintun_adapter) tags.push('虚拟网卡 (TUN)');
+    if (coexistence.external_sysproxy) tags.push('系统代理');
+    if (tags.length === 0 && (coexistence.external_kernels?.length ?? 0) > 0) {
+      tags.push('外部代理进程');
+    }
+    return tags;
+  }, [coexistence]);
+
+  const externalTunConflict = Boolean(
+    !mihomoConnected && coexistence?.conflict_detected && coexistence.has_wintun_adapter,
+  );
+
+  const heroSubtitle = showParallelTrial
+    ? '检测到本机正在运行其他代理，建议在独立端口并行试用，不修改系统代理与 TUN，互不干扰。'
+    : heroState.summary;
+
   return (
     <div className="space-y-4 min-w-0">
-      {/* Starline Orbital Hero Status Card */}
+      {/* Starline Orbital Hero Status Card (banded full-width layout) */}
       <section
         role="status"
         aria-live="polite"
         className={cn(
-          'starline-hero-card rounded-xl border bg-raised shadow-card p-5 sm:p-6 min-w-0 space-y-4',
+          'starline-hero-card rounded-xl border bg-raised shadow-card p-5 min-w-0 space-y-4',
           heroState.tone === 'warn' && 'border-warn-border',
           heroState.tone === 'err' && 'border-err-border',
           heroState.tone !== 'warn' && heroState.tone !== 'err' && 'border-line',
@@ -454,27 +474,28 @@ export function HomePage({
       >
         <HeroOrbitMotif />
 
+        {/* Band 1: Header row (status + title + primary action) */}
         <div className="relative z-base flex flex-wrap items-start justify-between gap-4 min-w-0">
-          <div className="space-y-2 min-w-0 flex-1">
+          <div className="space-y-1.5 min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span
-                className={cn('h-2.5 w-2.5 rounded-full shrink-0', heroState.beaconClass)}
+                className={cn('h-2 w-2 rounded-full shrink-0', heroState.beaconClass)}
                 aria-hidden="true"
               />
-              <Badge
-                tone={
-                  heroState.tone === 'ok'
-                    ? 'accent'
-                    : heroState.tone === 'warn'
-                      ? 'warn'
-                      : heroState.tone === 'err'
-                        ? 'err'
-                        : 'neutral'
-                }
-                size="xs"
-              >
-                {heroState.badgeText}
-              </Badge>
+              {heroState.tone !== 'offline' && (
+                <Badge
+                  tone={
+                    heroState.tone === 'ok'
+                      ? 'accent'
+                      : heroState.tone === 'warn'
+                        ? 'warn'
+                        : 'err'
+                  }
+                  size="xs"
+                >
+                  {heroState.badgeText}
+                </Badge>
+              )}
               <Badge tone="neutral" mono size="xs">
                 {modeLabel}
               </Badge>
@@ -485,200 +506,233 @@ export function HomePage({
               )}
             </div>
 
-            <h2 className="text-title font-semibold text-text cjk-label">
+            <h2 className="text-heading font-semibold text-text cjk-label">
               {heroState.title}
             </h2>
 
-            {heroState.summary && (
-              <p className="text-xs text-text-2 leading-relaxed max-w-[600px]">
-                {heroState.summary}
+            {heroSubtitle && (
+              <p className="text-xs text-text-2 leading-relaxed max-w-[68ch]">
+                {heroSubtitle}
               </p>
             )}
-
-            {portAutoShifted && (
-              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg bg-info-soft/55 px-3 py-2 text-xs text-text-2 max-w-[680px]">
-                <div className="flex items-start gap-2 min-w-0 flex-1">
-                  <Info className="h-4 w-4 text-info shrink-0 mt-0.5" />
-                  <span className="leading-relaxed">
-                    首选端口{' '}
-                    <code className="font-mono font-medium text-text tabular-nums">
-                      {preferredPort}
-                    </code>{' '}
-                    正被其他程序占用，已自动在{' '}
-                    <code className="font-mono font-medium text-text tabular-nums">
-                      {currentMixedPort}
-                    </code>{' '}
-                    并行运行（不影响现有代理）。
-                  </span>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  loading={restorePortBusy}
-                  onClick={() => void handleRestorePreferredPort()}
-                  className="h-7 shrink-0 px-2.5 text-xs"
-                >
-                  <ArrowLeftRight className="h-3 w-3" />
-                  切回 {preferredPort}
-                </Button>
-              </div>
-            )}
-
-            {showParallelTrial && coexistence && (
-              <div className="flex items-start gap-2.5 rounded-lg bg-warn-soft/45 px-3 py-2 text-xs text-text-2 max-w-[640px]">
-                <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-medium text-text">{coexistence.summary}</div>
-                  <p className="text-xs text-text-3 leading-relaxed">
-                    独立端口并行试用会将托管内核切至空闲端口{' '}
-                    <span className="font-mono font-medium text-accent tabular-nums">
-                      {coexistence.suggested_parallel_port}
-                    </span>{' '}
-                    并启动，不开启系统代理或 TUN，不影响当前运行的 Clash Verge。
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* Human-readable 24h stability summary line */}
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => navigate('/diagnostics?tab=connections')}
-                className="inline-flex min-h-6 items-center gap-1.5 text-text-2 hover:text-accent transition-colors cursor-pointer"
-              >
-                <Activity className="h-3.5 w-3.5 text-accent shrink-0" />
-                <span className="tabular-nums">
-                  {todayAnomaly > 0
-                    ? `近 24h 长连接异常中断 ${todayAnomaly} 次`
-                    : '近 24h 长连接异常中断 0 次'}
-                </span>
-                <span className="text-accent font-medium">查详情</span>
-                <ArrowRight className="h-3 w-3 text-accent" />
-              </button>
-              {todayIdleRecycle > 0 && (
-                <span className="text-xs text-text-faint tabular-nums">
-                  另含 {todayIdleRecycle} 次正常空闲回收
-                </span>
-              )}
-            </div>
-
-            {/* P2-B TUN quick status / toggle */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {serviceAvailable ? (
-                <div className="inline-flex items-center gap-2 rounded-lg bg-sunken px-2.5 py-1">
-                  <Shield className={cn('h-3.5 w-3.5 shrink-0', tunEnabled ? 'text-accent' : 'text-text-3')} />
-                  <label
-                    htmlFor="home-tun-switch"
-                    className={cn(
-                      'text-xs font-medium text-text',
-                      !tunPending && onToggleTun ? 'cursor-pointer' : 'cursor-not-allowed opacity-70',
-                    )}
-                  >
-                    TUN 增强模式
-                  </label>
-                  <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
-                    <Switch.Root
-                      id="home-tun-switch"
-                      checked={tunEnabled}
-                      disabled={tunPending || !onToggleTun}
-                      onCheckedChange={(checked) => {
-                        if (onToggleTun) void onToggleTun(checked);
-                      }}
-                      aria-label="TUN 增强模式"
-                      className={cn(
-                        'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
-                        tunEnabled
-                          ? 'bg-accent border-accent-border'
-                          : 'bg-raised border-line-strong',
-                      )}
-                    >
-                      <Switch.Thumb
-                        className={cn(
-                          'block h-3 w-3 rounded-full shadow-card transition-transform',
-                          tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                        )}
-                      />
-                    </Switch.Root>
-                  </span>
-                  <span className="font-mono text-xs text-text-3">
-                    {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
-                  </span>
-                </div>
-              ) : canOneClickInstall ? (
-                <button
-                  type="button"
-                  onClick={() => navigate('/settings#service-tun')}
-                  className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-lg bg-accent-soft/65 px-2.5 py-1.5 text-xs text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
-                  <span className="font-medium text-text">启用 TUN 增强模式</span>
-                  <span className="inline-flex items-center gap-1 font-medium text-accent">
-                    <span>一键安装服务</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </span>
-                </button>
-              ) : (
-                <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-lg bg-sunken/70 px-2.5 py-1.5 text-xs text-text-faint">
-                  <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
-                  <span>TUN 增强模式（需安装服务）</span>
-                  <button
-                    type="button"
-                    onClick={() => navigate('/settings#service-tun')}
-                    className="inline-flex min-h-6 items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
-                  >
-                    <span>设置 → 服务与 TUN</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </button>
-                </div>
-              )}
-            </div>
           </div>
 
           <div className="relative z-base flex flex-wrap items-center gap-2 shrink-0">
-            <Button
-              variant="solid"
-              size="md"
-              loading={probePending || actionBusy}
-              disabled={parallelBusy}
-              onClick={() => void handlePrimaryHeroAction()}
-            >
-              {heroState.primaryAction === 'recover' ? (
-                <RotateCcw className="h-3.5 w-3.5" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-              {heroState.primaryAction === 'wizard'
-                ? '开始 2 步配置'
-                : heroState.primaryAction === 'recover'
-                  ? '一键恢复网络'
-                  : heroState.primaryAction === 'start'
-                    ? '启动内核'
-                    : '一键连通性检测'}
-            </Button>
-
-            {showParallelTrial && coexistence && (
+            {showParallelTrial && coexistence ? (
+              <>
+                <Button
+                  variant="solid"
+                  size="md"
+                  loading={parallelBusy}
+                  disabled={probePending || actionBusy}
+                  onClick={() => void handleStartParallelTrial()}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  并行试用 ({coexistence.suggested_parallel_port})
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  loading={actionBusy}
+                  disabled={parallelBusy}
+                  onClick={() => void handlePrimaryHeroAction()}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  直接启动
+                </Button>
+              </>
+            ) : (
               <Button
-                variant="secondary"
+                variant="solid"
                 size="md"
-                loading={parallelBusy}
-                disabled={probePending || actionBusy}
-                onClick={() => void handleStartParallelTrial()}
+                loading={probePending || actionBusy}
+                disabled={parallelBusy}
+                onClick={() => void handlePrimaryHeroAction()}
               >
-                <Layers className="h-3.5 w-3.5 text-accent" />
-                独立端口并行试用 ({coexistence.suggested_parallel_port})
+                {heroState.primaryAction === 'recover' ? (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                {heroState.primaryAction === 'wizard'
+                  ? '开始 2 步配置'
+                  : heroState.primaryAction === 'recover'
+                    ? '一键恢复网络'
+                    : heroState.primaryAction === 'start'
+                      ? '启动内核'
+                      : '一键连通性检测'}
               </Button>
             )}
+          </div>
+        </div>
 
+        {/* Band 2: Full-width contextual banners (never squeezed beside CTA buttons) */}
+        {portAutoShifted && (
+          <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 rounded-md bg-info-soft/55 px-3 py-2 text-xs text-text-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <Info className="h-4 w-4 text-info shrink-0" />
+              <span className="leading-relaxed">
+                首选端口{' '}
+                <code className="font-mono font-medium text-text tabular-nums">
+                  {preferredPort}
+                </code>{' '}
+                正被其他程序占用，已自动在{' '}
+                <code className="font-mono font-medium text-text tabular-nums">
+                  {currentMixedPort}
+                </code>{' '}
+                并行运行（不影响现有代理）。
+              </span>
+            </div>
             <Button
               variant="secondary"
-              size="md"
-              onClick={() => setEnvModalOpen(true)}
+              size="xs"
+              loading={restorePortBusy}
+              onClick={() => void handleRestorePreferredPort()}
+              className="h-7 shrink-0 px-2.5 text-xs"
             >
-              <Terminal className="h-3.5 w-3.5 text-accent" />
-              终端代理命令
+              <ArrowLeftRight className="h-3 w-3" />
+              切回 {preferredPort}
             </Button>
           </div>
+        )}
+
+        {showParallelTrial && coexistence && (
+          <div className="relative z-base rounded-md bg-warn-soft/45 px-3 py-2.5 text-xs text-text-2 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="h-4 w-4 text-warn shrink-0" />
+                <span className="font-medium text-text">
+                  已检测到其他代理占用：{conflictTags.join(' · ')}
+                </span>
+              </div>
+              <span className="font-mono text-xs text-text-3 tabular-nums shrink-0">
+                推荐并行端口 {coexistence.suggested_parallel_port}
+              </span>
+            </div>
+            {coexistence.summary && (
+              <details className="text-xs text-text-3">
+                <summary className="cursor-pointer select-none hover:text-text-2 w-fit">
+                  查看检测详情
+                </summary>
+                <p className="mt-1.5 leading-relaxed text-text-3">
+                  {coexistence.summary}
+                </p>
+              </details>
+            )}
+          </div>
+        )}
+
+        {/* Band 3: Full-width balanced utility footer (TUN status + anomaly alert if >0 + terminal env) */}
+        <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            {serviceAvailable ? (
+              <div className="inline-flex items-center gap-2 rounded-md bg-sunken px-2.5 py-1">
+                <Shield className={cn('h-3.5 w-3.5 shrink-0', tunEnabled ? 'text-accent' : 'text-text-3')} />
+                <label
+                  htmlFor="home-tun-switch"
+                  className={cn(
+                    'text-xs font-medium text-text',
+                    !tunPending && onToggleTun ? 'cursor-pointer' : 'cursor-not-allowed opacity-70',
+                  )}
+                >
+                  TUN 增强模式
+                </label>
+                <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
+                  <Switch.Root
+                    id="home-tun-switch"
+                    checked={tunEnabled}
+                    disabled={tunPending || !onToggleTun}
+                    onCheckedChange={(checked) => {
+                      if (onToggleTun) void onToggleTun(checked);
+                    }}
+                    aria-label="TUN 增强模式"
+                    className={cn(
+                      'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
+                      tunEnabled
+                        ? 'bg-accent border-accent-border'
+                        : 'bg-raised border-line-strong',
+                    )}
+                  >
+                    <Switch.Thumb
+                      className={cn(
+                        'block h-3 w-3 rounded-full shadow-card transition-transform',
+                        tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                      )}
+                    />
+                  </Switch.Root>
+                </span>
+                <span className="font-mono text-xs text-text-3">
+                  {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
+                </span>
+              </div>
+            ) : externalTunConflict ? (
+              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-3">
+                <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
+                <span>检测到外部 TUN，并行试用暂不接管</span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings#service-tun')}
+                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
+                >
+                  <span>服务设置</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              </div>
+            ) : canOneClickInstall ? (
+              <button
+                type="button"
+                onClick={() => navigate('/settings#service-tun')}
+                className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-accent-soft/65 px-2.5 py-1 text-xs text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
+                <span className="font-medium text-text">TUN 增强模式</span>
+                <span className="inline-flex items-center gap-1 font-medium text-accent">
+                  <span>一键安装服务</span>
+                  <ArrowRight className="h-3 w-3" />
+                </span>
+              </button>
+            ) : (
+              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-md bg-sunken/70 px-2.5 py-1 text-xs text-text-faint">
+                <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
+                <span>TUN 增强模式（需安装服务）</span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings#service-tun')}
+                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+                >
+                  <span>设置</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {todayAnomaly > 0 && (
+              <button
+                type="button"
+                onClick={() => navigate('/diagnostics?tab=connections')}
+                className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-warn-soft/55 px-2.5 py-1 text-xs text-warn hover:bg-warn-soft transition-colors cursor-pointer"
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0" />
+                <span className="tabular-nums">近 24h 异常中断 {todayAnomaly} 次</span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            )}
+            {todayAnomaly === 0 && todayIdleRecycle > 0 && (
+              <span className="text-xs text-text-faint tabular-nums">
+                近 24h 含 {todayIdleRecycle} 次正常空闲回收
+              </span>
+            )}
+          </div>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setEnvModalOpen(true)}
+            className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
+          >
+            <Terminal className="h-3.5 w-3.5 text-text-3" />
+            终端代理命令
+          </Button>
         </div>
 
         {/* Technical details collapsed for calm trust */}
@@ -743,7 +797,11 @@ export function HomePage({
                   ? 'warn'
                   : 'err'
               : 'default',
-            hint: fastest ? `${fastest.name} · ${fastest.now}` : '暂无已测速线路',
+            hint: fastest
+              ? `${fastest.name} · ${fastest.now}`
+              : mihomoConnected
+                ? '暂无已测速线路'
+                : '内核启动后自动测速',
             onClick: () =>
               navigate(
                 fastest ? `/proxies?group=${encodeURIComponent(fastest.name)}` : '/proxies',
@@ -863,16 +921,44 @@ export function HomePage({
         )}
 
         {businessGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-lg bg-sunken px-4 py-8 text-center text-xs text-text-3 gap-2">
-            <p>暂无可展示的策略组</p>
-            <Button
-              variant="secondary"
-              size="xs"
-              className="h-7 px-2.5 text-xs"
-              onClick={() => navigate('/profiles')}
-            >
-              前往订阅页导入
-            </Button>
+          <div className="flex flex-col items-center justify-center rounded-md bg-sunken px-4 py-7 text-center text-xs text-text-3 gap-2">
+            {profiles.length === 0 ? (
+              <>
+                <p>尚未导入订阅配置</p>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => navigate('/profiles')}
+                >
+                  前往订阅页导入
+                </Button>
+              </>
+            ) : !mihomoConnected ? (
+              <>
+                <p>内核启动后将自动加载当前配置的策略组</p>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
+                  onClick={() => navigate('/profiles')}
+                >
+                  管理订阅配置
+                </Button>
+              </>
+            ) : (
+              <>
+                <p>当前配置暂无可展示的策略组</p>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => navigate('/profiles')}
+                >
+                  检查订阅配置
+                </Button>
+              </>
+            )}
           </div>
         ) : remainingGroups.length > 0 ? (
           <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] content-start gap-x-3 divide-y divide-line-subtle">

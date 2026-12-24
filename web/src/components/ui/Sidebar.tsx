@@ -145,7 +145,7 @@ function NavRow({
       aria-label={collapsed ? item.label : undefined}
       className={({ isActive }) =>
         cn(
-          'group relative flex items-center h-8 rounded-lg text-xs font-medium transition-colors duration-150 select-none',
+          'group relative flex items-center h-8 rounded-md text-xs font-medium transition-colors duration-150 select-none',
           collapsed ? 'justify-center px-0' : 'gap-2.5 px-3',
           isActive
             ? 'bg-selected text-text shadow-inset-highlight'
@@ -157,7 +157,7 @@ function NavRow({
         <>
           {isActive && !collapsed && (
             <span
-              className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent"
+              className="absolute left-0.5 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent"
               aria-hidden="true"
             />
           )}
