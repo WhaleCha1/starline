@@ -391,7 +391,6 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 }
 
 .starline-glass-overlay {
-  position: relative;
   background-color: var(--surface-glass-overlay);
   -webkit-backdrop-filter: blur(30px) saturate(var(--glass-saturate));
   backdrop-filter: blur(30px) saturate(var(--glass-saturate));
