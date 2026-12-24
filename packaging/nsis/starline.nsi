@@ -55,6 +55,8 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
 !include "FileFunc.nsh"
 
 ; MUI2 settings
+!define MUI_ICON "..\..\assets\starline.ico"
+!define MUI_UNICON "..\..\assets\starline.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"

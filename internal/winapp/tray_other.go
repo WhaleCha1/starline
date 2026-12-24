@@ -34,5 +34,8 @@ func (*Tray) Start() error { return nil }
 // UpdateTooltip is a no-op on non-Windows platforms.
 func (*Tray) UpdateTooltip(string) {}
 
+// SetState is a no-op on non-Windows platforms.
+func (*Tray) SetState(TrayState) {}
+
 // Stop is a no-op on non-Windows platforms.
 func (*Tray) Stop() {}

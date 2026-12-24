@@ -30,7 +30,7 @@ type trayWiring struct {
 
 func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 	var tray *winapp.Tray
-	tray = winapp.NewTrayWithConfig("starline — Starline 网络工作台", winapp.TrayConfig{
+	tray = winapp.NewTrayWithConfig("Starline — 网络路由工作台", winapp.TrayConfig{
 		OnOpenDashboard: func() {
 			if err := winapp.OpenAppWindow(w.dashboardURL); err != nil {
 				w.logMgr.Warn("system", fmt.Sprintf("open dashboard failed: %v", err))
@@ -151,5 +151,52 @@ func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 		w.logMgr.Warn("system", fmt.Sprintf("system tray disabled: %v", err))
 		return nil
 	}
+	go syncTrayState(ctx, tray, w)
 	return tray
+}
+
+func syncTrayState(ctx context.Context, tray *winapp.Tray, w trayWiring) {
+	if tray == nil || w.kernelMgr == nil {
+		return
+	}
+	var lastTip string
+	apply := func() {
+		sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := w.kernelMgr.Status(sctx)
+		cancel()
+
+		nextState := winapp.TrayStateOffline
+		nextTip := "Starline — 内核未启动"
+		if err != nil {
+			nextState = winapp.TrayStateWarn
+			nextTip = "Starline — 状态异常"
+		} else if st.Connected {
+			nextState = winapp.TrayStateOnline
+			mode := st.Mode
+			if mode == "" {
+				mode = "rule"
+			}
+			nextTip = fmt.Sprintf("Starline — 运行中 (%s)", mode)
+		} else if st.State == kernel.StateDegraded || st.LastError != "" {
+			nextState = winapp.TrayStateWarn
+			nextTip = "Starline — 内核需关注"
+		}
+		tray.SetState(nextState)
+		if nextTip != lastTip {
+			lastTip = nextTip
+			tray.UpdateTooltip(nextTip)
+		}
+	}
+
+	apply()
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			apply()
+		}
+	}
 }

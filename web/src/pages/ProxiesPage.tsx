@@ -23,6 +23,7 @@ import {
   Badge,
   Button,
   ConfirmAction,
+  EmptyStateGlyph,
   GLOSSARY,
   HelpTip,
   Panel,
@@ -280,8 +281,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           ))}
         </div>
       ) : sections.length === 0 ? (
-        <Panel className="h-auto py-12 text-center text-sm text-text-3" padding="md">
-          未找到匹配的策略组
+        <Panel className="h-auto py-12 items-center justify-center text-center text-xs text-text-3 gap-2.5" padding="md">
+          <EmptyStateGlyph variant="proxies" />
+          <p>{query.trim() ? '未找到匹配的策略组' : '暂无可展示的策略组'}</p>
         </Panel>
       ) : (
         sections.map((section) => {

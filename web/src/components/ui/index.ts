@@ -16,3 +16,4 @@ export * from './ConfigDiffDrawer';
 export * from './CommandPalette';
 export * from './HelpTip';
 export * from './Select';
+export * from './StarlineArtwork';

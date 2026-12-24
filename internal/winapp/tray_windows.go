@@ -3,6 +3,7 @@
 package winapp
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime"
 	"sync"
@@ -12,6 +13,15 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+//go:embed assets/tray_offline.png
+var trayIconOfflinePNG []byte
+
+//go:embed assets/tray_online.png
+var trayIconOnlinePNG []byte
+
+//go:embed assets/tray_warn.png
+var trayIconWarnPNG []byte
 
 var (
 	modUser32   = windows.NewLazySystemDLL("user32.dll")
@@ -30,9 +40,9 @@ var (
 	procPostMessageW          = modUser32.NewProc("PostMessageW")
 	procPostQuitMessage       = modUser32.NewProc("PostQuitMessage")
 	procRegisterWindowMessage = modUser32.NewProc("RegisterWindowMessageW")
-	procLoadIconW             = modUser32.NewProc("LoadIconW")
-	procDestroyIcon           = modUser32.NewProc("DestroyIcon")
-	procCreateIconIndirect    = modUser32.NewProc("CreateIconIndirect")
+	procLoadIconW                 = modUser32.NewProc("LoadIconW")
+	procDestroyIcon               = modUser32.NewProc("DestroyIcon")
+	procCreateIconFromResourceEx  = modUser32.NewProc("CreateIconFromResourceEx")
 	procCreatePopupMenu       = modUser32.NewProc("CreatePopupMenu")
 	procDestroyMenu           = modUser32.NewProc("DestroyMenu")
 	procAppendMenuW           = modUser32.NewProc("AppendMenuW")
@@ -43,9 +53,6 @@ var (
 
 	procShellNotifyIconW = modShell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW = modKernel32.NewProc("GetModuleHandleW")
-
-	procCreateBitmap     = modGdi32.NewProc("CreateBitmap")
-	procDeleteObject     = modGdi32.NewProc("DeleteObject")
 )
 
 const (
@@ -58,6 +65,7 @@ const (
 	wmApp             = 0x8000
 	wmTrayCallback    = wmApp + 1
 	wmTrayTip         = wmApp + 2
+	wmTrayIcon        = wmApp + 3
 
 	pbtAPMResumeSuspend   = 0x0007
 	pbtAPMResumeAutomatic = 0x0012
@@ -236,6 +244,12 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			t.mu.Unlock()
 			t.modifyTip(tip)
 			return 0
+		case wmTrayIcon:
+			t.mu.Lock()
+			state := t.state
+			t.mu.Unlock()
+			t.modifyIcon(state)
+			return 0
 		case wmQueryEndSession:
 			return 1
 		case wmEndSession:
@@ -273,7 +287,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 type Tray struct {
 	hwnd              uintptr
 	hIcon             uintptr
-	ownsIcon          bool
+	icons             [3]uintptr
+	ownsIcons         [3]bool
 	hInstance         uintptr
 	className         string
 	taskbarCreatedMsg uint32
@@ -283,6 +298,7 @@ type Tray struct {
 	shutdownDone bool
 	tooltip      string
 	pendingTip   string
+	state        TrayState
 	started      bool
 	stopped      bool
 	doneCh       chan struct{}
@@ -369,6 +385,26 @@ func (t *Tray) UpdateTooltip(text string) {
 	procPostMessageW.Call(hwnd, wmTrayTip, 0, 0)
 }
 
+// SetState safely updates the tray icon variant (offline / online / warn).
+func (t *Tray) SetState(state TrayState) {
+	if state > TrayStateWarn {
+		state = TrayStateOffline
+	}
+	t.mu.Lock()
+	if t.state == state {
+		t.mu.Unlock()
+		return
+	}
+	t.state = state
+	if !t.started || t.stopped || t.hwnd == 0 {
+		t.mu.Unlock()
+		return
+	}
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	procPostMessageW.Call(hwnd, wmTrayIcon, 0, 0)
+}
+
 // Stop removes the tray icon and shuts down the message-loop goroutine cleanly.
 func (t *Tray) Stop() {
 	t.mu.Lock()
@@ -446,12 +482,22 @@ func (t *Tray) run(readyCh chan<- error) {
 	activeTrays[hwnd] = t
 	trayRegMu.Unlock()
 
-	t.hIcon, t.ownsIcon = createTrayIcon()
+	t.icons[TrayStateOffline], t.ownsIcons[TrayStateOffline] = createTrayIconForState(TrayStateOffline)
+	t.icons[TrayStateOnline], t.ownsIcons[TrayStateOnline] = createTrayIconForState(TrayStateOnline)
+	t.icons[TrayStateWarn], t.ownsIcons[TrayStateWarn] = createTrayIconForState(TrayStateWarn)
+	t.mu.Lock()
+	initState := t.state
+	t.mu.Unlock()
+	t.hIcon = t.iconForState(initState)
 	defer func() {
-		if t.ownsIcon && t.hIcon != 0 {
-			procDestroyIcon.Call(t.hIcon)
-			t.hIcon = 0
+		for i := range t.icons {
+			if t.ownsIcons[i] && t.icons[i] != 0 {
+				procDestroyIcon.Call(t.icons[i])
+				t.icons[i] = 0
+				t.ownsIcons[i] = false
+			}
 		}
+		t.hIcon = 0
 	}()
 
 	if !t.addNotifyIcon() {
@@ -493,6 +539,35 @@ func (t *Tray) addNotifyIcon() bool {
 	copyUTF16(nid.SzTip[:], tip)
 	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	return ret != 0
+}
+
+func (t *Tray) iconForState(state TrayState) uintptr {
+	if int(state) < len(t.icons) && t.icons[state] != 0 {
+		return t.icons[state]
+	}
+	return t.icons[TrayStateOffline]
+}
+
+func (t *Tray) modifyIcon(state TrayState) {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	hIcon := t.iconForState(state)
+	if hIcon == 0 {
+		return
+	}
+	t.hIcon = hIcon
+	nid := notifyIconData{
+		CbSize: uint32(unsafe.Sizeof(notifyIconData{})),
+		HWnd:   hwnd,
+		UID:    trayIconID,
+		UFlags: nifIcon,
+		HIcon:  hIcon,
+	}
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
 
 func (t *Tray) modifyTip(tip string) {
@@ -651,57 +726,34 @@ func copyUTF16(dst []uint16, s string) {
 	copy(dst, encoded)
 }
 
-// createTrayIcon synthesizes a crisp 16x16 indigo circular tray badge in pure Go.
-// Falls back to the standard system application icon if GDI calls fail.
-func createTrayIcon() (uintptr, bool) {
-	const size = 16
-	pixels := make([]uint32, size*size)
-	cx, cy := float64(size-1)/2.0, float64(size-1)/2.0
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			dx := float64(x) - cx
-			dy := float64(y) - cy
-			d2 := dx*dx + dy*dy
-			var c uint32 // ARGB
-			switch {
-			case d2 <= 9.0: // inner bright indigo dot
-				c = 0xFFA5B4FC
-			case d2 <= 25.0: // dark graphite ring
-				c = 0xFF1A1A1E
-			case d2 <= 46.0: // outer indigo halo
-				c = 0xFF6366F1
-			default:
-				c = 0x00000000
-			}
-			pixels[y*size+x] = c
+// createTrayIconForState decodes an embedded 32x32 RGBA PNG into a native Win32 HICON
+// using CreateIconFromResourceEx (Vista+ native PNG icon support, full alpha anti-aliasing).
+// Falls back to the standard system application icon if User32 decoding fails.
+func createTrayIconForState(state TrayState) (uintptr, bool) {
+	var data []byte
+	switch state {
+	case TrayStateOnline:
+		data = trayIconOnlinePNG
+	case TrayStateWarn:
+		data = trayIconWarnPNG
+	default:
+		data = trayIconOfflinePNG
+	}
+	if len(data) > 0 {
+		const iconVersion = 0x00030000
+		hIcon, _, _ := procCreateIconFromResourceEx.Call(
+			uintptr(unsafe.Pointer(&data[0])),
+			uintptr(len(data)),
+			1,           // fIcon = TRUE
+			iconVersion, // dwVer = 0x00030000
+			0,           // cxDesired = actual PNG width (32px HiDPI)
+			0,           // cyDesired = actual PNG height (32px HiDPI)
+			0,           // LR_DEFAULTCOLOR
+		)
+		if hIcon != 0 {
+			return hIcon, true
 		}
 	}
-
-	hbmColor, _, _ := procCreateBitmap.Call(size, size, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
-	if hbmColor == 0 {
-		h, _, _ := procLoadIconW.Call(0, idiApplication)
-		return h, false
-	}
-	defer procDeleteObject.Call(hbmColor)
-
-	// Empty 1-bpp AND mask.
-	mask := make([]byte, (size/8)*size)
-	hbmMask, _, _ := procCreateBitmap.Call(size, size, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
-	if hbmMask == 0 {
-		h, _, _ := procLoadIconW.Call(0, idiApplication)
-		return h, false
-	}
-	defer procDeleteObject.Call(hbmMask)
-
-	ii := iconInfo{
-		FIcon:    1,
-		HbmMask:  hbmMask,
-		HbmColor: hbmColor,
-	}
-	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
-	if hIcon == 0 {
-		h, _, _ := procLoadIconW.Call(0, idiApplication)
-		return h, false
-	}
-	return hIcon, true
+	h, _, _ := procLoadIconW.Call(0, idiApplication)
+	return h, false
 }

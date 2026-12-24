@@ -47,8 +47,10 @@ import {
 import {
   Badge,
   Button,
+  EmptyStateGlyph,
   GLOSSARY,
   HelpTip,
+  HeroOrbitMotif,
   KpiSlab,
   Panel,
   PanelHeader,
@@ -76,46 +78,6 @@ export interface HomePageProps {
   onRecoverSysProxy: () => Promise<void>;
   onStartKernel: () => Promise<void>;
   onOpenPortConflict: (port: number) => void;
-}
-
-/** Extremely restrained astronomical orbital arc overlay (token-driven CSS only). */
-function HeroOrbitMotif() {
-  return (
-    <svg
-      viewBox="0 0 360 180"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className="pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[52%] opacity-60"
-      aria-hidden="true"
-    >
-      <circle
-        cx="312"
-        cy="34"
-        r="128"
-        stroke="var(--accent-orbit-faint)"
-        strokeWidth="1"
-      />
-      <ellipse
-        cx="306"
-        cy="42"
-        rx="168"
-        ry="74"
-        transform="rotate(-14 306 42)"
-        stroke="var(--accent-orbit-line)"
-        strokeWidth="1"
-      />
-      <circle
-        cx="306"
-        cy="42"
-        r="54"
-        stroke="var(--accent-orbit-faint)"
-        strokeWidth="1"
-        strokeDasharray="3 5"
-      />
-      <circle cx="242" cy="96" r="2.5" fill="var(--accent-primary)" fillOpacity="0.6" />
-      <circle cx="312" cy="34" r="3" fill="var(--accent-primary)" fillOpacity="0.38" />
-    </svg>
-  );
 }
 
 export function HomePage({
@@ -921,9 +883,10 @@ export function HomePage({
         )}
 
         {businessGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-md bg-sunken px-4 py-7 text-center text-xs text-text-3 gap-2">
+          <div className="flex flex-col items-center justify-center rounded-md bg-sunken px-4 py-7 text-center text-xs text-text-3 gap-2.5">
             {profiles.length === 0 ? (
               <>
+                <EmptyStateGlyph variant="profiles" />
                 <p>尚未导入订阅配置</p>
                 <Button
                   variant="secondary"
@@ -936,6 +899,7 @@ export function HomePage({
               </>
             ) : !mihomoConnected ? (
               <>
+                <EmptyStateGlyph variant="standby" />
                 <p>内核启动后将自动加载当前配置的策略组</p>
                 <Button
                   variant="ghost"
@@ -948,6 +912,7 @@ export function HomePage({
               </>
             ) : (
               <>
+                <EmptyStateGlyph variant="proxies" />
                 <p>当前配置暂无可展示的策略组</p>
                 <Button
                   variant="secondary"

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '../../lib/format';
+import { StarlineMark } from './StarlineArtwork';
 
 export type NavBadgeState = 'none' | 'running' | 'warn' | 'error';
 
@@ -47,39 +48,6 @@ export const PRO_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/routing', label: '路由', icon: GitBranch, section: 'pro' },
   { to: '/rules', label: '规则', icon: ListFilter, section: 'pro' },
 ];
-
-/**
- * Minimal geometric Starline brand mark:
- * One primary 4-point star + one unbroken elliptical orbital arc.
- * Uses CSS tokens only (zero hardcoded colors).
- */
-export function StarlineMark({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 28 28"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={cn('h-6 w-6 shrink-0', className)}
-      aria-hidden="true"
-    >
-      <ellipse
-        cx="14"
-        cy="14.5"
-        rx="11.2"
-        ry="5"
-        transform="rotate(-24 14 14.5)"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeOpacity="0.62"
-      />
-      <path
-        d="M14 5.2L15.75 11.75L22.3 13.5L15.75 15.25L14 21.8L12.25 15.25L5.7 13.5L12.25 11.75L14 5.2Z"
-        fill="currentColor"
-      />
-      <circle cx="23.2" cy="10.4" r="1.35" fill="currentColor" fillOpacity="0.82" />
-    </svg>
-  );
-}
 
 export interface SidebarProps {
   collapsed: boolean;
@@ -246,8 +214,8 @@ function SidebarContent({
           <div className="flex items-center gap-2 min-w-0">
             {brandSlot ?? (
               <>
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-accent-soft border border-accent-border text-accent shrink-0">
-                  <StarlineMark className="h-5 w-5" />
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-accent-soft border border-accent-border shadow-inset-highlight text-accent shrink-0">
+                  <StarlineMark className="h-[18px] w-[18px]" />
                 </span>
                 <div className="min-w-0 leading-none">
                   <span className="block text-sm font-semibold tracking-tight text-text cjk-truncate">

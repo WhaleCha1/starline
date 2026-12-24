@@ -3,7 +3,7 @@ import { FolderInput, Plus, RefreshCw, Rss } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
 import type { ProfileItem } from '../../types';
-import { Badge, Button, ConfirmAction, Panel } from '../../components/ui';
+import { Badge, Button, ConfirmAction, EmptyStateGlyph, Panel } from '../../components/ui';
 import { AddProfileDialog } from './AddProfileDialog';
 import { ImportClashDialog } from './ImportClashDialog';
 import { OverridesDrawer } from './OverridesDrawer';
@@ -146,9 +146,7 @@ export function ProfilesPage({
         </div>
       ) : profiles.length === 0 ? (
         <Panel padding="md" className="h-auto py-12 items-center text-center gap-3">
-          <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent">
-            <Rss className="h-5 w-5" />
-          </span>
+          <EmptyStateGlyph variant="profiles" />
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-text">还没有导入任何订阅</h2>
             <p className="text-xs text-text-3 max-w-[420px]">
@@ -156,7 +154,7 @@ export function ProfilesPage({
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
+            <Button variant="solid" size="sm" onClick={() => setAddOpen(true)}>
               <Plus className="h-3.5 w-3.5" />
               添加订阅
             </Button>
@@ -166,7 +164,7 @@ export function ProfilesPage({
             </Button>
             {onOpenWizard && (
               <Button variant="ghost" size="sm" onClick={onOpenWizard}>
-                打开 3 步向导
+                打开 2 步向导
               </Button>
             )}
           </div>
