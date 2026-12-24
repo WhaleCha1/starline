@@ -1,0 +1,613 @@
+//go:build windows
+
+package winapp
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	modUser32   = windows.NewLazySystemDLL("user32.dll")
+	modShell32  = windows.NewLazySystemDLL("shell32.dll")
+	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	modGdi32    = windows.NewLazySystemDLL("gdi32.dll")
+
+	procRegisterClassExW      = modUser32.NewProc("RegisterClassExW")
+	procUnregisterClassW      = modUser32.NewProc("UnregisterClassW")
+	procCreateWindowExW       = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow         = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW        = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW           = modUser32.NewProc("GetMessageW")
+	procTranslateMessage      = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW      = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW          = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage       = modUser32.NewProc("PostQuitMessage")
+	procRegisterWindowMessage = modUser32.NewProc("RegisterWindowMessageW")
+	procLoadIconW             = modUser32.NewProc("LoadIconW")
+	procDestroyIcon           = modUser32.NewProc("DestroyIcon")
+	procCreateIconIndirect    = modUser32.NewProc("CreateIconIndirect")
+	procCreatePopupMenu       = modUser32.NewProc("CreatePopupMenu")
+	procDestroyMenu           = modUser32.NewProc("DestroyMenu")
+	procAppendMenuW           = modUser32.NewProc("AppendMenuW")
+	procSetMenuDefaultItem    = modUser32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenu        = modUser32.NewProc("TrackPopupMenu")
+	procGetCursorPos          = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow   = modUser32.NewProc("SetForegroundWindow")
+
+	procShellNotifyIconW = modShell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW = modKernel32.NewProc("GetModuleHandleW")
+
+	procCreateBitmap     = modGdi32.NewProc("CreateBitmap")
+	procDeleteObject     = modGdi32.NewProc("DeleteObject")
+)
+
+const (
+	wmNull         = 0x0000
+	wmDestroy      = 0x0002
+	wmClose        = 0x0010
+	wmApp          = 0x8000
+	wmTrayCallback = wmApp + 1
+	wmTrayTip      = wmApp + 2
+
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	wmContextMenu   = 0x007B
+
+	nimAdd    = 0x00000000
+	nimModify = 0x00000001
+	nimDelete = 0x00000002
+
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+
+	niifInfo = 0x00000001
+
+	mfString    = 0x00000000
+	mfChecked   = 0x00000008
+	mfPopup     = 0x00000010
+	mfSeparator = 0x00000800
+
+	tpmRightButton = 0x0002
+	tpmReturnCmd   = 0x0100
+
+	idiApplication = 32512
+
+	hwndMessage = ^uintptr(2) // (HWND)-3
+
+	biRGB       = 0
+	dibRGBColor = 0
+
+	trayIconID = 1
+
+	cmdOpenDashboard = 1001
+	cmdModeRule      = 1002
+	cmdModeGlobal    = 1003
+	cmdModeDirect    = 1004
+	cmdHealthCheck   = 1005
+	cmdOpenLogs      = 1006
+	cmdQuit          = 1007
+)
+
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type point struct {
+	X int32
+	Y int32
+}
+
+type winMsg struct {
+	HWnd    uintptr
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      point
+}
+
+// notifyIconData matches Win32 NOTIFYICONDATAW (976 bytes on amd64).
+type notifyIconData struct {
+	CbSize           uint32
+	HWnd             uintptr
+	UID              uint32
+	UFlags           uint32
+	UCallbackMessage uint32
+	HIcon            uintptr
+	SzTip            [128]uint16
+	DwState          uint32
+	DwStateMask      uint32
+	SzInfo           [256]uint16
+	UVersion         uint32
+	SzInfoTitle      [64]uint16
+	DwInfoFlags      uint32
+	GuidItem         windows.GUID
+	HBalloonIcon     uintptr
+}
+
+type bitmapInfoHeader struct {
+	BiSize          uint32
+	BiWidth         int32
+	BiHeight        int32
+	BiPlanes        uint16
+	BiBitCount      uint16
+	BiCompression   uint32
+	BiSizeImage     uint32
+	BiXPelsPerMeter int32
+	BiYPelsPerMeter int32
+	BiClrUsed       uint32
+	BiClrImportant  uint32
+}
+
+type iconInfo struct {
+	FIcon    int32
+	XHotspot uint32
+	YHotspot uint32
+	HbmMask  uintptr
+	HbmColor uintptr
+}
+
+var (
+	trayRegMu   sync.RWMutex
+	activeTrays = map[uintptr]*Tray{}
+	wndProcOnce sync.Once
+	wndProcPtr  uintptr
+)
+
+func getWndProc() uintptr {
+	wndProcOnce.Do(func() {
+		wndProcPtr = syscall.NewCallback(trayWndProc)
+	})
+	return wndProcPtr
+}
+
+func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	trayRegMu.RLock()
+	t := activeTrays[hwnd]
+	trayRegMu.RUnlock()
+
+	if t != nil {
+		if t.taskbarCreatedMsg != 0 && uint32(msg) == t.taskbarCreatedMsg {
+			t.addNotifyIcon()
+			return 0
+		}
+		switch uint32(msg) {
+		case wmTrayCallback:
+			ev := uint32(lParam & 0xFFFF)
+			switch ev {
+			case wmLButtonDblClk, wmLButtonUp:
+				if t.cb.OnOpenDashboard != nil {
+					go t.cb.OnOpenDashboard()
+				}
+			case wmRButtonUp, wmContextMenu:
+				t.showMenu()
+			}
+			return 0
+		case wmTrayTip:
+			t.mu.Lock()
+			tip := t.pendingTip
+			t.mu.Unlock()
+			t.modifyTip(tip)
+			return 0
+		case wmClose:
+			procDestroyWindow.Call(hwnd)
+			return 0
+		case wmDestroy:
+			t.deleteNotifyIcon()
+			trayRegMu.Lock()
+			delete(activeTrays, hwnd)
+			trayRegMu.Unlock()
+			procPostQuitMessage.Call(0)
+			return 0
+		}
+	}
+
+	ret, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+	return ret
+}
+
+// Tray hosts a pure-Go Win32 Shell_NotifyIconW system tray icon on a dedicated
+// LockOSThread goroutine.
+type Tray struct {
+	cb                TrayCallbacks
+	hwnd              uintptr
+	hIcon             uintptr
+	ownsIcon          bool
+	hInstance         uintptr
+	className         string
+	taskbarCreatedMsg uint32
+
+	mu         sync.Mutex
+	tooltip    string
+	pendingTip string
+	started    bool
+	stopped    bool
+	doneCh     chan struct{}
+}
+
+// NewTray creates a new Tray controller with initial tooltip text.
+func NewTray(tooltip string, cb TrayCallbacks) *Tray {
+	if tooltip == "" {
+		tooltip = "starline — Clash / Mihomo 观测工作台"
+	}
+	return &Tray{
+		cb:      cb,
+		tooltip: tooltip,
+	}
+}
+
+// Start launches the Win32 message-loop thread and registers the tray icon.
+func (t *Tray) Start() error {
+	t.mu.Lock()
+	if t.started {
+		t.mu.Unlock()
+		return nil
+	}
+	t.started = true
+	t.doneCh = make(chan struct{})
+	t.mu.Unlock()
+
+	readyCh := make(chan error, 1)
+	go t.run(readyCh)
+	return <-readyCh
+}
+
+// UpdateTooltip safely updates the tray icon hover tooltip text.
+func (t *Tray) UpdateTooltip(text string) {
+	t.mu.Lock()
+	if !t.started || t.stopped || t.hwnd == 0 {
+		t.tooltip = text
+		t.mu.Unlock()
+		return
+	}
+	t.tooltip = text
+	t.pendingTip = text
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	procPostMessageW.Call(hwnd, wmTrayTip, 0, 0)
+}
+
+// Stop removes the tray icon and shuts down the message-loop goroutine cleanly.
+func (t *Tray) Stop() {
+	t.mu.Lock()
+	if !t.started || t.stopped {
+		t.mu.Unlock()
+		return
+	}
+	t.stopped = true
+	hwnd := t.hwnd
+	doneCh := t.doneCh
+	t.mu.Unlock()
+
+	if hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+	}
+}
+
+func (t *Tray) run(readyCh chan<- error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(t.doneCh)
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	t.hInstance = hInst
+	t.className = fmt.Sprintf("starline_tray_%d", time.Now().UnixNano())
+
+	classPtr, err := windows.UTF16PtrFromString(t.className)
+	if err != nil {
+		readyCh <- err
+		return
+	}
+	tbMsgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	tbMsg, _, _ := procRegisterWindowMessage.Call(uintptr(unsafe.Pointer(tbMsgName)))
+	t.taskbarCreatedMsg = uint32(tbMsg)
+
+	wc := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   getWndProc(),
+		HInstance:     hInst,
+		LpszClassName: classPtr,
+	}
+	atom, _, regErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 {
+		readyCh <- fmt.Errorf("RegisterClassExW failed: %w", regErr)
+		return
+	}
+	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(classPtr)), hInst)
+
+	titlePtr, _ := windows.UTF16PtrFromString("starline-tray")
+	hwnd, _, createErr := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(classPtr)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		0,
+		0, 0, 0, 0,
+		hwndMessage,
+		0,
+		hInst,
+		0,
+	)
+	if hwnd == 0 {
+		readyCh <- fmt.Errorf("CreateWindowExW failed: %w", createErr)
+		return
+	}
+
+	t.mu.Lock()
+	t.hwnd = hwnd
+	t.mu.Unlock()
+
+	trayRegMu.Lock()
+	activeTrays[hwnd] = t
+	trayRegMu.Unlock()
+
+	t.hIcon, t.ownsIcon = createTrayIcon()
+	defer func() {
+		if t.ownsIcon && t.hIcon != 0 {
+			procDestroyIcon.Call(t.hIcon)
+			t.hIcon = 0
+		}
+	}()
+
+	if !t.addNotifyIcon() {
+		trayRegMu.Lock()
+		delete(activeTrays, hwnd)
+		trayRegMu.Unlock()
+		procDestroyWindow.Call(hwnd)
+		readyCh <- fmt.Errorf("Shell_NotifyIconW(NIM_ADD) failed")
+		return
+	}
+
+	readyCh <- nil
+
+	var msg winMsg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+}
+
+func (t *Tray) addNotifyIcon() bool {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	tip := t.tooltip
+	t.mu.Unlock()
+
+	nid := notifyIconData{
+		CbSize:           uint32(unsafe.Sizeof(notifyIconData{})),
+		HWnd:             hwnd,
+		UID:              trayIconID,
+		UFlags:           nifMessage | nifIcon | nifTip,
+		UCallbackMessage: wmTrayCallback,
+		HIcon:            t.hIcon,
+	}
+	copyUTF16(nid.SzTip[:], tip)
+	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	return ret != 0
+}
+
+func (t *Tray) modifyTip(tip string) {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	nid := notifyIconData{
+		CbSize: uint32(unsafe.Sizeof(notifyIconData{})),
+		HWnd:   hwnd,
+		UID:    trayIconID,
+		UFlags: nifTip,
+	}
+	copyUTF16(nid.SzTip[:], tip)
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (t *Tray) deleteNotifyIcon() {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	nid := notifyIconData{
+		CbSize: uint32(unsafe.Sizeof(notifyIconData{})),
+		HWnd:   hwnd,
+		UID:    trayIconID,
+	}
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (t *Tray) showMenu() {
+	hMenu, _, _ := procCreatePopupMenu.Call()
+	if hMenu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(hMenu)
+
+	hModeMenu, _, _ := procCreatePopupMenu.Call()
+	if hModeMenu != 0 {
+		defer procDestroyMenu.Call(hModeMenu)
+	}
+
+	curMode := ""
+	if t.cb.CurrentMode != nil {
+		curMode = t.cb.CurrentMode()
+	}
+
+	appendItem(hMenu, mfString, cmdOpenDashboard, "打开工作台")
+	procSetMenuDefaultItem.Call(hMenu, cmdOpenDashboard, 0)
+	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+
+	if hModeMenu != 0 {
+		appendModeItem(hModeMenu, cmdModeRule, "rule", curMode)
+		appendModeItem(hModeMenu, cmdModeGlobal, "global", curMode)
+		appendModeItem(hModeMenu, cmdModeDirect, "direct", curMode)
+		appendItem(hMenu, mfPopup, hModeMenu, "切换模式")
+	}
+
+	appendItem(hMenu, mfString, cmdHealthCheck, "健康检查")
+	appendItem(hMenu, mfString, cmdOpenLogs, "打开日志目录")
+	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+	appendItem(hMenu, mfString, cmdQuit, "退出")
+
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+
+	// Win32 requirement: foreground window before TrackPopupMenu and WM_NULL after
+	// so clicking outside dismisses the popup menu cleanly.
+	procSetForegroundWindow.Call(t.hwnd)
+	cmd, _, _ := procTrackPopupMenu.Call(
+		hMenu,
+		tpmRightButton|tpmReturnCmd,
+		uintptr(pt.X),
+		uintptr(pt.Y),
+		0,
+		t.hwnd,
+		0,
+	)
+	procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
+
+	switch uint32(cmd) {
+	case cmdOpenDashboard:
+		if t.cb.OnOpenDashboard != nil {
+			go t.cb.OnOpenDashboard()
+		}
+	case cmdModeRule:
+		if t.cb.OnSwitchMode != nil {
+			go t.cb.OnSwitchMode("rule")
+		}
+	case cmdModeGlobal:
+		if t.cb.OnSwitchMode != nil {
+			go t.cb.OnSwitchMode("global")
+		}
+	case cmdModeDirect:
+		if t.cb.OnSwitchMode != nil {
+			go t.cb.OnSwitchMode("direct")
+		}
+	case cmdHealthCheck:
+		if t.cb.OnHealthCheck != nil {
+			go t.cb.OnHealthCheck()
+		}
+	case cmdOpenLogs:
+		if t.cb.OnOpenLogs != nil {
+			go t.cb.OnOpenLogs()
+		}
+	case cmdQuit:
+		if t.cb.OnQuit != nil {
+			go t.cb.OnQuit()
+		}
+	}
+}
+
+func appendModeItem(hMenu, id uintptr, mode, curMode string) {
+	flags := uintptr(mfString)
+	if mode == curMode {
+		flags |= mfChecked
+	}
+	appendItem(hMenu, flags, id, ModeLabel(mode))
+}
+
+func appendItem(hMenu, flags, id uintptr, text string) {
+	p, err := windows.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	procAppendMenuW.Call(hMenu, flags, id, uintptr(unsafe.Pointer(p)))
+}
+
+func copyUTF16(dst []uint16, s string) {
+	encoded, err := windows.UTF16FromString(s)
+	if err != nil {
+		return
+	}
+	if len(encoded) > len(dst) {
+		copy(dst[:len(dst)-1], encoded[:len(dst)-1])
+		dst[len(dst)-1] = 0
+		return
+	}
+	copy(dst, encoded)
+}
+
+// createTrayIcon synthesizes a crisp 16x16 indigo circular tray badge in pure Go.
+// Falls back to the standard system application icon if GDI calls fail.
+func createTrayIcon() (uintptr, bool) {
+	const size = 16
+	pixels := make([]uint32, size*size)
+	cx, cy := float64(size-1)/2.0, float64(size-1)/2.0
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			dx := float64(x) - cx
+			dy := float64(y) - cy
+			d2 := dx*dx + dy*dy
+			var c uint32 // ARGB
+			switch {
+			case d2 <= 9.0: // inner bright indigo dot
+				c = 0xFFA5B4FC
+			case d2 <= 25.0: // dark graphite ring
+				c = 0xFF1A1A1E
+			case d2 <= 46.0: // outer indigo halo
+				c = 0xFF6366F1
+			default:
+				c = 0x00000000
+			}
+			pixels[y*size+x] = c
+		}
+	}
+
+	hbmColor, _, _ := procCreateBitmap.Call(size, size, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
+	if hbmColor == 0 {
+		h, _, _ := procLoadIconW.Call(0, idiApplication)
+		return h, false
+	}
+	defer procDeleteObject.Call(hbmColor)
+
+	// Empty 1-bpp AND mask.
+	mask := make([]byte, (size/8)*size)
+	hbmMask, _, _ := procCreateBitmap.Call(size, size, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
+	if hbmMask == 0 {
+		h, _, _ := procLoadIconW.Call(0, idiApplication)
+		return h, false
+	}
+	defer procDeleteObject.Call(hbmMask)
+
+	ii := iconInfo{
+		FIcon:    1,
+		HbmMask:  hbmMask,
+		HbmColor: hbmColor,
+	}
+	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	if hIcon == 0 {
+		h, _, _ := procLoadIconW.Call(0, idiApplication)
+		return h, false
+	}
+	return hIcon, true
+}

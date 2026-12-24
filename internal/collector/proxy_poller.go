@@ -1,0 +1,186 @@
+package collector
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"starline/internal/logging"
+	"starline/internal/mihomo"
+	"starline/internal/redact"
+	"starline/internal/store"
+)
+
+// ProxyPoller snapshots Mihomo /proxies health metrics every interval and detects
+// policy group `now` switches into proxy_switches.
+type ProxyPoller struct {
+	client   *mihomo.Client
+	store    *store.Store
+	interval time.Duration
+	logs     *logging.Manager
+
+	mu             sync.RWMutex
+	lastNow        map[string]string
+	lastExpectedAt map[string]time.Time
+	latest         map[string]mihomo.ProxyInfo
+}
+
+func NewProxyPoller(client *mihomo.Client, st *store.Store, interval time.Duration) *ProxyPoller {
+	return &ProxyPoller{
+		client:         client,
+		store:          st,
+		interval:       interval,
+		lastNow:        make(map[string]string),
+		lastExpectedAt: make(map[string]time.Time),
+		latest:         make(map[string]mihomo.ProxyInfo),
+	}
+}
+
+// SetLogger attaches the unified structured logger (optional).
+func (p *ProxyPoller) SetLogger(logs *logging.Manager) {
+	p.mu.Lock()
+	p.logs = logs
+	p.mu.Unlock()
+}
+
+// RecordExpectedSwitch updates the poller's baseline after a control-plane API switch so
+// the next poll (and any in-flight poll started earlier) does not emit a duplicate proxy_switches row.
+func (p *ProxyPoller) RecordExpectedSwitch(group, now string) {
+	p.recordExpectedSwitchAt(group, now, time.Now().UTC())
+}
+
+func (p *ProxyPoller) recordExpectedSwitchAt(group, now string, at time.Time) {
+	if group == "" || now == "" {
+		return
+	}
+	p.mu.Lock()
+	p.lastNow[group] = now
+	p.lastExpectedAt[group] = at
+	if info, ok := p.latest[group]; ok {
+		info.Now = now
+		p.latest[group] = info
+	}
+	p.mu.Unlock()
+}
+
+func (p *ProxyPoller) Run(ctx context.Context) {
+	p.tick(ctx, time.Now().UTC())
+	ticker := time.NewTicker(p.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			p.tick(ctx, now.UTC())
+		}
+	}
+}
+
+func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
+	startedAt := time.Now().UTC()
+	proxies, err := p.client.Proxies(ctx)
+	if err != nil {
+		msg := fmt.Sprintf("mihomo /proxies poll failed: %s", redact.Text(err.Error()))
+		p.emitLog("warn", msg, "")
+		return
+	}
+
+	records, switches := p.ingestProxies(proxies, startedAt, now)
+
+	if p.store != nil {
+		if err := p.store.InsertProxyHealthBatch(ctx, records); err != nil {
+			p.emitLog("error", fmt.Sprintf("store.InsertProxyHealthBatch failed: %v", err), "")
+		}
+		for _, sw := range switches {
+			if err := p.store.InsertProxySwitch(ctx, sw); err != nil {
+				p.emitLog("error", fmt.Sprintf("store.InsertProxySwitch failed: %v", err), sw.GroupName)
+			} else {
+				p.emitLog("info", fmt.Sprintf("proxy switch detected: %s -> %s", sw.FromNode, sw.ToNode), sw.GroupName)
+			}
+		}
+	}
+}
+
+// ingestProxies updates in-memory snapshots and returns health records and detected external switches.
+// Kept separate from tick() for deterministic unit testing of RecordExpectedSwitch deduplication.
+func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollStartedAt, now time.Time) ([]store.ProxyHealthRecord, []store.ProxySwitchRecord) {
+	records := make([]store.ProxyHealthRecord, 0, len(proxies))
+	switches := make([]store.ProxySwitchRecord, 0)
+
+	p.mu.Lock()
+	for name, info := range proxies {
+		if mihomo.IsGroupType(info.Type) {
+			expAt, hasExp := p.lastExpectedAt[name]
+			if hasExp && pollStartedAt.Before(expAt) {
+				// Snapshot predates an API switch; keep the expected baseline and skip switch diff.
+				info.Now = p.lastNow[name]
+				proxies[name] = info
+			} else {
+				if prev, had := p.lastNow[name]; had && info.Now != "" && prev != info.Now {
+					switches = append(switches, store.ProxySwitchRecord{
+						TS:        now,
+						GroupName: name,
+						FromNode:  prev,
+						ToNode:    info.Now,
+						Source:    "poller",
+					})
+				}
+				if info.Now != "" {
+					p.lastNow[name] = info.Now
+				}
+			}
+		}
+
+		delay := latestDelay(mihomo.EffectiveHistory(proxies, name))
+		if mihomo.IsGroupType(info.Type) || len(info.History) > 0 {
+			records = append(records, store.ProxyHealthRecord{
+				TS:        now,
+				GroupName: name,
+				NodeName:  name,
+				ProxyType: info.Type,
+				Alive:     info.Alive,
+				DelayMS:   delay,
+			})
+		}
+	}
+	p.latest = proxies
+	p.mu.Unlock()
+	return records, switches
+}
+
+func (p *ProxyPoller) Snapshot() map[string]mihomo.ProxyInfo {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cp := make(map[string]mihomo.ProxyInfo, len(p.latest))
+	for k, v := range p.latest {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (p *ProxyPoller) emitLog(level, msg, group string) {
+	p.mu.RLock()
+	logs := p.logs
+	p.mu.RUnlock()
+	if logs != nil {
+		if group != "" {
+			logs.Emit("collector", level, msg, logging.WithGroup(group))
+		} else {
+			logs.Emit("collector", level, msg)
+		}
+		return
+	}
+	log.Print(msg)
+}
+
+func latestDelay(hist []mihomo.DelayHistory) int {
+	for i := len(hist) - 1; i >= 0; i-- {
+		if hist[i].Delay > 0 {
+			return hist[i].Delay
+		}
+	}
+	return 0
+}

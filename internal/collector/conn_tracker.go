@@ -1,0 +1,462 @@
+package collector
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"starline/internal/logging"
+	"starline/internal/mihomo"
+	"starline/internal/redact"
+	"starline/internal/store"
+)
+
+type ActiveConnection struct {
+	ID          string
+	Host        string
+	DstIP       string
+	DstPort     string
+	Network     string
+	Process     string
+	Rule        string
+	RulePayload string
+	Chain       []string
+	OpenTS      time.Time
+	DurationMS  int64
+	IdleMS      int64
+	UpBytes     int64
+	DownBytes   int64
+	IsAIHost    bool
+}
+
+type trackedConn struct {
+	id           string
+	host         string
+	dstIP        string
+	dstPort      string
+	network      string
+	process      string
+	rule         string
+	rulePayload  string
+	chain        []string
+	openTS       time.Time
+	lastActiveTS time.Time
+	lastSeenTS   time.Time
+	upBytes      int64
+	downBytes    int64
+	isAIHost     bool
+}
+
+// ConnTracker polls Mihomo /connections every interval, tracks idle time per connection,
+// and flushes closed connections to SQLite immediately on disappearance.
+type ConnTracker struct {
+	client   *mihomo.Client
+	store    *store.Store
+	interval time.Duration
+	logs     *logging.Manager
+
+	mu                sync.RWMutex
+	active            map[string]*trackedConn
+	ring              *activityStore
+	lastFlushAt       time.Time
+	connected         bool
+	hasTotals         bool
+	lastUploadTotal   int64
+	lastDownloadTotal int64
+	lastPollAt        time.Time
+	lastError         string
+	mihomoVersion     string
+	mihomoVersionMu   sync.RWMutex
+}
+
+func NewConnTracker(client *mihomo.Client, st *store.Store, interval time.Duration) *ConnTracker {
+	return &ConnTracker{
+		client:   client,
+		store:    st,
+		interval: interval,
+		active:   make(map[string]*trackedConn),
+		ring:     newActivityStore(),
+	}
+}
+
+// SetLogger attaches the unified structured logger (optional).
+func (t *ConnTracker) SetLogger(logs *logging.Manager) {
+	t.mu.Lock()
+	t.logs = logs
+	t.mu.Unlock()
+}
+
+func (t *ConnTracker) emitLog(level, msg string, opts ...logging.Option) {
+	t.mu.RLock()
+	logs := t.logs
+	t.mu.RUnlock()
+	if logs != nil {
+		logs.Emit("collector", level, msg, opts...)
+		return
+	}
+	log.Print(msg)
+}
+
+func (t *ConnTracker) Run(ctx context.Context) {
+	now := time.Now().UTC()
+	t.tick(ctx, now)
+	ticker := time.NewTicker(t.interval)
+	flushTicker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	defer flushTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = t.FlushActivityBuckets(flushCtx, time.Now().UTC(), true)
+			cancel()
+			return
+		case now := <-ticker.C:
+			t.tick(ctx, now.UTC())
+		case now := <-flushTicker.C:
+			if err := t.FlushActivityBuckets(ctx, now.UTC(), false); err != nil {
+				t.emitLog("error", fmt.Sprintf("FlushActivityBuckets failed: %v", err))
+			}
+		}
+	}
+}
+
+func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
+	snap, err := t.client.Connections(ctx)
+	if err != nil {
+		t.mu.Lock()
+		wasConnected := t.connected
+		t.connected = false
+		t.lastError = redact.Text(err.Error())
+		t.mu.Unlock()
+		if wasConnected {
+			t.emitLog("warn", fmt.Sprintf("mihomo /connections disconnected: %s", redact.Text(err.Error())))
+		}
+		return
+	}
+
+	if t.GetMihomoVersion() == "" {
+		if v, verr := t.client.Version(ctx); verr == nil && v.Version != "" {
+			t.mihomoVersionMu.Lock()
+			t.mihomoVersion = v.Version
+			t.mihomoVersionMu.Unlock()
+		}
+	}
+
+	closed := t.IngestSnapshotWithTotals(snap.Connections, snap.UploadTotal, snap.DownloadTotal, now)
+	if len(closed) > 0 && t.store != nil {
+		if err := t.store.InsertConnSessions(ctx, closed); err != nil {
+			t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(closed), err))
+		}
+		for _, cs := range closed {
+			if cs.CliffBucket != "" && cs.IsAIHost {
+				t.emitLog("warn",
+					fmt.Sprintf("cliff drop detected (%s) on %s dur=%dms idle=%dms", cs.CliffBucket, cs.Host, cs.DurationMS, cs.IdleBeforeCloseMS),
+					logging.WithConnID(cs.ConnID),
+					logging.WithGroup(cs.ChainHead),
+				)
+			}
+		}
+	}
+}
+
+// IngestSnapshot updates tracked active connections and returns sessions that disappeared
+// since the previous snapshot. Exported for deterministic unit testing.
+func (t *ConnTracker) IngestSnapshot(conns []mihomo.Connection, now time.Time) []store.ConnSession {
+	return t.IngestSnapshotWithTotals(conns, 0, 0, now)
+}
+
+// IngestSnapshotWithTotals also detects Mihomo counter resets (restarts) and clears
+// the in-memory baseline without emitting bogus drop/cliff events.
+func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time) []store.ConnSession {
+	seen := make(map[string]struct{}, len(conns))
+
+	t.mu.Lock()
+	t.connected = true
+	t.lastPollAt = now
+	t.lastError = ""
+
+	if uploadTotal > 0 || downloadTotal > 0 {
+		if t.hasTotals && (uploadTotal < t.lastUploadTotal || downloadTotal < t.lastDownloadTotal) {
+			t.active = make(map[string]*trackedConn)
+			t.hasTotals = true
+			t.lastUploadTotal = uploadTotal
+			t.lastDownloadTotal = downloadTotal
+			t.mu.Unlock()
+			t.emitLog("warn", "mihomo counters reset detected; clearing active baseline without emitting drop events")
+			t.mu.Lock()
+		} else {
+			t.hasTotals = true
+			t.lastUploadTotal = uploadTotal
+			t.lastDownloadTotal = downloadTotal
+		}
+	}
+
+	for _, c := range conns {
+		if c.ID == "" {
+			continue
+		}
+		seen[c.ID] = struct{}{}
+
+		host := strings.TrimSpace(c.Metadata.Host)
+		if host == "" {
+			host = strings.TrimSpace(c.Metadata.SniffHost)
+		}
+		chain := make([]string, len(c.Chains))
+		copy(chain, c.Chains)
+
+		dstIP := strings.TrimSpace(c.Metadata.DestinationIP)
+		if redact.ShouldRedactDstIP(host, chain) {
+			dstIP = ""
+		}
+
+		openTS := parseMihomoStart(c.Start, now)
+		if prev, ok := t.active[c.ID]; ok {
+			var upDelta, downDelta int64
+			if c.Upload < prev.upBytes || c.Download < prev.downBytes {
+				// Counter regression means connection ID was reused; reset baseline.
+				prev.openTS = openTS
+				if prev.openTS.After(now) {
+					prev.openTS = now
+				}
+				prev.lastActiveTS = now
+				upDelta = c.Upload
+				downDelta = c.Download
+			} else {
+				upDelta = c.Upload - prev.upBytes
+				downDelta = c.Download - prev.downBytes
+				if upDelta > 0 || downDelta > 0 {
+					prev.lastActiveTS = now
+				}
+			}
+			prev.upBytes = c.Upload
+			prev.downBytes = c.Download
+			prev.lastSeenTS = now
+			if prev.host == "" && host != "" {
+				prev.host = host
+				if !redact.ShouldRedactDstIP(host, chain) {
+					prev.dstIP = strings.TrimSpace(c.Metadata.DestinationIP)
+				}
+			}
+			if len(chain) > 0 {
+				prev.chain = chain
+			}
+			if c.Rule != "" {
+				prev.rule = c.Rule
+				prev.rulePayload = c.Payload
+			}
+			prev.isAIHost = prev.isAIHost || store.IsAIHost(prev.host, prev.chain)
+			idleMS := now.Sub(prev.lastActiveTS).Milliseconds()
+			if idleMS < 0 {
+				idleMS = 0
+			}
+			if t.ring != nil {
+				t.ring.recordConnTick(prev.id, prev.isAIHost, prev.openTS, now, upDelta, downDelta, idleMS, false, "", prev.chain)
+			}
+		} else {
+			lastActive := now
+			if openTS.After(now) {
+				openTS = now
+			}
+			isAI := store.IsAIHost(host, chain)
+			t.active[c.ID] = &trackedConn{
+				id:           c.ID,
+				host:         host,
+				dstIP:        dstIP,
+				dstPort:      strings.TrimSpace(c.Metadata.DestinationPort),
+				network:      strings.ToLower(strings.TrimSpace(c.Metadata.Network)),
+				process:      strings.TrimSpace(c.Metadata.Process),
+				rule:         c.Rule,
+				rulePayload:  c.Payload,
+				chain:        chain,
+				openTS:       openTS,
+				lastActiveTS: lastActive,
+				lastSeenTS:   now,
+				upBytes:      c.Upload,
+				downBytes:    c.Download,
+				isAIHost:     isAI,
+			}
+			if t.ring != nil {
+				t.ring.recordConnTick(c.ID, isAI, openTS, now, c.Upload, c.Download, 0, false, "", chain)
+			}
+		}
+	}
+
+	closed := make([]store.ConnSession, 0)
+	for id, tc := range t.active {
+		if _, alive := seen[id]; alive {
+			continue
+		}
+		delete(t.active, id)
+		durationMS := now.Sub(tc.openTS).Milliseconds()
+		if durationMS < 0 {
+			durationMS = 0
+		}
+		idleMS := now.Sub(tc.lastActiveTS).Milliseconds()
+		if idleMS < 0 {
+			idleMS = 0
+		}
+		if idleMS > durationMS {
+			idleMS = durationMS
+		}
+		chainHead := ""
+		if len(tc.chain) > 0 {
+			chainHead = tc.chain[0]
+		}
+		cliffBucket := store.ClassifyTrueCliffBucket(durationMS, idleMS, chainHead, tc.chain)
+		if t.ring != nil {
+			t.ring.recordConnTick(tc.id, tc.isAIHost, tc.openTS, now, 0, 0, idleMS, true, cliffBucket, tc.chain)
+		}
+		closed = append(closed, store.ConnSession{
+			ConnID:            tc.id,
+			Host:              tc.host,
+			DstIP:             tc.dstIP,
+			DstPort:           tc.dstPort,
+			Network:           tc.network,
+			Process:           tc.process,
+			Rule:              tc.rule,
+			RulePayload:       tc.rulePayload,
+			Chain:             tc.chain,
+			ChainHead:         chainHead,
+			OpenTS:            tc.openTS,
+			CloseTS:           now,
+			DurationMS:        durationMS,
+			LastActiveTS:      tc.lastActiveTS,
+			IdleBeforeCloseMS: idleMS,
+			UpBytes:           tc.upBytes,
+			DownBytes:         tc.downBytes,
+			CliffBucket:       cliffBucket,
+			IsAIHost:          tc.isAIHost,
+		})
+	}
+	t.mu.Unlock()
+	return closed
+}
+
+func (t *ConnTracker) Active(now time.Time) []ActiveConnection {
+	t.mu.RLock()
+	out := make([]ActiveConnection, 0, len(t.active))
+	for _, tc := range t.active {
+		dur := now.Sub(tc.openTS).Milliseconds()
+		if dur < 0 {
+			dur = 0
+		}
+		idle := now.Sub(tc.lastActiveTS).Milliseconds()
+		if idle < 0 {
+			idle = 0
+		}
+		if idle > dur {
+			idle = dur
+		}
+		chainCopy := make([]string, len(tc.chain))
+		copy(chainCopy, tc.chain)
+		out = append(out, ActiveConnection{
+			ID:          tc.id,
+			Host:        tc.host,
+			DstIP:       tc.dstIP,
+			DstPort:     tc.dstPort,
+			Network:     tc.network,
+			Process:     tc.process,
+			Rule:        tc.rule,
+			RulePayload: tc.rulePayload,
+			Chain:       chainCopy,
+			OpenTS:      tc.openTS,
+			DurationMS:  dur,
+			IdleMS:      idle,
+			UpBytes:     tc.upBytes,
+			DownBytes:   tc.downBytes,
+			IsAIHost:    tc.isAIHost,
+		})
+	}
+	t.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DurationMS != out[j].DurationMS {
+			return out[i].DurationMS > out[j].DurationMS
+		}
+		return out[i].OpenTS.Before(out[j].OpenTS)
+	})
+	return out
+}
+
+func (t *ConnTracker) GroupActivity(group string, window time.Duration, now time.Time) ActivitySeries {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.ring == nil {
+		return ActivitySeries{Scope: "group", ResolutionS: 1, Segments: []ActivitySegment{}}
+	}
+	return t.ring.readGroup(group, window, now)
+}
+
+func (t *ConnTracker) ConnActivity(connID string, window time.Duration, now time.Time) (ActivitySeries, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.ring == nil {
+		return ActivitySeries{Scope: "conn", ResolutionS: 1, Segments: []ActivitySegment{}}, false
+	}
+	return t.ring.readConn(connID, window, now)
+}
+
+// FlushActivityBuckets persists completed 60s activity buckets (or all buckets if includeCurrent=true)
+// into SQLite activity_buckets.
+func (t *ConnTracker) FlushActivityBuckets(ctx context.Context, now time.Time, includeCurrent bool) error {
+	t.mu.Lock()
+	var buckets []store.ActivityBucket
+	if t.ring != nil {
+		buckets = t.ring.drainBuckets(now, includeCurrent)
+	}
+	t.lastFlushAt = now
+	t.mu.Unlock()
+	if len(buckets) == 0 || t.store == nil {
+		return nil
+	}
+	return t.store.UpsertActivityBuckets(ctx, buckets)
+}
+
+func (t *ConnTracker) Connected() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.connected
+}
+
+func (t *ConnTracker) GetMihomoVersion() string {
+	t.mihomoVersionMu.RLock()
+	defer t.mihomoVersionMu.RUnlock()
+	return t.mihomoVersion
+}
+
+func (t *ConnTracker) FindChainByHost(host string) []string {
+	target := strings.ToLower(strings.TrimSpace(host))
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var best []string
+	var bestOpen time.Time
+	for _, tc := range t.active {
+		if strings.ToLower(tc.host) == target {
+			if best == nil || tc.openTS.After(bestOpen) {
+				cp := make([]string, len(tc.chain))
+				copy(cp, tc.chain)
+				best = cp
+				bestOpen = tc.openTS
+			}
+		}
+	}
+	return best
+}
+
+func parseMihomoStart(raw string, fallback time.Time) time.Time {
+	if raw == "" {
+		return fallback
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC()
+	}
+	return fallback
+}

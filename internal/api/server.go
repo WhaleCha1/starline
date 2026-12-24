@@ -1,0 +1,892 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"starline/internal/cfgcheck"
+	"starline/internal/collector"
+	"starline/internal/config"
+	"starline/internal/kernel"
+	"starline/internal/logging"
+	"starline/internal/mihomo"
+	"starline/internal/probe"
+	"starline/internal/redact"
+	"starline/internal/rules"
+	"starline/internal/store"
+)
+
+// ServerOptions configures HTTP control-plane authentication and CORS behavior.
+type ServerOptions struct {
+	// AuthToken is the Bearer token accepted for CLI/agent API requests.
+	// If empty, a 32-byte cryptographically random hex token is generated at startup.
+	AuthToken string
+	// AllowDevCORS enables CORS headers for the local Vite dev server (port 5173).
+	AllowDevCORS bool
+}
+
+// Deps bundles optional Phase 1 dependencies for NewServerWithDeps.
+type Deps struct {
+	Store         *store.Store
+	Tracker       *collector.ConnTracker
+	Proxies       *collector.ProxyPoller
+	ProbeRunner   *probe.Runner
+	WebDistDir    string
+	Mihomo        *mihomo.Client
+	MihomoURL     string
+	Kernel        kernel.Manager
+	Logs          *logging.Manager
+	PolicyMeta    *config.PolicyMeta
+	RepoRules     []string
+	RuleMatcher   *rules.Matcher
+	Checker       *cfgcheck.Checker
+	Profile       *config.Profile
+	ProfileLoaded bool
+	Options       ServerOptions
+}
+
+type Server struct {
+	startedAt     time.Time
+	csrfToken     string
+	authToken     string
+	allowDevCORS  bool
+	store         *store.Store
+	tracker       *collector.ConnTracker
+	proxies       *collector.ProxyPoller
+	probeRun      *probe.Runner
+	mihomo        *mihomo.Client
+	mihomoURL     string
+	kernel        kernel.Manager
+	logs          *logging.Manager
+	policyMeta    *config.PolicyMeta
+	repoRules     []string
+	ruleMatcher   *rules.Matcher
+	checker       *cfgcheck.Checker
+	profile       config.Profile
+	profileLoaded bool
+	webDistDir    string
+	mux           *http.ServeMux
+
+	liveTargetsMu  sync.Mutex
+	liveTargets    map[string]bool
+	liveTargetsExp time.Time
+
+	quickProbeOverrides map[string]string // test-only URL overrides for whitelisted presets
+}
+
+func NewServer(
+	st *store.Store,
+	tracker *collector.ConnTracker,
+	proxies *collector.ProxyPoller,
+	probeRun *probe.Runner,
+	webDistDir string,
+) *Server {
+	return NewServerWithDeps(Deps{
+		Store:       st,
+		Tracker:     tracker,
+		Proxies:     proxies,
+		ProbeRunner: probeRun,
+		WebDistDir:  webDistDir,
+	})
+}
+
+func NewServerWithDeps(deps Deps) *Server {
+	var prof config.Profile
+	if deps.Profile != nil {
+		prof = *deps.Profile
+	}
+	authToken := strings.TrimSpace(deps.Options.AuthToken)
+	if authToken == "" {
+		authToken = generateAuthToken()
+	}
+	s := &Server{
+		startedAt:     time.Now().UTC(),
+		csrfToken:     generateCSRFToken(),
+		authToken:     authToken,
+		allowDevCORS:  deps.Options.AllowDevCORS,
+		store:         deps.Store,
+		tracker:       deps.Tracker,
+		proxies:       deps.Proxies,
+		probeRun:      deps.ProbeRunner,
+		mihomo:        deps.Mihomo,
+		mihomoURL:     deps.MihomoURL,
+		kernel:        deps.Kernel,
+		logs:          deps.Logs,
+		policyMeta:    deps.PolicyMeta,
+		repoRules:     deps.RepoRules,
+		ruleMatcher:   deps.RuleMatcher,
+		checker:       deps.Checker,
+		profile:       prof,
+		profileLoaded: deps.ProfileLoaded,
+		webDistDir:    deps.WebDistDir,
+		mux:           http.NewServeMux(),
+	}
+	if s.mihomo == nil && s.kernel != nil {
+		s.mihomo = s.kernel.Client()
+	}
+	s.routes()
+	return s
+}
+
+// AuthToken returns the active Bearer token for CLI/agent authentication.
+func (s *Server) AuthToken() string {
+	return s.authToken
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.withSecurity(s.mux)
+}
+
+func (s *Server) routes() {
+	// Session / CSRF
+	s.mux.HandleFunc("GET /api/session", s.handleSession)
+
+	// Existing 10 read/probe endpoints (backward compatible)
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
+	s.mux.HandleFunc("GET /api/active", s.handleActive)
+	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
+	s.mux.HandleFunc("GET /api/histogram", s.handleHistogram)
+	s.mux.HandleFunc("GET /api/timeline", s.handleTimeline)
+	s.mux.HandleFunc("GET /api/reliability", s.handleReliability)
+	s.mux.HandleFunc("GET /api/proxies", s.handleProxies)
+	s.mux.HandleFunc("POST /api/probe/idle", s.handleCreateProbe)
+	s.mux.HandleFunc("POST /api/probe/quick", s.handleQuickProbe)
+	s.mux.HandleFunc("GET /api/probes", s.handleListProbes)
+
+	// Phase 1 control-plane & observability endpoints (Go 1.25 ServeMux patterns)
+	s.mux.HandleFunc("GET /api/routing", s.handleRouting)
+	s.mux.HandleFunc("POST /api/proxies/delay", s.handleProxyDelay)
+	s.mux.HandleFunc("PUT /api/proxies/{group}", s.handleSwitchProxy)
+	s.mux.HandleFunc("DELETE /api/proxies/{group}/fixed", s.handleUnpinProxy)
+	s.mux.HandleFunc("POST /api/connections/close", s.handleCloseConnectionsBulk)
+	s.mux.HandleFunc("DELETE /api/connections/{id}", s.handleCloseConnection)
+	s.mux.HandleFunc("GET /api/config/runtime", s.handleRuntimeConfig)
+	s.mux.HandleFunc("GET /api/profile/discover", s.handleProfileDiscover)
+	s.mux.HandleFunc("POST /api/config/check", s.handleConfigCheck)
+	s.mux.HandleFunc("POST /api/config/publish", s.handleConfigPublish)
+	s.mux.HandleFunc("PUT /api/mode", s.handleSetMode)
+	s.mux.HandleFunc("GET /api/rules", s.handleRules)
+	s.mux.HandleFunc("GET /api/rules/match", s.handleRulesMatch)
+	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
+	s.mux.HandleFunc("GET /api/logs/stream", s.handleLogsStream)
+	s.mux.HandleFunc("PUT /api/system/log-level", s.handleSetLogLevel)
+	s.mux.HandleFunc("POST /api/system/cleanup", s.handleSystemCleanup)
+	s.mux.HandleFunc("GET /api/settings/detection", s.handleGetDetectionSettings)
+	s.mux.HandleFunc("PUT /api/settings/detection", s.handlePutDetectionSettings)
+	s.mux.HandleFunc("DELETE /api/settings/detection", s.handleDeleteDetectionSettings)
+
+	// SPA / static assets
+	s.mux.HandleFunc("/", s.handleStatic)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if authKindFromRequest(r) == authNone {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	count, _ := s.store.SampleCount(r.Context())
+	resp := HealthResponse{
+		OK:              true,
+		MihomoConnected: s.tracker.Connected(),
+		DBPath:          s.store.Path(),
+		UptimeS:         int64(time.Since(s.startedAt).Seconds()),
+		SampleCount:     count,
+		Version:         config.Version,
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	winLabel, dur := parseWindow(r.URL.Query().Get("window"), "24h", 24*time.Hour)
+	now := time.Now().UTC()
+	since := now.Add(-dur)
+	ctx := r.Context()
+	det := s.effectiveDetection(ctx).Effective
+
+	stats, err := s.store.QueryOverviewWithDetection(ctx, since, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	nowLocal := time.Now()
+	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location()).UTC()
+	todayUp, todayDown, _ := s.store.QueryTrafficSince(ctx, todayStart)
+	todayStats, err := s.store.QueryOverviewWithDetection(ctx, todayStart, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	active := s.tracker.Active(now)
+	longestAI := stats.LongestAIDurationMS
+	for _, c := range active {
+		todayUp += c.UpBytes
+		todayDown += c.DownBytes
+		if c.IsAIHost && c.DurationMS > longestAI {
+			longestAI = c.DurationMS
+		}
+	}
+
+	// Soft-sort: profile priority groups first, then business -> infra -> pool, then alphabetically.
+	proxyMap := s.proxies.Snapshot()
+	groupMetaMap, nodeMetaMap, _ := s.proxyMetaMap()
+	graph := s.buildGroupGraph(ctx, proxyMap, groupMetaMap, nodeMetaMap)
+	groupNames := s.sortedGroupNamesWithGraph(proxyMap, groupMetaMap, &graph, true)
+
+	chains := make([]ChainSummary, 0, len(groupNames))
+	var fastest *FastestBusinessGroup
+	bizCount := 0
+	bizAliveCount := 0
+	for _, g := range groupNames {
+		chains = append(chains, ChainSummary{
+			Group: g,
+			Chain: mihomo.ResolveChain(proxyMap, g),
+		})
+		info := proxyMap[g]
+		gm := groupMetaMap[g]
+		hasProvider := len(gm.Use) > 0 || info.ProviderName != ""
+		if graph.tier(g, info.Type, hasProvider) == "business" {
+			bizCount++
+			if info.Alive {
+				bizAliveCount++
+				delay := latestDelayFromProxy(proxyMap, g)
+				if delay > 0 && delay < delayTimeoutCutoffMS {
+					if fastest == nil || delay < fastest.DelayMS {
+						fastest = &FastestBusinessGroup{
+							Name:    g,
+							Now:     info.Now,
+							DelayMS: delay,
+							Alive:   info.Alive,
+						}
+					}
+				}
+			}
+		}
+	}
+
+	mihomoConnected := s.tracker != nil && s.tracker.Connected()
+	hasSessions, _ := s.store.HasAnySessions(ctx)
+	hasProbes, _ := s.store.HasAnyProbes(ctx)
+	mixedProxyURL := s.resolveMixedProxyURL(ctx)
+
+	todayCliffs := todayStats.AnomalyDropCount
+	quickHealth := "ok"
+	switch {
+	case !mihomoConnected:
+		quickHealth = "offline"
+	case bizCount > 0 && bizAliveCount == 0:
+		quickHealth = "err"
+	case (bizCount > 0 && bizAliveCount < bizCount) || todayCliffs > 0 || (fastest != nil && fastest.DelayMS >= det.DelayWarnMS):
+		quickHealth = "warn"
+	}
+
+	writeJSON(w, http.StatusOK, OverviewResponse{
+		ActiveCount:           len(active),
+		ClosedCount:           stats.ClosedCount,
+		CliffDropCount:        stats.AnomalyDropCount,
+		AnomalyDropCount:      stats.AnomalyDropCount,
+		IdleRecycleCount:      stats.IdleRecycleCount,
+		AgyRetryCount:         stats.AgyRetryCount,
+		LongestAIDurationMS:   longestAI,
+		CurrentChains:         chains,
+		Window:                winLabel,
+		TodayUpBytes:          todayUp,
+		TodayDownBytes:        todayDown,
+		TodayClosedCount:      todayStats.ClosedCount,
+		TodayCliffDropCount:   todayStats.AnomalyDropCount,
+		TodayAnomalyDropCount: todayStats.AnomalyDropCount,
+		TodayIdleRecycleCount: todayStats.IdleRecycleCount,
+		Onboarding: OnboardingStatus{
+			MihomoConnected: mihomoConnected,
+			ProfileLoaded:   s.profileLoaded,
+			HasSessions:     hasSessions,
+			HasProbes:       hasProbes,
+			ControllerURL:   redact.Text(s.mihomoURL),
+			MixedProxyURL:   mixedProxyURL,
+		},
+		QuickHealth:          quickHealth,
+		FastestBusinessGroup: fastest,
+	})
+}
+
+func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
+	active := s.tracker.Active(time.Now().UTC())
+	out := make([]ActiveConnectionDTO, 0, len(active))
+	for _, c := range active {
+		chain := c.Chain
+		if chain == nil {
+			chain = []string{}
+		}
+		out = append(out, ActiveConnectionDTO{
+			ID:          c.ID,
+			Host:        c.Host,
+			DstIP:       c.DstIP,
+			DstPort:     c.DstPort,
+			Network:     c.Network,
+			Process:     c.Process,
+			Rule:        c.Rule,
+			RulePayload: c.RulePayload,
+			Chain:       chain,
+			OpenTS:      store.FormatTime(c.OpenTS),
+			DurationMS:  c.DurationMS,
+			IdleMS:      c.IdleMS,
+			UpBytes:     c.UpBytes,
+			DownBytes:   c.DownBytes,
+		})
+	}
+	writeJSON(w, http.StatusOK, ActiveResponse{Connections: out})
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
+	limit := parseLimit(q.Get("limit"), 200, 1000)
+	cliffStr := strings.ToLower(strings.TrimSpace(q.Get("cliff_only")))
+	cliffOnly := cliffStr == "1" || cliffStr == "true" || cliffStr == "yes"
+	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
+
+	det := s.effectiveDetection(r.Context()).Effective
+	filter := store.SessionFilter{
+		Since:     time.Now().UTC().Add(-dur),
+		Host:      q.Get("host"),
+		Chain:     q.Get("chain"),
+		Scope:     scope,
+		CliffOnly: cliffOnly,
+		Limit:     limit,
+	}
+	res, err := s.store.QuerySessionsWithDetection(r.Context(), filter, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]SessionDTO, 0, len(res.Items))
+	for _, item := range res.Items {
+		cs := item.Session
+		cls := item.Class
+		out = append(out, SessionDTO{
+			ID:                cs.ID,
+			ConnID:            cs.ConnID,
+			Host:              cs.Host,
+			DstIP:             cs.DstIP,
+			DstPort:           cs.DstPort,
+			Network:           cs.Network,
+			Process:           processBasename(cs.Process),
+			Rule:              cs.Rule,
+			RulePayload:       cs.RulePayload,
+			Chain:             cs.Chain,
+			OpenTS:            store.FormatTime(cs.OpenTS),
+			CloseTS:           store.FormatTime(cs.CloseTS),
+			DurationMS:        cs.DurationMS,
+			LastActiveTS:      store.FormatTime(cs.LastActiveTS),
+			IdleBeforeCloseMS: cs.IdleBeforeCloseMS,
+			UpBytes:           cs.UpBytes,
+			DownBytes:         cs.DownBytes,
+			CliffBucket:       cs.CliffBucket,
+			CloseReason:       cls.CloseReason,
+			CorrelatedError:   cls.CorrelatedError,
+			MatchedWindowS:    cls.MatchedWindowS,
+		})
+	}
+	writeJSON(w, http.StatusOK, SessionsResponse{
+		Sessions:         out,
+		TotalCount:       res.TotalCount,
+		AnomalyDropCount: res.AnomalyDropCount,
+		IdleRecycleCount: res.IdleRecycleCount,
+	})
+}
+
+func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
+	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
+	det := s.effectiveDetection(r.Context()).Effective
+	bins, err := s.store.QueryHistogramWithDetection(r.Context(), time.Now().UTC().Add(-dur), q.Get("host"), scope, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]HistogramBucket, 0, len(bins))
+	for _, b := range bins {
+		out = append(out, HistogramBucket{
+			Label:        b.Label,
+			MinS:         b.MinS,
+			MaxS:         b.MaxS,
+			Count:        b.Count,
+			CliffDanger:  b.CliffDanger,
+			BandKind:     b.BandKind,
+			AnomalyCount: b.AnomalyCount,
+			RecycleCount: b.RecycleCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, HistogramResponse{Buckets: out})
+}
+
+func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	_, dur := parseWindow(q.Get("window"), "6h", 6*time.Hour)
+	limit := parseLimit(q.Get("limit"), 200, 500)
+	host := strings.TrimSpace(q.Get("host"))
+	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
+	processFilter := strings.TrimSpace(q.Get("process"))
+
+	var minSPtr, maxSPtr *int
+	if raw := strings.TrimSpace(q.Get("min_s")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "invalid min_s parameter")
+			return
+		}
+		minSPtr = &v
+	}
+	if raw := strings.TrimSpace(q.Get("max_s")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "invalid max_s parameter")
+			return
+		}
+		maxSPtr = &v
+	}
+	if minSPtr != nil && maxSPtr != nil && *maxSPtr < *minSPtr {
+		writeError(w, http.StatusBadRequest, "max_s must be greater than or equal to min_s")
+		return
+	}
+	filtered := processFilter != "" || minSPtr != nil || maxSPtr != nil
+	since := time.Now().UTC().Add(-dur)
+
+	events := make([]TimelineEvent, 0)
+	det := s.effectiveDetection(r.Context()).Effective
+
+	drops, processes, err := s.store.QueryTimelineDropsFiltered(r.Context(), store.TimelineDropFilter{
+		Since:   since,
+		Host:    host,
+		Scope:   scope,
+		Process: processFilter,
+		MinS:    minSPtr,
+		MaxS:    maxSPtr,
+		Limit:   limit,
+	}, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, item := range drops {
+		d := item.Session
+		cls := item.Class
+		proc := processBasename(d.Process)
+		durS := float64(d.DurationMS) / 1000.0
+		sev := "info"
+		title := fmt.Sprintf("正常关闭 (%.1fs)", durS)
+		switch cls.CloseReason {
+		case store.CloseReasonAnomalyDrop:
+			sev = "error"
+			if cls.CorrelatedError {
+				title = fmt.Sprintf("异常中断 %ds（关联报错 · %.1fs）", cls.MatchedWindowS, durS)
+			} else {
+				title = fmt.Sprintf("异常中断 %ds (%.1fs)", cls.MatchedWindowS, durS)
+			}
+		case store.CloseReasonIdleRecycle:
+			sev = "info"
+			title = fmt.Sprintf("空闲回收 %ds (%.1fs)", cls.MatchedWindowS, durS)
+		}
+		durCopy := d.DurationMS
+		idleCopy := d.IdleBeforeCloseMS
+		corrCopy := cls.CorrelatedError
+		winCopy := cls.MatchedWindowS
+		detail := fmt.Sprintf("%s · 空闲 %.1fs 后断开 · ↑%dB ↓%dB", proc, float64(d.IdleBeforeCloseMS)/1000.0, d.UpBytes, d.DownBytes)
+		if proc == "" {
+			detail = fmt.Sprintf("空闲 %.1fs 后断开 · ↑%dB ↓%dB", float64(d.IdleBeforeCloseMS)/1000.0, d.UpBytes, d.DownBytes)
+		}
+		displayHost := d.Host
+		if displayHost == "" {
+			displayHost = "(bare-ip)"
+		}
+		events = append(events, TimelineEvent{
+			ID:              fmt.Sprintf("drop-%d", d.ID),
+			ConnID:          d.ConnID,
+			TS:              store.FormatTime(d.CloseTS),
+			Kind:            "conn_drop",
+			Severity:        sev,
+			Host:            displayHost,
+			Process:         proc,
+			Title:           title,
+			Detail:          detail,
+			Chain:           d.Chain,
+			DurationMS:      &durCopy,
+			IdleMS:          &idleCopy,
+			CloseReason:     cls.CloseReason,
+			CorrelatedError: &corrCopy,
+			MatchedWindowS:  &winCopy,
+			Rule:            d.Rule,
+			RulePayload:     d.RulePayload,
+		})
+	}
+
+	if !filtered {
+		agyEvents, err := s.store.QueryAgyEvents(r.Context(), since, host, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, ev := range agyEvents {
+			sev := "warn"
+			if strings.Contains(ev.Title, "EOF") || strings.Contains(ev.Title, "timeout") || strings.Contains(ev.Title, "deadline") || ev.Level == "E" {
+				sev = "error"
+			}
+			events = append(events, TimelineEvent{
+				ID:       fmt.Sprintf("agy-%d", ev.ID),
+				TS:       store.FormatTime(ev.TS),
+				Kind:     "agy_retry",
+				Severity: sev,
+				Host:     ev.Host,
+				Title:    ev.Title,
+				Detail:   ev.Detail,
+			})
+		}
+
+		if host == "" {
+			switches, err := s.store.QueryProxySwitches(r.Context(), since, limit)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			for _, sw := range switches {
+				events = append(events, TimelineEvent{
+					ID:       fmt.Sprintf("sw-%d", sw.ID),
+					TS:       store.FormatTime(sw.TS),
+					Kind:     "proxy_switch",
+					Severity: "info",
+					Host:     sw.GroupName,
+					Title:    fmt.Sprintf("策略组切换: %s", sw.GroupName),
+					Detail:   fmt.Sprintf("%s → %s", sw.FromNode, sw.ToNode),
+					Chain:    []string{sw.ToNode, sw.GroupName},
+				})
+			}
+		}
+	}
+
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].TS != events[j].TS {
+			return events[i].TS > events[j].TS
+		}
+		return events[i].ID > events[j].ID
+	})
+	if len(events) > limit {
+		events = events[:limit]
+	}
+
+	writeJSON(w, http.StatusOK, TimelineResponse{Events: events, Processes: processes})
+}
+
+func (s *Server) handleReliability(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
+	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
+	det := s.effectiveDetection(r.Context()).Effective
+	aggs, err := s.store.QueryReliabilityWithDetection(r.Context(), time.Now().UTC().Add(-dur), time.Time{}, scope, det)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	proxyMap := s.proxies.Snapshot()
+	out := make([]ReliabilityNode, 0, len(aggs))
+	for _, a := range aggs {
+		alive := true
+		avgDelay := a.AvgDelayMS
+		p95Delay := a.P95DelayMS
+		if info, ok := proxyMap[a.Name]; ok {
+			alive = info.Alive
+			if avgDelay == 0 {
+				if hist := mihomo.EffectiveHistory(proxyMap, a.Name); len(hist) > 0 {
+					vals := make([]int, 0, len(hist))
+					var sum int
+					for _, h := range hist {
+						if h.Delay > 0 {
+							vals = append(vals, h.Delay)
+							sum += h.Delay
+						}
+					}
+					if len(vals) > 0 {
+						sort.Ints(vals)
+						avgDelay = math.Round((float64(sum)/float64(len(vals)))*10) / 10
+						p95Delay = float64(vals[len(vals)-1])
+					}
+				}
+			}
+		}
+		out = append(out, ReliabilityNode{
+			Name:                a.Name,
+			ChainHead:           a.ChainHead,
+			ConnCount:           a.ConnCount,
+			SurvivalSampleCount: a.SurvivalSampleCount,
+			Over60sSurvivalPct:  a.Over60sSurvivalPct,
+			LongConnSampleCount: a.LongConnSampleCount,
+			LongConnSurvivalPct: a.LongConnSurvivalPct,
+			ShortConnCount:      a.ShortConnCount,
+			CliffDrops:          a.CliffDrops,
+			AnomalyDrops:        a.AnomalyDrops,
+			IdleRecycles:        a.IdleRecycles,
+			AvgDelayMS:          avgDelay,
+			P95DelayMS:          p95Delay,
+			UpBytes:             a.UpBytes,
+			DownBytes:           a.DownBytes,
+			Alive:               alive,
+		})
+	}
+	writeJSON(w, http.StatusOK, ReliabilityResponse{Nodes: out})
+}
+
+func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
+	proxyMap := s.proxies.Snapshot()
+	groupMetaMap, nodeMetaMap, storeSelected := s.proxyMetaMap()
+	graph := s.buildGroupGraph(r.Context(), proxyMap, groupMetaMap, nodeMetaMap)
+	names := s.sortedGroupNamesWithGraph(proxyMap, groupMetaMap, &graph, false)
+	det := s.effectiveDetection(r.Context()).Effective
+
+	groups := make([]ProxyGroupDTO, 0, len(names))
+	for _, name := range names {
+		info := proxyMap[name]
+		all := info.All
+		if all == nil {
+			all = []string{}
+		}
+		hist := s.mergedProxyHistory(r.Context(), proxyMap, name)
+		delay := 0
+		for i := len(hist) - 1; i >= 0; i-- {
+			if hist[i].Delay > 0 {
+				delay = hist[i].Delay
+				break
+			}
+		}
+		gm := groupMetaMap[name]
+		hasProviderUse := len(gm.Use) > 0 || info.ProviderName != ""
+		delayHealth := classifyDelayHealthWithConfig(info.Alive, delay, det)
+		cacheDiverged, attentionReasons := proxyAttention(info, gm, delay, delayHealth)
+		groups = append(groups, ProxyGroupDTO{
+			Name:             name,
+			Type:             info.Type,
+			Tier:             graph.tier(name, info.Type, hasProviderUse),
+			Now:              info.Now,
+			All:              all,
+			Alive:            info.Alive,
+			DelayMS:          delay,
+			DelayHealth:      delayHealth,
+			History:          hist,
+			DialerProxy:      info.DialerProxy,
+			Fixed:            info.Fixed,
+			Hidden:           info.Hidden,
+			ProviderName:     redact.Text(info.ProviderName),
+			TestURL:          redact.Text(info.TestURL),
+			ConfiguredFirst:  gm.ConfiguredFirst,
+			CacheDiverged:    cacheDiverged,
+			StoreSelected:    storeSelected,
+			AttentionReasons: attentionReasons,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, ProxiesResponse{Groups: groups})
+}
+
+func (s *Server) mergedProxyHistory(ctx context.Context, proxyMap map[string]mihomo.ProxyInfo, name string) []ProxyHistoryPoint {
+	seen := make(map[string]int)
+	points := make([]ProxyHistoryPoint, 0)
+
+	dbHist, _ := s.store.QueryProxyHistory(ctx, name, 60)
+	for _, dp := range dbHist {
+		if dp.Delay <= 0 {
+			continue
+		}
+		seen[dp.Time] = dp.Delay
+	}
+	for _, h := range mihomo.EffectiveHistory(proxyMap, name) {
+		if h.Delay <= 0 {
+			continue
+		}
+		ts := h.Time
+		if parsed, err := time.Parse(time.RFC3339Nano, h.Time); err == nil {
+			ts = store.FormatTime(parsed)
+		}
+		seen[ts] = h.Delay
+	}
+
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > 60 {
+		keys = keys[len(keys)-60:]
+	}
+	for _, k := range keys {
+		points = append(points, ProxyHistoryPoint{Time: k, Delay: seen[k]})
+	}
+	return points
+}
+
+func (s *Server) handleCreateProbe(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.probeRun == nil {
+		writeError(w, http.StatusServiceUnavailable, "idle probe runner not configured")
+		return
+	}
+	var req ProbeRequest
+	if err := decodeJSONBody(w, r, 4096, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	p, err := s.probeRun.Start(r.Context(), req.WaitSeconds, req.TargetHost)
+	if err != nil {
+		s.writeAudit(r.Context(), r, "probe.idle", req.TargetHost, req, nil, "err", started, err.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp := ProbeCreateResponse{ID: p.ID, Status: p.Status}
+	s.writeAudit(r.Context(), r, "probe.idle", p.TargetHost, req, resp, "ok", started, "")
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func (s *Server) handleListProbes(w http.ResponseWriter, r *http.Request) {
+	probes, err := s.store.ListIdleProbes(r.Context(), 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]ProbeDTO, 0, len(probes))
+	for _, p := range probes {
+		var ph *probe.Phases
+		if strings.TrimSpace(p.PhasesJSON) != "" {
+			var parsed probe.Phases
+			if json.Unmarshal([]byte(p.PhasesJSON), &parsed) == nil {
+				ph = &parsed
+			}
+		}
+		out = append(out, ProbeDTO{
+			ID:          p.ID,
+			StartedAt:   store.FormatTime(p.StartedAt),
+			FinishedAt:  store.FormatTime(p.FinishedAt),
+			WaitSeconds: p.WaitSeconds,
+			TargetHost:  p.TargetHost,
+			ProxyChain:  p.ProxyChain,
+			Status:      p.Status,
+			ElapsedS:    p.ElapsedS,
+			Detail:      p.Detail,
+			Phases:      ph,
+		})
+	}
+	writeJSON(w, http.StatusOK, ProbesResponse{Probes: out})
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "unknown API endpoint")
+		return
+	}
+	if s.webDistDir == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service": "starline",
+			"status":  "running",
+			"hint":    "Frontend build (web/dist) not found; run `pnpm build` in monitor/web or query /api/health.",
+		})
+		return
+	}
+
+	rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), string(filepath.Separator))
+	target := filepath.Join(s.webDistDir, rel)
+	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		if strings.EqualFold(filepath.Base(target), "index.html") {
+			s.serveIndexHTML(w, r, target)
+			return
+		}
+		http.ServeFile(w, r, target)
+		return
+	}
+	indexPath := filepath.Join(s.webDistDir, "index.html")
+	if _, err := os.Stat(indexPath); err == nil {
+		s.serveIndexHTML(w, r, indexPath)
+		return
+	}
+	writeError(w, http.StatusNotFound, "frontend index.html not found")
+}
+
+func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, indexPath string) {
+	data, err := os.ReadFile(indexPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "frontend index.html not found")
+		return
+	}
+	if isAllowedHost(r.Host) && !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		s.setSessionCookie(w)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func parseWindow(raw, defaultLabel string, defaultDur time.Duration) (string, time.Duration) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return defaultLabel, defaultDur
+	}
+	switch s {
+	case "15m":
+		return "15m", 15 * time.Minute
+	case "1h":
+		return "1h", time.Hour
+	case "6h":
+		return "6h", 6 * time.Hour
+	case "24h":
+		return "24h", 24 * time.Hour
+	case "7d":
+		return "7d", 7 * 24 * time.Hour
+	case "30d":
+		return "30d", 30 * 24 * time.Hour
+	}
+	if strings.HasSuffix(s, "d") {
+		if days, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil && days > 0 && days <= 365 {
+			return s, time.Duration(days) * 24 * time.Hour
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return s, d
+	}
+	return defaultLabel, defaultDur
+}
+
+func parseLimit(raw string, def, max int) int {
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": redact.Text(msg)})
+}

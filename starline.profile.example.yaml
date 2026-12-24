@@ -1,0 +1,104 @@
+# starline optional declarative profile (example)
+# Copy to `starline.profile.yaml` (gitignored) next to starline.exe or your working directory,
+# or pass `--profile /path/to/starline.profile.yaml`.
+#
+# SECURITY: Never put secrets, UUIDs, passwords, tokens, subscription URLs,
+# or private relay IP addresses in this file.
+
+name: example-profile
+
+mihomo:
+  controller_url: "http://127.0.0.1:9097"
+  proxy_url: "http://127.0.0.1:7897"
+  # Optional path to a Clash/Mihomo YAML file containing `secret:`.
+  # Supports %ENV_VAR%, ${ENV_VAR}, ~, and paths relative to this file.
+  # secret_file: "~/.config/mihomo/config.yaml"
+  # profiles_dir: "~/.config/mihomo"
+  # mihomo_exe_path: "/usr/local/bin/mihomo"
+
+config:
+  # Optional local Mihomo YAML for read-only policy metadata, rule diff, and graph invariants.
+  # repo_config_path: "./config.yaml"
+  # Optional custom validation script (must print `PASS: X | WARN: Y | FAIL: Z`).
+  # validate_script: "./scripts/validate.py"
+  # Optional custom publish/deploy script (must print `HTTP 200, <bytes> bytes, <rules> rules`).
+  # deploy_script: "./scripts/deploy.ps1"
+
+classification:
+  # Optional explicit tier overrides (auto-classified structurally when omitted).
+  priority_groups:
+    - "AI-Primary"
+    - "Default-Route"
+  infra_groups:
+    - "Relay-Auto"
+    - "DNS-Fast"
+  pool_groups:
+    - "Pool-Asia"
+    - "Pool-EU"
+  # Extra chain-hop keywords that trigger dst_ip redaction (in addition to dialer-proxy targets).
+  relay_keywords:
+    - "relay"
+    - "transit"
+  # Optional noise filters for log views.
+  noise_groups:
+    - "AdBlock"
+    - "TelemetryBlock"
+  noise_hosts:
+    - "telemetry.example.com"
+
+long_conn_watch:
+  # Hosts/keywords/groups prioritized for cliff-drop attribution and ring-buffer retention.
+  hosts:
+    - "api.example.com"
+  host_keywords:
+    - "openai.com"
+    - "anthropic.com"
+  group_keywords:
+    - "AI-"
+
+# Optional closed-connection detection & latency threshold defaults.
+# Runtime UI overrides stored in SQLite take precedence over values here.
+# detection:
+#   preset: "standard"          # "standard" | "long_conn" | "custom"
+#   anomaly_windows_s: [60]     # Always treated as anomaly_drop when idle >= min_idle_ms
+#   recycle_windows_s: [90, 120, 180] # idle_recycle unless correlated with a client error event
+#   window_tolerance_s: 5
+#   min_idle_ms: 40000
+#   min_idle_long_ms: 45000
+#   correlation_window_s: 5     # +/- seconds around close_ts to correlate client retry/error logs
+#   delay_ok_ms: 300
+#   delay_warn_ms: 600
+#   long_conn_min_s: 60
+
+isolation:
+  # Declarative single-exit / provider isolation checks enforced by cfgcheck and routing view.
+  - id: ai_single_exit
+    name: "AI Single Exit Isolation"
+    groups:
+      - "AI-Primary"
+      - "AI-Auto"
+    allowed_proxies:
+      - "AI-Auto"
+      - "Exit-Primary"
+      - "Exit-Backup"
+    forbidden_providers:
+      - "provider-bulk"
+
+log_tailers:
+  # Optional read-only external CLI log tailer (stays idle cleanly when omitted).
+  # - name: "cli"
+  #   kind: "agy_cli"
+  #   dir: "~/path/to/cli/logs"
+  #   glob: "cli-*.log"
+  #   skip_hosts:
+  #     - "telemetry.example.com"
+  #   default_host: "api.example.com"
+
+ui:
+  default_group: "AI-Primary"
+  probe_targets:
+    - "www.gstatic.com"
+    - "cp.cloudflare.com"
+  host_filter_chips:
+    - "api.example.com"
+  # zashboard_url: "http://127.0.0.1:9097/ui/"

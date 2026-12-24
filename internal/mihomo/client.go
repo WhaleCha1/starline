@@ -1,0 +1,476 @@
+package mihomo
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"starline/internal/redact"
+)
+
+// Client talks directly to the local Mihomo external controller API.
+type Client struct {
+	baseURL string
+	secret  string
+	http    *http.Client
+	stream  *http.Client
+}
+
+func NewClient(baseURL, secret string) *Client {
+	transport := &http.Transport{
+		Proxy:               nil, // Always talk directly to local controller.
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		secret:  secret,
+		http: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: transport,
+		},
+		stream: &http.Client{
+			Transport: transport, // No fixed timeout; controlled strictly by request ctx.
+		},
+	}
+}
+
+type VersionResponse struct {
+	Meta    bool   `json:"meta"`
+	Version string `json:"version"`
+}
+
+type ConnectionsSnapshot struct {
+	DownloadTotal int64        `json:"downloadTotal"`
+	UploadTotal   int64        `json:"uploadTotal"`
+	Connections   []Connection `json:"connections"`
+	Memory        int64        `json:"memory"`
+}
+
+type Connection struct {
+	ID       string   `json:"id"`
+	Metadata Metadata `json:"metadata"`
+	Upload   int64    `json:"upload"`
+	Download int64    `json:"download"`
+	Start    string   `json:"start"`
+	Chains   []string `json:"chains"`
+	Rule     string   `json:"rule"`
+	Payload  string   `json:"rulePayload"`
+}
+
+type Metadata struct {
+	Network         string `json:"network"`
+	Type            string `json:"type"`
+	DestinationIP   string `json:"destinationIP"`
+	DestinationPort string `json:"destinationPort"`
+	Host            string `json:"host"`
+	SniffHost       string `json:"sniffHost"`
+	Process         string `json:"process"`
+}
+
+type ProxiesResponse struct {
+	Proxies map[string]ProxyInfo `json:"proxies"`
+}
+
+type ProxyExtra struct {
+	Alive   bool           `json:"alive"`
+	History []DelayHistory `json:"history"`
+}
+
+type ProxyInfo struct {
+	Name         string                `json:"name"`
+	Type         string                `json:"type"`
+	Now          string                `json:"now"`
+	All          []string              `json:"all"`
+	Alive        bool                  `json:"alive"`
+	History      []DelayHistory        `json:"history"`
+	DialerProxy  string                `json:"dialer-proxy,omitempty"`
+	Fixed        string                `json:"fixed,omitempty"`
+	Hidden       bool                  `json:"hidden,omitempty"`
+	ProviderName string                `json:"provider-name,omitempty"`
+	TestURL      string                `json:"testUrl,omitempty"`
+	Extra        map[string]ProxyExtra `json:"extra,omitempty"`
+}
+
+type DelayHistory struct {
+	Time  string `json:"time"`
+	Delay int    `json:"delay"`
+}
+
+type Rule struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+	Proxy   string `json:"proxy"`
+	Size    int    `json:"size,omitempty"`
+}
+
+type RulesResponse struct {
+	Rules []Rule `json:"rules"`
+}
+
+type RuleProvider struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Behavior    string `json:"behavior"`
+	VehicleType string `json:"vehicleType"`
+	RuleCount   int    `json:"ruleCount"`
+	UpdatedAt   string `json:"updatedAt"`
+	Format      string `json:"format,omitempty"`
+}
+
+type RuleProvidersResponse struct {
+	Providers map[string]RuleProvider `json:"providers"`
+}
+
+// RuntimeConfigs is a strict whitelist of non-sensitive fields from GET /configs.
+// It deliberately omits authentication, lan-allowed-ips, ss/tuic/vmess secrets, and geox URLs.
+type RuntimeConfigs struct {
+	Port              int    `json:"port"`
+	SocksPort         int    `json:"socks-port"`
+	RedirPort         int    `json:"redir-port"`
+	TProxyPort        int    `json:"tproxy-port"`
+	MixedPort         int    `json:"mixed-port"`
+	AllowLAN          bool   `json:"allow-lan"`
+	BindAddress       string `json:"bind-address"`
+	Mode              string `json:"mode"`
+	LogLevel          string `json:"log-level"`
+	IPv6              bool   `json:"ipv6"`
+	FindProcessMode   string `json:"find-process-mode"`
+	UnifiedDelay      bool   `json:"unified-delay"`
+	TCPConcurrent     bool   `json:"tcp-concurrent"`
+	KeepAliveIdle     int    `json:"keep-alive-idle"`
+	KeepAliveInterval int    `json:"keep-alive-interval"`
+	Sniffing          bool   `json:"sniffing"`
+	TUNEnabled        bool   `json:"tun_enabled"`
+}
+
+type LogLine struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+}
+
+func (c *Client) setAuth(req *http.Request) {
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+}
+
+func (c *Client) doRequest(ctx context.Context, client *http.Client, method, path string, body any, out any) error {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	c.setAuth(req)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("mihomo %s %s failed: %s", method, redact.Text(path), redact.Text(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("mihomo %s %s returned %d: %s", method, redact.Text(path), resp.StatusCode, redact.SanitizeLogLine(string(raw)))
+	}
+	if out == nil || resp.StatusCode == http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	return c.doRequest(ctx, c.http, http.MethodGet, path, nil, out)
+}
+
+func (c *Client) Version(ctx context.Context) (VersionResponse, error) {
+	var v VersionResponse
+	err := c.getJSON(ctx, "/version", &v)
+	return v, err
+}
+
+func (c *Client) Connections(ctx context.Context) (ConnectionsSnapshot, error) {
+	var snap ConnectionsSnapshot
+	err := c.getJSON(ctx, "/connections", &snap)
+	if snap.Connections == nil {
+		snap.Connections = []Connection{}
+	}
+	return snap, err
+}
+
+func (c *Client) Proxies(ctx context.Context) (map[string]ProxyInfo, error) {
+	var resp ProxiesResponse
+	if err := c.getJSON(ctx, "/proxies", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Proxies == nil {
+		return map[string]ProxyInfo{}, nil
+	}
+	return resp.Proxies, nil
+}
+
+// SwitchProxy selects target inside a Selector/Fallback/URLTest policy group.
+func (c *Client) SwitchProxy(ctx context.Context, group, target string) error {
+	path := "/proxies/" + url.PathEscape(group)
+	return c.doRequest(ctx, c.http, http.MethodPut, path, map[string]string{"name": target}, nil)
+}
+
+// UnpinProxy clears a Fallback/URLTest group's `fixed` lock via DELETE /proxies/{group}.
+func (c *Client) UnpinProxy(ctx context.Context, group string) error {
+	path := "/proxies/" + url.PathEscape(group)
+	return c.doRequest(ctx, c.http, http.MethodDelete, path, nil, nil)
+}
+
+// GetProxyDelay triggers a latency test against testURL via GET /proxies/{name}/delay.
+func (c *Client) GetProxyDelay(ctx context.Context, name, testURL string, timeoutMs int) (int, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	q := url.Values{}
+	if testURL != "" {
+		q.Set("url", testURL)
+	}
+	q.Set("timeout", strconv.Itoa(timeoutMs))
+	path := "/proxies/" + url.PathEscape(name) + "/delay?" + q.Encode()
+
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
+		defer cancel()
+	}
+
+	var resp struct {
+		Delay int `json:"delay"`
+	}
+	if err := c.doRequest(callCtx, c.stream, http.MethodGet, path, nil, &resp); err != nil {
+		return 0, err
+	}
+	return resp.Delay, nil
+}
+
+// CloseConnection terminates an active Mihomo connection by ID.
+func (c *Client) CloseConnection(ctx context.Context, id string) error {
+	path := "/connections/" + url.PathEscape(id)
+	return c.doRequest(ctx, c.http, http.MethodDelete, path, nil, nil)
+}
+
+// GetRules retrieves the live rule list from GET /rules.
+func (c *Client) GetRules(ctx context.Context) ([]Rule, error) {
+	var resp RulesResponse
+	if err := c.getJSON(ctx, "/rules", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Rules == nil {
+		return []Rule{}, nil
+	}
+	return resp.Rules, nil
+}
+
+// GetRuleProviders retrieves rule-provider metadata from GET /providers/rules.
+func (c *Client) GetRuleProviders(ctx context.Context) (map[string]RuleProvider, error) {
+	var resp RuleProvidersResponse
+	if err := c.getJSON(ctx, "/providers/rules", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Providers == nil {
+		return map[string]RuleProvider{}, nil
+	}
+	return resp.Providers, nil
+}
+
+// GetConfigs retrieves the whitelisted non-sensitive runtime configuration from GET /configs.
+func (c *Client) GetConfigs(ctx context.Context) (RuntimeConfigs, error) {
+	var raw struct {
+		Port              int    `json:"port"`
+		SocksPort         int    `json:"socks-port"`
+		RedirPort         int    `json:"redir-port"`
+		TProxyPort        int    `json:"tproxy-port"`
+		MixedPort         int    `json:"mixed-port"`
+		AllowLAN          bool   `json:"allow-lan"`
+		BindAddress       string `json:"bind-address"`
+		Mode              string `json:"mode"`
+		LogLevel          string `json:"log-level"`
+		IPv6              bool   `json:"ipv6"`
+		FindProcessMode   string `json:"find-process-mode"`
+		UnifiedDelay      bool   `json:"unified-delay"`
+		TCPConcurrent     bool   `json:"tcp-concurrent"`
+		KeepAliveIdle     int    `json:"keep-alive-idle"`
+		KeepAliveInterval int    `json:"keep-alive-interval"`
+		Sniffing          bool   `json:"sniffing"`
+		TUN               struct {
+			Enable bool `json:"enable"`
+		} `json:"tun"`
+	}
+	if err := c.getJSON(ctx, "/configs", &raw); err != nil {
+		return RuntimeConfigs{}, err
+	}
+	return RuntimeConfigs{
+		Port:              raw.Port,
+		SocksPort:         raw.SocksPort,
+		RedirPort:         raw.RedirPort,
+		TProxyPort:        raw.TProxyPort,
+		MixedPort:         raw.MixedPort,
+		AllowLAN:          raw.AllowLAN,
+		BindAddress:       raw.BindAddress,
+		Mode:              raw.Mode,
+		LogLevel:          raw.LogLevel,
+		IPv6:              raw.IPv6,
+		FindProcessMode:   raw.FindProcessMode,
+		UnifiedDelay:      raw.UnifiedDelay,
+		TCPConcurrent:     raw.TCPConcurrent,
+		KeepAliveIdle:     raw.KeepAliveIdle,
+		KeepAliveInterval: raw.KeepAliveInterval,
+		Sniffing:          raw.Sniffing,
+		TUNEnabled:        raw.TUN.Enable,
+	}, nil
+}
+
+// PatchMode updates Mihomo's routing mode (rule|global|direct).
+func (c *Client) PatchMode(ctx context.Context, mode string) error {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "rule", "global", "direct":
+	default:
+		return fmt.Errorf("invalid mihomo mode: %q (must be rule, global, or direct)", mode)
+	}
+	return c.doRequest(ctx, c.http, http.MethodPatch, "/configs", map[string]string{"mode": m}, nil)
+}
+
+// PatchLogLevel updates Mihomo's runtime log level (silent|error|warning|info|debug).
+func (c *Client) PatchLogLevel(ctx context.Context, level string) error {
+	lvl := strings.ToLower(strings.TrimSpace(level))
+	if lvl == "warn" {
+		lvl = "warning"
+	}
+	switch lvl {
+	case "silent", "error", "warning", "info", "debug":
+	default:
+		return fmt.Errorf("invalid mihomo log level: %q", level)
+	}
+	return c.doRequest(ctx, c.http, http.MethodPatch, "/configs", map[string]string{"log-level": lvl}, nil)
+}
+
+// StreamLogs connects to GET /logs?level=<level> and invokes onLine for every JSON entry
+// until ctx is cancelled or the server closes the stream.
+func (c *Client) StreamLogs(ctx context.Context, level string, onLine func(LogLine)) error {
+	lvl := strings.ToLower(strings.TrimSpace(level))
+	if lvl == "" {
+		lvl = "info"
+	}
+	if lvl == "warn" {
+		lvl = "warning"
+	}
+	switch lvl {
+	case "silent", "error", "warning", "info", "debug":
+	default:
+		return fmt.Errorf("invalid mihomo log level: %q", level)
+	}
+
+	path := "/logs?level=" + url.QueryEscape(lvl)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	c.setAuth(req)
+	resp, err := c.stream.Do(req)
+	if err != nil {
+		return fmt.Errorf("mihomo GET /logs failed: %s", redact.Text(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("mihomo GET /logs returned %d: %s", resp.StatusCode, redact.SanitizeLogLine(string(raw)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var entry LogLine
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		if onLine != nil {
+			onLine(entry)
+		}
+	}
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("mihomo /logs stream error: %s", redact.Text(err.Error()))
+	}
+	return ctx.Err()
+}
+
+// IsGroupType returns true if a Mihomo proxy type represents a policy group.
+func IsGroupType(t string) bool {
+	switch t {
+	case "Selector", "URLTest", "Fallback", "LoadBalance":
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveChain follows `now` links starting from groupName while preventing cycles.
+func ResolveChain(proxies map[string]ProxyInfo, groupName string) []string {
+	chain := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 6)
+	cur := groupName
+	for cur != "" {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		chain = append(chain, cur)
+		info, ok := proxies[cur]
+		if !ok || info.Now == "" {
+			break
+		}
+		cur = info.Now
+	}
+	return chain
+}
+
+// EffectiveHistory returns the node's own delay history, or follows `now` links
+// until a target node with history entries is found.
+func EffectiveHistory(proxies map[string]ProxyInfo, name string) []DelayHistory {
+	seen := make(map[string]struct{}, 6)
+	cur := name
+	for cur != "" {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		info, ok := proxies[cur]
+		if !ok {
+			break
+		}
+		if len(info.History) > 0 {
+			return info.History
+		}
+		cur = info.Now
+	}
+	return nil
+}

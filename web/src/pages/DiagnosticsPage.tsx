@@ -1,0 +1,524 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import type { ColumnDef } from '@tanstack/react-table';
+import { ArrowUpRight, ShieldCheck } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../api';
+import type {
+  DetectionConfig,
+  DiagScope,
+  HistogramBucket,
+  NodeReliability,
+  ProbeRecord,
+  ProxyGroup,
+  TimeWindow,
+  TimelineEvent,
+} from '../types';
+import {
+  cn,
+  formatBytes,
+  formatDelay,
+  resolveHonestSurvival,
+} from '../lib/format';
+import {
+  Badge,
+  Button,
+  DataTable,
+  GLOSSARY,
+  HelpTip,
+  Panel,
+  PanelHeader,
+  SegmentedSwitch,
+} from '../components/ui';
+import {
+  DurationHistogram,
+  type SelectedBucket,
+} from '../components/DurationHistogram';
+import { IdleProbeCard } from '../components/IdleProbeCard';
+import {
+  CorrelationTimeline,
+  type TimelineFilter,
+} from '../components/CorrelationTimeline';
+
+export interface DiagnosticsPageProps {
+  windowRange: TimeWindow;
+  onWindowRangeChange: (next: TimeWindow) => void;
+  probes: ProbeRecord[];
+  probesLoading: boolean;
+  probesError: string | null;
+  nowMs: number;
+  refreshTick: number;
+  onRefresh: () => void;
+  onJumpToCliffSessions: () => void;
+  hostFilterChips?: string[];
+  probeTargets?: string[];
+  proxyGroups?: ProxyGroup[];
+  defaultGroup?: string;
+  mixedProxyUrl?: string;
+}
+
+const SCOPE_OPTIONS: Array<{ value: DiagScope; label: string }> = [
+  { value: 'proxy', label: '代理' },
+  { value: 'all', label: '全部' },
+  { value: 'direct', label: '直连' },
+];
+
+const WINDOW_OPTIONS: Array<{ value: TimeWindow; label: string }> = [
+  { value: '1h', label: '1h' },
+  { value: '6h', label: '6h' },
+  { value: '24h', label: '24h' },
+  { value: '7d', label: '7d' },
+];
+
+const SCOPE_LABEL_MAP: Record<DiagScope, string> = {
+  proxy: '代理',
+  all: '全部',
+  direct: '直连',
+};
+
+export function DiagnosticsPage({
+  windowRange,
+  onWindowRangeChange,
+  probes,
+  probesLoading,
+  probesError,
+  nowMs,
+  refreshTick,
+  onRefresh,
+  onJumpToCliffSessions,
+  hostFilterChips,
+  probeTargets,
+  proxyGroups,
+  defaultGroup,
+  mixedProxyUrl,
+}: DiagnosticsPageProps) {
+  const navigate = useNavigate();
+  const [scope, setScope] = useState<DiagScope>('proxy');
+  const [detectionConfig, setDetectionConfig] = useState<DetectionConfig | null>(null);
+
+  const [histogram, setHistogram] = useState<HistogramBucket[]>([]);
+  const [histogramLoading, setHistogramLoading] = useState(true);
+  const [histogramError, setHistogramError] = useState<string | null>(null);
+
+  const [reliability, setReliability] = useState<NodeReliability[]>([]);
+  const [reliabilityLoading, setReliabilityLoading] = useState(true);
+  const [reliabilityError, setReliabilityError] = useState<string | null>(null);
+
+  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [availableProcesses, setAvailableProcesses] = useState<string[]>([]);
+  const [timelineLoading, setTimelineLoading] = useState(true);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
+  const [selectedProcess, setSelectedProcess] = useState('');
+  const [selectedBucket, setSelectedBucket] = useState<SelectedBucket | null>(null);
+
+  const [probeSubmitting, setProbeSubmitting] = useState(false);
+  const [probeSubmitError, setProbeSubmitError] = useState<string | null>(null);
+
+  const groupNameSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const g of proxyGroups ?? []) {
+      if (g.name) s.add(g.name);
+    }
+    return s;
+  }, [proxyGroups]);
+
+  const activeChainInfo = useMemo(() => {
+    const groups = proxyGroups ?? [];
+    if (groups.length === 0) return { groupName: '', chain: [] as string[] };
+    const configured = defaultGroup?.trim();
+    const head =
+      (configured ? groups.find((g) => g.name === configured) : undefined) ??
+      groups.find((g) => !g.hidden && g.tier === 'business') ??
+      groups.find((g) => !g.hidden) ??
+      groups[0];
+    if (!head) return { groupName: '', chain: [] as string[] };
+
+    const byName = new Map(groups.map((g) => [g.name, g]));
+    const chain: string[] = [head.name];
+    const visited = new Set<string>([head.name]);
+    let cursor = head.now;
+    while (cursor && !visited.has(cursor) && chain.length < 5) {
+      visited.add(cursor);
+      chain.push(cursor);
+      const next = byName.get(cursor);
+      if (!next?.now) break;
+      cursor = next.now;
+    }
+    return { groupName: head.name, chain };
+  }, [proxyGroups, defaultGroup]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+
+    const fetchSlow = async () => {
+      const [hRes, rRes, dRes] = await Promise.allSettled([
+        api.histogram({ window: windowRange, scope }, ctrl.signal),
+        api.reliability(windowRange, ctrl.signal, scope),
+        api.detectionSettings(ctrl.signal),
+      ]);
+      if (cancelled) return;
+      if (hRes.status === 'fulfilled') {
+        setHistogram(hRes.value.buckets ?? []);
+        setHistogramError(null);
+      } else {
+        setHistogramError(hRes.reason instanceof Error ? hRes.reason.message : String(hRes.reason));
+      }
+      setHistogramLoading(false);
+
+      if (rRes.status === 'fulfilled') {
+        setReliability(rRes.value.nodes ?? []);
+        setReliabilityError(null);
+      } else {
+        setReliabilityError(rRes.reason instanceof Error ? rRes.reason.message : String(rRes.reason));
+      }
+      setReliabilityLoading(false);
+
+      if (dRes.status === 'fulfilled') {
+        setDetectionConfig(dRes.value.effective ?? null);
+      }
+    };
+
+    void fetchSlow();
+    const timer = window.setInterval(() => void fetchSlow(), 10_000);
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, [windowRange, scope, refreshTick]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const hostParam =
+      timelineFilter !== 'all' && timelineFilter !== 'anomaly_only'
+        ? timelineFilter
+        : undefined;
+
+    const fetchTimeline = async () => {
+      try {
+        const res = await api.timeline(
+          {
+            window: windowRange,
+            host: hostParam,
+            scope,
+            limit: 200,
+            process: selectedProcess || undefined,
+            min_s: selectedBucket ? selectedBucket.min_s : undefined,
+            max_s: selectedBucket ? selectedBucket.max_s : undefined,
+          },
+          ctrl.signal,
+        );
+        if (cancelled) return;
+        setTimeline(res.events ?? []);
+        if (Array.isArray(res.processes)) {
+          setAvailableProcesses(res.processes);
+        }
+        setTimelineError(null);
+      } catch (err) {
+        if (cancelled || ctrl.signal.aborted) return;
+        setTimelineError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!cancelled) setTimelineLoading(false);
+      }
+    };
+
+    setTimelineLoading(true);
+    void fetchTimeline();
+    const timer = window.setInterval(() => void fetchTimeline(), 10_000);
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, [windowRange, timelineFilter, scope, selectedProcess, selectedBucket, refreshTick]);
+
+  const handleStartProbe = useCallback(
+    async (waitSeconds: number, targetHost: string) => {
+      setProbeSubmitting(true);
+      setProbeSubmitError(null);
+      try {
+        await api.startProbe({ wait_seconds: waitSeconds, target_host: targetHost });
+        toast.success(`已发起 ${waitSeconds}s 静默保活探测（${targetHost}）`);
+        onRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProbeSubmitError(msg);
+        toast.error(`探测启动失败：${msg}`, { duration: Infinity });
+      } finally {
+        setProbeSubmitting(false);
+      }
+    },
+    [onRefresh],
+  );
+
+  const reliabilityColumns = useMemo<ColumnDef<NodeReliability, unknown>[]>(
+    () => [
+      {
+        accessorKey: 'name',
+        header: '节点 / 出口',
+        cell: ({ row }) => {
+          const n = row.original;
+          const targetGroup =
+            n.chain_head && groupNameSet.has(n.chain_head)
+              ? n.chain_head
+              : groupNameSet.has(n.name)
+                ? n.name
+                : n.chain_head || n.name;
+          const canJump = Boolean(targetGroup);
+          return (
+            <div className="flex items-center gap-2 min-w-[180px] max-w-[300px]">
+              {n.alive ? (
+                <span className="h-2 w-2 rounded-full bg-ok shrink-0" title="在线" />
+              ) : (
+                <span className="fail-cross text-err" title="离线/超时" aria-label="离线" />
+              )}
+              <div className="min-w-0">
+                {canJump ? (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/routing?group=${encodeURIComponent(targetGroup)}`)}
+                    title={`跳转至路由视图查看 ${targetGroup}`}
+                    className="group/node inline-flex items-center gap-1 max-w-full text-left text-text font-medium hover:text-accent transition-colors cursor-pointer"
+                  >
+                    <span className="cjk-truncate">{n.name}</span>
+                    <ArrowUpRight className="h-3 w-3 shrink-0 text-text-faint opacity-70 group-hover/node:text-accent group-hover/node:opacity-100" />
+                  </button>
+                ) : (
+                  <div className="text-text font-medium cjk-truncate" title={n.name}>
+                    {n.name}
+                  </div>
+                )}
+                {n.chain_head && n.chain_head !== n.name && (
+                  <div className="text-micro text-text-3 cjk-truncate">{n.chain_head}</div>
+                )}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        accessorKey: 'conn_count',
+        header: '会话',
+        meta: { align: 'right' },
+        cell: ({ row }) => (
+          <span className="font-mono text-text-2 tabular-nums">
+            {row.original.conn_count}
+          </span>
+        ),
+      },
+      {
+        accessorKey: 'over_60s_survival_pct',
+        header: () => (
+          <span className="inline-flex items-center gap-1">
+            <span>&gt;60s 存活率</span>
+            <HelpTip text={GLOSSARY.over_60s_survival.summary} label="如何计算 >60s 存活率？" />
+          </span>
+        ),
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const s = resolveHonestSurvival(row.original);
+          return (
+            <div className="inline-flex items-center justify-end gap-2" title={s.tooltip}>
+              <div className="hidden sm:block h-[3px] w-16 overflow-hidden rounded-full bg-line-subtle">
+                {s.sufficient && (
+                  <div
+                    className={cn('h-full rounded-full', s.barClass)}
+                    style={{ width: `${s.barPct}%` }}
+                  />
+                )}
+              </div>
+              <span
+                className={cn(
+                  'font-mono tabular-nums whitespace-nowrap text-right',
+                  s.sufficient ? 'w-12' : 'min-w-16',
+                  s.textClass,
+                )}
+              >
+                {s.sufficient ? s.label : s.compactLabel}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        id: 'anomaly_drops',
+        accessorFn: (n) => n.anomaly_drops ?? n.cliff_drops,
+        header: '异常中断',
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const count = row.original.anomaly_drops ?? row.original.cliff_drops;
+          return count > 0 ? (
+            <Badge tone="err" size="xs" mono>
+              <span className="fail-cross scale-75 text-err" aria-hidden="true" />
+              {count}
+            </Badge>
+          ) : (
+            <span className="font-mono text-text-faint tabular-nums">0</span>
+          );
+        },
+      },
+      {
+        id: 'idle_recycles',
+        accessorFn: (n) => n.idle_recycles ?? 0,
+        header: '空闲回收',
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const count = row.original.idle_recycles ?? 0;
+          return count > 0 ? (
+            <span className="font-mono text-text-3 tabular-nums">{count}</span>
+          ) : (
+            <span className="font-mono text-text-faint tabular-nums">0</span>
+          );
+        },
+      },
+      {
+        accessorKey: 'avg_delay_ms',
+        header: '均值',
+        meta: { align: 'right' },
+        cell: ({ row }) => (
+          <span className="font-mono text-text-2 tabular-nums whitespace-nowrap">
+            {formatDelay(row.original.avg_delay_ms)}
+          </span>
+        ),
+      },
+      {
+        accessorKey: 'p95_delay_ms',
+        header: 'P95',
+        meta: { align: 'right' },
+        cell: ({ row }) => (
+          <span className="font-mono text-text-3 tabular-nums whitespace-nowrap">
+            {formatDelay(row.original.p95_delay_ms)}
+          </span>
+        ),
+      },
+      {
+        id: 'traffic',
+        header: '上传 / 下载',
+        accessorFn: (n) => n.up_bytes + n.down_bytes,
+        meta: { align: 'right' },
+        cell: ({ row }) => (
+          <span className="font-mono text-text-2 tabular-nums whitespace-nowrap">
+            <span className="text-text-faint">↑</span>
+            {formatBytes(row.original.up_bytes)}{' '}
+            <span className="text-text-faint">/ ↓</span>
+            {formatBytes(row.original.down_bytes)}
+          </span>
+        ),
+      },
+    ],
+    [groupNameSet, navigate],
+  );
+
+  return (
+    <div className="space-y-4 min-w-0">
+      {/* Window & scope toolbar */}
+      <Panel
+        padding="sm"
+        className="h-auto flex-row flex-wrap items-center justify-between gap-2.5"
+      >
+        <span className="text-xs text-text-2">
+          诊断采样窗口（时长分布、异常中断与空闲回收时间线、节点可靠性）
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedSwitch<DiagScope>
+            value={scope}
+            onChange={setScope}
+            size="sm"
+            ariaLabel="流量范围筛选"
+            options={SCOPE_OPTIONS}
+          />
+          <SegmentedSwitch<TimeWindow>
+            value={windowRange}
+            onChange={onWindowRangeChange}
+            size="sm"
+            ariaLabel="诊断时间窗口"
+            options={WINDOW_OPTIONS}
+          />
+        </div>
+      </Panel>
+
+      {/* Histogram + Idle Probe */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+        <div className="xl:col-span-7 min-w-0 h-full">
+          <DurationHistogram
+            buckets={histogram}
+            loading={histogramLoading}
+            error={histogramError}
+            onSelectDanger={onJumpToCliffSessions}
+            windowLabel={windowRange}
+            detectionConfig={detectionConfig}
+            selectedBucket={selectedBucket}
+            onSelectBucket={setSelectedBucket}
+          />
+        </div>
+        <div className="xl:col-span-5 min-w-0 h-full">
+          <IdleProbeCard
+            probes={probes}
+            loading={probesLoading}
+            error={probesError}
+            onStartProbe={handleStartProbe}
+            submitting={probeSubmitting}
+            submitError={probeSubmitError}
+            nowMs={nowMs}
+            probeTargets={probeTargets}
+            activeChainSummary={activeChainInfo.chain}
+            activeChainGroup={activeChainInfo.groupName}
+            mixedProxyUrl={mixedProxyUrl}
+          />
+        </div>
+      </div>
+
+      {/* Correlation Timeline */}
+      <CorrelationTimeline
+        events={timeline}
+        loading={timelineLoading}
+        error={timelineError}
+        filter={timelineFilter}
+        onFilterChange={setTimelineFilter}
+        hostFilterChips={hostFilterChips}
+        onSelectConn={(connId) => navigate(`/routing?conn_id=${encodeURIComponent(connId)}`)}
+        availableProcesses={availableProcesses}
+        selectedProcess={selectedProcess}
+        onProcessChange={setSelectedProcess}
+        selectedBucket={selectedBucket}
+        onClearBucket={() => setSelectedBucket(null)}
+        windowLabel={windowRange}
+        scopeLabel={SCOPE_LABEL_MAP[scope]}
+      />
+
+      {/* Node Reliability Table */}
+      <Panel padding="md" className="h-auto space-y-3">
+        <PanelHeader
+          icon={<ShieldCheck className="h-4 w-4" />}
+          title="节点可靠性"
+          meta={
+            <Badge tone="neutral" size="xs" mono>
+              {reliability.length}
+            </Badge>
+          }
+        />
+
+        <DataTable<NodeReliability>
+          data={reliability}
+          columns={reliabilityColumns}
+          getRowId={(n) => `${n.name}-${n.chain_head}`}
+          initialSorting={[{ id: 'over_60s_survival_pct', desc: true }]}
+          loading={reliabilityLoading}
+          error={reliabilityError}
+          onRetry={onRefresh}
+          emptyTitle="当前时间窗口内暂无节点会话统计"
+          emptyHint="发起一次连通性检测或浏览网页产生连接后，此处会自动汇总节点可靠性。"
+          emptyAction={
+            <Button variant="primary" size="sm" onClick={() => navigate('/')}>
+              前往概览发起连通性检测
+            </Button>
+          }
+          maxHeightClass="max-h-[420px]"
+        />
+      </Panel>
+    </div>
+  );
+}

@@ -1,0 +1,286 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+@theme inline {
+  /* Surface colors */
+  --color-sidebar: var(--surface-sidebar);
+  --color-sunken: var(--surface-sunken);
+  --color-canvas: var(--surface-canvas);
+  --color-raised: var(--surface-raised);
+  --color-overlay: var(--surface-overlay);
+  --color-hover: var(--surface-hover);
+  --color-selected: var(--surface-selected);
+  --color-backdrop: var(--surface-backdrop);
+
+  /* Border colors */
+  --color-line-subtle: var(--border-subtle);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+  --color-focus: var(--border-focus);
+
+  /* Foreground / Text colors */
+  --color-text: var(--text-primary);
+  --color-text-2: var(--text-secondary);
+  --color-text-3: var(--text-tertiary);
+  --color-text-faint: var(--text-faint);
+  --color-on-accent: var(--text-on-accent);
+  --color-danger: var(--text-danger);
+
+  /* Accent */
+  --color-accent: var(--accent-primary);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+
+  /* Paired semantic statuses */
+  --color-ok: var(--status-ok-fg);
+  --color-ok-soft: var(--status-ok-bg);
+  --color-ok-border: var(--status-ok-border);
+
+  --color-warn: var(--status-warn-fg);
+  --color-warn-soft: var(--status-warn-bg);
+  --color-warn-border: var(--status-warn-border);
+
+  --color-err: var(--status-err-fg);
+  --color-err-soft: var(--status-err-bg);
+  --color-err-border: var(--status-err-border);
+
+  --color-drift: var(--status-drift-fg);
+  --color-drift-soft: var(--status-drift-bg);
+  --color-drift-border: var(--status-drift-border);
+
+  --color-info: var(--status-info-fg);
+  --color-info-soft: var(--status-info-bg);
+  --color-info-border: var(--status-info-border);
+
+  /* Activity Strip colors */
+  --color-activity-upload: var(--activity-upload);
+  --color-activity-download: var(--activity-download);
+  --color-activity-idle: var(--activity-idle);
+  --color-activity-drop: var(--activity-drop);
+
+  /* Radii */
+  --radius-sm: var(--p-radius-sm);
+  --radius-md: var(--p-radius-md);
+  --radius-lg: var(--p-radius-lg);
+  --radius-xl: var(--p-radius-xl);
+  --radius-full: var(--p-radius-full);
+
+  /* Shadows */
+  --shadow-card: var(--shadow-card);
+  --shadow-float: var(--shadow-float);
+  --shadow-overlay: var(--shadow-overlay);
+  --shadow-inset-highlight: var(--shadow-inset-highlight);
+
+  /* Typography */
+  --font-sans: var(--stack-sans);
+  --font-mono: var(--stack-mono);
+
+  --text-micro: var(--fs-micro);
+  --text-xs: var(--fs-xs);
+  --text-sm: var(--fs-sm);
+  --text-base: var(--fs-base);
+  --text-title: var(--fs-title);
+  --text-kpi: var(--fs-kpi);
+
+  /* Z-index (defined as @utility below for Tailwind v4 compatibility) */
+}
+
+@utility z-base {
+  z-index: var(--p-z-base);
+}
+
+@utility z-sticky {
+  z-index: var(--p-z-sticky);
+}
+
+@utility z-sidebar {
+  z-index: var(--p-z-sidebar);
+}
+
+@utility z-popover {
+  z-index: var(--p-z-popover);
+}
+
+@utility z-drawer {
+  z-index: var(--p-z-drawer);
+}
+
+@utility z-modal {
+  z-index: var(--p-z-modal);
+}
+
+@utility z-toast {
+  z-index: var(--p-z-toast);
+}
+
+html,
+body {
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--stack-sans);
+  font-size: var(--fs-base);
+  min-height: 100vh;
+  scrollbar-gutter: stable;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.cjk-label {
+  letter-spacing: 0.02em;
+}
+
+/* CJK-safe single-line clip (avoids slicing tall strokes).
+   NEVER combine with line-clamp-*. */
+.cjk-truncate {
+  overflow: clip visible;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Single-slab KPI grid with hairline internal dividers */
+.kpi-slab {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  overflow: hidden;
+  border-radius: var(--p-radius-lg);
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-card);
+}
+
+.kpi-slab[data-cols="3"] {
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+}
+
+@media (min-width: 640px) {
+  .kpi-slab[data-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .kpi-slab[data-cols="4"] {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.kpi-cell {
+  box-shadow: -1px 0 0 var(--border-subtle), 0 -1px 0 var(--border-subtle);
+}
+
+/* Segmented track / thumb */
+.seg-track {
+  background-color: var(--seg-track-bg);
+  border: 1px solid var(--border-subtle);
+}
+
+.seg-thumb {
+  background-color: var(--seg-thumb-bg);
+  box-shadow: var(--seg-thumb-shadow);
+}
+
+/* Fixed-width live status pill (Zero-CLS label overlap) */
+.live-pill-stack {
+  display: inline-grid;
+  align-items: center;
+  justify-items: start;
+}
+
+.live-pill-stack > span {
+  grid-area: 1 / 1;
+}
+
+@keyframes live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.88);
+  }
+}
+
+.dot-pulse {
+  animation: live-pulse 1.4s ease-in-out infinite;
+}
+
+/* Colorblind-safe cross mark for failed/dropped indicators */
+.fail-cross {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+}
+
+.fail-cross::before,
+.fail-cross::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 8px;
+  height: 1.5px;
+  border-radius: 1px;
+  background-color: currentColor;
+}
+
+.fail-cross::before {
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.fail-cross::after {
+  transform: translate(-50%, -50%) rotate(-45deg);
+}
+
+/* Soft cliff danger backdrop */
+.cliff-band {
+  background-color: var(--cliff-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--cliff-hatch-a),
+    var(--cliff-hatch-a) 4px,
+    var(--cliff-hatch-b) 4px,
+    var(--cliff-hatch-b) 10px
+  );
+}
+
+/* Single crisp :focus-visible ring */
+:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* Minimal scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: var(--p-radius-full);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

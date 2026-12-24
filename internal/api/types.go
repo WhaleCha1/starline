@@ -1,0 +1,633 @@
+package api
+
+import (
+	"starline/internal/collector"
+	"starline/internal/config"
+	"starline/internal/kernel"
+	"starline/internal/probe"
+	"starline/internal/rules"
+)
+
+type HealthResponse struct {
+	OK              bool   `json:"ok"`
+	MihomoConnected bool   `json:"mihomo_connected"`
+	DBPath          string `json:"db_path"`
+	UptimeS         int64  `json:"uptime_s"`
+	SampleCount     int64  `json:"sample_count"`
+	Version         string `json:"version"`
+}
+
+type ChainSummary struct {
+	Group string   `json:"group"`
+	Chain []string `json:"chain"`
+}
+
+type OnboardingStatus struct {
+	MihomoConnected bool   `json:"mihomo_connected"`
+	ProfileLoaded   bool   `json:"profile_loaded"`
+	HasSessions     bool   `json:"has_sessions"`
+	HasProbes       bool   `json:"has_probes"`
+	ControllerURL   string `json:"controller_url"`
+	MixedProxyURL   string `json:"mixed_proxy_url"`
+}
+
+type FastestBusinessGroup struct {
+	Name    string `json:"name"`
+	Now     string `json:"now"`
+	DelayMS int    `json:"delay_ms"`
+	Alive   bool   `json:"alive"`
+}
+
+type OverviewResponse struct {
+	ActiveCount           int                   `json:"active_count"`
+	ClosedCount           int64                 `json:"closed_count"`
+	CliffDropCount        int64                 `json:"cliff_drop_count"`
+	AnomalyDropCount      int64                 `json:"anomaly_drop_count"`
+	IdleRecycleCount      int64                 `json:"idle_recycle_count"`
+	AgyRetryCount         int64                 `json:"agy_retry_count"`
+	LongestAIDurationMS   int64                 `json:"longest_ai_duration_ms"`
+	CurrentChains         []ChainSummary        `json:"current_chains"`
+	Window                string                `json:"window"`
+	TodayUpBytes          int64                 `json:"today_up_bytes"`
+	TodayDownBytes        int64                 `json:"today_down_bytes"`
+	TodayClosedCount      int64                 `json:"today_closed_count"`
+	TodayCliffDropCount   int64                 `json:"today_cliff_drop_count"`
+	TodayAnomalyDropCount int64                 `json:"today_anomaly_drop_count"`
+	TodayIdleRecycleCount int64                 `json:"today_idle_recycle_count"`
+	Onboarding            OnboardingStatus      `json:"onboarding"`
+	QuickHealth           string                `json:"quick_health"`
+	FastestBusinessGroup  *FastestBusinessGroup `json:"fastest_business_group,omitempty"`
+}
+
+type ProfileDiscoverResponse struct {
+	ProfileLoaded              bool     `json:"profile_loaded"`
+	ExampleAvailable           bool     `json:"example_available"`
+	SuggestedDefaultGroup      string   `json:"suggested_default_group"`
+	DetectedBusinessGroups     []string `json:"detected_business_groups"`
+	DetectedBusinessGroupCount int      `json:"detected_business_group_count"`
+	DetectedGroupCount         int      `json:"detected_group_count"`
+	ConfigHint                 string   `json:"config_hint"`
+}
+
+type ActiveConnectionDTO struct {
+	ID          string   `json:"id"`
+	Host        string   `json:"host"`
+	DstIP       string   `json:"dst_ip"`
+	DstPort     string   `json:"dst_port"`
+	Network     string   `json:"network"`
+	Process     string   `json:"process"`
+	Rule        string   `json:"rule"`
+	RulePayload string   `json:"rule_payload"`
+	Chain       []string `json:"chain"`
+	OpenTS      string   `json:"open_ts"`
+	DurationMS  int64    `json:"duration_ms"`
+	IdleMS      int64    `json:"idle_ms"`
+	UpBytes     int64    `json:"up_bytes"`
+	DownBytes   int64    `json:"down_bytes"`
+}
+
+type ActiveResponse struct {
+	Connections []ActiveConnectionDTO `json:"connections"`
+}
+
+type SessionDTO struct {
+	ID                int64    `json:"id"`
+	ConnID            string   `json:"conn_id,omitempty"`
+	Host              string   `json:"host"`
+	DstIP             string   `json:"dst_ip"`
+	DstPort           string   `json:"dst_port"`
+	Network           string   `json:"network"`
+	Process           string   `json:"process"`
+	Rule              string   `json:"rule"`
+	RulePayload       string   `json:"rule_payload"`
+	Chain             []string `json:"chain"`
+	OpenTS            string   `json:"open_ts"`
+	CloseTS           string   `json:"close_ts"`
+	DurationMS        int64    `json:"duration_ms"`
+	LastActiveTS      string   `json:"last_active_ts"`
+	IdleBeforeCloseMS int64    `json:"idle_before_close_ms"`
+	UpBytes           int64    `json:"up_bytes"`
+	DownBytes         int64    `json:"down_bytes"`
+	CliffBucket       string   `json:"cliff_bucket"`
+	CloseReason       string   `json:"close_reason"`
+	CorrelatedError   bool     `json:"correlated_error"`
+	MatchedWindowS    int      `json:"matched_window_s"`
+}
+
+type SessionsResponse struct {
+	Sessions         []SessionDTO `json:"sessions"`
+	TotalCount       int64        `json:"total_count"`
+	AnomalyDropCount int64        `json:"anomaly_drop_count"`
+	IdleRecycleCount int64        `json:"idle_recycle_count"`
+}
+
+type HistogramBucket struct {
+	Label        string `json:"label"`
+	MinS         int    `json:"min_s"`
+	MaxS         *int   `json:"max_s"`
+	Count        int64  `json:"count"`
+	CliffDanger  bool   `json:"cliff_danger"`
+	BandKind     string `json:"band_kind"`
+	AnomalyCount int64  `json:"anomaly_count"`
+	RecycleCount int64  `json:"recycle_count"`
+}
+
+type HistogramResponse struct {
+	Buckets []HistogramBucket `json:"buckets"`
+}
+
+type TimelineEvent struct {
+	ID              string   `json:"id"`
+	ConnID          string   `json:"conn_id,omitempty"`
+	TS              string   `json:"ts"`
+	Kind            string   `json:"kind"`
+	Severity        string   `json:"severity"`
+	Host            string   `json:"host"`
+	Process         string   `json:"process,omitempty"`
+	Title           string   `json:"title"`
+	Detail          string   `json:"detail"`
+	Chain           []string `json:"chain,omitempty"`
+	DurationMS      *int64   `json:"duration_ms,omitempty"`
+	IdleMS          *int64   `json:"idle_ms,omitempty"`
+	CloseReason     string   `json:"close_reason,omitempty"`
+	CorrelatedError *bool    `json:"correlated_error,omitempty"`
+	MatchedWindowS  *int     `json:"matched_window_s,omitempty"`
+	Rule            string   `json:"rule,omitempty"`
+	RulePayload     string   `json:"rule_payload,omitempty"`
+}
+
+type TimelineResponse struct {
+	Events    []TimelineEvent `json:"events"`
+	Processes []string        `json:"processes,omitempty"`
+}
+
+type ReliabilityNode struct {
+	Name                string  `json:"name"`
+	ChainHead           string  `json:"chain_head"`
+	ConnCount           int64   `json:"conn_count"`
+	SurvivalSampleCount int64   `json:"survival_sample_count"`
+	Over60sSurvivalPct  float64 `json:"over_60s_survival_pct"`
+	LongConnSampleCount int64   `json:"long_conn_sample_count"`
+	LongConnSurvivalPct float64 `json:"long_conn_survival_pct"`
+	ShortConnCount      int64   `json:"short_conn_count"`
+	CliffDrops          int64   `json:"cliff_drops"`
+	AnomalyDrops        int64   `json:"anomaly_drops"`
+	IdleRecycles        int64   `json:"idle_recycles"`
+	AvgDelayMS          float64 `json:"avg_delay_ms"`
+	P95DelayMS          float64 `json:"p95_delay_ms"`
+	UpBytes             int64   `json:"up_bytes"`
+	DownBytes           int64   `json:"down_bytes"`
+	Alive               bool    `json:"alive"`
+}
+
+type ReliabilityResponse struct {
+	Nodes []ReliabilityNode `json:"nodes"`
+}
+
+type ProxyHistoryPoint struct {
+	Time  string `json:"time"`
+	Delay int    `json:"delay"`
+}
+
+type ProxyGroupDTO struct {
+	Name            string              `json:"name"`
+	Type            string              `json:"type"`
+	Tier            string              `json:"tier,omitempty"`
+	Now             string              `json:"now"`
+	All             []string            `json:"all"`
+	Alive           bool                `json:"alive"`
+	DelayMS         int                 `json:"delay_ms"`
+	DelayHealth     string              `json:"delay_health,omitempty"`
+	History         []ProxyHistoryPoint `json:"history"`
+	DialerProxy     string              `json:"dialer_proxy,omitempty"`
+	Fixed           string              `json:"fixed,omitempty"`
+	Hidden          bool                `json:"hidden,omitempty"`
+	ProviderName    string              `json:"provider_name,omitempty"`
+	TestURL         string              `json:"test_url,omitempty"`
+	ConfiguredFirst  string              `json:"configured_first,omitempty"`
+	CacheDiverged    bool                `json:"cache_diverged,omitempty"`
+	StoreSelected    bool                `json:"store_selected,omitempty"`
+	AttentionReasons []string            `json:"attention_reasons,omitempty"`
+}
+
+type ProxiesResponse struct {
+	Groups []ProxyGroupDTO `json:"groups"`
+}
+
+type ProbeRequest struct {
+	WaitSeconds int    `json:"wait_seconds"`
+	TargetHost  string `json:"target_host"`
+}
+
+type ProbeCreateResponse struct {
+	ID     int64  `json:"id"`
+	Status string `json:"status"`
+}
+
+type ProbeDTO struct {
+	ID          int64         `json:"id"`
+	StartedAt   string        `json:"started_at"`
+	FinishedAt  string        `json:"finished_at"`
+	WaitSeconds int           `json:"wait_seconds"`
+	TargetHost  string        `json:"target_host"`
+	ProxyChain  string        `json:"proxy_chain"`
+	Status      string        `json:"status"`
+	ElapsedS    float64       `json:"elapsed_s"`
+	Detail      string        `json:"detail"`
+	Phases      *probe.Phases `json:"phases,omitempty"`
+}
+
+type ProbesResponse struct {
+	Probes []ProbeDTO `json:"probes"`
+}
+
+/* --------------------------------------------------------------------------
+   Phase 1 Control-Plane & Observability DTOs
+   -------------------------------------------------------------------------- */
+
+type SessionResponse struct {
+	CSRFToken string `json:"csrf_token"`
+}
+
+type HopNode struct {
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Alive       bool      `json:"alive,omitempty"`
+	DelayMS     int       `json:"delay_ms,omitempty"`
+	DialerProxy string    `json:"dialer_proxy,omitempty"`
+	Children    []HopNode `json:"children,omitempty"`
+}
+
+type SemanticHop struct {
+	Role           string `json:"role"` // "egress" | "relay" | "direct" | "group"
+	Label          string `json:"label"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	Alive          bool   `json:"alive"`
+	DelayMS        int    `json:"delay_ms"`
+	DelayHealth    string `json:"delay_health"`
+	DelayInherited bool   `json:"delay_inherited,omitempty"`
+}
+
+type RoutingTopDomain struct {
+	Host            string `json:"host"`
+	ActiveCount     int    `json:"active_count"`
+	ClosedCount     int64  `json:"closed_count"`
+	CliffDrops      int64  `json:"cliff_drops"`
+	LastRule        string `json:"last_rule,omitempty"`
+	LastRulePayload string `json:"last_rule_payload,omitempty"`
+}
+
+type RoutingRuleMatch struct {
+	Index      *int   `json:"index,omitempty"`
+	Type       string `json:"type"`
+	Payload    string `json:"payload"`
+	Proxy      string `json:"proxy"`
+	Exact      bool   `json:"exact"`
+	Confidence string `json:"confidence,omitempty"`
+}
+
+type RoutingGroupInfo struct {
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	Tier            string `json:"tier"`
+	Now             string `json:"now"`
+	Fixed           string `json:"fixed"`
+	ConfiguredFirst string `json:"configured_first,omitempty"`
+	CacheDiverged   bool   `json:"cache_diverged"`
+	StoreSelected   bool   `json:"store_selected"`
+	DelayMS         int    `json:"delay_ms"`
+	DelayHealth     string `json:"delay_health"`
+	Alive           bool   `json:"alive"`
+}
+
+type RoutingCandidate struct {
+	Name                string        `json:"name"`
+	Type                string        `json:"type"`
+	IsActive            bool          `json:"is_active"`
+	Alive               bool          `json:"alive"`
+	DelayMS             int           `json:"delay_ms"`
+	DelayHealth         string        `json:"delay_health"`
+	Over60sSurvivalPct  float64       `json:"over_60s_survival_pct"`
+	SurvivalSampleCount int64         `json:"survival_sample_count"`
+	LongConnSampleCount int64         `json:"long_conn_sample_count"`
+	LongConnSurvivalPct float64       `json:"long_conn_survival_pct"`
+	ShortConnCount      int64         `json:"short_conn_count"`
+	CliffDrops          int64         `json:"cliff_drops"`
+	HopTree             []HopNode     `json:"hop_tree,omitempty"`
+	SemanticHops        []SemanticHop `json:"semantic_hops,omitempty"`
+}
+
+type RoutingKpis struct {
+	CurrentDelayMS    int      `json:"current_delay_ms"`
+	DelayHealth       string   `json:"delay_health"`
+	MedianDelayMS     *float64 `json:"median_delay_ms"`
+	DelaySampleCount  int      `json:"delay_sample_count"`
+	MedianDelayDiffMS *float64 `json:"median_delay_diff_ms"`
+	AvgDelayDiffMS    *float64 `json:"avg_delay_diff_ms,omitempty"`
+	ActiveCount       int      `json:"active_count"`
+	MaxIdleMS         int64    `json:"max_idle_ms"`
+	DropCount         int64    `json:"drop_count"`
+	CliffCount        int64    `json:"cliff_count"`
+	ClosedCount       int64    `json:"closed_count"`
+	CliffDropCount    int64    `json:"cliff_drop_count"`
+	AnomalyDropCount  int64    `json:"anomaly_drop_count"`
+	IdleRecycleCount  int64    `json:"idle_recycle_count"`
+}
+
+type ScrubberMark struct {
+	TS       string `json:"ts"`
+	Kind     string `json:"kind"` // "conn_drop" | "proxy_switch" | "agy_retry"
+	Label    string `json:"label"`
+	Severity string `json:"severity,omitempty"`
+}
+
+type RoutingResponse struct {
+	Rationale       string                   `json:"rationale"`
+	IsolationStatus string                   `json:"isolation_status"` // "isolated" | "mixed" | "direct" | "unknown"
+	RuleMatch       *RoutingRuleMatch        `json:"rule_match,omitempty"`
+	TopDomains      []RoutingTopDomain       `json:"top_domains"`
+	Group           *RoutingGroupInfo        `json:"group,omitempty"`
+	Candidates      []RoutingCandidate       `json:"candidates"`
+	Kpis            RoutingKpis              `json:"kpis"`
+	Activity        collector.ActivitySeries `json:"activity"`
+	ScrubberMarks   []ScrubberMark           `json:"scrubber_marks"`
+}
+
+type SwitchProxyRequest struct {
+	Target     string `json:"target"`
+	CloseConns bool   `json:"close_conns"`
+}
+
+type SwitchProxyResponse struct {
+	Group         string `json:"group"`
+	Now           string `json:"now"`
+	Previous      string `json:"previous"`
+	Fixed         string `json:"fixed"`
+	StoreSelected bool   `json:"store_selected"`
+	ClosedConns   int    `json:"closed_conns"`
+	ElapsedMS     int64  `json:"elapsed_ms"`
+}
+
+type UnpinProxyResponse struct {
+	Group     string `json:"group"`
+	Now       string `json:"now,omitempty"`
+	Fixed     string `json:"fixed"`
+	ElapsedMS int64  `json:"elapsed_ms"`
+}
+
+type DelayTestRequest struct {
+	Group     string `json:"group"`
+	Name      string `json:"name"`
+	Preset    string `json:"preset"`
+	TimeoutMS int    `json:"timeout_ms"`
+}
+
+type DelayTestItem struct {
+	Name    string `json:"name"`
+	DelayMS int    `json:"delay_ms"`
+	Alive   bool   `json:"alive"`
+	Error   string `json:"error,omitempty"`
+}
+
+type DelayTestResponse struct {
+	Results   []DelayTestItem `json:"results"`
+	ElapsedMS int64           `json:"elapsed_ms"`
+}
+
+type CloseConnectionPreview struct {
+	ID      string   `json:"id"`
+	Host    string   `json:"host"`
+	Process string   `json:"process,omitempty"`
+	Chain   []string `json:"chain,omitempty"`
+}
+
+type CloseConnectionsRequest struct {
+	Scope   string `json:"scope"` // "all" | "host" | "group" | "process"
+	Value   string `json:"value"`
+	DryRun  bool   `json:"dry_run"`
+	Confirm string `json:"confirm"`
+}
+
+type CloseConnectionsResponse struct {
+	MatchedCount int                      `json:"matched_count"`
+	ClosedCount  int                      `json:"closed_count"`
+	DryRun       bool                     `json:"dry_run,omitempty"`
+	Preview      []CloseConnectionPreview `json:"preview,omitempty"`
+}
+
+type RuntimeUIConfig struct {
+	DefaultGroup      string   `json:"default_group"`
+	ProbeTargets      []string `json:"probe_targets"`
+	HostFilterChips   []string `json:"host_filter_chips"`
+	ZashboardURL      string   `json:"zashboard_url"`
+	NoiseGroups       []string `json:"noise_groups"`
+	NoiseHosts        []string `json:"noise_hosts"`
+	HasValidateScript bool     `json:"has_validate_script"`
+	HasDeployScript   bool     `json:"has_deploy_script"`
+	ProfileName       string   `json:"profile_name"`
+	ProfileLoaded     bool     `json:"profile_loaded"`
+}
+
+type RetentionPolicyDTO struct {
+	SessionsDays int `json:"sessions_days"`
+	HealthDays   int `json:"health_days"`
+	LogsDays     int `json:"logs_days"`
+	AuditDays    int `json:"audit_days"`
+}
+
+type RuntimeConfigResponse struct {
+	Mode           string              `json:"mode"`
+	MixedPort      int                 `json:"mixed_port,omitempty"`
+	MixedProxyURL  string              `json:"mixed_proxy_url"`
+	ControllerAddr string              `json:"controller_addr,omitempty"`
+	TUNEnabled     bool                `json:"tun_enabled"`
+	LogLevel       string              `json:"log_level,omitempty"`
+	StoreSelected  bool                `json:"store_selected"`
+	DBSizeBytes    int64               `json:"db_size_bytes"`
+	ProfileName    string              `json:"profile_name"`
+	ProfileLoaded  bool                `json:"profile_loaded"`
+	Retention      RetentionPolicyDTO  `json:"retention"`
+	Capabilities   kernel.Capabilities `json:"capabilities"`
+	UI             RuntimeUIConfig     `json:"ui"`
+}
+
+type QuickProbeRequest struct {
+	Presets []string `json:"presets"`
+}
+
+type QuickProbeResult struct {
+	Preset     string `json:"preset"`
+	Label      string `json:"label"`
+	URL        string `json:"url"`
+	OK         bool   `json:"ok"`
+	StatusCode int    `json:"status_code"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+type QuickProbeResponse struct {
+	CheckedAt string             `json:"checked_at"`
+	ProxyURL  string             `json:"proxy_url"`
+	ElapsedMS int64              `json:"elapsed_ms"`
+	Results   []QuickProbeResult `json:"results"`
+}
+
+type SystemCleanupDeleted struct {
+	ConnSessions    int64 `json:"conn_sessions"`
+	ActivityBuckets int64 `json:"activity_buckets"`
+	AgyEvents       int64 `json:"agy_events"`
+	ProxyHealth     int64 `json:"proxy_health"`
+	SystemLogs      int64 `json:"system_logs"`
+	ControlAudit    int64 `json:"control_audit"`
+	IdleProbes      int64 `json:"idle_probes"`
+}
+
+type SystemCleanupResponse struct {
+	OK           bool                 `json:"ok"`
+	Deleted      SystemCleanupDeleted `json:"deleted"`
+	TotalDeleted int64                `json:"total_deleted"`
+	DBSizeBytes  int64                `json:"db_size_bytes"`
+	ElapsedMS    int64                `json:"elapsed_ms"`
+	AuditID      int64                `json:"audit_id,omitempty"`
+}
+
+type SetModeRequest struct {
+	Mode string `json:"mode"`
+}
+
+type SetModeResponse struct {
+	Mode     string `json:"mode"`
+	Previous string `json:"previous,omitempty"`
+}
+
+type RuleEntry struct {
+	Index    int    `json:"index"`
+	Type     string `json:"type"`
+	Payload  string `json:"payload"`
+	Proxy    string `json:"proxy"`
+	Size     int    `json:"size,omitempty"`
+	HitCount int    `json:"hit_count"`
+}
+
+type RuleProviderInfo struct {
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	Behavior    string `json:"behavior,omitempty"`
+	Format      string `json:"format,omitempty"`
+	VehicleType string `json:"vehicle_type,omitempty"`
+	RuleCount   int    `json:"rule_count,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	Path        string `json:"path,omitempty"`
+}
+
+type RulesResponse struct {
+	Rules              []RuleEntry        `json:"rules"`
+	Providers          []RuleProviderInfo `json:"providers,omitempty"`
+	LiveVsRepoRuleDiff int                `json:"live_vs_repo_rule_diff"`
+	RuleDiff           *rules.RuleDiff    `json:"rule_diff,omitempty"`
+}
+
+type LiveConnectionMatch struct {
+	ID    string   `json:"id"`
+	Host  string   `json:"host"`
+	Rule  string   `json:"rule"`
+	Chain []string `json:"chain"`
+}
+
+type RuleMatchResponse struct {
+	Target              string               `json:"target"`
+	Port                int                  `json:"port,omitempty"`
+	Network             string               `json:"network,omitempty"`
+	Matched             bool                 `json:"matched"`
+	Exact               bool                 `json:"exact"`
+	Confidence          string               `json:"confidence"` // "exact" | "ambiguous" | "none"
+	Rule                *RuleEntry           `json:"rule,omitempty"`
+	Chain               []string             `json:"chain,omitempty"`
+	PriorSkippedRules   []rules.SkippedRule  `json:"prior_skipped_rules"`
+	LiveConnectionMatch *LiveConnectionMatch `json:"live_connection_match,omitempty"`
+	LiveVsRepoRuleDiff  int                  `json:"live_vs_repo_rule_diff"`
+	RuleDiff            *rules.RuleDiff      `json:"rule_diff,omitempty"`
+	Source              string               `json:"source,omitempty"`
+	Explanation         string               `json:"explanation,omitempty"`
+}
+
+type LogEnvelopeDTO struct {
+	ID      int64             `json:"id"`
+	TS      string            `json:"ts"`
+	Source  string            `json:"source"`
+	Level   string            `json:"level"`
+	Message string            `json:"message"`
+	TraceID string            `json:"trace_id,omitempty"`
+	ConnID  string            `json:"conn_id,omitempty"`
+	Group   string            `json:"group,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
+type LogsResponse struct {
+	Logs         []LogEnvelopeDTO `json:"logs"`
+	DroppedCount uint64           `json:"dropped_count"`
+	Level        string           `json:"level"`
+}
+
+type SetLogLevelRequest struct {
+	Level      string `json:"level"`
+	SyncMihomo bool   `json:"sync_mihomo"`
+}
+
+type SetLogLevelResponse struct {
+	Level      string `json:"level"`
+	SyncMihomo bool   `json:"sync_mihomo"`
+}
+
+type InvariantDTO struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"` // "pass" | "warn" | "fail"
+	Detail string `json:"detail"`
+}
+
+type ConfigDiffEntry struct {
+	Section string `json:"section"`
+	Key     string `json:"key"`
+	Change  string `json:"change"` // "added" | "removed" | "modified"
+	Summary string `json:"summary"`
+}
+
+type ConfigCheckResponse struct {
+	MihomoSyntaxOK     bool              `json:"mihomo_syntax_ok"`
+	ValidatorOK        bool              `json:"validator_ok"`
+	PassCount          int               `json:"pass_count"`
+	WarnCount          int               `json:"warn_count"`
+	FailCount          int               `json:"fail_count"`
+	Invariants         []InvariantDTO    `json:"invariants"`
+	LiveVsRepoRuleDiff int               `json:"live_vs_repo_rule_diff"`
+	RuleDiff           *rules.RuleDiff   `json:"rule_diff,omitempty"`
+	DiffSummary        []ConfigDiffEntry `json:"diff_summary,omitempty"`
+	CheckedAt          string            `json:"checked_at,omitempty"`
+	CooldownS          int               `json:"cooldown_s,omitempty"`
+	ErrorSummary       string            `json:"error_summary,omitempty"`
+}
+
+type ConfigPublishRequest struct {
+	Confirm   string `json:"confirm"`
+	SkipFetch *bool  `json:"skip_fetch"`
+}
+
+type ConfigPublishResponse struct {
+	OK           bool   `json:"ok"`
+	HTTPStatus   int    `json:"http_status"`
+	Bytes        int    `json:"bytes"`
+	RuleCount    int    `json:"rule_count"`
+	AuditID      int64  `json:"audit_id,omitempty"`
+	ErrorSummary string `json:"error_summary,omitempty"`
+}
+
+type DetectionSettingsResponse struct {
+	Preset         string                 `json:"preset"`
+	Effective      config.DetectionConfig `json:"effective"`
+	Defaults       config.DetectionConfig `json:"defaults"`
+	Base           config.DetectionConfig `json:"base"`
+	OverriddenKeys []string               `json:"overridden_keys"`
+	Source         string                 `json:"source"` // "default" | "profile" | "ui"
+}

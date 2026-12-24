@@ -1,0 +1,163 @@
+package rules
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"starline/internal/config"
+)
+
+func TestResolveSafeProviderPathRejectsTraversal(t *testing.T) {
+	base := t.TempDir()
+	cases := []string{
+		"../secret.yaml",
+		"ruleset/../../secret.yaml",
+		`ruleset\..\..\secret.yaml`,
+		`/etc/passwd`,
+		`C:\Windows\System32\drivers\etc\hosts`,
+		"",
+		"..\x00.yaml",
+	}
+	for _, raw := range cases {
+		if _, err := ResolveSafeProviderPath(base, raw); !errors.Is(err, ErrPathTraversal) {
+			t.Fatalf("ResolveSafeProviderPath(%q) err=%v, want ErrPathTraversal", raw, err)
+		}
+	}
+
+	okPath := filepath.Join(base, "ruleset", "ai.yaml")
+	if err := os.MkdirAll(filepath.Dir(okPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(okPath, []byte("payload:\n  - api.example.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveSafeProviderPath(base, "./ruleset/ai.yaml")
+	if err != nil {
+		t.Fatalf("expected valid path, got err=%v", err)
+	}
+	if got == "" {
+		t.Fatalf("expected non-empty resolved path")
+	}
+
+	// Ensure LoadProviders returns ErrPathTraversal without globbing unrelated files.
+	m := NewMatcher(base)
+	err = m.LoadProviders(map[string]config.RuleProviderMeta{
+		"evil": {Name: "evil", Behavior: "domain", Path: "../evil.yaml"},
+	})
+	if !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("LoadProviders traversal err=%v, want ErrPathTraversal", err)
+	}
+}
+
+func TestSequentialMatchDowngradeToAmbiguous(t *testing.T) {
+	m := NewMatcher(t.TempDir())
+	m.SetProviderPayload("ai_set", "domain", []string{"+.api.example.com", "ml.example.dev"})
+
+	liveRules := []string{
+		"IP-CIDR,203.0.113.1/32,DIRECT,no-resolve",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+		"RULE-SET,missing_set,DIRECT",
+		"RULE-SET,ai_set,AI-Primary",
+		"MATCH,Default-Route",
+	}
+	res := m.Match("api.example.com", 443, "tcp", liveRules, liveRules)
+	if !res.Matched || res.Proxy != "AI-Primary" || res.RuleIndex != 3 {
+		t.Fatalf("unexpected match: %+v", res)
+	}
+	if res.Exact || res.Confidence != "ambiguous" {
+		t.Fatalf("expected ambiguous downgrade due to prior un-evaluable rules, got exact=%v confidence=%q", res.Exact, res.Confidence)
+	}
+	if len(res.PriorSkippedRules) != 3 {
+		t.Fatalf("expected 3 prior_skipped_rules, got %d (%+v)", len(res.PriorSkippedRules), res.PriorSkippedRules)
+	}
+	// Verify IP literal in skipped rule payload was redacted.
+	if res.PriorSkippedRules[0].Payload == "203.0.113.1/32" {
+		t.Fatalf("expected IP-CIDR payload to be redacted, got %q", res.PriorSkippedRules[0].Payload)
+	}
+
+	// Exact match when only evaluable rules precede the hit.
+	cleanRules := []string{
+		"DOMAIN,other.example.com,DIRECT",
+		"DOMAIN-SUFFIX,stream.example.com,AI-Secondary",
+		"IP-CIDR,203.0.113.1/32,DIRECT,no-resolve",
+		"MATCH,Default-Route",
+	}
+	exactRes := m.Match("v1.stream.example.com", 443, "tcp", cleanRules, cleanRules)
+	if !exactRes.Matched || !exactRes.Exact || exactRes.Confidence != "exact" || len(exactRes.PriorSkippedRules) != 0 {
+		t.Fatalf("expected exact match before IP-CIDR, got %+v", exactRes)
+	}
+}
+
+func TestLiveVsRepoRuleDiff(t *testing.T) {
+	live := []string{"DOMAIN,a.com,DIRECT", "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve", "MATCH,Default-Route"}
+	repo := []string{"DOMAIN,a.com,DIRECT", "DOMAIN,b.com,REJECT", "MATCH,Default-Route"}
+	m := NewMatcher(t.TempDir())
+	res := m.Match("a.com", 443, "tcp", live, repo)
+	if res.Source != "live" {
+		t.Fatalf("expected default source=live, got %q", res.Source)
+	}
+	diff := res.LiveVsRepoRuleDiff
+	if diff.InSync || diff.LiveCount != 3 || diff.RepoCount != 3 {
+		t.Fatalf("unexpected diff: %+v", diff)
+	}
+	if len(diff.OnlyInLive) != 1 || len(diff.OnlyInRepo) != 1 {
+		t.Fatalf("expected 1 only-in-live and 1 only-in-repo, got %+v", diff)
+	}
+	if diff.OnlyInLive[0] == "IP-CIDR,203.0.113.10/32,DIRECT" {
+		t.Fatalf("expected IP redacted in diff, got %q", diff.OnlyInLive[0])
+	}
+}
+
+func TestDiffRulesNormalizedLivePairsInSync(t *testing.T) {
+	// Covers all 5 real Mihomo live-rendering vs YAML-config rule normalization pairs (synthetic IPs).
+	live := []string{
+		"AND,((DstPort,22) && (IPCIDR,203.0.113.10/32)),DIRECT",
+		"IPCIDR,2001:db8::1/128,DIRECT",
+		"GeoIP,lan,DIRECT",
+		"AND,((Network,udp) && (DstPort,443)),REJECT",
+		"GeoIP,cn,DIRECT",
+		"RuleSet,private,DIRECT",
+		"DomainSuffix,Example.COM,AI-Primary",
+		"DstPort,445,REJECT",
+		"MATCH,Default-Route",
+	}
+	repo := []string{
+		"AND,((DST-PORT,22),(IP-CIDR,203.0.113.10/32,no-resolve)),DIRECT",
+		"IP-CIDR6,2001:DB8::1/128,DIRECT,no-resolve",
+		"GEOIP,LAN,DIRECT,no-resolve",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+		"GEOIP,CN,DIRECT,no-resolve",
+		"RULE-SET,Private,DIRECT",
+		"DOMAIN-SUFFIX,example.com,AI-Primary",
+		"DST-PORT,445,REJECT",
+		"MATCH,Default-Route",
+	}
+
+	diff := DiffRules(live, repo)
+	if !diff.InSync {
+		t.Fatalf("expected normalized live/repo rules to be in sync, got %+v", diff)
+	}
+	if diff.LiveCount != len(live) || diff.RepoCount != len(repo) {
+		t.Fatalf("unexpected counts: %+v", diff)
+	}
+	if len(diff.OnlyInLive) != 0 || len(diff.OnlyInRepo) != 0 {
+		t.Fatalf("expected zero diffs, got live=%v repo=%v", diff.OnlyInLive, diff.OnlyInRepo)
+	}
+}
+
+func TestDiffRulesCompoundORAndNOT(t *testing.T) {
+	live := []string{
+		"OR,((DstPort,80) || (DstPort,443)),DIRECT",
+		"NOT,((IPCIDR,203.0.113.0/24)),REJECT",
+	}
+	repo := []string{
+		"OR,( (DST-PORT, 80) , (DST-PORT, 443) ),DIRECT",
+		"NOT,((IP-CIDR,203.0.113.0/24,no-resolve)),REJECT",
+	}
+	diff := DiffRules(live, repo)
+	if !diff.InSync {
+		t.Fatalf("expected OR/NOT compound rules in sync, got %+v", diff)
+	}
+}

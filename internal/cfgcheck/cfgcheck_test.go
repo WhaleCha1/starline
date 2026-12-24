@@ -1,0 +1,252 @@
+package cfgcheck
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"starline/internal/config"
+)
+
+func boolPtr(b bool) *bool { return &b }
+
+func validPolicyMeta() config.PolicyMeta {
+	return config.PolicyMeta{
+		DNSNameserver: []string{"https://1.1.1.1/dns-query#Edge-Pool"},
+		Proxies: []config.ProxyNodeMeta{
+			{Name: "Exit-Chain", Type: "vmess", DialerProxy: "Relay-Chain"},
+			{Name: "Exit-Relay", Type: "vmess", DialerProxy: "Relay-Domestic"},
+		},
+		ProxyGroups: []config.ProxyGroupMeta{
+			{Name: "AI-Primary", Type: "select", Proxies: []string{"AI-Auto", "Exit-Chain", "Exit-Relay"}},
+			{Name: "AI-Auto", Type: "fallback", Lazy: boolPtr(false), Proxies: []string{"Exit-Chain", "Exit-Relay"}},
+			{Name: "Relay-Domestic", Type: "select", Proxies: []string{"Relay-Dom-Auto"}},
+			{Name: "Relay-Dom-Auto", Type: "fallback", Lazy: boolPtr(false), Proxies: []string{"Relay-Node-1"}},
+			{Name: "Relay-Chain", Type: "select", Proxies: []string{"Relay-Chain-Auto"}},
+			{Name: "Relay-Chain-Auto", Type: "fallback", Lazy: boolPtr(false), Proxies: []string{"Relay-Front-Pool"}},
+			{Name: "Relay-Front-Pool", Type: "url-test", Lazy: boolPtr(false), Use: []string{"provider-a"}, ExcludeFilter: `info|4x|0\.1x`},
+			{Name: "Edge-Pool", Type: "url-test", Lazy: boolPtr(false), Use: []string{"provider-a"}, ExcludeFilter: `info|4x|0\.1x`},
+			{Name: "Media-Pool", Type: "url-test", Lazy: boolPtr(true), Use: []string{"provider-a"}, ExcludeFilter: `info|4x|0\.1x`},
+		},
+	}
+}
+
+func sampleIsolationRules() []config.IsolationRule {
+	return []config.IsolationRule{
+		{
+			ID:                 "ai_single_exit",
+			Name:               "AI Single Exit",
+			Groups:             []string{"AI-Primary", "AI-Auto"},
+			AllowedProxies:     []string{"AI-Auto", "Exit-Chain", "Exit-Relay"},
+			ForbiddenProviders: []string{"provider-a"},
+		},
+	}
+}
+
+func TestEvaluateInvariants(t *testing.T) {
+	okInvs := EvaluateInvariants(validPolicyMeta(), sampleIsolationRules())
+	for _, inv := range okInvs {
+		if inv.Status != "pass" {
+			t.Fatalf("expected %s to pass, got %s: %s", inv.ID, inv.Status, inv.Message)
+		}
+	}
+
+	// Break all universal + isolation invariants and assert failure.
+	bad := validPolicyMeta()
+	bad.DNSNameserver = []string{"https://1.1.1.1/dns-query#AI-Primary"} // depends on dialer-proxy!
+	bad.ProxyGroups[1].Lazy = boolPtr(true)                              // fallback missing lazy: false
+	bad.ProxyGroups[6].ExcludeFilter = ""                                // provider url-test missing exclude-filter
+	bad.ProxyGroups[0].Proxies = append(bad.ProxyGroups[0].Proxies, "Edge-Pool")
+
+	badInvs := EvaluateInvariants(bad, sampleIsolationRules())
+	for _, inv := range badInvs {
+		if inv.Status != "fail" {
+			t.Fatalf("expected %s to fail, got %s (%s)", inv.ID, inv.Status, inv.Message)
+		}
+	}
+
+	// Cycle detection in DNS graph.
+	cyc := config.PolicyMeta{
+		DNSNameserver: []string{"https://1.1.1.1/dns-query#LoopA"},
+		ProxyGroups: []config.ProxyGroupMeta{
+			{Name: "LoopA", Type: "select", Proxies: []string{"LoopB"}},
+			{Name: "LoopB", Type: "select", Proxies: []string{"LoopA"}},
+		},
+	}
+	cycInvs := EvaluateInvariants(cyc, nil)
+	if cycInvs[0].ID != "dns_no_loop" || cycInvs[0].Status != "fail" || !strings.Contains(cycInvs[0].Message, "环路") {
+		t.Fatalf("expected cycle failure on dns_no_loop, got %+v", cycInvs[0])
+	}
+}
+
+func writeValidConfigFile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "sample-config.yaml")
+	content := `
+dns:
+  nameserver:
+    - https://1.1.1.1/dns-query#Edge-Pool
+proxies:
+  - { name: Exit-Chain, type: vmess, dialer-proxy: Relay-Chain }
+proxy-groups:
+  - { name: AI-Primary, type: select, proxies: [AI-Auto, Exit-Chain] }
+  - { name: AI-Auto, type: fallback, lazy: false, proxies: [Exit-Chain] }
+  - { name: Relay-Chain, type: select, proxies: [Relay-Front-Pool] }
+  - { name: Relay-Front-Pool, type: url-test, lazy: false, use: [provider-a], exclude-filter: "info|4x" }
+  - { name: Edge-Pool, type: url-test, lazy: false, use: [provider-a], exclude-filter: "info|4x" }
+rules:
+  - MATCH,Default-Route
+`
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestCheckRedactionSingleflightAndCooldown(t *testing.T) {
+	cfgPath := writeValidConfigFile(t)
+	cfg := config.Config{
+		RepoConfigPath:     cfgPath,
+		MihomoExePath:      "mock-mihomo.exe",
+		ValidateScriptPath: "mock-validate.py",
+	}
+	chk := NewChecker(cfg, nil)
+	chk.SetCooldown(5 * time.Second)
+
+	var calls atomic.Int32
+	secret := "https://secret.example/sub-deadbeef0123.yaml?token=supersecret 203.0.113.55"
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		calls.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		if name == "mock-mihomo.exe" {
+			return secret, secret, errors.New(secret)
+		}
+		return secret + "\nPASS: 10 | WARN: 0 | FAIL: 1\n", secret, errors.New(secret)
+	})
+
+	// Fire 3 concurrent checks -> singleflight deduplicates subprocess execution.
+	var wg sync.WaitGroup
+	results := make([]CheckResult, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], _ = chk.Check(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	if calls.Load() != 2 {
+		t.Fatalf("expected exactly 2 subprocess calls (mihomo + validator) under singleflight, got %d", calls.Load())
+	}
+	res := results[0]
+	if res.MihomoSyntaxOK || res.ValidatorOK {
+		t.Fatalf("expected failed checks, got %+v", res)
+	}
+	// Verify raw secrets never leaked into ErrorSummary.
+	for _, needle := range []string{"sub-deadbeef", "supersecret", "203.0.113.55"} {
+		if strings.Contains(res.ErrorSummary, needle) {
+			t.Fatalf("secret leaked in CheckResult.ErrorSummary: %q", res.ErrorSummary)
+		}
+	}
+	// Immediate second call hits cooldown.
+	_, err := chk.Check(context.Background())
+	var coolErr *CooldownError
+	if !errors.As(err, &coolErr) {
+		t.Fatalf("expected CooldownError, got %v", err)
+	}
+}
+
+func TestCheckAndPublishGracefulSkipWhenUnconfigured(t *testing.T) {
+	chk := NewChecker(config.Config{}, nil)
+	res, err := chk.Check(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if res.FailCount != 0 || res.ValidatorStatus != "skipped" || res.MihomoSyntaxStatus != "skipped" {
+		t.Fatalf("expected graceful skip with 0 fails, got %+v", res)
+	}
+
+	pr, pubErr := chk.Publish(context.Background(), true)
+	if !errors.Is(pubErr, ErrUnsupported) || pr.OK || pr.Status != "unsupported" {
+		t.Fatalf("expected graceful unsupported publish, got pr=%+v err=%v", pr, pubErr)
+	}
+}
+
+func TestPublishConflictAndRedaction(t *testing.T) {
+	cfgPath := writeValidConfigFile(t)
+	deployScript := filepath.Join(t.TempDir(), "deploy.ps1")
+	if err := os.WriteFile(deployScript, []byte("# mock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		RepoConfigPath:     cfgPath,
+		MihomoExePath:      "mock-mihomo.exe",
+		ValidateScriptPath: "mock-validate.py",
+		DeployScriptPath:   deployScript,
+	}
+	chk := NewChecker(cfg, nil)
+
+	// Case 1: Check fails -> Publish aborts with ErrCheckFailed and never invokes pwsh.
+	var pwshCalled atomic.Bool
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		if name == "pwsh" {
+			pwshCalled.Store(true)
+		}
+		if name == "mock-mihomo.exe" {
+			return "", "", errors.New("syntax err")
+		}
+		return "PASS: 5 | WARN: 0 | FAIL: 0\n", "", nil
+	})
+	if _, err := chk.Publish(context.Background(), true); !errors.Is(err, ErrCheckFailed) {
+		t.Fatalf("expected ErrCheckFailed, got %v", err)
+	}
+	if pwshCalled.Load() {
+		t.Fatalf("pwsh must NOT run when check fails")
+	}
+
+	// Case 2: Check passes, deploy fails with sensitive stderr -> zero leak.
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		switch name {
+		case "mock-mihomo.exe":
+			return "ok", "", nil
+		case "python":
+			return "PASS: 37 | WARN: 0 | FAIL: 0\n", "", nil
+		case "pwsh":
+			return "http://198.51.100.42:443/sub-abcdef123456.yaml", "password=hunter2 198.51.100.42", errors.New("ssh failed")
+		}
+		return "", "", nil
+	})
+	pr, err := chk.Publish(context.Background(), true)
+	if err == nil || pr.OK {
+		t.Fatalf("expected publish failure, got pr=%+v err=%v", pr, err)
+	}
+	for _, needle := range []string{"198.51.100.42", "sub-abcdef123456", "hunter2"} {
+		if strings.Contains(pr.ErrorSummary, needle) || strings.Contains(err.Error(), needle) {
+			t.Fatalf("secret leaked in publish failure: pr=%+v err=%v", pr, err)
+		}
+	}
+
+	// Case 3: Check passes, deploy succeeds -> returns ONLY parsed HTTP/bytes/rules.
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		switch name {
+		case "mock-mihomo.exe":
+			return "ok", "", nil
+		case "python":
+			return "PASS: 37 | WARN: 0 | FAIL: 0\n", "", nil
+		case "pwsh":
+			return "Verified remote sub -> HTTP 200, 18432 bytes, 106 rules.\n", "", nil
+		}
+		return "", "", nil
+	})
+	pr, err = chk.Publish(context.Background(), true)
+	if err != nil || !pr.OK || pr.HTTPStatus != 200 || pr.Bytes != 18432 || pr.RuleCount != 106 {
+		t.Fatalf("unexpected publish success result: pr=%+v err=%v", pr, err)
+	}
+}
