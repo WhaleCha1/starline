@@ -452,7 +452,7 @@ function WorkspaceShell() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.sysproxyFail', { error: msg }), {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleToggleSysProxy(enable) },
         });
       } finally {
@@ -473,7 +473,7 @@ function WorkspaceShell() {
       toast.error(
         t('toast.sysproxyRecoverFail', { error: err instanceof Error ? err.message : String(err) }),
         {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleRecoverSysProxy() },
         },
       );
@@ -509,12 +509,12 @@ function WorkspaceShell() {
           ((err.payload as { code?: string } | undefined)?.code === 'tun_conflict' ||
             /tun_conflict|已有.*(代理|内核|TUN)/i.test(err.message));
         if (isTunConflict) {
-          toast.error(t('toast.tunConflict'), { duration: Infinity });
+          toast.error(t('toast.tunConflict'), { duration: 8000 });
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.tunFail', { error: msg }), {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleToggleTun(enabled) },
         });
       } finally {
@@ -538,7 +538,7 @@ function WorkspaceShell() {
       toast.error(
         t('toast.kernelStartFail', { error: err instanceof Error ? err.message : String(err) }),
         {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleStartKernel() },
         },
       );
@@ -554,7 +554,7 @@ function WorkspaceShell() {
       toast.error(
         t('toast.kernelStopFail', { error: err instanceof Error ? err.message : String(err) }),
         {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleStopKernel() },
         },
       );
@@ -575,7 +575,7 @@ function WorkspaceShell() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.modeFail', { error: msg }), {
-          duration: Infinity,
+          duration: 8000,
           action: { label: t('common.retry'), onClick: () => void handleModeChange(nextMode) },
         });
       } finally {
@@ -1017,11 +1017,16 @@ function WorkspaceShell() {
       <Toaster
         position="bottom-right"
         theme={effectiveTheme}
+        duration={4200}
+        visibleToasts={3}
+        gap={10}
+        offset={{ bottom: 42, right: 18 }}
         closeButton
         toastOptions={{
+          className: 'starline-toast',
           style: {
-            background: 'var(--toast-bg)',
-            border: '1px solid var(--toast-border)',
+            background: 'var(--surface-glass-overlay)',
+            border: '1px solid var(--glass-rim-border)',
             color: 'var(--text-primary)',
           },
         }}

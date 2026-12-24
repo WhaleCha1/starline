@@ -757,6 +757,108 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   }
 }
 
+/* ==========================================================================
+   Sonner Toast Polish: Smoked Glass, Tucked Close Button, Deck Stacking &
+   Animated Optical Countdown Progress Bar (pauses on hover)
+   ========================================================================== */
+@keyframes starline-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+[data-sonner-toast].starline-toast {
+  --toast-progress-duration: 4200ms;
+  --toast-progress-color: var(--accent-primary);
+  overflow: hidden;
+  border-radius: var(--p-radius-lg);
+  padding-right: 34px;
+  -webkit-backdrop-filter: blur(22px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(22px) saturate(var(--glass-saturate));
+  box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-rim-top);
+}
+
+[data-sonner-toast].starline-toast[data-type="error"] {
+  --toast-progress-duration: 8000ms;
+  --toast-progress-color: var(--status-err-fg);
+  border-color: var(--status-err-border);
+}
+
+[data-sonner-toast].starline-toast[data-type="success"] {
+  --toast-progress-color: var(--status-ok-fg);
+}
+
+[data-sonner-toast].starline-toast[data-type="warning"] {
+  --toast-progress-color: var(--status-warn-fg);
+  border-color: var(--status-warn-border);
+}
+
+/* Crisp 2px bottom optical countdown progress bar */
+[data-sonner-toast].starline-toast::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background-color: var(--toast-progress-color);
+  opacity: 0.72;
+  transform-origin: left center;
+  pointer-events: none;
+  animation: starline-toast-countdown var(--toast-progress-duration) linear forwards;
+}
+
+[data-sonner-toaster]:hover [data-sonner-toast].starline-toast::after,
+[data-sonner-toast].starline-toast:hover::after,
+[data-sonner-toast].starline-toast[data-expanded="false"][data-front="false"]::after {
+  animation-play-state: paused;
+}
+
+/* Tuck close button cleanly inside top-right instead of overhanging outside corner */
+[data-sonner-toast].starline-toast [data-close-button] {
+  left: auto;
+  right: 8px;
+  top: 8px;
+  transform: none;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--p-radius-sm);
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-tertiary);
+  opacity: 0.75;
+  transition: background-color var(--p-dur-instant), color var(--p-dur-instant), opacity var(--p-dur-instant);
+}
+
+[data-sonner-toast].starline-toast [data-close-button]:hover {
+  background-color: var(--surface-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+/* Cleaner collapsed deck depth so stacked toasts stay calm until hovered */
+[data-sonner-toast].starline-toast[data-expanded="false"][data-front="false"] {
+  opacity: 0.72;
+}
+
+[data-surface="solid"] [data-sonner-toast].starline-toast {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background-color: var(--toast-bg);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-sonner-toast].starline-toast {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: var(--toast-bg);
+  }
+}
+
 /* Minimal scrollbar */
 ::-webkit-scrollbar {
   width: 8px;

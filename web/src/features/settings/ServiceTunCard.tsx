@@ -104,7 +104,7 @@ export function ServiceTunCard({
       const msg = err instanceof Error ? err.message : String(err);
       setInstallError(msg);
       toast.error(tr(`安装增强服务失败：${msg}`, `Failed to install service: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setInstallPending(false);
@@ -126,7 +126,7 @@ export function ServiceTunCard({
       const msg = err instanceof Error ? err.message : String(err);
       setUninstallError(msg);
       toast.error(tr(`卸载增强服务失败：${msg}`, `Failed to uninstall service: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setUninstallPending(false);
@@ -152,7 +152,7 @@ export function ServiceTunCard({
           `重新连接服务失败：${err instanceof Error ? err.message : String(err)}`,
           `Failed to reconnect service: ${err instanceof Error ? err.message : String(err)}`,
         ),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setReconnectPending(false);
@@ -187,7 +187,7 @@ export function ServiceTunCard({
       const msg = err instanceof Error ? err.message : String(err);
       setUwpResult({ ok: false, text: msg });
       toast.error(tr(`执行回环豁免失败：${msg}`, `Loopback exemption failed: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setUwpBusy(false);
@@ -231,7 +231,7 @@ export function ServiceTunCard({
       const msg = err instanceof Error ? err.message : String(err);
       setUpgradeError(msg);
       toast.error(tr(`内核升级失败：${msg}`, `Kernel upgrade failed: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setUpgradePending(false);

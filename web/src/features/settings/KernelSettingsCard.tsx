@@ -106,7 +106,7 @@ export function KernelSettingsCard({
           `内核操作失败：${err instanceof Error ? err.message : String(err)}`,
           `Kernel action failed: ${err instanceof Error ? err.message : String(err)}`,
         ),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setKernelBusy(null);
@@ -149,7 +149,7 @@ export function KernelSettingsCard({
           `切换端口失败：${err instanceof Error ? err.message : String(err)}`,
           `Failed to switch port: ${err instanceof Error ? err.message : String(err)}`,
         ),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setKernelBusy(null);

@@ -303,7 +303,7 @@ export function ConnectionsPage({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(pick(`中断失败：${msg}`, `Failed to close: ${msg}`), {
-          duration: Infinity,
+          duration: 8000,
         });
       } finally {
         setClosingId(null);
@@ -338,7 +338,7 @@ export function ConnectionsPage({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('connections.quickRule.failed', { error: msg }), {
-          duration: Infinity,
+          duration: 8000,
         });
       } finally {
         setQuickRulePendingRow(null);
@@ -396,7 +396,7 @@ export function ConnectionsPage({
       const msg = err instanceof Error ? err.message : String(err);
       setBulkError(msg);
       toast.error(pick(`批量关闭失败：${msg}`, `Bulk close failed: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setBulkPending(false);

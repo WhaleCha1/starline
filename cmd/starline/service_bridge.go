@@ -141,6 +141,18 @@ func (r *kernelRuntime) newServiceAdapter(svcClient *svcpipc.Client, mixedPort i
 	return adapter
 }
 
+const (
+	serviceProbeTimeout = 800 * time.Millisecond
+	serviceIPCTimeout   = 30 * time.Second
+)
+
+func newServiceIPCClient() *svcpipc.Client {
+	return svcpipc.NewClient(svcpipc.ClientOptions{
+		PipeName: svcproto.DefaultPipeName,
+		Timeout:  serviceIPCTimeout,
+	})
+}
+
 // TryConnectService probes the privileged service pipe and hot-swaps SwitchableManager
 // from ManagedMihomoAdapter to ServiceMihomoAdapter when available (without restarting starline.exe).
 func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
@@ -164,11 +176,8 @@ func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
-		PipeName: svcproto.DefaultPipeName,
-		Timeout:  800 * time.Millisecond,
-	})
-	probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	svcClient := newServiceIPCClient()
+	probeCtx, probeCancel := context.WithTimeout(ctx, serviceProbeTimeout)
 	svcSt, probeErr := svcClient.Status(probeCtx)
 	probeCancel()
 	if probeErr != nil {
@@ -277,11 +286,8 @@ func initKernelManager(ctx context.Context, o kernelInitOptions) *kernelRuntime 
 	var initial kernel.Manager = managed
 	// Only opt into ServiceMihomoAdapter when an installed starline-svc pipe explicitly responds.
 	if !rt.serviceDisabled {
-		svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
-			PipeName: svcproto.DefaultPipeName,
-			Timeout:  800 * time.Millisecond,
-		})
-		probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		svcClient := newServiceIPCClient()
+		probeCtx, probeCancel := context.WithTimeout(ctx, serviceProbeTimeout)
 		if svcSt, probeErr := svcClient.Status(probeCtx); probeErr == nil {
 			rt.serviceAvailable = true
 			initial = rt.newServiceAdapter(svcClient, preferredPort)

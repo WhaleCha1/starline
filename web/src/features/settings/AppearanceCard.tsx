@@ -197,7 +197,7 @@ export function AppearanceCard({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setCssError(msg);
-      toast.error(msg, { duration: Infinity });
+      toast.error(msg, { duration: 8000 });
     } finally {
       setCssSaving(false);
     }
@@ -216,7 +216,7 @@ export function AppearanceCard({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setCssError(msg);
-      toast.error(msg, { duration: Infinity });
+      toast.error(msg, { duration: 8000 });
     } finally {
       setCssSaving(false);
     }
@@ -257,7 +257,7 @@ export function AppearanceCard({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setAssetError(msg);
-      toast.error(msg, { duration: Infinity });
+      toast.error(msg, { duration: 8000 });
     } finally {
       setAssetsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -277,7 +277,7 @@ export function AppearanceCard({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setAssetError(msg);
-      toast.error(msg, { duration: Infinity });
+      toast.error(msg, { duration: 8000 });
     } finally {
       setDeletingAsset(null);
     }

@@ -91,7 +91,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           `同步 Geo 资产失败：${err instanceof Error ? err.message : String(err)}`,
           `Failed to sync Geo assets: ${err instanceof Error ? err.message : String(err)}`,
         ),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setAssetsSyncing(false);
@@ -114,7 +114,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
         tr(`已导出脱敏诊断包：${filename}`, `Exported redacted diagnostics: ${filename}`),
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err), { duration: Infinity });
+      toast.error(err instanceof Error ? err.message : String(err), { duration: 8000 });
     } finally {
       setExportingDiag(false);
     }
@@ -140,7 +140,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           `修改日志级别失败：${err instanceof Error ? err.message : String(err)}`,
           `Failed to update log level: ${err instanceof Error ? err.message : String(err)}`,
         ),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setSavingLevel(false);

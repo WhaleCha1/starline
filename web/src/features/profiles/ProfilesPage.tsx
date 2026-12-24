@@ -60,7 +60,7 @@ export function ProfilesPage({
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(tr(`激活失败：${msg}`, `Activation failed: ${msg}`), { duration: Infinity });
+      toast.error(tr(`激活失败：${msg}`, `Activation failed: ${msg}`), { duration: 8000 });
     } finally {
       setBusyId(null);
       setBusyAction(null);
@@ -90,7 +90,7 @@ export function ProfilesPage({
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(tr(`更新失败：${msg}`, `Update failed: ${msg}`), { duration: Infinity });
+      toast.error(tr(`更新失败：${msg}`, `Update failed: ${msg}`), { duration: 8000 });
     } finally {
       setBusyId(null);
       setBusyAction(null);

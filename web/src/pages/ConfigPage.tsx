@@ -112,7 +112,7 @@ export function ConfigPage({ runtimeUi }: ConfigPageProps = {}) {
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         setCheckError(msg);
-        toast.error(`校验失败：${msg}`, { duration: Infinity });
+        toast.error(`校验失败：${msg}`, { duration: 8000 });
       }
     } finally {
       setChecking(false);
@@ -139,7 +139,7 @@ export function ConfigPage({ runtimeUi }: ConfigPageProps = {}) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setPublishError(msg);
-      toast.error(`发布失败：${msg}`, { duration: Infinity });
+      toast.error(`发布失败：${msg}`, { duration: 8000 });
     } finally {
       setPublishing(false);
     }

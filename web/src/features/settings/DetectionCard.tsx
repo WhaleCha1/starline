@@ -307,7 +307,7 @@ export function DetectionCard() {
       const msg = err instanceof Error ? err.message : String(err);
       setDetectionError(msg);
       toast.error(tr(`保存检测设置失败：${msg}`, `Failed to save detection settings: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setDetectionSaving(false);
@@ -328,7 +328,7 @@ export function DetectionCard() {
       const msg = err instanceof Error ? err.message : String(err);
       setResetError(msg);
       toast.error(tr(`恢复默认失败：${msg}`, `Failed to reset defaults: ${msg}`), {
-        duration: Infinity,
+        duration: 8000,
       });
     } finally {
       setResetPending(false);

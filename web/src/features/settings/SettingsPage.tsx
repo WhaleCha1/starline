@@ -111,7 +111,7 @@ export function SettingsPage({
             `保存自动策略失败：${err instanceof Error ? err.message : String(err)}`,
             `Failed to save automation settings: ${err instanceof Error ? err.message : String(err)}`,
           ),
-          { duration: Infinity },
+          { duration: 8000 },
         );
       } finally {
         setAutomationBusy(false);

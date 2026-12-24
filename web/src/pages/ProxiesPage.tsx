@@ -271,7 +271,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setSwitchError(msg);
-        toast.error(t('proxies.switchFailed', { error: msg }), { duration: Infinity });
+        toast.error(t('proxies.switchFailed', { error: msg }), { duration: 8000 });
       } finally {
         setSwitchPending(false);
       }
@@ -309,7 +309,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(
           l(`解除锁定失败：${msg}`, `Failed to unlock: ${msg}`),
-          { duration: Infinity },
+          { duration: 8000 },
         );
       } finally {
         setUnpinningGroup(null);
@@ -349,7 +349,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         onRefresh();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(t('proxies.delayFailed', { error: msg }), { duration: Infinity });
+        toast.error(t('proxies.delayFailed', { error: msg }), { duration: 8000 });
       } finally {
         setTestingGroup(null);
       }
@@ -387,7 +387,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         onRefresh();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(t('proxies.delayFailed', { error: msg }), { duration: Infinity });
+        toast.error(t('proxies.delayFailed', { error: msg }), { duration: 8000 });
       } finally {
         setTestingNodeKey(null);
       }

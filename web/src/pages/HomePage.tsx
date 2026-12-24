@@ -229,7 +229,7 @@ export function HomePage({
             '当前代理目标全部不可达，请检查节点或代理端口',
             'All probe targets are unreachable; check active nodes or proxy port',
           ),
-          { duration: Infinity },
+          { duration: 8000 },
         );
       }
     } catch (err) {
@@ -237,7 +237,7 @@ export function HomePage({
       setProbeError(msg);
       toast.error(
         l(`连通性检测失败：${msg}`, `Connectivity check failed: ${msg}`),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setProbePending(false);
@@ -259,7 +259,7 @@ export function HomePage({
     } catch (err) {
       toast.error(
         t('proxies.switchFailed', { error: err instanceof Error ? err.message : String(err) }),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setSwitchingKey(null);
@@ -510,7 +510,7 @@ export function HomePage({
             `切回首选端口失败：${err instanceof Error ? err.message : String(err)}`,
             `Failed to restore preferred port: ${err instanceof Error ? err.message : String(err)}`,
           ),
-          { duration: Infinity },
+          { duration: 8000 },
         );
       }
     } finally {
@@ -542,7 +542,7 @@ export function HomePage({
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(
         l(`并行试用启动失败：${msg}`, `Failed to start parallel trial: ${msg}`),
-        { duration: Infinity },
+        { duration: 8000 },
       );
     } finally {
       setParallelBusy(false);

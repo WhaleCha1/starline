@@ -328,7 +328,7 @@ export function DiagnosticsPage({
         const msg = err instanceof Error ? err.message : String(err);
         setProbeSubmitError(msg);
         toast.error(pick(`探测启动失败：${msg}`, `Probe failed: ${msg}`), {
-          duration: Infinity,
+          duration: 8000,
         });
       } finally {
         setProbeSubmitting(false);

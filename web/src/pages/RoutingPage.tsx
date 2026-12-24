@@ -189,7 +189,7 @@ export function RoutingPage({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setSwitchError(msg);
-        toast.error(`切换失败：${msg}`, { duration: Infinity });
+        toast.error(`切换失败：${msg}`, { duration: 8000 });
       } finally {
         setSwitchPending(false);
       }
@@ -220,7 +220,7 @@ export function RoutingPage({
         onRefreshGlobal();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`解除锁定失败：${msg}`, { duration: Infinity });
+        toast.error(`解除锁定失败：${msg}`, { duration: 8000 });
       } finally {
         setUnpinPending(false);
       }
@@ -245,7 +245,7 @@ export function RoutingPage({
         onRefreshGlobal();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`测速失败：${msg}`, { duration: Infinity });
+        toast.error(`测速失败：${msg}`, { duration: 8000 });
       } finally {
         setDelayPendingTarget(null);
       }
