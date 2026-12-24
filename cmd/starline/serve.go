@@ -777,7 +777,8 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		}
 	}
 
-	if opts.serveCfg.open {
+	shouldOpen := opts.serveCfg.open || (!opts.serveCfg.noTray && !opts.serveCfg.silent)
+	if shouldOpen {
 		go func() {
 			if err := winapp.OpenAppWindow(dashboardURL); err != nil {
 				logMgr.Warn("system", fmt.Sprintf("auto-open dashboard failed: %v", err))

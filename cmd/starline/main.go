@@ -2,7 +2,15 @@ package main
 
 import (
 	"os"
+
+	"github.com/spf13/cobra"
 )
+
+func init() {
+	// Starline is a double-clickable Windows GUI app; disable Cobra's Explorer mousetrap
+	// which otherwise intercepts double-clicks from Explorer/Desktop and exits silently.
+	cobra.MousetrapHelpText = ""
+}
 
 func main() {
 	opts := &cliOptions{

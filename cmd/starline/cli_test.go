@@ -330,3 +330,26 @@ func TestCLITokenResolutionAndAuthExitCodes(t *testing.T) {
 		t.Fatalf("423 status exited %d, want %d", code, ExitBusy)
 	}
 }
+
+func TestDoubleClickDesktopDefaults(t *testing.T) {
+	if cobra.MousetrapHelpText != "" {
+		t.Fatalf("cobra.MousetrapHelpText = %q, want empty so Explorer double-click launches GUI", cobra.MousetrapHelpText)
+	}
+	// Default tray mode (no flags) should auto-open window; --silent and --no-tray suppress auto-open unless --open is set.
+	cases := []struct {
+		name string
+		opts serveOptions
+		want bool
+	}{
+		{"double_click_default", serveOptions{}, true},
+		{"silent_tray", serveOptions{silent: true}, false},
+		{"headless_no_tray", serveOptions{noTray: true}, false},
+		{"explicit_open_with_no_tray", serveOptions{noTray: true, open: true}, true},
+	}
+	for _, tc := range cases {
+		got := tc.opts.open || (!tc.opts.noTray && !tc.opts.silent)
+		if got != tc.want {
+			t.Fatalf("%s: shouldOpen=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

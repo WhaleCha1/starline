@@ -29,6 +29,7 @@ type cliOptions struct {
 type serveOptions struct {
 	noTray bool
 	open   bool
+	silent bool
 	cfg    config.Config
 }
 
@@ -138,7 +139,8 @@ func bindServeFlags(fs interface {
 }, s *serveOptions) {
 	c := &s.cfg
 	fs.BoolVar(&s.noTray, "no-tray", false, "disable Windows system tray icon (headless/automation)")
-	fs.BoolVar(&s.open, "open", false, "open Edge/Chrome --app= dashboard window on start")
+	fs.BoolVar(&s.open, "open", false, "open Edge/Chrome --app= dashboard window on start (automatic in tray mode unless --silent)")
+	fs.BoolVar(&s.silent, "silent", false, "start minimized to system tray without opening the dashboard window")
 	fs.BoolVar(&c.AllowDevCORS, "allow-dev-cors", c.AllowDevCORS, "allow localhost:5173 dev CORS origins")
 	fs.BoolVar(&c.Portable, "portable", c.Portable, "store data and run files alongside the executable")
 	fs.StringVar(&c.ProfilePath, "profile", c.ProfilePath, "optional path to starline.profile.yaml")
