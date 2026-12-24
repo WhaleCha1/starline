@@ -110,6 +110,8 @@ export interface AutomationSettingsResponse {
   port_strategy: PortStrategy;
   preferred_port: number;
   auto_start_kernel: boolean;
+  auto_enable_sysproxy?: boolean;
+  auto_enable_tun?: boolean;
   auto_update_profiles: boolean;
   default_update_interval_min: number;
   launch_at_login: boolean;
@@ -120,6 +122,8 @@ export interface UpdateAutomationSettingsRequest {
   port_strategy?: PortStrategy;
   preferred_port?: number;
   auto_start_kernel?: boolean;
+  auto_enable_sysproxy?: boolean;
+  auto_enable_tun?: boolean;
   auto_update_profiles?: boolean;
   default_update_interval_min?: number;
   launch_at_login?: boolean;

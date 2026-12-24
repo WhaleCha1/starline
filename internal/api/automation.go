@@ -17,6 +17,7 @@ import (
 	"starline/internal/redact"
 	"starline/internal/store"
 	"starline/internal/svcmgr"
+	"starline/internal/sysproxy"
 )
 
 const (
@@ -39,6 +40,8 @@ type AutomationConfig struct {
 	AutoUpdateProfiles       bool   `json:"auto_update_profiles"`
 	DefaultUpdateIntervalMin int    `json:"default_update_interval_min"`
 	LaunchAtLogin            bool   `json:"launch_at_login"`
+	AutoEnableSysProxy       bool   `json:"auto_enable_sysproxy"`
+	AutoEnableTUN            bool   `json:"auto_enable_tun"`
 }
 
 // DefaultAutomationConfig returns the default automation settings.
@@ -50,6 +53,8 @@ func DefaultAutomationConfig() AutomationConfig {
 		AutoUpdateProfiles:       true,
 		DefaultUpdateIntervalMin: DefaultAutomationUpdateIntervalMin,
 		LaunchAtLogin:            false,
+		AutoEnableSysProxy:       false,
+		AutoEnableTUN:            false,
 	}
 }
 
@@ -132,6 +137,8 @@ func (s *Server) buildAutomationResponse(ctx context.Context) (AutomationSetting
 		DefaultUpdateIntervalMin: cfg.DefaultUpdateIntervalMin,
 		LaunchAtLogin:            cfg.LaunchAtLogin,
 		LaunchAtLoginSupported:   false,
+		AutoEnableSysProxy:       cfg.AutoEnableSysProxy,
+		AutoEnableTUN:            cfg.AutoEnableTUN,
 	}
 	if s.autostart != nil {
 		if st, stErr := s.autostart.Status(); stErr == nil {
@@ -220,6 +227,12 @@ func (s *Server) handlePutAutomationSettings(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		cfg.LaunchAtLogin = *req.LaunchAtLogin
+	}
+	if req.AutoEnableSysProxy != nil {
+		cfg.AutoEnableSysProxy = *req.AutoEnableSysProxy
+	}
+	if req.AutoEnableTUN != nil {
+		cfg.AutoEnableTUN = *req.AutoEnableTUN
 	}
 
 	if err := saveAutomationConfig(ctx, s.store, cfg); err != nil {
@@ -522,6 +535,87 @@ func (s *Server) AutoStartActiveProfile(ctx context.Context) error {
 		}
 	}
 	return s.pushActiveConfigToKernel(ctx)
+}
+
+// ApplyStartupTakeover optionally enables TUN and/or the system proxy after the
+// startup kernel is ready. Both switches default to false, and every action is
+// strictly conflict-immune so external kernels, Wintun adapters, or foreign
+// system proxies are never overwritten.
+func (s *Server) ApplyStartupTakeover(ctx context.Context, cfg AutomationConfig) {
+	if cfg.AutoEnableTUN {
+		s.applyStartupTUN(ctx)
+	}
+	if cfg.AutoEnableSysProxy {
+		s.applyStartupSysProxy()
+	}
+}
+
+func (s *Server) logStartupTakeover(level, msg string) {
+	if s.logs != nil {
+		s.logs.Emit("system", level, msg)
+	}
+}
+
+func (s *Server) applyStartupTUN(ctx context.Context) {
+	if !s.isServiceAvailable() || s.kernel == nil || !s.kernel.Capabilities().ManageTUN {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling TUN because privileged service is unavailable")
+		return
+	}
+	if s.kernel.Mode() == "service" && s.managedKernelPID() == 0 {
+		cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, _ = s.kernel.Status(cctx)
+		cancel()
+	}
+	prev := s.kernelTUNEnabled()
+	coSt := s.detectCoexistence()
+	if len(coSt.ExternalKernels) > 0 || (coSt.HasWintunAdapter && !prev) {
+		s.logStartupTakeover("warn", fmt.Sprintf("startup takeover: skipped enabling TUN due to conflict (external_kernels=%v, has_wintun_adapter=%v)", coSt.ExternalKernels, coSt.HasWintunAdapter))
+		return
+	}
+	if prev {
+		s.logStartupTakeover("info", "startup takeover: TUN is already enabled")
+		return
+	}
+	if err := s.kernel.SetTUN(ctx, true); err != nil {
+		s.logStartupTakeover("warn", "startup takeover: failed to enable TUN: "+redact.Text(err.Error()))
+		return
+	}
+	s.refreshCollectorsFromKernel(ctx)
+	s.logStartupTakeover("info", "startup takeover: enabled TUN automatically")
+}
+
+func (s *Server) applyStartupSysProxy() {
+	if s.sysProxy == nil {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because sysproxy manager is unavailable")
+		return
+	}
+	st, err := s.sysProxy.Status()
+	if err != nil {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy (status error): "+redact.Text(err.Error()))
+		return
+	}
+	if !st.Supported {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because platform is unsupported")
+		return
+	}
+	if st.Enabled && !st.Dirty {
+		s.logStartupTakeover("warn", fmt.Sprintf("startup takeover: skipped enabling system proxy because external proxy is active (%s)", redact.Text(st.Server)))
+		return
+	}
+	server := s.expectedProxyServer()
+	if server == "" || !isValidLoopbackServer(server) {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because no valid loopback proxy server is available")
+		return
+	}
+	bypass := strings.TrimSpace(st.Bypass)
+	if !st.Dirty || bypass == "" {
+		bypass = sysproxy.DefaultBypass
+	}
+	if err := s.sysProxy.Enable(server, bypass); err != nil {
+		s.logStartupTakeover("warn", "startup takeover: failed to enable system proxy: "+redact.Text(err.Error()))
+		return
+	}
+	s.logStartupTakeover("info", fmt.Sprintf("startup takeover: enabled system proxy (%s)", server))
 }
 
 // ReloadActiveProfile recompiles and atomically reloads the currently active profile.

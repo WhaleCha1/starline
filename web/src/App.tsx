@@ -213,6 +213,11 @@ function WorkspaceShell() {
 
   // Core shared slices polled quietly across routes
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [trafficRate, setTrafficRate] = useState<{
+    upBps: number;
+    downBps: number;
+    samples: Array<{ up: number; down: number }>;
+  } | null>(null);
   const [daemonOffline, setDaemonOffline] = useState<string | null>(null);
   const [mode, setMode] = useState<ProxyMode>('rule');
   const [modePending, setModePending] = useState(false);
@@ -304,6 +309,16 @@ function WorkspaceShell() {
 
       if (hRes.status === 'fulfilled') {
         setHealth(hRes.value);
+        const upBps = Number.isFinite(hRes.value.current_up_bps)
+          ? Math.max(0, Number(hRes.value.current_up_bps))
+          : 0;
+        const downBps = Number.isFinite(hRes.value.current_down_bps)
+          ? Math.max(0, Number(hRes.value.current_down_bps))
+          : 0;
+        setTrafficRate((prev) => {
+          const nextSamples = [...(prev?.samples ?? []), { up: upBps, down: downBps }].slice(-20);
+          return { upBps, downBps, samples: nextSamples };
+        });
         setDaemonOffline(null);
         setLastSyncMs(Date.now());
       } else {
@@ -530,6 +545,22 @@ function WorkspaceShell() {
     }
   }, [handleRefresh, handleOpenPortConflict, t]);
 
+  const handleStopKernel = useCallback(async () => {
+    try {
+      await api.kernelStop();
+      toast.success(t('toast.kernelStopped'));
+      handleRefresh();
+    } catch (err) {
+      toast.error(
+        t('toast.kernelStopFail', { error: err instanceof Error ? err.message : String(err) }),
+        {
+          duration: Infinity,
+          action: { label: t('common.retry'), onClick: () => void handleStopKernel() },
+        },
+      );
+    }
+  }, [handleRefresh, t]);
+
   const handleModeChange = useCallback(
     async (nextMode: ProxyMode) => {
       if (!mihomoConnected) {
@@ -667,6 +698,7 @@ function WorkspaceShell() {
         mobileOpen={mobileMenuOpen}
         onMobileOpenChange={setMobileMenuOpen}
         proMode={proMode}
+        trafficRate={mihomoConnected ? trafficRate : null}
         onHeaderDragMouseDown={nativeWindow.isNative ? handleDragMouseDown : undefined}
         onHeaderDragDoubleClick={nativeWindow.isNative ? handleDragDoubleClick : undefined}
         badges={navBadges}
@@ -785,7 +817,9 @@ function WorkspaceShell() {
                         setWizardOpen(true);
                       }}
                       onRecoverSysProxy={handleRecoverSysProxy}
+                      onTakeoverSysProxy={() => handleToggleSysProxy(true)}
                       onStartKernel={handleStartKernel}
+                      onStopKernel={handleStopKernel}
                       onOpenPortConflict={handleOpenPortConflict}
                     />
                   }

@@ -578,6 +578,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 				if kst.MixedPort > 0 {
 					srv.SetCurrentProxyURL(fmt.Sprintf("http://127.0.0.1:%d", kst.MixedPort))
 				}
+				srv.ApplyStartupTakeover(actx, automationCfg)
 			}
 		}()
 	}

@@ -22,6 +22,8 @@ export interface HealthResponse {
   uptime_s: number;
   sample_count: number;
   version: string;
+  current_up_bps?: number;
+  current_down_bps?: number;
 }
 
 export interface ChainSummary {
@@ -59,6 +61,8 @@ export interface OverviewResponse {
   window: TimeWindow;
   today_up_bytes?: number;
   today_down_bytes?: number;
+  current_up_bps?: number;
+  current_down_bps?: number;
   today_closed_count?: number;
   today_cliff_drop_count?: number;
   today_anomaly_drop_count?: number;

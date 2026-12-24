@@ -19,6 +19,8 @@ type HealthResponse struct {
 	UptimeS         int64  `json:"uptime_s"`
 	SampleCount     int64  `json:"sample_count"`
 	Version         string `json:"version"`
+	CurrentUpBps    int64  `json:"current_up_bps"`
+	CurrentDownBps  int64  `json:"current_down_bps"`
 }
 
 type ChainSummary struct {
@@ -58,6 +60,8 @@ type OverviewResponse struct {
 	TodayCliffDropCount   int64                 `json:"today_cliff_drop_count"`
 	TodayAnomalyDropCount int64                 `json:"today_anomaly_drop_count"`
 	TodayIdleRecycleCount int64                 `json:"today_idle_recycle_count"`
+	CurrentUpBps          int64                 `json:"current_up_bps"`
+	CurrentDownBps        int64                 `json:"current_down_bps"`
 	Onboarding            OnboardingStatus      `json:"onboarding"`
 	QuickHealth           string                `json:"quick_health"`
 	FastestBusinessGroup  *FastestBusinessGroup `json:"fastest_business_group,omitempty"`
@@ -865,6 +869,8 @@ type AutomationSettingsResponse struct {
 	DefaultUpdateIntervalMin int    `json:"default_update_interval_min"`
 	LaunchAtLogin            bool   `json:"launch_at_login"`
 	LaunchAtLoginSupported   bool   `json:"launch_at_login_supported"`
+	AutoEnableSysProxy       bool   `json:"auto_enable_sysproxy"`
+	AutoEnableTUN            bool   `json:"auto_enable_tun"`
 }
 
 type UpdateAutomationSettingsRequest struct {
@@ -874,6 +880,8 @@ type UpdateAutomationSettingsRequest struct {
 	AutoUpdateProfiles       *bool   `json:"auto_update_profiles"`
 	DefaultUpdateIntervalMin *int    `json:"default_update_interval_min"`
 	LaunchAtLogin            *bool   `json:"launch_at_login"`
+	AutoEnableSysProxy       *bool   `json:"auto_enable_sysproxy"`
+	AutoEnableTUN            *bool   `json:"auto_enable_tun"`
 }
 
 type RestorePreferredPortResponse struct {

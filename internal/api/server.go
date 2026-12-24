@@ -366,6 +366,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count, _ := s.store.SampleCount(r.Context())
+	var upBps, downBps int64
+	if s.tracker != nil {
+		upBps, downBps = s.tracker.CurrentRate(time.Now().UTC())
+	}
 	resp := HealthResponse{
 		OK:              true,
 		MihomoConnected: s.isMihomoConnected(r.Context()),
@@ -373,6 +377,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		UptimeS:         int64(time.Since(s.startedAt).Seconds()),
 		SampleCount:     count,
 		Version:         config.Version,
+		CurrentUpBps:    upBps,
+		CurrentDownBps:  downBps,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -399,7 +405,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	active := s.tracker.Active(now)
+	var active []collector.ActiveConnection
+	var upBps, downBps int64
+	if s.tracker != nil {
+		active = s.tracker.Active(now)
+		upBps, downBps = s.tracker.CurrentRate(now)
+	}
 	longestAI := stats.LongestAIDurationMS
 	for _, c := range active {
 		todayUp += c.UpBytes
@@ -478,6 +489,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		TodayCliffDropCount:   todayStats.AnomalyDropCount,
 		TodayAnomalyDropCount: todayStats.AnomalyDropCount,
 		TodayIdleRecycleCount: todayStats.IdleRecycleCount,
+		CurrentUpBps:          upBps,
+		CurrentDownBps:        downBps,
 		Onboarding: OnboardingStatus{
 			MihomoConnected: mihomoConnected,
 			ProfileLoaded:   s.profileLoaded,

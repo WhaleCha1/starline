@@ -183,6 +183,8 @@ export function KernelSettingsCard({
     (runtime?.mixed_port ? `http://127.0.0.1:${runtime.mixed_port}` : 'http://127.0.0.1:7897');
   const portStrategy: PortStrategy = automation?.port_strategy ?? kernelStatus?.port_strategy ?? 'auto_fallback';
   const autoStartKernel = automation?.auto_start_kernel ?? true;
+  const autoEnableSysProxy = automation?.auto_enable_sysproxy ?? false;
+  const autoEnableTun = automation?.auto_enable_tun ?? false;
   const autoUpdateProfiles = automation?.auto_update_profiles ?? true;
   const defaultIntervalMin = automation?.default_update_interval_min ?? 720;
 
@@ -390,6 +392,68 @@ export function KernelSettingsCard({
                 className={cn(
                   'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
                   autoStartKernel ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                )}
+              />
+            </Switch.Root>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="text-xs font-medium text-text">
+                {t('settings.kernel.autoSysProxyTitle')}
+              </div>
+              <p className="text-xs text-text-3 max-w-[68ch]">
+                {t('settings.kernel.autoSysProxyDesc')}
+              </p>
+            </div>
+            <Switch.Root
+              checked={autoEnableSysProxy}
+              disabled={!onUpdateAutomation || automationBusy}
+              onCheckedChange={(checked) => {
+                if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_sysproxy: checked });
+              }}
+              aria-label={t('settings.kernel.autoSysProxyTitle')}
+              className={cn(
+                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
+                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
+                autoEnableSysProxy ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
+              )}
+            >
+              <Switch.Thumb
+                className={cn(
+                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                  autoEnableSysProxy ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                )}
+              />
+            </Switch.Root>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="text-xs font-medium text-text">
+                {t('settings.kernel.autoTunTitle')}
+              </div>
+              <p className="text-xs text-text-3 max-w-[68ch]">
+                {t('settings.kernel.autoTunDesc')}
+              </p>
+            </div>
+            <Switch.Root
+              checked={autoEnableTun}
+              disabled={!onUpdateAutomation || automationBusy}
+              onCheckedChange={(checked) => {
+                if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
+              }}
+              aria-label={t('settings.kernel.autoTunTitle')}
+              className={cn(
+                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
+                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
+                autoEnableTun ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
+              )}
+            >
+              <Switch.Thumb
+                className={cn(
+                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                  autoEnableTun ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
                 )}
               />
             </Switch.Root>

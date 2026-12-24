@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n, type TranslationKey } from '../../i18n';
-import { cn } from '../../lib/format';
+import { cn, formatBytes } from '../../lib/format';
 import { StarlineMark } from './StarlineArtwork';
 
 export type NavBadgeState = 'none' | 'running' | 'warn' | 'error';
@@ -51,6 +51,17 @@ export const PRO_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/rules', label: '规则', labelKey: 'nav.rules', icon: ListFilter, section: 'pro' },
 ];
 
+export interface TrafficRateSample {
+  up: number;
+  down: number;
+}
+
+export interface SidebarTrafficRate {
+  upBps: number;
+  downBps: number;
+  samples: ReadonlyArray<TrafficRateSample>;
+}
+
 export interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -61,9 +72,94 @@ export interface SidebarProps {
   items?: ReadonlyArray<NavItemConfig>;
   proMode?: boolean;
   brandSlot?: ReactNode;
+  trafficRate?: SidebarTrafficRate | null;
   onHeaderDragMouseDown?: (e: ReactMouseEvent<HTMLElement>) => void;
   onHeaderDragDoubleClick?: (e: ReactMouseEvent<HTMLElement>) => void;
   className?: string;
+}
+
+function buildSparklinePoints(
+  samples: ReadonlyArray<TrafficRateSample>,
+  key: 'up' | 'down',
+  maxVal: number,
+  width: number,
+  height: number,
+): string {
+  const padY = 1.5;
+  const usableH = Math.max(1, height - padY * 2);
+  if (samples.length === 0) {
+    const y = (height - padY).toFixed(1);
+    return `0,${y} ${width},${y}`;
+  }
+  if (samples.length === 1) {
+    const v = Math.max(0, samples[0][key]);
+    const y = (height - padY - (v / maxVal) * usableH).toFixed(1);
+    return `0,${y} ${width},${y}`;
+  }
+  const stepX = width / (samples.length - 1);
+  return samples
+    .map((s, idx) => {
+      const v = Math.max(0, s[key]);
+      const x = (idx * stepX).toFixed(1);
+      const y = (height - padY - (v / maxVal) * usableH).toFixed(1);
+      return `${x},${y}`;
+    })
+    .join(' ');
+}
+
+function TrafficRateStrip({ rate }: { rate: SidebarTrafficRate }) {
+  const { t } = useI18n();
+  const width = 160;
+  const height = 18;
+  const maxVal = Math.max(
+    1024,
+    rate.upBps,
+    rate.downBps,
+    ...rate.samples.map((s) => Math.max(s.up, s.down)),
+  );
+  const upPoints = buildSparklinePoints(rate.samples, 'up', maxVal, width, height);
+  const downPoints = buildSparklinePoints(rate.samples, 'down', maxVal, width, height);
+
+  return (
+    <div
+      aria-label={t('sidebar.trafficRateAria')}
+      className="px-1.5 pt-0.5 pb-1 space-y-1 select-none"
+    >
+      <div className="flex items-center justify-between gap-2 font-mono text-micro tabular-nums leading-none">
+        <span className="text-accent/90 whitespace-nowrap">
+          ↑ {formatBytes(rate.upBps)}/s
+        </span>
+        <span className="text-ok/90 whitespace-nowrap">
+          ↓ {formatBytes(rate.downBps)}/s
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        aria-hidden="true"
+        className="block h-[18px] w-full overflow-hidden"
+      >
+        <polyline
+          points={upPoints}
+          fill="none"
+          stroke="var(--activity-upload)"
+          strokeWidth={1.25}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+        <polyline
+          points={downPoints}
+          fill="none"
+          stroke="var(--activity-download)"
+          strokeWidth={1.25}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+    </div>
+  );
 }
 
 function StatusDot({ state, title }: { state: NavBadgeState; title?: string }) {
@@ -183,6 +279,7 @@ function SidebarContent({
   items,
   proMode = false,
   brandSlot,
+  trafficRate = null,
   onHeaderDragMouseDown,
   onHeaderDragDoubleClick,
   onNavigate,
@@ -195,6 +292,7 @@ function SidebarContent({
   items: ReadonlyArray<NavItemConfig>;
   proMode?: boolean;
   brandSlot?: ReactNode;
+  trafficRate?: SidebarTrafficRate | null;
   onHeaderDragMouseDown?: (e: ReactMouseEvent<HTMLElement>) => void;
   onHeaderDragDoubleClick?: (e: ReactMouseEvent<HTMLElement>) => void;
   onNavigate?: () => void;
@@ -339,19 +437,24 @@ function SidebarContent({
         )}
       </nav>
 
-      {/* Bottom utility group */}
-      {utility.length > 0 && (
-        <div className="border-t border-line/50 px-2.5 py-2.5 space-y-1 shrink-0">
-          {utility.map((item) => (
-            <NavRow
-              key={item.to}
-              item={item}
-              collapsed={collapsed}
-              badge={resolveBadge(item)}
-              badgeTitle={badgeTitles?.[item.to] ?? item.badgeTitle}
-              onNavigate={onNavigate}
-            />
-          ))}
+      {/* Bottom traffic micro-bar + utility group */}
+      {(utility.length > 0 || (!collapsed && trafficRate)) && (
+        <div className="border-t border-line/50 px-2.5 py-2.5 space-y-2 shrink-0">
+          {!collapsed && trafficRate && <TrafficRateStrip rate={trafficRate} />}
+          {utility.length > 0 && (
+            <div className="space-y-1">
+              {utility.map((item) => (
+                <NavRow
+                  key={item.to}
+                  item={item}
+                  collapsed={collapsed}
+                  badge={resolveBadge(item)}
+                  badgeTitle={badgeTitles?.[item.to] ?? item.badgeTitle}
+                  onNavigate={onNavigate}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -368,6 +471,7 @@ export function Sidebar({
   items = DEFAULT_NAV_ITEMS,
   proMode = false,
   brandSlot,
+  trafficRate = null,
   onHeaderDragMouseDown,
   onHeaderDragDoubleClick,
   className,
@@ -394,6 +498,7 @@ export function Sidebar({
           items={items}
           proMode={proMode}
           brandSlot={brandSlot}
+          trafficRate={trafficRate}
           onHeaderDragMouseDown={onHeaderDragMouseDown}
           onHeaderDragDoubleClick={onHeaderDragDoubleClick}
         />
@@ -416,6 +521,7 @@ export function Sidebar({
               items={items}
               proMode={proMode}
               brandSlot={brandSlot}
+              trafficRate={trafficRate}
               isMobile
               onNavigate={() => onMobileOpenChange?.(false)}
             />

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"starline/internal/autostart"
+	"starline/internal/coexist"
 	"starline/internal/collector"
 	"starline/internal/kernel"
 	"starline/internal/logging"
@@ -348,7 +349,7 @@ func TestAutomationSettingsGetPutAndSideEffects(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.PortStrategy != "auto_fallback" || got.PreferredPort != 7897 || !got.AutoStartKernel || !got.AutoUpdateProfiles || got.DefaultUpdateIntervalMin != 720 || got.LaunchAtLogin || !got.LaunchAtLoginSupported {
+	if got.PortStrategy != "auto_fallback" || got.PreferredPort != 7897 || !got.AutoStartKernel || !got.AutoUpdateProfiles || got.DefaultUpdateIntervalMin != 720 || got.LaunchAtLogin || !got.LaunchAtLoginSupported || got.AutoEnableSysProxy || got.AutoEnableTUN {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
@@ -372,6 +373,8 @@ func TestAutomationSettingsGetPutAndSideEffects(t *testing.T) {
 		"auto_update_profiles":        false,
 		"default_update_interval_min": 360,
 		"launch_at_login":             true,
+		"auto_enable_sysproxy":        true,
+		"auto_enable_tun":             true,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT valid = %d: %s", w.Code, w.Body.String())
@@ -379,7 +382,7 @@ func TestAutomationSettingsGetPutAndSideEffects(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.PortStrategy != "strict" || got.PreferredPort != 7901 || got.AutoStartKernel || got.AutoUpdateProfiles || got.DefaultUpdateIntervalMin != 360 || !got.LaunchAtLogin {
+	if got.PortStrategy != "strict" || got.PreferredPort != 7901 || got.AutoStartKernel || got.AutoUpdateProfiles || got.DefaultUpdateIntervalMin != 360 || !got.LaunchAtLogin || !got.AutoEnableSysProxy || !got.AutoEnableTUN {
 		t.Fatalf("unexpected updated settings: %+v", got)
 	}
 
@@ -399,7 +402,7 @@ func TestAutomationSettingsGetPutAndSideEffects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.PortStrategy != "strict" || persisted.PreferredPort != 7901 || persisted.DefaultUpdateIntervalMin != 360 || persisted.AutoStartKernel || persisted.AutoUpdateProfiles || !persisted.LaunchAtLogin {
+	if persisted.PortStrategy != "strict" || persisted.PreferredPort != 7901 || persisted.DefaultUpdateIntervalMin != 360 || persisted.AutoStartKernel || persisted.AutoUpdateProfiles || !persisted.LaunchAtLogin || !persisted.AutoEnableSysProxy || !persisted.AutoEnableTUN {
 		t.Fatalf("persisted mismatch: %+v", persisted)
 	}
 }
@@ -672,5 +675,130 @@ func TestRestorePreferredPortAndAutoStartForeignSysProxySafe(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &rp)
 	if !rp.OK || rp.Port != 7897 || !rp.SysProxyUpdated || spBackend.cur.Server != "127.0.0.1:7897" {
 		t.Fatalf("expected owned sysproxy updated to 7897: resp=%+v cur=%+v", rp, spBackend.cur)
+	}
+}
+
+func TestApplyStartupTakeoverConflictImmunityAndRates(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "takeover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	logs, err := logging.NewManager("", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+
+	tracker := collector.NewConnTracker(nil, st, 0)
+	now := time.Now().UTC()
+	tracker.IngestSnapshotWithTotals(nil, 1000, 2000, now.Add(-time.Second))
+	tracker.IngestSnapshotWithTotals(nil, 2500, 6000, now)
+
+	fk := &autoFakeKernel{
+		mode:          "service",
+		state:         kernel.StateRunning,
+		mixedPort:     7897,
+		preferredPort: 7897,
+		portStrategy:  kernel.PortStrategyAutoFallback,
+	}
+	spBackend := &autoFakeSysProxyBackend{
+		cur: sysproxy.ProxySettings{Enabled: true, Server: "127.0.0.1:7890"},
+	}
+	sp := sysproxy.NewManager(tmp, spBackend)
+
+	const tok = "takeover-tok"
+	srv := NewServerWithDeps(Deps{
+		Store:    st,
+		Tracker:  tracker,
+		Proxies:  collector.NewProxyPoller(nil, st, 0),
+		Kernel:   fk,
+		SysProxy: sp,
+		Logs:     logs,
+		Options:  ServerOptions{AuthToken: tok},
+	})
+
+	// Health & overview expose current_up_bps / current_down_bps.
+	w := doAutoReq(t, srv, http.MethodGet, "/api/health", tok, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/health = %d: %s", w.Code, w.Body.String())
+	}
+	var hr HealthResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &hr); err != nil {
+		t.Fatal(err)
+	}
+	if hr.CurrentUpBps != 1500 || hr.CurrentDownBps != 4000 {
+		t.Fatalf("health rate = (%d, %d), want (1500, 4000)", hr.CurrentUpBps, hr.CurrentDownBps)
+	}
+
+	w = doAutoReq(t, srv, http.MethodGet, "/api/overview", tok, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview = %d: %s", w.Code, w.Body.String())
+	}
+	var ov OverviewResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.CurrentUpBps != 1500 || ov.CurrentDownBps != 4000 {
+		t.Fatalf("overview rate = (%d, %d), want (1500, 4000)", ov.CurrentUpBps, ov.CurrentDownBps)
+	}
+
+	// Default flags (both false) do nothing.
+	srv.ApplyStartupTakeover(context.Background(), DefaultAutomationConfig())
+	if fk.setTUNCalls != 0 || spBackend.writes != 0 {
+		t.Fatalf("default takeover must be no-op: tunCalls=%d proxyWrites=%d", fk.setTUNCalls, spBackend.writes)
+	}
+
+	// Both flags true, but BOTH TUN conflict (external kernel) and foreign sysproxy active -> safely skipped.
+	coSt := coexist.Status{ExternalKernels: []string{"verge-mihomo.exe"}}
+	restore := setCoexistDetectorForTest(func(coexist.DetectOptions) coexist.Status { return coSt })
+	defer restore()
+
+	cfgBoth := AutomationConfig{AutoEnableTUN: true, AutoEnableSysProxy: true}
+	srv.ApplyStartupTakeover(context.Background(), cfgBoth)
+	if fk.setTUNCalls != 0 {
+		t.Fatalf("expected TUN skipped on external kernel conflict, got %d calls", fk.setTUNCalls)
+	}
+	if spBackend.writes != 0 || spBackend.cur.Server != "127.0.0.1:7890" {
+		t.Fatalf("expected foreign sysproxy untouched, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
+	}
+
+	// Wintun adapter conflict also blocks auto TUN.
+	coSt = coexist.Status{HasWintunAdapter: true}
+	srv.ApplyStartupTakeover(context.Background(), AutomationConfig{AutoEnableTUN: true})
+	if fk.setTUNCalls != 0 {
+		t.Fatalf("expected TUN skipped on wintun conflict, got %d calls", fk.setTUNCalls)
+	}
+
+	// Service unavailable blocks auto TUN even without conflict.
+	coSt = coexist.Status{}
+	srv.setServiceAvailable(false)
+	srv.ApplyStartupTakeover(context.Background(), AutomationConfig{AutoEnableTUN: true})
+	if fk.setTUNCalls != 0 {
+		t.Fatalf("expected TUN skipped when service unavailable, got %d calls", fk.setTUNCalls)
+	}
+
+	// No conflict + service available + disabled sysproxy -> enables both safely.
+	srv.setServiceAvailable(true)
+	spBackend.cur = sysproxy.ProxySettings{Enabled: false}
+	srv.ApplyStartupTakeover(context.Background(), cfgBoth)
+	if fk.setTUNCalls != 1 || !fk.tunEnabled {
+		t.Fatalf("expected TUN enabled once, calls=%d enabled=%v", fk.setTUNCalls, fk.tunEnabled)
+	}
+	if spBackend.writes != 1 || !spBackend.cur.Enabled || spBackend.cur.Server != "127.0.0.1:7897" {
+		t.Fatalf("expected sysproxy enabled on 127.0.0.1:7897, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
+	}
+
+	// Re-running when TUN is already enabled does not invoke SetTUN again;
+	// owned (Dirty=true) sysproxy stays safe to sync.
+	fk.mixedPort = 7898
+	srv.ApplyStartupTakeover(context.Background(), cfgBoth)
+	if fk.setTUNCalls != 1 {
+		t.Fatalf("expected no duplicate SetTUN when already enabled, got %d", fk.setTUNCalls)
+	}
+	if spBackend.writes != 2 || spBackend.cur.Server != "127.0.0.1:7898" {
+		t.Fatalf("expected owned dirty sysproxy updated to 7898, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
 	}
 }

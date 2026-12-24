@@ -67,6 +67,9 @@ type ConnTracker struct {
 	hasTotals         bool
 	lastUploadTotal   int64
 	lastDownloadTotal int64
+	lastTotalsAt      time.Time
+	currentUpBps      int64
+	currentDownBps    int64
 	lastPollAt        time.Time
 	lastError         string
 	mihomoVersion     string
@@ -89,6 +92,9 @@ func (t *ConnTracker) SetClient(c *mihomo.Client) {
 	t.client = c
 	if c == nil {
 		t.connected = false
+		t.currentUpBps = 0
+		t.currentDownBps = 0
+		t.lastTotalsAt = time.Time{}
 	}
 	t.mu.Unlock()
 	if c == nil {
@@ -201,12 +207,16 @@ func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
 // IngestSnapshot updates tracked active connections and returns sessions that disappeared
 // since the previous snapshot. Exported for deterministic unit testing.
 func (t *ConnTracker) IngestSnapshot(conns []mihomo.Connection, now time.Time) []store.ConnSession {
-	return t.IngestSnapshotWithTotals(conns, 0, 0, now)
+	return t.ingestSnapshot(conns, 0, 0, now, false)
 }
 
 // IngestSnapshotWithTotals also detects Mihomo counter resets (restarts) and clears
 // the in-memory baseline without emitting bogus drop/cliff events.
 func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time) []store.ConnSession {
+	return t.ingestSnapshot(conns, uploadTotal, downloadTotal, now, true)
+}
+
+func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool) []store.ConnSession {
 	seen := make(map[string]struct{}, len(conns))
 
 	t.mu.Lock()
@@ -220,14 +230,45 @@ func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, upload
 			t.hasTotals = true
 			t.lastUploadTotal = uploadTotal
 			t.lastDownloadTotal = downloadTotal
+			t.lastTotalsAt = now
+			t.currentUpBps = 0
+			t.currentDownBps = 0
 			t.mu.Unlock()
 			t.emitLog("warn", "mihomo counters reset detected; clearing active baseline without emitting drop events")
 			t.mu.Lock()
+		} else if t.hasTotals && !t.lastTotalsAt.IsZero() {
+			if dt := now.Sub(t.lastTotalsAt); dt >= 200*time.Millisecond {
+				secs := dt.Seconds()
+				upDelta := uploadTotal - t.lastUploadTotal
+				downDelta := downloadTotal - t.lastDownloadTotal
+				if upDelta < 0 {
+					t.currentUpBps = 0
+				} else {
+					t.currentUpBps = int64(float64(upDelta) / secs)
+				}
+				if downDelta < 0 {
+					t.currentDownBps = 0
+				} else {
+					t.currentDownBps = int64(float64(downDelta) / secs)
+				}
+				t.lastUploadTotal = uploadTotal
+				t.lastDownloadTotal = downloadTotal
+				t.lastTotalsAt = now
+			}
 		} else {
 			t.hasTotals = true
 			t.lastUploadTotal = uploadTotal
 			t.lastDownloadTotal = downloadTotal
+			t.lastTotalsAt = now
+			t.currentUpBps = 0
+			t.currentDownBps = 0
 		}
+	} else if trackTotals && t.hasTotals && (t.lastUploadTotal > 0 || t.lastDownloadTotal > 0) {
+		t.currentUpBps = 0
+		t.currentDownBps = 0
+		t.lastUploadTotal = 0
+		t.lastDownloadTotal = 0
+		t.lastTotalsAt = now
 	}
 
 	for _, c := range conns {
@@ -449,6 +490,20 @@ func (t *ConnTracker) FlushActivityBuckets(ctx context.Context, now time.Time, i
 		return nil
 	}
 	return t.store.UpsertActivityBuckets(ctx, buckets)
+}
+
+// CurrentRate returns the latest aggregate upload/download bytes-per-second rate.
+// Returns (0, 0) when no totals baseline exists or the last update is older than 5 seconds.
+func (t *ConnTracker) CurrentRate(now time.Time) (upBps, downBps int64) {
+	if t == nil {
+		return 0, 0
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if !t.hasTotals || t.lastTotalsAt.IsZero() || now.Sub(t.lastTotalsAt) > 5*time.Second {
+		return 0, 0
+	}
+	return t.currentUpBps, t.currentDownBps
 }
 
 func (t *ConnTracker) Connected() bool {

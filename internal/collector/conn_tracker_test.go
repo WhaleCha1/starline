@@ -187,3 +187,76 @@ func TestConnTrackerTrueCliffClassification(t *testing.T) {
 		t.Fatalf("59s with idle 40s must be true cliff")
 	}
 }
+
+func TestConnTrackerCurrentRate(t *testing.T) {
+	var nilTracker *ConnTracker
+	if up, down := nilTracker.CurrentRate(time.Now()); up != 0 || down != 0 {
+		t.Fatalf("nil tracker rate = (%d, %d), want (0, 0)", up, down)
+	}
+
+	tr := NewConnTracker(nil, nil, time.Second)
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	if up, down := tr.CurrentRate(t0); up != 0 || down != 0 {
+		t.Fatalf("initial rate without totals = (%d, %d), want (0, 0)", up, down)
+	}
+
+	// Baseline snapshot sets totals without producing a rate yet.
+	tr.IngestSnapshotWithTotals(nil, 1000, 2000, t0)
+	if up, down := tr.CurrentRate(t0); up != 0 || down != 0 {
+		t.Fatalf("baseline rate = (%d, %d), want (0, 0)", up, down)
+	}
+
+	// Tick faster than 200ms should not overwrite the baseline window.
+	tr.IngestSnapshotWithTotals(nil, 1200, 2400, t0.Add(100*time.Millisecond))
+	if up, down := tr.CurrentRate(t0.Add(100 * time.Millisecond)); up != 0 || down != 0 {
+		t.Fatalf("sub-200ms rate = (%d, %d), want (0, 0)", up, down)
+	}
+
+	// Normal increment across 500ms from baseline t0: +1000 up, +2000 down => 2000, 4000 B/s.
+	t1 := t0.Add(500 * time.Millisecond)
+	tr.IngestSnapshotWithTotals(nil, 2000, 4000, t1)
+	if up, down := tr.CurrentRate(t1); up != 2000 || down != 4000 {
+		t.Fatalf("t1 rate = (%d, %d), want (2000, 4000)", up, down)
+	}
+
+	// Normal increment across 1s: +500 up, +2000 down => 500, 2000 B/s.
+	t2 := t1.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 2500, 6000, t2)
+	if up, down := tr.CurrentRate(t2); up != 500 || down != 2000 {
+		t.Fatalf("t2 rate = (%d, %d), want (500, 2000)", up, down)
+	}
+
+	// Wraparound / counter regression resets rates to 0.
+	t3 := t2.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 100, 200, t3)
+	if up, down := tr.CurrentRate(t3); up != 0 || down != 0 {
+		t.Fatalf("wraparound rate = (%d, %d), want (0, 0)", up, down)
+	}
+
+	// Recovery after wraparound across 1s.
+	t4 := t3.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 600, 1200, t4)
+	if up, down := tr.CurrentRate(t4); up != 500 || down != 1000 {
+		t.Fatalf("post-wraparound rate = (%d, %d), want (500, 1000)", up, down)
+	}
+
+	// Explicit reset to zero clears rates.
+	t5 := t4.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 0, 0, t5)
+	if up, down := tr.CurrentRate(t5); up != 0 || down != 0 {
+		t.Fatalf("zero-reset rate = (%d, %d), want (0, 0)", up, down)
+	}
+
+	// Stale timeout: still valid at exactly +5s, zero after >5s.
+	t6 := t5.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 1000, 2000, t6)
+	t7 := t6.Add(time.Second)
+	tr.IngestSnapshotWithTotals(nil, 1500, 3000, t7)
+	if up, down := tr.CurrentRate(t7.Add(5 * time.Second)); up != 500 || down != 1000 {
+		t.Fatalf("rate at +5s = (%d, %d), want (500, 1000)", up, down)
+	}
+	if up, down := tr.CurrentRate(t7.Add(5*time.Second + time.Millisecond)); up != 0 || down != 0 {
+		t.Fatalf("stale rate (>5s) = (%d, %d), want (0, 0)", up, down)
+	}
+}

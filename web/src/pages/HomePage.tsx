@@ -17,6 +17,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldOff,
+  Square,
   Star,
   Terminal,
   X,
@@ -64,6 +65,27 @@ import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 
 const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
+export function resolveFinalHop(
+  groupName: string,
+  groupByName: ReadonlyMap<string, ProxyGroup>,
+): string | null {
+  const visited = new Set<string>();
+  let current = groupName;
+  let lastNode = '';
+  for (let hops = 0; hops < 8; hops += 1) {
+    if (!current || visited.has(current)) break;
+    visited.add(current);
+    const group = groupByName.get(current);
+    if (!group || !group.now) break;
+    lastNode = group.now;
+    if (!groupByName.has(group.now)) {
+      return group.now;
+    }
+    current = group.now;
+  }
+  return lastNode || null;
+}
+
 export interface HomePageProps {
   health: HealthResponse | null;
   mihomoConnected: boolean;
@@ -81,7 +103,9 @@ export interface HomePageProps {
   onRefresh: () => void;
   onOpenWizard: () => void;
   onRecoverSysProxy: () => Promise<void>;
+  onTakeoverSysProxy?: () => Promise<void>;
   onStartKernel: () => Promise<void>;
+  onStopKernel?: () => Promise<void>;
   onOpenPortConflict: (port: number) => void;
 }
 
@@ -100,7 +124,9 @@ export function HomePage({
   onRefresh,
   onOpenWizard,
   onRecoverSysProxy,
+  onTakeoverSysProxy,
   onStartKernel,
+  onStopKernel,
 }: HomePageProps) {
   const navigate = useNavigate();
   const { locale, t } = useI18n();
@@ -116,6 +142,8 @@ export function HomePage({
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [stopBusy, setStopBusy] = useState(false);
   const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
   const [parallelBusy, setParallelBusy] = useState(false);
   const [restorePortBusy, setRestorePortBusy] = useState(false);
@@ -244,6 +272,11 @@ export function HomePage({
     0;
   const todayIdleRecycle =
     overview?.today_idle_recycle_count ?? overview?.idle_recycle_count ?? 0;
+
+  const groupByName = useMemo(
+    () => new Map(proxyGroups.map((g) => [g.name, g])),
+    [proxyGroups],
+  );
 
   const businessGroups = useMemo(() => {
     const visible = proxyGroups.filter((g) => !g.hidden);
@@ -535,6 +568,16 @@ export function HomePage({
       )
     : heroState.summary;
 
+  const showTakeoverLink = Boolean(
+    mihomoConnected && sysProxyInfo.state === 'external' && onTakeoverSysProxy,
+  );
+  const showStopKernelBtn = Boolean(
+    mihomoConnected &&
+      kernelStatus?.mode !== 'external' &&
+      kernelStatus?.state !== 'external' &&
+      onStopKernel,
+  );
+
   return (
     <div className="space-y-3.5 min-w-0">
       {/* Starline Orbital Hero Status Card (optical glass surface, graceful solid fallback) */}
@@ -591,9 +634,30 @@ export function HomePage({
               {heroState.title}
             </h2>
 
-            {heroSubtitle && (
-              <p className="text-xs text-text-3 leading-relaxed max-w-[68ch]">
+            {(heroSubtitle || showTakeoverLink) && (
+              <p
+                className={cn(
+                  'text-xs text-text-3 leading-relaxed',
+                  !showTakeoverLink && 'max-w-[68ch]',
+                )}
+              >
                 {heroSubtitle}
+                {showTakeoverLink && onTakeoverSysProxy && (
+                  <>
+                    {heroSubtitle ? ' ' : null}
+                    <button
+                      type="button"
+                      disabled={takeoverBusy || actionBusy}
+                      onClick={() => {
+                        setTakeoverBusy(true);
+                        void onTakeoverSysProxy().finally(() => setTakeoverBusy(false));
+                      }}
+                      className="inline-flex items-center whitespace-nowrap font-medium text-accent hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {t('home.hero.takeoverSysProxy')}
+                    </button>
+                  </>
+                )}
               </p>
             )}
           </div>
@@ -848,15 +912,32 @@ export function HomePage({
             )}
           </div>
 
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setEnvModalOpen(true)}
-            className="h-7 px-2 text-xs text-text-2 hover:text-text"
-          >
-            <Terminal className="h-3.5 w-3.5 text-text-3" />
-            {t('home.proxyEnv.title')}
-          </Button>
+          <div className="flex items-center gap-1 shrink-0">
+            {showStopKernelBtn && onStopKernel && (
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={stopBusy}
+                onClick={() => {
+                  setStopBusy(true);
+                  void onStopKernel().finally(() => setStopBusy(false));
+                }}
+                className="h-7 px-2 text-xs text-text-2 hover:text-text"
+              >
+                <Square className="h-3 w-3 text-text-3" />
+                {t('home.hero.stopKernel')}
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setEnvModalOpen(true)}
+              className="h-7 px-2 text-xs text-text-2 hover:text-text"
+            >
+              <Terminal className="h-3.5 w-3.5 text-text-3" />
+              {t('home.proxyEnv.title')}
+            </Button>
+          </div>
         </div>
 
         {/* Technical details collapsed for calm trust */}
@@ -1118,6 +1199,15 @@ export function HomePage({
               const isAuto = AUTO_GROUP_TYPES.has(g.type);
               const pinnedList = pinnedNodes[g.name] ?? [];
               const hasPinned = pinnedList.length > 0;
+              const finalLeaf =
+                g.now && groupByName.has(g.now)
+                  ? resolveFinalHop(g.now, groupByName)
+                  : null;
+              const hopSubtitle = g.now
+                ? finalLeaf && finalLeaf !== g.now
+                  ? `${g.now} › ${finalLeaf}`
+                  : g.now
+                : '—';
               return (
                 <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
                   <button
@@ -1144,8 +1234,11 @@ export function HomePage({
                             />
                           )}
                         </div>
-                        <div className="font-mono text-xs text-text-3 cjk-truncate">
-                          {g.now || '—'}
+                        <div
+                          className="font-mono text-xs text-text-3 cjk-truncate"
+                          title={hopSubtitle !== '—' ? hopSubtitle : undefined}
+                        >
+                          {hopSubtitle}
                         </div>
                       </div>
                     </div>
