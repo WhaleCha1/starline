@@ -59,10 +59,13 @@ type Deps struct {
 	SysProxy      *sysproxy.Manager
 	Assets        *assets.Manager
 	Fetcher       *profile.Fetcher
-	DataDir       string
-	ConfigDir     string
-	OnSwitchPort  func(ctx context.Context, port int) error
-	Options       ServerOptions
+	DataDir          string
+	ConfigDir        string
+	OnSwitchPort     func(ctx context.Context, port int) error
+	ServiceAvailable *bool
+	KernelUpgrader   KernelUpgrader
+	UWPExempter      UWPExempter
+	Options          ServerOptions
 }
 
 type Server struct {
@@ -87,11 +90,14 @@ type Server struct {
 	sysProxy      *sysproxy.Manager
 	assets        *assets.Manager
 	fetcher       *profile.Fetcher
-	dataDir       string
-	configDir     string
-	onSwitchPort  func(ctx context.Context, port int) error
-	webDistDir    string
-	mux           *http.ServeMux
+	dataDir          string
+	configDir        string
+	onSwitchPort     func(ctx context.Context, port int) error
+	serviceAvailable *bool
+	kernelUpgrader   KernelUpgrader
+	uwpExempter      UWPExempter
+	webDistDir       string
+	mux              *http.ServeMux
 
 	proxyURLMu sync.RWMutex
 	proxyURL   string
@@ -153,10 +159,13 @@ func NewServerWithDeps(deps Deps) *Server {
 		sysProxy:      deps.SysProxy,
 		assets:        deps.Assets,
 		fetcher:       deps.Fetcher,
-		dataDir:       deps.DataDir,
-		configDir:     deps.ConfigDir,
-		onSwitchPort:  deps.OnSwitchPort,
-		webDistDir:    deps.WebDistDir,
+		dataDir:          deps.DataDir,
+		configDir:        deps.ConfigDir,
+		onSwitchPort:     deps.OnSwitchPort,
+		serviceAvailable: deps.ServiceAvailable,
+		kernelUpgrader:   deps.KernelUpgrader,
+		uwpExempter:      deps.UWPExempter,
+		webDistDir:       deps.WebDistDir,
 		protectFn:     secret.Protect,
 		unprotectFn:   secret.Unprotect,
 		mux:           http.NewServeMux(),
@@ -249,6 +258,12 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/assets/status", s.handleGetAssetsStatus)
 	s.mux.HandleFunc("POST /api/assets/sync", s.handleSyncAssets)
+
+	// P2-B privileged service, TUN, signed kernel upgrade, and UWP exemption endpoints
+	s.mux.HandleFunc("GET /api/service/status", s.handleServiceStatus)
+	s.mux.HandleFunc("POST /api/tun", s.handleSetTUN)
+	s.mux.HandleFunc("POST /api/kernel/upgrade", s.handleKernelUpgrade)
+	s.mux.HandleFunc("POST /api/uwp/exempt", s.handleUWPExempt)
 
 	// SPA / static assets
 	s.mux.HandleFunc("/", s.handleStatic)

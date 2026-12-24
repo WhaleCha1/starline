@@ -60,6 +60,9 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	pf.BoolVar(&opts.yes, "yes", false, "confirm potentially disruptive actions")
 	pf.DurationVar(&opts.timeout, "timeout", 30*time.Second, "HTTP request timeout")
 
+	kernelCmd := newKernelCmd(opts)
+	kernelCmd.AddCommand(newKernelUpgradeCmd(opts))
+
 	root.AddCommand(
 		// Core observability
 		newStatusCmd(opts),
@@ -80,11 +83,14 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		// P2-A control plane
 		newProfileCmd(opts),
 		newOverrideCmd(opts),
-		newKernelCmd(opts),
+		kernelCmd,
 		newSysproxyCmd(opts),
 		newRollbackCmd(opts),
 		newExportDiagCmd(opts),
 		newAssetsCmd(opts),
+		// P2-B privileged service & TUN control
+		newServiceCmd(opts),
+		newTunCmd(opts),
 	)
 
 	return root

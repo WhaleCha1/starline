@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows Release (amd64)
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event.inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $raw = "${{ github.ref_name }}"
+          }
+          $ver = $raw.Trim() -replace '^v', ''
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+.][0-9A-Za-z.\-]+)?$') {
+            Write-Host "Falling back to version from internal/config/config.go"
+            $cfg = Get-Content -LiteralPath "internal/config/config.go" -Raw
+            if ($cfg -match 'const\s+Version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              throw "Unable to determine release version."
+            }
+          }
+          "RELEASE_VERSION=$ver" >> $env:GITHUB_ENV
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Run Go unit tests
+        run: go test -count=1 ./...
+
+      - name: Build 3 binaries, portable zip, NSIS installer, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          ./scripts/build-release.ps1 `
+            -Version "$env:RELEASE_VERSION" `
+            -OutDir "dist/release" `
+            -GoArch "amd64"
+
+      - name: Write third-party GPL-3.0 external mihomo notice
+        shell: pwsh
+        run: |
+          $notice = @"
+          Starline Third-Party Notices & External Kernel Attribution
+          ==========================================================
+
+          Starline itself is licensed under the MIT License (see LICENSE).
+
+          External mihomo kernel (NOT statically linked or embedded):
+          - Project:  mihomo (MetaCubeX)
+          - License:  GNU General Public License v3.0 (GPL-3.0)
+          - Source:   https://github.com/MetaCubeX/mihomo
+          - Boundary: Starline executes mihomo exclusively as a separate external
+                      subprocess communicating over local loopback HTTP and YAML
+                      configuration files. No mihomo Go source code is imported
+                      or linked into Starline binaries.
+          "@
+          [System.IO.File]::WriteAllText(
+            "dist/release/THIRD_PARTY_NOTICES.txt",
+            ($notice.Trim() + "`n"),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+      - name: Generate optional Ed25519 signed manifest.json
+        if: env.HAS_SIGNING_KEY == 'true' && env.HAS_MANIFEST_ASSETS == 'true'
+        shell: pwsh
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.STARLINE_SIGNING_KEY_BASE64 != '' }}
+          HAS_MANIFEST_ASSETS: ${{ vars.STARLINE_MANIFEST_ASSETS_JSON != '' }}
+          STARLINE_SIGNING_KEY_BASE64: ${{ secrets.STARLINE_SIGNING_KEY_BASE64 }}
+          STARLINE_MANIFEST_ASSETS_JSON: ${{ vars.STARLINE_MANIFEST_ASSETS_JSON }}
+        run: |
+          $assetsPath = Join-Path $env:RUNNER_TEMP "manifest-assets.json"
+          [System.IO.File]::WriteAllText($assetsPath, $env:STARLINE_MANIFEST_ASSETS_JSON, (New-Object System.Text.UTF8Encoding($false)))
+          try {
+            go run ./scripts/sign-manifest.go `
+              -version "$env:RELEASE_VERSION" `
+              -assets-json "$assetsPath" `
+              -out "dist/release/manifest.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $hash = (Get-FileHash -LiteralPath "dist/release/manifest.json" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  manifest.json`n" | Add-Content -LiteralPath "dist/release/SHA256SUMS.txt" -NoNewline
+          } finally {
+            Remove-Item -LiteralPath $assetsPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Flatten release artifacts for upload
+        shell: pwsh
+        run: |
+          $uploadDir = "dist/upload"
+          New-Item -ItemType Directory -Force -Path $uploadDir | Out-Null
+          Copy-Item -Path "dist/release/bin-windows-amd64/*.exe" -Destination $uploadDir -Force
+          Get-ChildItem -Path "dist/release" -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $uploadDir -Force
+          }
+          Get-ChildItem -Path $uploadDir | Format-Table Name, Length
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: starline-windows-amd64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: starline-windows-amd64
+          path: release-assets
+
+      - name: Verify checksums before publishing
+        working-directory: release-assets
+        run: |
+          ls -la
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          body: |
+            ## 安装与校验
+
+            - **安装版**（`*-setup.exe`）：包含 `starline.exe`、`starlinectl.exe`、`starline-svc.exe`（支持 TUN 增强模式）。
+            - **便携版**（`*-portable.zip`）：含 `portable.flag`，数据隔离在程序目录，不含特权服务（免 UAC 纯代理模式）。
+            - 运行前请核对 `SHA256SUMS.txt`；当前未启用代码签名证书，Windows SmartScreen 可能提示未知发布者。
+
+            ## 外部内核与许可说明
+
+            - Starline 主仓采用 **MIT License**。
+            - 外部 `mihomo` 内核遵循 **GPL-3.0**（源码：<https://github.com/MetaCubeX/mihomo>），作为独立外部进程运行，本项目不静态链接或内嵌其源码。详见随附 `THIRD_PARTY_NOTICES.txt`。

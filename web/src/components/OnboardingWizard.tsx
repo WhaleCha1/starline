@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertTriangle,
@@ -35,6 +35,9 @@ export function OnboardingWizard({
   onPortConflict,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const clashPathInputRef = useRef<HTMLInputElement>(null);
 
   // Step 1: Import
   const [importMode, setImportMode] = useState<ImportMode>('remote');
@@ -218,7 +221,19 @@ export function OnboardingWizard({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[3px]" />
         <Dialog.Content
+          ref={contentRef}
+          tabIndex={-1}
           aria-describedby={undefined}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            if (step === 1 && importMode === 'remote' && urlInputRef.current) {
+              urlInputRef.current.focus();
+            } else if (step === 1 && importMode === 'clash' && clashPathInputRef.current) {
+              clashPathInputRef.current.focus();
+            } else {
+              contentRef.current?.focus();
+            }
+          }}
           className="fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong bg-overlay shadow-overlay focus:outline-none"
         >
           {/* Header with subtle orbital wash */}
@@ -339,6 +354,7 @@ export function OnboardingWizard({
                     <label className="block space-y-1">
                       <span className="text-xs font-medium text-text-2">订阅链接</span>
                       <input
+                        ref={urlInputRef}
                         type="url"
                         value={url}
                         onChange={(e) => {
@@ -355,6 +371,7 @@ export function OnboardingWizard({
                         Clash Verge 配置目录或 YAML 文件路径
                       </span>
                       <input
+                        ref={clashPathInputRef}
                         type="text"
                         value={clashPath}
                         onChange={(e) => {

@@ -1,0 +1,103 @@
+package netwatch
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestWatcherDebounceCoalescesBursts(t *testing.T) {
+	var calls atomic.Int32
+	fired := make(chan struct{}, 4)
+
+	w := New(100*time.Millisecond, func() {
+		calls.Add(1)
+		select {
+		case fired <- struct{}{}:
+		default:
+		}
+	})
+	if err := w.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop()
+
+	// Fire a burst of raw events well within the debounce window.
+	for i := 0; i < 6; i++ {
+		w.Trigger()
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	select {
+	case <-fired:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for debounced callback")
+	}
+
+	// Ensure no extra callbacks fire for the coalesced burst.
+	time.Sleep(180 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced callback, got %d", got)
+	}
+
+	// A second burst after quiescence fires a second callback.
+	w.Trigger()
+	select {
+	case <-fired:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for second debounced callback")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 total callbacks, got %d", got)
+	}
+}
+
+func TestWatcherStopIsIdempotentAndCancelsPending(t *testing.T) {
+	var calls atomic.Int32
+	w := New(120*time.Millisecond, func() {
+		calls.Add(1)
+	})
+
+	// Stop before Start is a safe no-op.
+	w.Stop()
+
+	if err := w.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Idempotent second Start.
+	if err := w.Start(); err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+
+	w.Trigger()
+	time.Sleep(20 * time.Millisecond)
+
+	// Concurrent Stop calls must be completely safe and idempotent.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Stop()
+		}()
+	}
+	wg.Wait()
+
+	// Wait past the debounce window to confirm pending event was cancelled.
+	time.Sleep(200 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected pending callback to be cancelled by Stop, got %d", got)
+	}
+
+	// Post-stop Trigger is ignored safely.
+	w.Trigger()
+	w.Stop()
+}
+
+func TestWatcherDefaultDebounce(t *testing.T) {
+	w := New(0, nil)
+	if w.debounce != DefaultDebounce {
+		t.Fatalf("expected DefaultDebounce %v, got %v", DefaultDebounce, w.debounce)
+	}
+}

@@ -28,14 +28,85 @@ import (
 	"starline/internal/logging"
 	"starline/internal/mihomo"
 	"starline/internal/netguard"
+	"starline/internal/netwatch"
 	"starline/internal/probe"
 	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/rules"
 	"starline/internal/store"
+	"starline/internal/svcpipc"
+	"starline/internal/svcproto"
 	"starline/internal/sysproxy"
 	"starline/internal/winapp"
 )
+
+type svcpipcKernelClient struct {
+	c *svcpipc.Client
+}
+
+func convertServiceStatus(s svcproto.StatusResult) kernel.ServiceStatus {
+	return kernel.ServiceStatus{
+		Running:        s.Running,
+		State:          s.State,
+		PID:            s.PID,
+		ControllerURL:  s.ControllerURL,
+		Secret:         s.Secret,
+		MixedPort:      s.MixedPort,
+		TUNEnabled:     s.TUNEnabled,
+		KernelVersion:  s.KernelVersion,
+		Meta:           s.Meta,
+		LastError:      s.LastError,
+		ServiceVersion: s.ServiceVersion,
+		Warnings:       append([]string(nil), s.Warnings...),
+	}
+}
+
+func (b svcpipcKernelClient) Status(ctx context.Context) (kernel.ServiceStatus, error) {
+	res, err := b.c.Status(ctx)
+	return convertServiceStatus(res), err
+}
+
+func (b svcpipcKernelClient) Start(ctx context.Context, configYAML []byte, mixedPort int, enableTUN *bool) (kernel.ServiceStatus, error) {
+	res, err := b.c.Start(ctx, svcproto.StartParams{
+		YAML:      configYAML,
+		MixedPort: mixedPort,
+		EnableTUN: enableTUN,
+	})
+	return convertServiceStatus(res), err
+}
+
+func (b svcpipcKernelClient) Stop(ctx context.Context) error {
+	_, err := b.c.Stop(ctx)
+	return err
+}
+
+func (b svcpipcKernelClient) Reload(ctx context.Context, configYAML []byte) (kernel.ServiceStatus, error) {
+	res, err := b.c.Reload(ctx, configYAML)
+	return convertServiceStatus(res), err
+}
+
+func (b svcpipcKernelClient) SetTUN(ctx context.Context, enabled bool) (kernel.ServiceStatus, error) {
+	res, err := b.c.SetTUN(ctx, enabled)
+	return convertServiceStatus(res), err
+}
+
+func (b svcpipcKernelClient) UpgradeKernel(ctx context.Context, version string) (kernel.ServiceUpgradeResult, error) {
+	res, err := b.c.UpgradeKernel(ctx, version)
+	return kernel.ServiceUpgradeResult{
+		Version:         res.Version,
+		PreviousVersion: res.PreviousVersion,
+		Applied:         res.Applied,
+	}, err
+}
+
+func (b svcpipcKernelClient) UWPExempt(ctx context.Context, packageFamily string, enable bool) (kernel.ServiceUWPExemptResult, error) {
+	res, err := b.c.UWPExempt(ctx, packageFamily, enable)
+	return kernel.ServiceUWPExemptResult{
+		PackageFamily: res.PackageFamily,
+		Enabled:       res.Enabled,
+		Message:       res.Message,
+	}, err
+}
 
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
@@ -253,6 +324,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	var checker *cfgcheck.Checker
 	var mihomoLogsMu sync.Mutex
 	var mihomoLogsCancel context.CancelFunc
+	var boundClient atomic.Pointer[mihomo.Client]
 
 	startMihomoLogStream := func(mc *mihomo.Client) {
 		if mc == nil {
@@ -272,6 +344,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 
 	syncRuntimeClient := func(mc *mihomo.Client) {
+		boundClient.Store(mc)
 		if tracker != nil {
 			tracker.SetClient(mc)
 		}
@@ -303,6 +376,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		mihomoLogsMu.Unlock()
 	}
 
+	serviceAvailable := false
 	if useExternal {
 		kernelMgr = kernel.NewExternalMihomoAdapter(mihomo.NewClient(cfg.MihomoURL, cfg.Secret), cfg.MihomoURL).WithProxyURL(cfg.ProxyURL)
 		logMgr.Info("system", fmt.Sprintf("kernel mode=external (controller=%s)", cfg.MihomoURL))
@@ -316,29 +390,58 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 			}
 		}
 		ctrlPort := parsePortFromURL(cfg.MihomoURL, kernel.DefaultControllerPort)
-		kernelMgr = kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{
-			ExePath:        cfg.MihomoExePath,
-			DataDir:        dataDir,
-			WorkDir:        coreDir,
-			ConfigDir:      configDir,
-			MixedPort:      mixedPort,
-			ControllerPort: ctrlPort,
-			Logger: func(level, msg string) {
-				logMgr.Emit("kernel", level, msg)
-			},
-			OnStateChange: func(state string) {
-				logMgr.Info("kernel", fmt.Sprintf("managed kernel state -> %s", state))
-				if state == kernel.StateRunning {
-					syncRuntimeClient(kernelMgr.Client())
-				} else if state == kernel.StateStopped || state == kernel.StateDegraded {
-					syncRuntimeClient(nil)
-				}
-			},
-		})
-		if resolvedExe == "" {
-			logMgr.Info("system", fmt.Sprintf("kernel mode=managed (state=stopped, place mihomo binary under %s)", coreDir))
-		} else {
-			logMgr.Info("system", fmt.Sprintf("kernel mode=managed (exe=%s, mixed_port=%d)", resolvedExe, mixedPort))
+		onStateChange := func(state string) {
+			logMgr.Info("kernel", fmt.Sprintf("kernel state -> %s", state))
+			if state == kernel.StateRunning {
+				syncRuntimeClient(kernelMgr.Client())
+			} else if state == kernel.StateStopped || state == kernel.StateDegraded {
+				syncRuntimeClient(nil)
+			}
+		}
+		kernelLogger := func(level, msg string) {
+			logMgr.Emit("kernel", level, msg)
+		}
+
+		// Only opt into ServiceMihomoAdapter when an installed starline-svc pipe explicitly responds.
+		// Portable mode and STARLINE_NO_SERVICE=1 always stay in userspace managed mode.
+		if !cfg.Portable && !envFlagTrue("STARLINE_NO_SERVICE") {
+			svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
+				PipeName: svcproto.DefaultPipeName,
+				Timeout:  800 * time.Millisecond,
+			})
+			probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+			if svcSt, probeErr := svcClient.Status(probeCtx); probeErr == nil {
+				serviceAvailable = true
+				activeCfg := filepath.Join(configDir, "active.yaml")
+				kernelMgr = kernel.NewServiceMihomoAdapter(svcpipcKernelClient{c: svcClient}, kernel.ServiceAdapterOptions{
+					MixedPort:        mixedPort,
+					ActiveConfigPath: activeCfg,
+					Logger:           kernelLogger,
+					OnStateChange:    onStateChange,
+				})
+				logMgr.Info("system", fmt.Sprintf("kernel mode=service (pipe=%s, state=%s, tun_enabled=%v)", svcproto.DefaultPipeName, svcSt.State, svcSt.TUNEnabled))
+			} else {
+				logMgr.Info("system", "starline-svc pipe unavailable; falling back to managed userspace kernel")
+			}
+			probeCancel()
+		}
+
+		if kernelMgr == nil {
+			kernelMgr = kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{
+				ExePath:        cfg.MihomoExePath,
+				DataDir:        dataDir,
+				WorkDir:        coreDir,
+				ConfigDir:      configDir,
+				MixedPort:      mixedPort,
+				ControllerPort: ctrlPort,
+				Logger:         kernelLogger,
+				OnStateChange:  onStateChange,
+			})
+			if resolvedExe == "" {
+				logMgr.Info("system", fmt.Sprintf("kernel mode=managed (state=stopped, place mihomo binary under %s)", coreDir))
+			} else {
+				logMgr.Info("system", fmt.Sprintf("kernel mode=managed (exe=%s, mixed_port=%d)", resolvedExe, mixedPort))
+			}
 		}
 	}
 
@@ -414,7 +517,31 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	startBG(tracker.Run)
 	startBG(proxyPoller.Run)
 	if kernelMgr.Client() != nil {
+		boundClient.Store(kernelMgr.Client())
 		startMihomoLogStream(kernelMgr.Client())
+	}
+
+	netWatcher := netwatch.New(netwatch.DefaultDebounce, func() {
+		logMgr.Info("system", "network interface change detected; refreshing kernel connectivity")
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer rcancel()
+		if _, err := kernelMgr.Status(rctx); err != nil {
+			logMgr.Warn("system", fmt.Sprintf("post-netchange kernel status check warning: %v", redact.Text(err.Error())))
+		}
+		mc := kernelMgr.Client()
+		if mc != boundClient.Load() {
+			syncRuntimeClient(mc)
+			return
+		}
+		if mc != nil {
+			tracker.PollOnce(rctx)
+			proxyPoller.PollOnce(rctx)
+		}
+	})
+	if err := netWatcher.Start(); err != nil {
+		logMgr.Warn("system", fmt.Sprintf("network change watcher disabled: %v", err))
+	} else {
+		defer netWatcher.Stop()
 	}
 	for _, tl := range tailers {
 		t := tl
@@ -485,8 +612,9 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		SysProxy:      sysProxyMgr,
 		Assets:        assetsMgr,
 		Fetcher:       subFetcher,
-		DataDir:       dataDir,
-		ConfigDir:     configDir,
+		DataDir:          dataDir,
+		ConfigDir:        configDir,
+		ServiceAvailable: &serviceAvailable,
 		Options: api.ServerOptions{
 			AuthToken:    authToken,
 			AllowDevCORS: cfg.AllowDevCORS,

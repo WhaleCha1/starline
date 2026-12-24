@@ -807,3 +807,53 @@ type AssetsSyncResponse struct {
 	Assets []assets.AssetStatus `json:"assets"`
 	Dir    string               `json:"dir,omitempty"`
 }
+
+/* --------------------------------------------------------------------------
+   P2-B Privileged Service, TUN, Signed Kernel Upgrade & UWP Exemption DTOs
+   -------------------------------------------------------------------------- */
+
+type ServiceStatusResponse struct {
+	Available     bool   `json:"available"`
+	Connected     bool   `json:"connected"`
+	State         string `json:"state"`
+	TUNEnabled    bool   `json:"tun_enabled"`
+	KernelVersion string `json:"kernel_version,omitempty"`
+	Mode          string `json:"mode"`
+	InstallHint   string `json:"install_hint,omitempty"`
+}
+
+type TUNRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+type TUNResponse struct {
+	OK         bool   `json:"ok"`
+	TUNEnabled bool   `json:"tun_enabled"`
+	Error      string `json:"error,omitempty"`
+	Code       string `json:"code,omitempty"`
+}
+
+type KernelUpgradeRequest struct {
+	Version string `json:"version"`
+	Confirm bool   `json:"confirm"`
+}
+
+type KernelUpgradeResponse struct {
+	OK         bool   `json:"ok"`
+	Version    string `json:"version"`
+	BackupPath string `json:"backup_path,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Code       string `json:"code,omitempty"`
+}
+
+type UWPExemptRequest struct {
+	PackageFamily string `json:"package_family,omitempty"`
+	Enable        *bool  `json:"enable,omitempty"`
+}
+
+type UWPExemptResponse struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Code    string `json:"code,omitempty"`
+}

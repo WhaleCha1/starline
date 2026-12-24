@@ -1,0 +1,409 @@
+package updater
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"starline/internal/netguard"
+)
+
+func testKeyPair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	return pub, priv
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestSignAndVerifyManifest(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	otherPub, _ := testKeyPair(t)
+	payload := []byte("fake-mihomo-binary-v1.2.3")
+
+	m := Manifest{
+		Version:     "v1.2.3",
+		PublishedAt: "2026-12-24T00:00:00Z",
+		Assets: []ManifestAsset{
+			{
+				OS:        runtime.GOOS,
+				Arch:      runtime.GOARCH,
+				FileName:  "mihomo.exe",
+				URL:       "https://downloads.example.invalid/mihomo-v1.2.3.exe",
+				SHA256:    sha256Hex(payload),
+				SizeBytes: int64(len(payload)),
+			},
+		},
+	}
+
+	sm, err := SignManifest(priv, m)
+	if err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+
+	got, err := VerifyManifest(pub, sm)
+	if err != nil {
+		t.Fatalf("VerifyManifest: %v", err)
+	}
+	if got.Version != m.Version || len(got.Assets) != 1 || got.Assets[0].SHA256 != m.Assets[0].SHA256 {
+		t.Fatalf("verified manifest mismatch: %+v", got)
+	}
+
+	// Wrong public key rejected.
+	if _, err := VerifyManifest(otherPub, sm); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for wrong key, got %v", err)
+	}
+
+	// Tampered manifest bytes rejected.
+	tampered := sm
+	tampered.Manifest = json.RawMessage(bytes.Replace(sm.Manifest, []byte("v1.2.3"), []byte("v1.2.4"), 1))
+	if _, err := VerifyManifest(pub, tampered); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered manifest, got %v", err)
+	}
+
+	// Tampered signature byte rejected.
+	sigBytes, _ := base64.StdEncoding.DecodeString(sm.Signature)
+	sigBytes[0] ^= 0xff
+	tamperedSig := sm
+	tamperedSig.Signature = base64.StdEncoding.EncodeToString(sigBytes)
+	if _, err := VerifyManifest(pub, tamperedSig); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered signature, got %v", err)
+	}
+
+	// Forged path-traversal filename rejected even if validly signed.
+	badAsset := m
+	badAsset.Assets = []ManifestAsset{
+		{
+			OS:        runtime.GOOS,
+			Arch:      runtime.GOARCH,
+			FileName:  `..\evil.exe`,
+			URL:       "https://downloads.example.invalid/evil.exe",
+			SHA256:    sha256Hex(payload),
+			SizeBytes: int64(len(payload)),
+		},
+	}
+	if _, err := SignManifest(priv, badAsset); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for traversal filename, got %v", err)
+	}
+}
+
+func TestValidateVersionRejectsUnsafeInputs(t *testing.T) {
+	valid := []string{"1.19.35", "v1.19.35", "v2.0.0-alpha.1", "1.0.0+build.42"}
+	for _, v := range valid {
+		if err := ValidateVersion(v); err != nil {
+			t.Fatalf("expected valid version %q, got error %v", v, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"../1.0.0",
+		"https://evil.invalid/mihomo.exe",
+		"C:\\mihomo.exe",
+		"1.0.0;calc",
+		"1.0.0\n",
+		"latest",
+	}
+	for _, v := range invalid {
+		if err := ValidateVersion(v); !errors.Is(err, ErrInvalidVersion) {
+			t.Fatalf("expected ErrInvalidVersion for %q, got %v", v, err)
+		}
+	}
+}
+
+func newTestUpdaterServer(
+	t *testing.T,
+	priv ed25519.PrivateKey,
+	version string,
+	assetBody []byte,
+	servedBody []byte,
+	tamperManifest bool,
+) (*httptest.Server, string) {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mihomo.bin", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(servedBody)
+	})
+	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		m := Manifest{
+			Version:     version,
+			PublishedAt: "2026-12-24T00:00:00Z",
+			Assets: []ManifestAsset{
+				{
+					OS:        runtime.GOOS,
+					Arch:      runtime.GOARCH,
+					FileName:  "mihomo.exe",
+					URL:       srv.URL + "/mihomo.bin",
+					SHA256:    sha256Hex(assetBody),
+					SizeBytes: int64(len(assetBody)),
+				},
+			},
+		}
+		sm, err := SignManifest(priv, m)
+		if err != nil {
+			t.Fatalf("SignManifest: %v", err)
+		}
+		if tamperManifest {
+			sm.Manifest = json.RawMessage(bytes.Replace(sm.Manifest, []byte(version), []byte("v9.9.9"), 1))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sm)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, srv.URL + "/manifest.json"
+}
+
+func TestUpdaterUpgradeSuccessAndRollback(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	oldBin := []byte("old-kernel-v1.18.0")
+	newBin := []byte("new-kernel-v1.19.35")
+
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", newBin, newBin, false)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "core", "mihomo.exe")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	preflightCalled := false
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+		Preflight: func(ctx context.Context, stagedPath string) error {
+			preflightCalled = true
+			got, err := os.ReadFile(stagedPath)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, newBin) {
+				return errors.New("staged content mismatch")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New updater: %v", err)
+	}
+
+	res, err := u.Upgrade(context.Background(), "v1.19.35")
+	if err != nil {
+		t.Fatalf("Upgrade: %v", err)
+	}
+	if !preflightCalled {
+		t.Fatal("expected preflight hook to be called")
+	}
+	if res.Version != "v1.19.35" || res.SHA256 != sha256Hex(newBin) || res.SizeBytes != int64(len(newBin)) {
+		t.Fatalf("unexpected upgrade result: %+v", res)
+	}
+	if res.BackupPath != target+".bak" {
+		t.Fatalf("expected backup path %s, got %s", target+".bak", res.BackupPath)
+	}
+
+	gotNew, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(gotNew, newBin) {
+		t.Fatalf("target binary mismatch after upgrade: err=%v got=%q", err, gotNew)
+	}
+	gotBak, err := os.ReadFile(target + ".bak")
+	if err != nil || !bytes.Equal(gotBak, oldBin) {
+		t.Fatalf("backup binary mismatch after upgrade: err=%v got=%q", err, gotBak)
+	}
+
+	// Rollback restores *.bak.
+	if err := u.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	restored, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(restored, oldBin) {
+		t.Fatalf("target binary mismatch after rollback: err=%v got=%q", err, restored)
+	}
+	// Second rollback fails cleanly with ErrNoBackup.
+	if err := u.Rollback(); !errors.Is(err, ErrNoBackup) {
+		t.Fatalf("expected ErrNoBackup on second rollback, got %v", err)
+	}
+}
+
+func TestUpdaterRejectsTamperedSignature(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	oldBin := []byte("old-kernel")
+	newBin := []byte("new-kernel")
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", newBin, newBin, true)
+
+	target := filepath.Join(t.TempDir(), "mihomo.exe")
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = u.Upgrade(context.Background(), "v1.19.35")
+	if !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+	}
+	got, _ := os.ReadFile(target)
+	if !bytes.Equal(got, oldBin) {
+		t.Fatal("original executable was modified after tampered signature")
+	}
+}
+
+func TestUpdaterRejectsSHA256Mismatch(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	oldBin := []byte("old-kernel")
+	goodBin := []byte("good-new-kernel-123")
+	badBin := []byte("evil-new-kernel-123") // same length, different SHA-256
+
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", goodBin, badBin, false)
+
+	target := filepath.Join(t.TempDir(), "mihomo.exe")
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = u.Upgrade(context.Background(), "v1.19.35")
+	if !errors.Is(err, ErrSHA256Mismatch) {
+		t.Fatalf("expected ErrSHA256Mismatch, got %v", err)
+	}
+	got, _ := os.ReadFile(target)
+	if !bytes.Equal(got, oldBin) {
+		t.Fatal("original executable was modified after SHA256 mismatch")
+	}
+	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
+		t.Fatal("unexpected .bak file created on SHA256 mismatch")
+	}
+}
+
+func TestUpdaterRejectsSizeMismatch(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	oldBin := []byte("old-kernel")
+	goodBin := []byte("good-new-kernel")
+	shortBin := []byte("short")
+
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", goodBin, shortBin, false)
+
+	target := filepath.Join(t.TempDir(), "mihomo.exe")
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = u.Upgrade(context.Background(), "v1.19.35")
+	if !errors.Is(err, ErrSizeMismatch) {
+		t.Fatalf("expected ErrSizeMismatch, got %v", err)
+	}
+	got, _ := os.ReadFile(target)
+	if !bytes.Equal(got, oldBin) {
+		t.Fatal("original executable was modified after size mismatch")
+	}
+}
+
+func TestUpdaterPreflightFailurePreservesOriginal(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	oldBin := []byte("old-kernel-safe")
+	newBin := []byte("new-kernel-broken")
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", newBin, newBin, false)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "mihomo.exe")
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+		Preflight: func(ctx context.Context, stagedPath string) error {
+			return errors.New("mihomo -v exit status 1")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = u.Upgrade(context.Background(), "v1.19.35")
+	if err == nil || !strings.Contains(err.Error(), "preflight failed") {
+		t.Fatalf("expected preflight failure, got %v", err)
+	}
+	got, _ := os.ReadFile(target)
+	if !bytes.Equal(got, oldBin) {
+		t.Fatal("original executable was modified after preflight failure")
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, ".staging"))
+	if len(entries) != 0 {
+		t.Fatalf("expected staging dir to be cleaned up, got %d files", len(entries))
+	}
+}
+
+func TestUpdaterBlocksLoopbackByDefault(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	bin := []byte("new-kernel")
+	_, manifestURL := newTestUpdaterServer(t, priv, "v1.19.35", bin, bin, false)
+
+	target := filepath.Join(t.TempDir(), "mihomo.exe")
+	u, err := New(Options{
+		ManifestURL: manifestURL,
+		PublicKey:   pub,
+		TargetPath:  target,
+		// AllowLoopbackForTest is false by default -> netguard blocks loopback!
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Upgrade(context.Background(), "v1.19.35"); err == nil {
+		t.Fatal("expected netguard to block loopback manifest URL by default")
+	}
+}

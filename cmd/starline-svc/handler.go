@@ -1,0 +1,745 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"starline/internal/mihomo"
+	"starline/internal/redact"
+	"starline/internal/svcpipc"
+	"starline/internal/svcproto"
+)
+
+const (
+	// ServiceName is the Windows SCM service identifier.
+	ServiceName = "StarlineService"
+	// ServiceVersion identifies the starline-svc protocol/build version.
+	ServiceVersion = "0.1.0-p2b"
+
+	defaultControllerPort = 9097
+	defaultMixedPort      = 7897
+	defaultReadyTimeout   = 5 * time.Second
+)
+
+// KernelUpgrader delegates signed kernel upgrades to an updater implementation
+// without coupling starline-svc directly to a concrete updater package.
+type KernelUpgrader interface {
+	Upgrade(ctx context.Context, version string) (svcproto.UpgradeKernelResult, error)
+}
+
+// UWPExempter toggles CheckNetIsolation loopback exemption for UWP packages.
+type UWPExempter interface {
+	SetExempt(ctx context.Context, packageFamily string, enable bool) (svcproto.UWPExemptResult, error)
+}
+
+// KernelProcess represents a supervised kernel process bound to a Job Object.
+type KernelProcess interface {
+	PID() int
+	Version() (string, bool)
+	Reload(ctx context.Context, cfgPath string) error
+	Stop(ctx context.Context) error
+	Wait() <-chan error
+}
+
+// ProcessRunner abstracts local Mihomo preflight and Job-Object process launch.
+type ProcessRunner interface {
+	Preflight(ctx context.Context, exePath, runDir, cfgPath, secret string) error
+	Start(ctx context.Context, exePath, runDir, cfgPath, ctrlURL, secret string) (KernelProcess, error)
+}
+
+// HandlerConfig configures the privileged IPC handler.
+// Notice: it intentionally has no SQLite, DPAPI, or user-directory fields.
+type HandlerConfig struct {
+	RunDir         string
+	KernelExe      string
+	ControllerPort int
+	AllowTUN       bool
+	Runner         ProcessRunner
+	Upgrader       KernelUpgrader
+	Exempter       UWPExempter
+	RestrictDir    func(dir string) error // Defaults to ensureExclusiveRunDir (SY/BA protected DACL)
+	Logger         func(level, msg string)
+}
+
+// Handler implements the whitelisted IPC methods for starline-svc.
+type Handler struct {
+	cfg HandlerConfig
+
+	opMu sync.Mutex
+
+	mu            sync.RWMutex
+	proc          KernelProcess
+	running       bool
+	state         string
+	ctrlURL       string
+	secret        string // ephemeral in-memory credential; NEVER logged
+	mixedPort     int
+	tunEnabled    bool
+	kernelVersion string
+	meta          bool
+	lastError     string
+	lastWarnings  []string
+	activeCfgPath string
+	lastGoodPath  string
+	lastRawYAML   []byte
+	watchGen      uint64
+}
+
+// NewHandler creates a Handler ready to serve IPC requests.
+func NewHandler(cfg HandlerConfig) *Handler {
+	if cfg.RunDir == "" {
+		cfg.RunDir = defaultRunDir()
+	}
+	if cfg.ControllerPort <= 0 {
+		cfg.ControllerPort = defaultControllerPort
+	}
+	if cfg.Runner == nil {
+		cfg.Runner = &execProcessRunner{}
+	}
+	if cfg.Exempter == nil {
+		cfg.Exempter = defaultUWPExempter{}
+	}
+	if cfg.RestrictDir == nil {
+		cfg.RestrictDir = ensureExclusiveRunDir
+	}
+	return &Handler{
+		cfg:           cfg,
+		state:         "stopped",
+		activeCfgPath: filepath.Join(cfg.RunDir, "active.yaml"),
+		lastGoodPath:  filepath.Join(cfg.RunDir, "last_good.yaml"),
+	}
+}
+
+// Handle dispatches a validated, whitelisted IPC request.
+func (h *Handler) Handle(ctx context.Context, req svcproto.Request, _ svcpipc.PeerInfo) svcproto.Response {
+	switch req.Method {
+	case svcproto.MethodStatus:
+		return h.handleStatus(req)
+	case svcproto.MethodStart:
+		return h.handleStart(ctx, req)
+	case svcproto.MethodStop:
+		return h.handleStop(ctx, req)
+	case svcproto.MethodReload:
+		return h.handleReload(ctx, req)
+	case svcproto.MethodSetTUN:
+		return h.handleSetTUN(ctx, req)
+	case svcproto.MethodUpgradeKernel:
+		return h.handleUpgradeKernel(ctx, req)
+	case svcproto.MethodUWPExempt:
+		return h.handleUWPExempt(ctx, req)
+	default:
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeUnauthorizedMethod, "unauthorized ipc method")
+	}
+}
+
+// Shutdown stops any running child kernel process cleanly.
+func (h *Handler) Shutdown(ctx context.Context) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	return h.stopLocked(ctx)
+}
+
+func (h *Handler) handleStatus(req svcproto.Request) svcproto.Response {
+	resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) handleStart(ctx context.Context, req svcproto.Request) svcproto.Response {
+	var p svcproto.StartParams
+	if err := svcproto.DecodeStrict(req.Params, &p); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
+	if h.cfg.KernelExe == "" {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeUnavailable, "kernel binary path is not configured")
+	}
+
+	raw := p.YAML
+	if len(raw) == 0 {
+		h.mu.RLock()
+		raw = append([]byte(nil), h.lastRawYAML...)
+		h.mu.RUnlock()
+	}
+	if len(raw) == 0 {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, "yaml configuration payload is required")
+	}
+
+	if err := h.cfg.RestrictDir(h.cfg.RunDir); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, fmt.Sprintf("prepare run dir: %v", err))
+	}
+
+	mixedPort := p.MixedPort
+	if mixedPort <= 0 {
+		mixedPort = defaultMixedPort
+	}
+	ctrlPort, err := allocateLoopbackPort(h.cfg.ControllerPort)
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodePortInUse, err.Error())
+	}
+
+	tunRequested := false
+	if p.EnableTUN != nil {
+		tunRequested = *p.EnableTUN
+	}
+	sanitized, secret, warnings, err := svcproto.SanitizeYAMLWithSecret(raw, svcproto.SanitizeOptions{
+		RunDir:         h.cfg.RunDir,
+		ControllerPort: ctrlPort,
+		MixedPort:      mixedPort,
+		AllowTUN:       h.cfg.AllowTUN,
+		ForceTUN:       p.EnableTUN,
+	})
+	if err != nil {
+		h.logf("warn", "start rejected during sanitize: %v", err)
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeSanitizeRejected, err.Error())
+	}
+
+	// Write candidate config atomically inside the exclusive RunDir.
+	candPath := filepath.Join(h.cfg.RunDir, "candidate.yaml")
+	if err := atomicWriteFile(candPath, sanitized, 0o600); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, sanitizeSecret(err.Error(), secret))
+	}
+	defer func() { _ = os.Remove(candPath) }()
+
+	// Preflight with local mihomo -t before disrupting any running process.
+	if err := h.cfg.Runner.Preflight(ctx, h.cfg.KernelExe, h.cfg.RunDir, candPath, secret); err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError(msg)
+		h.logf("warn", "start preflight failed: %s", msg)
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodePreflightFailed, msg)
+	}
+
+	// Stop existing kernel cleanly before launching the new instance.
+	_ = h.stopLocked(ctx)
+
+	if err := atomicWriteFile(h.activeCfgPath, sanitized, 0o600); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, sanitizeSecret(err.Error(), secret))
+	}
+
+	ctrlURL := fmt.Sprintf("http://127.0.0.1:%d", ctrlPort)
+	proc, err := h.cfg.Runner.Start(ctx, h.cfg.KernelExe, h.cfg.RunDir, h.activeCfgPath, ctrlURL, secret)
+	if err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError(msg)
+		h.logf("error", "start kernel failed: %s", msg)
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, msg)
+	}
+
+	_ = atomicWriteFile(h.lastGoodPath, sanitized, 0o600)
+	ver, meta := proc.Version()
+	tunEffective := tunRequested && h.cfg.AllowTUN
+
+	h.mu.Lock()
+	h.watchGen++
+	gen := h.watchGen
+	h.proc = proc
+	h.running = true
+	h.state = "running"
+	h.ctrlURL = ctrlURL
+	h.secret = secret
+	h.mixedPort = mixedPort
+	h.tunEnabled = tunEffective
+	h.kernelVersion = ver
+	h.meta = meta
+	h.lastError = ""
+	h.lastWarnings = warnings
+	h.lastRawYAML = append([]byte(nil), raw...)
+	h.mu.Unlock()
+
+	go h.watchProc(gen, proc)
+
+	h.logf("info", "kernel started pid=%d ctrl=%s mixed_port=%d tun=%t", proc.PID(), ctrlURL, mixedPort, tunEffective)
+	resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) handleStop(ctx context.Context, req svcproto.Request) svcproto.Response {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
+	if err := h.stopLocked(ctx); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) handleReload(ctx context.Context, req svcproto.Request) svcproto.Response {
+	var p svcproto.ReloadParams
+	if err := svcproto.DecodeStrict(req.Params, &p); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+	if len(p.YAML) == 0 {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, "yaml configuration payload is required")
+	}
+
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
+	h.mu.RLock()
+	tunCur := h.tunEnabled
+	h.mu.RUnlock()
+
+	return h.applyConfigLocked(ctx, req.ID, p.YAML, &tunCur)
+}
+
+func (h *Handler) handleSetTUN(ctx context.Context, req svcproto.Request) svcproto.Response {
+	var p svcproto.SetTUNParams
+	if err := svcproto.DecodeStrict(req.Params, &p); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
+	if p.Enabled && !h.cfg.AllowTUN {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeUnavailable, "TUN mode is disabled by service policy")
+	}
+
+	h.mu.RLock()
+	raw := append([]byte(nil), h.lastRawYAML...)
+	running := h.running
+	h.mu.RUnlock()
+
+	if !running || len(raw) == 0 {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeNotRunning, "kernel must be running before toggling TUN")
+	}
+	return h.applyConfigLocked(ctx, req.ID, raw, &p.Enabled)
+}
+
+func (h *Handler) applyConfigLocked(ctx context.Context, reqID string, rawYAML []byte, forceTUN *bool) svcproto.Response {
+	h.mu.RLock()
+	proc := h.proc
+	running := h.running
+	ctrlURL := h.ctrlURL
+	secret := h.secret
+	mixedPort := h.mixedPort
+	h.mu.RUnlock()
+
+	if !running || proc == nil {
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeNotRunning, "kernel is not running")
+	}
+
+	ctrlPort := extractPort(ctrlURL, h.cfg.ControllerPort)
+	sanitized, _, warnings, err := svcproto.SanitizeYAMLWithSecret(rawYAML, svcproto.SanitizeOptions{
+		RunDir:         h.cfg.RunDir,
+		ControllerPort: ctrlPort,
+		MixedPort:      mixedPort,
+		Secret:         secret, // preserve live ephemeral secret on hot reload
+		AllowTUN:       h.cfg.AllowTUN,
+		ForceTUN:       forceTUN,
+	})
+	if err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.logf("warn", "reload rejected during sanitize: %s", msg)
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeSanitizeRejected, msg)
+	}
+
+	candPath := filepath.Join(h.cfg.RunDir, "candidate.yaml")
+	if err := atomicWriteFile(candPath, sanitized, 0o600); err != nil {
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeInternal, sanitizeSecret(err.Error(), secret))
+	}
+	defer func() { _ = os.Remove(candPath) }()
+
+	if err := h.cfg.Runner.Preflight(ctx, h.cfg.KernelExe, h.cfg.RunDir, candPath, secret); err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError(msg)
+		h.logf("warn", "reload preflight failed: %s", msg)
+		return svcproto.NewErrorResponse(reqID, svcproto.CodePreflightFailed, msg)
+	}
+
+	// Atomically promote candidate -> active.yaml, preserving last_good.yaml for rollback.
+	prevActive, readErr := os.ReadFile(h.activeCfgPath)
+	if err := atomicWriteFile(h.activeCfgPath, sanitized, 0o600); err != nil {
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeInternal, sanitizeSecret(err.Error(), secret))
+	}
+	if err := proc.Reload(ctx, h.activeCfgPath); err != nil {
+		if readErr == nil && len(prevActive) > 0 {
+			_ = atomicWriteFile(h.activeCfgPath, prevActive, 0o600)
+		}
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError(msg)
+		h.logf("error", "kernel reload failed: %s", msg)
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeInternal, msg)
+	}
+
+	_ = atomicWriteFile(h.lastGoodPath, sanitized, 0o600)
+
+	h.mu.Lock()
+	h.lastRawYAML = append([]byte(nil), rawYAML...)
+	if forceTUN != nil {
+		h.tunEnabled = *forceTUN && h.cfg.AllowTUN
+	}
+	h.lastWarnings = warnings
+	h.lastError = ""
+	tunNow := h.tunEnabled
+	h.mu.Unlock()
+
+	h.logf("info", "kernel reloaded tun=%t", tunNow)
+	resp, err := svcproto.NewOKResponse(reqID, h.statusSnapshot())
+	if err != nil {
+		return svcproto.NewErrorResponse(reqID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) handleUpgradeKernel(ctx context.Context, req svcproto.Request) svcproto.Response {
+	var p svcproto.UpgradeKernelParams
+	if err := svcproto.DecodeStrict(req.Params, &p); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+	if err := svcproto.ValidateSemver(p.Version); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+	if h.cfg.Upgrader == nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeUnavailable, "kernel upgrader is not configured")
+	}
+	res, err := h.cfg.Upgrader.Upgrade(ctx, strings.TrimSpace(p.Version))
+	if err != nil {
+		h.logf("warn", "kernel upgrade version=%s failed: %v", p.Version, err)
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	h.logf("info", "kernel upgraded version=%s applied=%t", res.Version, res.Applied)
+	resp, err := svcproto.NewOKResponse(req.ID, res)
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) handleUWPExempt(ctx context.Context, req svcproto.Request) svcproto.Response {
+	var p svcproto.UWPExemptParams
+	if err := svcproto.DecodeStrict(req.Params, &p); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+	if err := svcproto.ValidatePackageFamilyName(p.PackageFamily); err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
+	}
+	res, err := h.cfg.Exempter.SetExempt(ctx, strings.TrimSpace(p.PackageFamily), p.Enable)
+	if err != nil {
+		h.logf("warn", "uwp_exempt pfn=%s enable=%t failed: %v", p.PackageFamily, p.Enable, err)
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	h.logf("info", "uwp_exempt pfn=%s enable=%t ok", p.PackageFamily, p.Enable)
+	resp, err := svcproto.NewOKResponse(req.ID, res)
+	if err != nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+	}
+	return resp
+}
+
+func (h *Handler) stopLocked(ctx context.Context) error {
+	h.mu.Lock()
+	h.watchGen++
+	proc := h.proc
+	h.proc = nil
+	h.running = false
+	h.state = "stopped"
+	h.tunEnabled = false
+	h.secret = ""
+	h.ctrlURL = ""
+	h.mu.Unlock()
+
+	if proc == nil {
+		return nil
+	}
+	err := proc.Stop(ctx)
+	h.logf("info", "kernel stopped pid=%d", proc.PID())
+	return err
+}
+
+func (h *Handler) watchProc(gen uint64, proc KernelProcess) {
+	waitCh := proc.Wait()
+	if waitCh == nil {
+		return
+	}
+	exitErr := <-waitCh
+	h.mu.Lock()
+	if h.watchGen != gen {
+		h.mu.Unlock()
+		return
+	}
+	secret := h.secret
+	h.proc = nil
+	h.running = false
+	h.state = "stopped"
+	h.tunEnabled = false
+	h.secret = ""
+	h.ctrlURL = ""
+	if exitErr != nil {
+		h.lastError = sanitizeSecret(fmt.Sprintf("kernel exited unexpectedly: %v", exitErr), secret)
+	}
+	h.mu.Unlock()
+	if exitErr != nil {
+		h.logf("warn", "kernel exited unexpectedly pid=%d: %s", proc.PID(), sanitizeSecret(exitErr.Error(), secret))
+	}
+}
+
+func (h *Handler) statusSnapshot() svcproto.StatusResult {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	pid := 0
+	if h.proc != nil {
+		pid = h.proc.PID()
+	}
+	return svcproto.StatusResult{
+		Running:        h.running,
+		State:          h.state,
+		PID:            pid,
+		ControllerURL:  h.ctrlURL,
+		Secret:         h.secret,
+		MixedPort:      h.mixedPort,
+		TUNEnabled:     h.tunEnabled,
+		KernelVersion:  h.kernelVersion,
+		Meta:           h.meta,
+		LastError:      h.lastError,
+		ServiceVersion: ServiceVersion,
+		Warnings:       append([]string(nil), h.lastWarnings...),
+	}
+}
+
+func (h *Handler) setLastError(msg string) {
+	h.mu.Lock()
+	h.lastError = msg
+	h.mu.Unlock()
+}
+
+func (h *Handler) logf(level, format string, args ...any) {
+	if h.cfg.Logger == nil {
+		return
+	}
+	h.mu.RLock()
+	secret := h.secret
+	h.mu.RUnlock()
+	msg := sanitizeSecret(fmt.Sprintf(format, args...), secret)
+	h.cfg.Logger(level, msg)
+}
+
+func sanitizeSecret(msg, secret string) string {
+	out := msg
+	if secret != "" {
+		out = strings.ReplaceAll(out, secret, "[REDACTED]")
+	}
+	return redact.Text(out)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".starline-svc-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func allocateLoopbackPort(preferred int) (int, error) {
+	if preferred > 0 && preferred <= 65535 {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred)); err == nil {
+			_ = ln.Close()
+			return preferred, nil
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("allocate loopback controller port: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
+}
+
+func extractPort(rawURL string, fallback int) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(strings.TrimPrefix(rawURL, "http://"), "https://"))
+	if err != nil {
+		return fallback
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port <= 0 || port > 65535 {
+		return fallback
+	}
+	return port
+}
+
+// execProcessRunner launches the real local Mihomo binary bound to a Windows Job Object.
+type execProcessRunner struct{}
+
+func (r *execProcessRunner) Preflight(ctx context.Context, exePath, runDir, cfgPath, secret string) error {
+	cmd := exec.CommandContext(ctx, exePath, "-t", "-d", runDir, "-f", cfgPath)
+	cmd.Dir = runDir
+	configureHiddenProc(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := sanitizeSecret(strings.TrimSpace(string(out)), secret)
+		if msg == "" {
+			msg = sanitizeSecret(err.Error(), secret)
+		}
+		return fmt.Errorf("mihomo preflight failed: %s", msg)
+	}
+	return nil
+}
+
+func (r *execProcessRunner) Start(ctx context.Context, exePath, runDir, cfgPath, ctrlURL, secret string) (KernelProcess, error) {
+	job, err := newSvcJobObject()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(exePath, "-d", runDir, "-f", cfgPath)
+	cmd.Dir = runDir
+	configureHiddenProc(cmd)
+
+	if err := cmd.Start(); err != nil {
+		_ = job.close()
+		return nil, fmt.Errorf("spawn mihomo: %w", err)
+	}
+	if err := job.attach(cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = job.close()
+		return nil, fmt.Errorf("attach job object: %w", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	client := mihomo.NewClient(ctrlURL, secret)
+	readyCtx, cancel := context.WithTimeout(ctx, defaultReadyTimeout)
+	defer cancel()
+
+	ver, err := waitReady(readyCtx, client, waitDone, secret)
+	if err != nil {
+		_ = job.close()
+		_ = cmd.Process.Kill()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+		return nil, err
+	}
+
+	return &execKernelProcess{
+		cmd:      cmd,
+		job:      job,
+		client:   client,
+		secret:   secret,
+		waitDone: waitDone,
+		version:  ver.Version,
+		meta:     ver.Meta,
+	}, nil
+}
+
+func waitReady(ctx context.Context, client *mihomo.Client, waitDone <-chan error, secret string) (mihomo.VersionResponse, error) {
+	ticker := time.NewTicker(80 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, time.Second)
+		v, err := client.Version(callCtx)
+		cancel()
+		if err == nil {
+			return v, nil
+		}
+		lastErr = err
+		select {
+		case exitErr := <-waitDone:
+			if exitErr != nil {
+				return mihomo.VersionResponse{}, fmt.Errorf("mihomo exited before ready: %s", sanitizeSecret(exitErr.Error(), secret))
+			}
+			return mihomo.VersionResponse{}, errors.New("mihomo exited before ready")
+		case <-ctx.Done():
+			return mihomo.VersionResponse{}, fmt.Errorf("mihomo readiness timed out: %s", sanitizeSecret(fmt.Sprint(lastErr), secret))
+		case <-ticker.C:
+		}
+	}
+}
+
+type execKernelProcess struct {
+	cmd      *exec.Cmd
+	job      *svcJobObject
+	client   *mihomo.Client
+	secret   string
+	waitDone chan error
+	version  string
+	meta     bool
+	stopOnce sync.Once
+}
+
+func (p *execKernelProcess) PID() int {
+	if p.cmd != nil && p.cmd.Process != nil {
+		return p.cmd.Process.Pid
+	}
+	return 0
+}
+
+func (p *execKernelProcess) Version() (string, bool) {
+	return p.version, p.meta
+}
+
+func (p *execKernelProcess) Reload(ctx context.Context, cfgPath string) error {
+	if err := p.client.ReloadConfig(ctx, cfgPath); err != nil {
+		return fmt.Errorf("reload mihomo config: %s", sanitizeSecret(err.Error(), p.secret))
+	}
+	return nil
+}
+
+func (p *execKernelProcess) Stop(ctx context.Context) error {
+	var stopErr error
+	p.stopOnce.Do(func() {
+		if p.job != nil {
+			_ = p.job.close()
+		}
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		select {
+		case <-p.waitDone:
+		case <-ctx.Done():
+			stopErr = ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	})
+	return stopErr
+}
+
+func (p *execKernelProcess) Wait() <-chan error {
+	return p.waitDone
+}

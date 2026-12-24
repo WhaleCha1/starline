@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
+import * as Switch from '@radix-ui/react-switch';
 import {
   Activity,
   ArrowRight,
@@ -12,6 +13,8 @@ import {
   RotateCcw,
   Rss,
   Settings,
+  Shield,
+  ShieldOff,
   Stethoscope,
   Terminal,
   X,
@@ -29,6 +32,7 @@ import type {
   ProxyMode,
   QuickProbeResponse,
   RuntimeConfigResponse,
+  ServiceStatusResponse,
   SysProxyStatusResponse,
 } from '../types';
 import {
@@ -57,6 +61,9 @@ export interface HomePageProps {
   mihomoConnected: boolean;
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
+  serviceStatus?: ServiceStatusResponse | null;
+  tunPending?: boolean;
+  onToggleTun?: (enabled: boolean) => Promise<void>;
   profiles: ProfileItem[];
   proxyGroups: ProxyGroup[];
   activeConns?: ActiveConnection[];
@@ -141,6 +148,9 @@ export function HomePage({
   mihomoConnected,
   kernelStatus,
   sysProxy,
+  serviceStatus,
+  tunPending = false,
+  onToggleTun,
   profiles,
   proxyGroups,
   runtimeConfig,
@@ -249,6 +259,16 @@ export function HomePage({
   }, [proxyGroups]);
 
   const primaryGroup = businessGroups[0] ?? null;
+  const showPrimaryQuickCard = Boolean(primaryGroup && (primaryGroup.all ?? []).length > 0);
+  const remainingGroups = useMemo(
+    () =>
+      showPrimaryQuickCard && primaryGroup
+        ? businessGroups.filter((g) => g.name !== primaryGroup.name)
+        : businessGroups,
+    [businessGroups, primaryGroup, showPrimaryQuickCard],
+  );
+  const serviceAvailable = Boolean(serviceStatus?.available);
+  const tunEnabled = Boolean(serviceStatus?.tun_enabled);
 
   const fastest = useMemo(() => {
     if (overview?.fastest_business_group?.name) {
@@ -368,7 +388,7 @@ export function HomePage({
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Starline Orbital Hero Status Card (NO TUN toggle in P2-A) */}
+      {/* Starline Orbital Hero Status Card */}
       <section
         role="status"
         aria-live="polite"
@@ -440,6 +460,53 @@ export function HomePage({
                 <span className="text-micro text-text-faint tabular-nums">
                   另含 {todayIdleRecycle} 次正常空闲回收
                 </span>
+              )}
+            </div>
+
+            {/* P2-B TUN quick status / toggle */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {serviceAvailable ? (
+                <div className="inline-flex items-center gap-2.5 rounded-lg border border-line bg-sunken/80 px-2.5 py-1.5">
+                  <Shield className={cn('h-3.5 w-3.5 shrink-0', tunEnabled ? 'text-accent' : 'text-text-3')} />
+                  <span className="text-xs font-medium text-text">TUN 增强模式</span>
+                  <Switch.Root
+                    checked={tunEnabled}
+                    disabled={tunPending || !onToggleTun}
+                    onCheckedChange={(checked) => {
+                      if (onToggleTun) void onToggleTun(checked);
+                    }}
+                    aria-label="TUN 增强模式"
+                    className={cn(
+                      'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50',
+                      tunEnabled
+                        ? 'bg-accent border-accent-border'
+                        : 'bg-raised border-line-strong',
+                    )}
+                  >
+                    <Switch.Thumb
+                      className={cn(
+                        'block h-3 w-3 rounded-full shadow-card transition-transform',
+                        tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                      )}
+                    />
+                  </Switch.Root>
+                  <span className="font-mono text-micro text-text-3">
+                    {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
+                  </span>
+                </div>
+              ) : (
+                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line-subtle bg-sunken/55 px-2.5 py-1.5 text-micro text-text-faint">
+                  <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
+                  <span>TUN 增强模式（需安装服务）</span>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings#service-tun')}
+                    className="inline-flex items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+                  >
+                    <span>设置 → 服务与 TUN</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -610,12 +677,23 @@ export function HomePage({
           />
 
           {/* Quick pills for primary group's first few candidates */}
-          {primaryGroup && (primaryGroup.all ?? []).length > 0 && (
+          {showPrimaryQuickCard && primaryGroup && (
             <div className="space-y-2 rounded-lg bg-sunken/70 p-3">
               <div className="flex items-center justify-between gap-2 text-micro text-text-3">
-                <span className="font-medium text-text-2 cjk-truncate">
-                  {primaryGroup.name}
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full shrink-0',
+                      primaryGroup.alive ? 'bg-ok' : 'bg-err',
+                    )}
+                  />
+                  <span className="font-medium text-text-2 cjk-truncate">
+                    {primaryGroup.name}
+                  </span>
+                  <Badge tone="neutral" mono size="xs">
+                    {primaryGroup.type}
+                  </Badge>
+                </div>
                 <span className="font-mono tabular-nums shrink-0">
                   {formatDelay(primaryGroup.delay_ms)}
                 </span>
@@ -653,9 +731,9 @@ export function HomePage({
                 前往订阅页导入
               </Button>
             </div>
-          ) : (
+          ) : remainingGroups.length > 0 ? (
             <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-3 divide-y divide-line-subtle flex-1">
-              {businessGroups.map((g) => {
+              {remainingGroups.map((g) => {
                 const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
                 return (
                   <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
@@ -697,6 +775,18 @@ export function HomePage({
                 );
               })}
             </ul>
+          ) : (
+            <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-micro text-text-faint">
+              <span>当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。</span>
+              <button
+                type="button"
+                onClick={() => navigate('/proxies')}
+                className="inline-flex items-center gap-1 shrink-0 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+              >
+                <span>测速与管理</span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </div>
           )}
         </Panel>
 

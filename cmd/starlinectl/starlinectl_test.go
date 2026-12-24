@@ -35,6 +35,7 @@ func TestStarlinectlHelpListsCommands(t *testing.T) {
 		"status", "health", "route", "routing", "drops", "timeline",
 		"active", "logs", "switch", "unpin", "delay", "kill", "probe", "mode",
 		"profile", "override", "kernel", "sysproxy", "rollback", "export-diag", "assets",
+		"service", "tun",
 	} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("help missing subcommand %q", sub)
@@ -194,5 +195,99 @@ func TestStarlinectlExitCodes(t *testing.T) {
 	}
 	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "invalid"); code != ExitBadArgs {
 		t.Fatalf("bad preset = %d, want 2", code)
+	}
+}
+
+func TestStarlinectlP2BServiceTunAndUpgrade(t *testing.T) {
+	var lastMethod, lastPath string
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastMethod = r.Method
+		lastPath = r.URL.Path
+		lastBody = nil
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/service/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available":      true,
+				"connected":      true,
+				"state":          "running",
+				"tun_enabled":    false,
+				"kernel_version": "v1.19.0",
+				"mode":           "service",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/tun":
+			enabled, _ := lastBody["enabled"].(bool)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":          true,
+				"tun_enabled": enabled,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/kernel/upgrade":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      true,
+				"version": lastBody["version"],
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "not found"})
+		}
+	}))
+	defer srv.Close()
+
+	tokPath := filepath.Join(t.TempDir(), "control.token")
+	if err := os.WriteFile(tokPath, []byte("p2b-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STARLINE_AUTH_TOKEN", "")
+
+	// service status --json
+	out, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "service", "status")
+	if code != ExitOK || !strings.Contains(out, `"available": true`) {
+		t.Fatalf("service status failed: code=%d out=%q", code, out)
+	}
+
+	// tun status
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "status")
+	if code != ExitOK || !strings.Contains(out, "tun_enabled=false") {
+		t.Fatalf("tun status failed: code=%d out=%q", code, out)
+	}
+
+	// tun enable requires --yes
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "enable"); code != ExitConfirmRefused {
+		t.Fatalf("tun enable without --yes = %d, want 4", code)
+	}
+
+	// tun enable --yes
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "enable", "--yes")
+	if code != ExitOK || lastMethod != http.MethodPost || lastPath != "/api/tun" || lastBody["enabled"] != true || !strings.Contains(out, "tun_enabled=true") {
+		t.Fatalf("tun enable failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
+	}
+
+	// tun disable --yes
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "disable", "--yes")
+	if code != ExitOK || lastBody["enabled"] != false || !strings.Contains(out, "tun_enabled=false") {
+		t.Fatalf("tun disable failed: code=%d body=%v out=%q", code, lastBody, out)
+	}
+
+	// kernel upgrade rejects URL/path before hitting server
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "https://evil.example/m.exe", "--yes"); code != ExitBadArgs {
+		t.Fatalf("kernel upgrade URL = %d, want 2", code)
+	}
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "../v1.19.5", "--yes"); code != ExitBadArgs {
+		t.Fatalf("kernel upgrade traversal = %d, want 2", code)
+	}
+
+	// kernel upgrade requires --yes
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "v1.19.5"); code != ExitConfirmRefused {
+		t.Fatalf("kernel upgrade without --yes = %d, want 4", code)
+	}
+
+	// kernel upgrade --yes --json
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "kernel", "upgrade", "v1.19.5", "--yes")
+	if code != ExitOK || lastMethod != http.MethodPost || lastPath != "/api/kernel/upgrade" || lastBody["version"] != "v1.19.5" || lastBody["confirm"] != true || !strings.Contains(out, `"version": "v1.19.5"`) {
+		t.Fatalf("kernel upgrade failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
 	}
 }

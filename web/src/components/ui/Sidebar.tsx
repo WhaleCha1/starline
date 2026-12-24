@@ -1,10 +1,14 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import {
+  ChevronDown,
+  ChevronRight,
+  GitBranch,
   Home,
   Layers,
+  ListFilter,
   PanelLeftClose,
   PanelLeftOpen,
   Rss,
@@ -20,15 +24,16 @@ export interface NavItemConfig {
   to: string;
   label: string;
   icon: typeof Home;
-  section: 'primary' | 'troubleshoot' | 'utility';
+  section: 'primary' | 'troubleshoot' | 'pro' | 'utility';
   badge?: NavBadgeState;
   badgeTitle?: string;
 }
 
 /**
  * Starline MVP 5-page independent VPN navigation.
- * Legacy routes (/connections, /rules, /logs) live inside /diagnostics tabs;
- * /guide lives inside /settings; /routing remains reachable by deep link.
+ * Legacy routes (/connections, /logs) live inside /diagnostics tabs;
+ * /guide lives inside /settings; /routing and /rules are unlocked in the
+ * collapsible "专业视图" group when proMode is enabled.
  */
 export const DEFAULT_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/', label: '首页', icon: Home, section: 'primary' },
@@ -36,6 +41,11 @@ export const DEFAULT_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   { to: '/profiles', label: '订阅', icon: Rss, section: 'primary' },
   { to: '/diagnostics', label: '诊断', icon: Stethoscope, section: 'troubleshoot' },
   { to: '/settings', label: '设置', icon: Settings, section: 'utility' },
+];
+
+export const PRO_NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
+  { to: '/routing', label: '路由', icon: GitBranch, section: 'pro' },
+  { to: '/rules', label: '规则', icon: ListFilter, section: 'pro' },
 ];
 
 /**
@@ -79,6 +89,7 @@ export interface SidebarProps {
   badges?: Partial<Record<string, NavBadgeState>>;
   badgeTitles?: Partial<Record<string, string>>;
   items?: ReadonlyArray<NavItemConfig>;
+  proMode?: boolean;
   brandSlot?: ReactNode;
   className?: string;
 }
@@ -198,6 +209,7 @@ function SidebarContent({
   badges,
   badgeTitles,
   items,
+  proMode = false,
   brandSlot,
   onNavigate,
   isMobile = false,
@@ -207,12 +219,15 @@ function SidebarContent({
   badges?: Partial<Record<string, NavBadgeState>>;
   badgeTitles?: Partial<Record<string, string>>;
   items: ReadonlyArray<NavItemConfig>;
+  proMode?: boolean;
   brandSlot?: ReactNode;
   onNavigate?: () => void;
   isMobile?: boolean;
 }) {
+  const [proExpanded, setProExpanded] = useState(true);
   const primary = items.filter((i) => i.section === 'primary');
   const troubleshoot = items.filter((i) => i.section === 'troubleshoot');
+  const proItems = proMode ? [...items.filter((i) => i.section === 'pro'), ...PRO_NAV_ITEMS.filter((p) => !items.some((i) => i.to === p.to))] : [];
   const utility = items.filter((i) => i.section === 'utility');
 
   const resolveBadge = (item: NavItemConfig): NavBadgeState =>
@@ -311,6 +326,37 @@ function SidebarContent({
             ))}
           </div>
         )}
+
+        {proItems.length > 0 && (
+          <div className="space-y-1">
+            {!collapsed && (
+              <button
+                type="button"
+                aria-expanded={proExpanded}
+                onClick={() => setProExpanded((v) => !v)}
+                className="flex w-full items-center justify-between px-3 pb-1 text-micro font-medium text-text-faint hover:text-text-2 transition-colors cursor-pointer cjk-label"
+              >
+                <span>专业视图</span>
+                {proExpanded ? (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0" />
+                )}
+              </button>
+            )}
+            {(collapsed || proExpanded) &&
+              proItems.map((item) => (
+                <NavRow
+                  key={item.to}
+                  item={item}
+                  collapsed={collapsed}
+                  badge={resolveBadge(item)}
+                  badgeTitle={badgeTitles?.[item.to] ?? item.badgeTitle}
+                  onNavigate={onNavigate}
+                />
+              ))}
+          </div>
+        )}
       </nav>
 
       {/* Bottom utility group */}
@@ -340,6 +386,7 @@ export function Sidebar({
   badges,
   badgeTitles,
   items = DEFAULT_NAV_ITEMS,
+  proMode = false,
   brandSlot,
   className,
 }: SidebarProps) {
@@ -362,6 +409,7 @@ export function Sidebar({
           badges={badges}
           badgeTitles={badgeTitles}
           items={items}
+          proMode={proMode}
           brandSlot={brandSlot}
         />
       </aside>
@@ -381,6 +429,7 @@ export function Sidebar({
               badges={badges}
               badgeTitles={badgeTitles}
               items={items}
+              proMode={proMode}
               brandSlot={brandSlot}
               isMobile
               onNavigate={() => onMobileOpenChange?.(false)}

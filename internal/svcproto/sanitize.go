@@ -1,0 +1,545 @@
+package svcproto
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const defaultControllerPort = 9097
+
+// randRead is replaceable in unit tests to verify fail-closed CSPRNG secret generation.
+var randRead = rand.Read
+
+// SanitizeOptions controls privileged-service YAML sanitization.
+type SanitizeOptions struct {
+	RunDir         string // Exclusive directory (e.g. %ProgramData%\starline\run) for relative paths
+	ControllerPort int    // Loopback controller port; defaults to 9097
+	MixedPort      int    // Optional mixed-port override (1..65535)
+	Secret         string // Optional pre-generated secret; if empty a fresh 32B CSPRNG secret is generated
+	AllowTUN       bool   // When false, tun.enable is clamped to false
+	ForceTUN       *bool  // Optional explicit override for tun.enable (still gated by AllowTUN)
+}
+
+var strippedTopLevelKeys = map[string]struct{}{
+	"script":                   {},
+	"scripts":                  {},
+	"external-ui":              {},
+	"external-ui-url":          {},
+	"external-ui-name":         {},
+	"external-ui-cors":         {},
+	"external-controller-unix": {},
+	"external-controller-pipe": {},
+	"external-controller-tls":  {},
+	"secret":                   {},
+}
+
+var pathFieldKeys = map[string]struct{}{
+	"path":          {},
+	"file":          {},
+	"geoip-path":    {},
+	"geosite-path":  {},
+	"mmdb-path":     {},
+	"asn-path":      {},
+	"database-path": {},
+	"cache-path":    {},
+}
+
+var reservedWinDeviceNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {},
+	"COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {},
+	"LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+var allowedTUNStacks = map[string]struct{}{
+	"system": {},
+	"gvisor": {},
+	"mixed":  {},
+	"lwip":   {},
+}
+
+var allowedGeodataLoaders = map[string]struct{}{
+	"standard":        {},
+	"memconservative": {},
+}
+
+var (
+	drivePrefixPattern = regexp.MustCompile(`^[A-Za-z]:`)
+	safeIfacePattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
+	safeHijackPattern  = regexp.MustCompile(`^(?:[a-zA-Z0-9]+://)?[A-Za-z0-9._:\[\]-]+:[0-9]{1,5}$`)
+)
+
+// GenerateSecret generates a cryptographically random 32-byte hex secret (fail-closed).
+func GenerateSecret() (string, error) {
+	var buf [32]byte
+	n, err := randRead(buf[:])
+	if err != nil || n != len(buf) {
+		if err == nil {
+			err = errors.New("short CSPRNG read")
+		}
+		return "", fmt.Errorf("CSPRNG failure: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// SanitizeYAML validates and locks down untrusted Mihomo YAML pushed over the IPC pipe.
+// It strips dangerous control/script fields, forces a loopback external-controller with
+// a freshly generated 32-byte secret, blocks path traversal / UNC / drive / device /
+// symlink escapes, and validates the tun block strictly against an allowlist.
+func SanitizeYAML(raw []byte, opts SanitizeOptions) ([]byte, []string, error) {
+	out, _, warnings, err := SanitizeYAMLWithSecret(raw, opts)
+	return out, warnings, err
+}
+
+// SanitizeYAMLWithSecret behaves identically to SanitizeYAML and also returns the
+// freshly injected controller secret so the service never needs to re-parse YAML.
+// Callers MUST NOT log the returned secret.
+func SanitizeYAMLWithSecret(raw []byte, opts SanitizeOptions) ([]byte, string, []string, error) {
+	if len(raw) > MaxFrameBytes {
+		return nil, "", nil, fmt.Errorf("%w: YAML payload exceeds %d bytes", ErrFrameTooLarge, MaxFrameBytes)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, "", nil, errors.New("YAML configuration is empty")
+	}
+
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, "", nil, fmt.Errorf("parse YAML: %w", err)
+	}
+	if doc == nil {
+		return nil, "", nil, errors.New("YAML root must be a mapping")
+	}
+
+	var warnings []string
+
+	// 1. Strip dangerous top-level keys (case-insensitive) and any nested script keys.
+	for k := range doc {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		if _, banned := strippedTopLevelKeys[kl]; banned {
+			delete(doc, k)
+			if kl == "secret" {
+				warnings = append(warnings, "stripped caller-supplied secret; regenerated ephemeral service secret")
+			} else {
+				warnings = append(warnings, fmt.Sprintf("stripped disallowed top-level key %q", k))
+			}
+			continue
+		}
+		if strings.HasPrefix(kl, "external-controller-") {
+			delete(doc, k)
+			warnings = append(warnings, fmt.Sprintf("stripped disallowed controller key %q", k))
+		}
+	}
+	stripNestedScriptKeys(doc, "", &warnings)
+
+	// 2. Validate geodata-loader if specified.
+	if rawLoader, ok := findKeyCI(doc, "geodata-loader"); ok {
+		loaderStr, isStr := rawLoader.(string)
+		if !isStr {
+			return nil, "", nil, errors.New("geodata-loader must be a string")
+		}
+		loaderNorm := strings.ToLower(strings.TrimSpace(loaderStr))
+		if _, ok := allowedGeodataLoaders[loaderNorm]; !ok {
+			return nil, "", nil, fmt.Errorf("unsupported geodata-loader %q", loaderStr)
+		}
+	}
+
+	// 3. Validate all path-like fields recursively (rule-providers, proxy-providers, etc.)
+	//    and reject file:// or non-http(s) URLs in provider definitions.
+	if err := sanitizePathsAndProviders(doc, opts.RunDir, ""); err != nil {
+		return nil, "", nil, err
+	}
+
+	// 4. Validate and normalize TUN configuration.
+	if err := sanitizeTUNBlock(doc, opts, &warnings); err != nil {
+		return nil, "", nil, err
+	}
+
+	// 5. Force loopback external-controller.
+	ctrlPort := opts.ControllerPort
+	if ctrlPort <= 0 {
+		ctrlPort = defaultControllerPort
+	}
+	if ctrlPort > 65535 {
+		return nil, "", nil, fmt.Errorf("invalid controller port %d", ctrlPort)
+	}
+	lockedCtrl := fmt.Sprintf("127.0.0.1:%d", ctrlPort)
+	if oldCtrl, exists := findKeyCI(doc, "external-controller"); exists {
+		deleteKeyCI(doc, "external-controller")
+		if oldStr, ok := oldCtrl.(string); !ok || strings.TrimSpace(oldStr) != lockedCtrl {
+			warnings = append(warnings, fmt.Sprintf("external-controller locked to loopback %s", lockedCtrl))
+		}
+	}
+	doc["external-controller"] = lockedCtrl
+
+	// 6. Regenerate (or apply caller-supplied service) 32B secret.
+	secret := opts.Secret
+	if secret == "" {
+		var err error
+		secret, err = GenerateSecret()
+		if err != nil {
+			return nil, "", nil, err
+		}
+	}
+	doc["secret"] = secret
+
+	// 7. Apply optional mixed-port override.
+	if opts.MixedPort > 0 {
+		if opts.MixedPort > 65535 {
+			return nil, "", nil, fmt.Errorf("invalid mixed-port %d", opts.MixedPort)
+		}
+		deleteKeyCI(doc, "mixed-port")
+		doc["mixed-port"] = opts.MixedPort
+	}
+
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("marshal sanitized YAML: %w", err)
+	}
+	return out, secret, warnings, nil
+}
+
+// ValidateRelativeSafePath verifies that rawPath is a safe relative path without
+// drive letters, UNC prefixes, Windows device prefixes, root slashes, '..' escapes,
+// reserved Windows device names, or symlink escapes outside runDir.
+func ValidateRelativeSafePath(rawPath, runDir string) (string, error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", errors.New("path contains null byte")
+	}
+	for _, r := range rawPath {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("path %q contains control characters", rawPath)
+		}
+	}
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return "", errors.New("path must not be empty")
+	}
+
+	// Block device prefixes, UNC paths, and root-relative paths before normalization.
+	if strings.HasPrefix(p, `\\.\`) || strings.HasPrefix(p, `\\?\`) ||
+		strings.HasPrefix(p, `//./`) || strings.HasPrefix(p, `//?/`) {
+		return "", fmt.Errorf("disallowed device path %q", rawPath)
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) {
+		return "", fmt.Errorf("disallowed UNC path %q", rawPath)
+	}
+	if drivePrefixPattern.MatchString(p) {
+		return "", fmt.Errorf("disallowed drive-prefixed path %q", rawPath)
+	}
+	if strings.HasPrefix(p, `/`) || strings.HasPrefix(p, `\`) {
+		return "", fmt.Errorf("disallowed absolute path %q", rawPath)
+	}
+
+	// Check every raw segment separated by '/' or '\'.
+	norm := strings.ReplaceAll(p, `\`, `/`)
+	rawParts := strings.Split(norm, "/")
+	cleanParts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return "", fmt.Errorf("path traversal '..' forbidden in %q", rawPath)
+		}
+		// Reject alternate data streams (e.g. file.yaml:stream).
+		if strings.Contains(part, ":") {
+			return "", fmt.Errorf("disallowed colon in path segment %q", rawPath)
+		}
+		// Reject reserved Windows device names (e.g. NUL, CON.yaml).
+		base := strings.ToUpper(part)
+		if dot := strings.IndexByte(base, '.'); dot >= 0 {
+			base = base[:dot]
+		}
+		if _, reserved := reservedWinDeviceNames[base]; reserved {
+			return "", fmt.Errorf("disallowed reserved device name in path %q", rawPath)
+		}
+		cleanParts = append(cleanParts, part)
+	}
+	if len(cleanParts) == 0 {
+		return "", fmt.Errorf("path %q resolves to empty relative path", rawPath)
+	}
+	relClean := path.Join(cleanParts...)
+	if relClean == "." || relClean == ".." || strings.HasPrefix(relClean, "../") || strings.HasPrefix(relClean, "/") {
+		return "", fmt.Errorf("unsafe normalized path %q", rawPath)
+	}
+
+	// If a runDir is provided, verify containment and reject symlink escapes.
+	if strings.TrimSpace(runDir) != "" {
+		absRunDir, err := filepath.Abs(runDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve runDir: %w", err)
+		}
+		if evalRun, err := filepath.EvalSymlinks(absRunDir); err == nil {
+			absRunDir = evalRun
+		}
+		target := filepath.Join(absRunDir, filepath.FromSlash(relClean))
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
+			return "", fmt.Errorf("resolve target path: %w", err)
+		}
+		relCheck, err := filepath.Rel(absRunDir, absTarget)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) || filepath.IsAbs(relCheck) {
+			return "", fmt.Errorf("path %q escapes run directory", rawPath)
+		}
+
+		// Walk each prefix component on disk to reject symlinks anywhere inside runDir.
+		cur := absRunDir
+		for _, seg := range cleanParts {
+			cur = filepath.Join(cur, seg)
+			info, statErr := os.Lstat(cur)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					break
+				}
+				return "", fmt.Errorf("inspect path component %q: %w", seg, statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("symlink component forbidden in path %q", rawPath)
+			}
+		}
+	}
+
+	return relClean, nil
+}
+
+func stripNestedScriptKeys(node any, loc string, warnings *[]string) {
+	switch v := node.(type) {
+	case map[string]any:
+		for k, child := range v {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			childLoc := k
+			if loc != "" {
+				childLoc = loc + "." + k
+			}
+			if kl == "script" || kl == "scripts" {
+				delete(v, k)
+				*warnings = append(*warnings, fmt.Sprintf("stripped disallowed key %q", childLoc))
+				continue
+			}
+			stripNestedScriptKeys(child, childLoc, warnings)
+		}
+	case []any:
+		for i, item := range v {
+			stripNestedScriptKeys(item, fmt.Sprintf("%s[%d]", loc, i), warnings)
+		}
+	}
+}
+
+func sanitizePathsAndProviders(node any, runDir, loc string) error {
+	switch v := node.(type) {
+	case map[string]any:
+		inProvider := isProviderLocation(loc)
+		for k, child := range v {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			childLoc := k
+			if loc != "" {
+				childLoc = loc + "." + k
+			}
+			if _, isPathKey := pathFieldKeys[kl]; isPathKey {
+				rawStr, ok := child.(string)
+				if !ok {
+					return fmt.Errorf("field %q must be a string path", childLoc)
+				}
+				safePath, err := ValidateRelativeSafePath(rawStr, runDir)
+				if err != nil {
+					return fmt.Errorf("unsafe path in %q: %w", childLoc, err)
+				}
+				v[k] = safePath
+				continue
+			}
+			if inProvider && kl == "url" {
+				if rawURL, ok := child.(string); ok {
+					u, err := url.Parse(strings.TrimSpace(rawURL))
+					if err != nil {
+						return fmt.Errorf("invalid URL in %q: %w", childLoc, err)
+					}
+					scheme := strings.ToLower(u.Scheme)
+					if scheme != "http" && scheme != "https" {
+						return fmt.Errorf("disallowed provider URL scheme %q in %q", u.Scheme, childLoc)
+					}
+				}
+			}
+			if err := sanitizePathsAndProviders(child, runDir, childLoc); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if err := sanitizePathsAndProviders(item, runDir, fmt.Sprintf("%s[%d]", loc, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isProviderLocation(loc string) bool {
+	l := strings.ToLower(loc)
+	return strings.HasPrefix(l, "rule-providers.") || strings.HasPrefix(l, "proxy-providers.")
+}
+
+func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]string) error {
+	rawTUN, hasTUN := findKeyCI(doc, "tun")
+	var tunMap map[string]any
+
+	if hasTUN && rawTUN != nil {
+		m, ok := rawTUN.(map[string]any)
+		if !ok {
+			return errors.New("tun configuration must be a mapping")
+		}
+		tunMap = m
+		// Canonicalize key name to lowercase "tun".
+		deleteKeyCI(doc, "tun")
+		doc["tun"] = tunMap
+
+		for k, val := range tunMap {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			switch kl {
+			case "enable", "auto-route", "auto-redirect", "auto-detect-interface",
+				"strict-route", "endpoint-independent-nat", "gso":
+				if _, ok := val.(bool); !ok {
+					return fmt.Errorf("tun.%s must be a boolean", k)
+				}
+			case "stack":
+				s, ok := val.(string)
+				if !ok {
+					return errors.New("tun.stack must be a string")
+				}
+				if _, allowed := allowedTUNStacks[strings.ToLower(strings.TrimSpace(s))]; !allowed {
+					return fmt.Errorf("unsupported tun.stack %q", s)
+				}
+			case "dns-hijack":
+				list, err := asStringList(val, "tun.dns-hijack")
+				if err != nil {
+					return err
+				}
+				for _, entry := range list {
+					if !safeHijackPattern.MatchString(strings.TrimSpace(entry)) {
+						return fmt.Errorf("invalid tun.dns-hijack entry %q", entry)
+					}
+				}
+			case "device":
+				s, ok := val.(string)
+				if !ok || !safeIfacePattern.MatchString(strings.TrimSpace(s)) {
+					return fmt.Errorf("invalid tun.device %v", val)
+				}
+			case "mtu", "gso-max-size", "udp-timeout":
+				n, ok := asInt(val)
+				if !ok || n < 0 {
+					return fmt.Errorf("tun.%s must be a non-negative integer", k)
+				}
+				if kl == "mtu" && (n < 576 || n > 65535) {
+					return fmt.Errorf("tun.mtu %d out of valid range [576, 65535]", n)
+				}
+			case "inet4-address", "inet6-address", "route-exclude-address",
+				"inet4-route-exclude-address", "inet6-route-exclude-address":
+				list, err := asStringList(val, "tun."+k)
+				if err != nil {
+					return err
+				}
+				for _, entry := range list {
+					if _, err := netip.ParsePrefix(strings.TrimSpace(entry)); err != nil {
+						return fmt.Errorf("invalid CIDR prefix %q in tun.%s", entry, k)
+					}
+				}
+			case "include-interface", "exclude-interface":
+				list, err := asStringList(val, "tun."+k)
+				if err != nil {
+					return err
+				}
+				for _, entry := range list {
+					if !safeIfacePattern.MatchString(strings.TrimSpace(entry)) {
+						return fmt.Errorf("invalid interface name %q in tun.%s", entry, k)
+					}
+				}
+			default:
+				return fmt.Errorf("disallowed tun parameter %q", k)
+			}
+		}
+	}
+
+	if opts.ForceTUN != nil {
+		if tunMap == nil {
+			tunMap = map[string]any{}
+			doc["tun"] = tunMap
+		}
+		deleteKeyCI(tunMap, "enable")
+		tunMap["enable"] = *opts.ForceTUN
+	}
+
+	if tunMap != nil {
+		if en, ok := findKeyCI(tunMap, "enable"); ok {
+			if enabled, isBool := en.(bool); isBool && enabled && !opts.AllowTUN {
+				deleteKeyCI(tunMap, "enable")
+				tunMap["enable"] = false
+				*warnings = append(*warnings, "tun.enable clamped to false (TUN disabled by service policy)")
+			}
+		}
+	}
+
+	return nil
+}
+
+func findKeyCI(m map[string]any, key string) (any, bool) {
+	for k, v := range m {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func deleteKeyCI(m map[string]any, key string) {
+	for k := range m {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			delete(m, k)
+		}
+	}
+}
+
+func asStringList(val any, field string) ([]string, error) {
+	switch v := val.(type) {
+	case string:
+		return []string{v}, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s entries must be strings", field)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	case []string:
+		return v, nil
+	default:
+		return nil, fmt.Errorf("%s must be a list of strings", field)
+	}
+}
+
+func asInt(val any) (int, bool) {
+	switch v := val.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case uint64:
+		return int(v), true
+	default:
+		return 0, false
+	}
+}

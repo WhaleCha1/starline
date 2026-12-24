@@ -21,6 +21,7 @@ import type {
   ProxyMode,
   RuntimeConfigResponse,
   RuntimeUIConfig,
+  ServiceStatusResponse,
   SysProxyStatusResponse,
   TimeWindow,
 } from './types';
@@ -42,6 +43,7 @@ import {
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { HomePage } from './pages/HomePage';
 import { RoutingPage } from './pages/RoutingPage';
+import { RulesPage } from './pages/RulesPage';
 import { ProxiesPage } from './pages/ProxiesPage';
 import { ProfilesPage } from './pages/ProfilesPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
@@ -49,6 +51,7 @@ import { SettingsPage } from './pages/SettingsPage';
 
 const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
 const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
+const PRO_MODE_KEY = 'starline:pro-mode';
 
 const ROUTE_TITLES: Record<string, string> = {
   '/': '首页',
@@ -56,8 +59,25 @@ const ROUTE_TITLES: Record<string, string> = {
   '/profiles': '订阅',
   '/diagnostics': '诊断',
   '/settings': '设置',
-  '/routing': '路由拓扑',
+  '/routing': '路由',
+  '/rules': '规则',
 };
+
+function readProMode(): boolean {
+  try {
+    return window.localStorage.getItem(PRO_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeProMode(val: boolean): void {
+  try {
+    window.localStorage.setItem(PRO_MODE_KEY, val ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readWizardDismissed(): boolean {
   try {
@@ -99,6 +119,9 @@ function WorkspaceShell() {
   } = usePreferences();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [proMode, setProMode] = useState<boolean>(() =>
+    typeof window === 'undefined' ? false : readProMode(),
+  );
   const [cmdOpen, setCmdOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardAutoChecked, setWizardAutoChecked] = useState(false);
@@ -121,8 +144,10 @@ function WorkspaceShell() {
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigResponse | null>(null);
   const [runtimeUi, setRuntimeUi] = useState<RuntimeUIConfig | undefined>(undefined);
 
-  // P2-A slices
+  // P2-A & P2-B slices
   const [kernelStatus, setKernelStatus] = useState<KernelStatusResponse | null>(null);
+  const [serviceStatus, setServiceStatus] = useState<ServiceStatusResponse | null>(null);
+  const [tunPending, setTunPending] = useState(false);
   const [sysProxy, setSysProxy] = useState<SysProxyStatusResponse | null>(null);
   const [sysProxyPending, setSysProxyPending] = useState(false);
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
@@ -181,10 +206,11 @@ function WorkspaceShell() {
     const ctrl = new AbortController();
 
     const fetchCore = async () => {
-      const [hRes, rRes, kRes, spRes, pfRes, aRes, pRes, prRes] = await Promise.allSettled([
+      const [hRes, rRes, kRes, svcRes, spRes, pfRes, aRes, pRes, prRes] = await Promise.allSettled([
         api.health(ctrl.signal),
         api.runtimeConfig(ctrl.signal),
         api.kernelStatus(ctrl.signal),
+        api.serviceStatus(ctrl.signal),
         api.sysProxy(ctrl.signal),
         api.profiles(ctrl.signal),
         api.active(ctrl.signal),
@@ -209,6 +235,12 @@ function WorkspaceShell() {
 
       if (kRes.status === 'fulfilled') {
         setKernelStatus(kRes.value);
+      }
+
+      if (svcRes.status === 'fulfilled') {
+        setServiceStatus(svcRes.value);
+      } else {
+        setServiceStatus(null);
       }
 
       if (spRes.status === 'fulfilled') {
@@ -338,6 +370,33 @@ function WorkspaceShell() {
     }
   }, [handleRefresh]);
 
+  const handleProModeChange = useCallback((next: boolean) => {
+    setProMode(next);
+    writeProMode(next);
+    toast.success(next ? '已开启专业视图模式，侧栏已解锁「路由」与「规则」' : '已切换回简洁 5 页导航');
+  }, []);
+
+  const handleToggleTun = useCallback(
+    async (enabled: boolean) => {
+      setTunPending(true);
+      try {
+        const res = await api.setTun({ enabled });
+        const nextEnabled = typeof res.tun_enabled === 'boolean' ? res.tun_enabled : enabled;
+        if (mountedRef.current) {
+          setServiceStatus((prev) => (prev ? { ...prev, tun_enabled: nextEnabled } : prev));
+        }
+        toast.success(nextEnabled ? 'TUN 增强模式已开启' : 'TUN 增强模式已关闭');
+        handleRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(`切换 TUN 模式失败：${msg}`, { duration: Infinity });
+      } finally {
+        if (mountedRef.current) setTunPending(false);
+      }
+    },
+    [handleRefresh],
+  );
+
   const handleStartKernel = useCallback(async () => {
     try {
       await api.kernelStart();
@@ -435,6 +494,7 @@ function WorkspaceShell() {
         onToggleCollapse={toggleSidebar}
         mobileOpen={mobileMenuOpen}
         onMobileOpenChange={setMobileMenuOpen}
+        proMode={proMode}
         badges={navBadges}
         badgeTitles={{
           '/diagnostics': '静默探测运行中',
@@ -506,6 +566,9 @@ function WorkspaceShell() {
                     mihomoConnected={mihomoConnected}
                     kernelStatus={kernelStatus}
                     sysProxy={sysProxy}
+                    serviceStatus={serviceStatus}
+                    tunPending={tunPending}
+                    onToggleTun={handleToggleTun}
                     profiles={profiles}
                     proxyGroups={proxyGroups}
                     activeConns={activeConns}
@@ -586,8 +649,13 @@ function WorkspaceShell() {
                     density={density}
                     onThemeChange={setTheme}
                     onDensityChange={setDensity}
+                    proMode={proMode}
+                    onProModeChange={handleProModeChange}
                     kernelStatus={kernelStatus}
                     sysProxy={sysProxy}
+                    serviceStatus={serviceStatus}
+                    tunPending={tunPending}
+                    onToggleTun={handleToggleTun}
                     zashboardUrl={zashboardUrl}
                     onRefreshGlobal={handleRefresh}
                     onOpenWizard={() => {
@@ -599,7 +667,7 @@ function WorkspaceShell() {
                 }
               />
 
-              {/* Deep-link compatible route (not in default top-5 sidebar) */}
+              {/* Pro-mode standalone routes (unlocked in collapsible Sidebar group) */}
               <Route
                 path="/routing"
                 element={
@@ -613,10 +681,18 @@ function WorkspaceShell() {
                   />
                 }
               />
+              <Route
+                path="/rules"
+                element={
+                  <RulesPage
+                    hostFilterChips={runtimeUi?.host_filter_chips}
+                    activeConns={activeConns}
+                  />
+                }
+              />
 
               {/* Legacy route redirects into Diagnostics tabs & Settings */}
               <Route path="/connections" element={<Navigate to="/diagnostics?tab=connections" replace />} />
-              <Route path="/rules" element={<Navigate to="/diagnostics?tab=rules" replace />} />
               <Route path="/logs" element={<Navigate to="/diagnostics?tab=logs" replace />} />
               <Route path="/config" element={<Navigate to="/profiles" replace />} />
               <Route path="/guide" element={<Navigate to="/settings#guide" replace />} />

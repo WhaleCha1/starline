@@ -20,6 +20,8 @@ import type {
   ImportClashResponse,
   KernelActionResponse,
   KernelStatusResponse,
+  KernelUpgradeRequest,
+  KernelUpgradeResponse,
   LogEnvelope,
   LogLevel,
   LogsResponse,
@@ -41,6 +43,7 @@ import type {
   RuleMatchResult,
   RulesResponse,
   RuntimeConfigResponse,
+  ServiceStatusResponse,
   SessionResponse,
   SessionsResponse,
   SetLogLevelRequest,
@@ -56,10 +59,14 @@ import type {
   SystemCleanupResponse,
   TimeWindow,
   TimelineResponse,
+  TunToggleRequest,
+  TunToggleResponse,
   UnpinProxyResponse,
   UpdateDetectionRequest,
   UpdateProfileOverrideRequest,
   UpdateProfileRequest,
+  UwpExemptRequest,
+  UwpExemptResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -489,6 +496,25 @@ export const api = {
     fetchJson<AssetsSyncResponse>('/api/assets/sync', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  /* P2-B Privileged Service, TUN, Signed Upgrade & UWP Loopback */
+  serviceStatus: (signal?: AbortSignal) =>
+    fetchJson<ServiceStatusResponse>('/api/service/status', { signal }),
+  setTun: (body: TunToggleRequest) =>
+    fetchJson<TunToggleResponse>('/api/tun', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  upgradeKernel: (body: KernelUpgradeRequest) =>
+    fetchJson<KernelUpgradeResponse>('/api/kernel/upgrade', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  uwpExempt: (body: UwpExemptRequest = {}) =>
+    fetchJson<UwpExemptResponse>('/api/uwp/exempt', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   /* P2-A Redacted Diagnostic Bundle Export */

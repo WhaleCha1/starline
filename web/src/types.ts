@@ -935,3 +935,53 @@ export interface RollbackResponse {
   status?: KernelStatusResponse;
   error?: string;
 }
+
+/* --------------------------------------------------------------------------
+   P2-B Privileged Service, TUN Mode, Signed Upgrade & UWP Exemption
+   -------------------------------------------------------------------------- */
+
+export interface ServiceStatusResponse {
+  available: boolean;
+  connected: boolean;
+  state: string;
+  tun_enabled: boolean;
+  kernel_version?: string;
+  mode: string;
+  install_hint?: string;
+}
+
+export interface TunToggleRequest {
+  enabled: boolean;
+}
+
+export interface TunToggleResponse {
+  ok: boolean;
+  tun_enabled: boolean;
+  error?: string;
+  code?: string;
+}
+
+export interface KernelUpgradeRequest {
+  version: string;
+  confirm: true;
+}
+
+export interface KernelUpgradeResponse {
+  ok: boolean;
+  version: string;
+  backup_path?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface UwpExemptRequest {
+  package_family?: string;
+  enable?: boolean;
+}
+
+export interface UwpExemptResponse {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  code?: string;
+}
