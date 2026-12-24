@@ -59,19 +59,19 @@ function sameNumList(a: number[], b: number[]): boolean {
   return true;
 }
 
-function sameDetectionConfig(a: DetectionConfig, b: DetectionConfig): boolean {
-  return (
-    a.preset === b.preset &&
-    sameNumList(a.anomaly_windows_s, b.anomaly_windows_s) &&
-    sameNumList(a.recycle_windows_s, b.recycle_windows_s) &&
-    a.window_tolerance_s === b.window_tolerance_s &&
-    a.min_idle_ms === b.min_idle_ms &&
-    a.min_idle_long_ms === b.min_idle_long_ms &&
-    a.correlation_window_s === b.correlation_window_s &&
-    a.delay_ok_ms === b.delay_ok_ms &&
-    a.delay_warn_ms === b.delay_warn_ms &&
-    a.long_conn_min_s === b.long_conn_min_s
-  );
+function countDetectionChanges(a: DetectionConfig, b: DetectionConfig): number {
+  let n = 0;
+  if (a.preset !== b.preset) n += 1;
+  if (!sameNumList(a.anomaly_windows_s, b.anomaly_windows_s)) n += 1;
+  if (!sameNumList(a.recycle_windows_s, b.recycle_windows_s)) n += 1;
+  if (a.window_tolerance_s !== b.window_tolerance_s) n += 1;
+  if (a.min_idle_ms !== b.min_idle_ms) n += 1;
+  if (a.min_idle_long_ms !== b.min_idle_long_ms) n += 1;
+  if (a.correlation_window_s !== b.correlation_window_s) n += 1;
+  if (a.delay_ok_ms !== b.delay_ok_ms) n += 1;
+  if (a.delay_warn_ms !== b.delay_warn_ms) n += 1;
+  if (a.long_conn_min_s !== b.long_conn_min_s) n += 1;
+  return n;
 }
 
 function cloneConfig(cfg: DetectionConfig): DetectionConfig {
@@ -155,7 +155,7 @@ function WindowTagInput({
             if (err) setErr(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
               e.preventDefault();
               handleAdd();
             }
@@ -204,10 +204,19 @@ export function DetectionCard() {
     void loadDetection();
   }, [loadDetection]);
 
-  const detectionDirty = useMemo(() => {
-    if (!detection || !detectionDraft) return false;
-    return !sameDetectionConfig(detectionDraft, detection.effective);
+  const dirtyCount = useMemo(() => {
+    if (!detection || !detectionDraft) return 0;
+    return countDetectionChanges(detectionDraft, detection.effective);
   }, [detection, detectionDraft]);
+
+  const detectionDirty = dirtyCount > 0;
+
+  const handleDiscardDetection = () => {
+    if (!detection) return;
+    setDetectionDraft(cloneConfig(detection.effective));
+    setDetectionExpanded(detection.preset === 'custom');
+    setDetectionError(null);
+  };
 
   const detectionValidationError = useMemo(() => {
     if (!detectionDraft) return null;
@@ -310,7 +319,7 @@ export function DetectionCard() {
 
   return (
     <>
-      <Panel padding="md" className="h-auto space-y-4">
+      <Panel id="detection" padding="md" className="h-auto space-y-4 scroll-mt-16">
         <PanelHeader
           icon={<SlidersHorizontal className="h-4 w-4" />}
           title="异常中断检测阈值"
@@ -333,11 +342,11 @@ export function DetectionCard() {
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div>
+          <div className="space-y-0.5 min-w-0 flex-1">
             <div className="text-sm font-medium text-text">检测预设</div>
-            <div className="text-xs text-text-3">
-              标准模式将 90s / 120s / 180s 无报错释放视为正常空闲回收。
-            </div>
+            <p className="text-xs text-text-3 max-w-[68ch]">
+              标准模式将 90s / 120s / 180s 无报错释放视为正常空闲回收（修改后需在底部保存）。
+            </p>
           </div>
           <SegmentedSwitch<DetectionPreset>
             value={detectionDraft?.preset ?? 'standard'}
@@ -418,34 +427,49 @@ export function DetectionCard() {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!detection || detectionSaving || detection.source !== 'ui'}
-              onClick={() => {
-                setResetError(null);
-                setResetOpen(true);
-              }}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              恢复默认
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={
-                !detectionDraft ||
-                detectionSaving ||
-                !detectionDirty ||
-                Boolean(detectionValidationError)
-              }
-              onClick={() => void handleSaveDetection()}
-            >
-              <Save className="h-3.5 w-3.5" />
-              {detectionSaving ? '保存中…' : '保存并生效'}
-            </Button>
-          </div>
+          {detectionDirty ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/50 px-3 py-2">
+              <span className="text-xs font-medium text-warn tabular-nums">
+                {dirtyCount} 项未保存更改
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={detectionSaving}
+                  onClick={handleDiscardDetection}
+                >
+                  放弃
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={detectionSaving}
+                  disabled={!detectionDraft || Boolean(detectionValidationError)}
+                  onClick={() => void handleSaveDetection()}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  保存
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-text-3">当前阈值已生效，修改后需点击保存。</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!detection || detectionSaving || detection.source !== 'ui'}
+                onClick={() => {
+                  setResetError(null);
+                  setResetOpen(true);
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                恢复默认
+              </Button>
+            </div>
+          )}
         </div>
       </Panel>
 

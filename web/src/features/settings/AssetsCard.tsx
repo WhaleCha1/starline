@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import {
   Database,
   Download,
   Globe,
   HardDrive,
-  Loader2,
   RefreshCw,
   Shield,
   Trash2,
@@ -13,7 +11,7 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api';
 import type { AssetStatusItem, LogLevel, RuntimeConfigResponse } from '../../types';
-import { cn, formatBytes } from '../../lib/format';
+import { formatBytes } from '../../lib/format';
 import {
   Badge,
   Button,
@@ -29,11 +27,18 @@ export interface AssetsCardProps {
 }
 
 const LOG_LEVEL_OPTIONS: Array<{ value: LogLevel; label: string }> = [
-  { value: 'debug', label: 'debug' },
-  { value: 'info', label: 'info' },
-  { value: 'warn', label: 'warn' },
-  { value: 'error', label: 'error' },
+  { value: 'debug', label: '详细' },
+  { value: 'info', label: '常规' },
+  { value: 'warn', label: '警告' },
+  { value: 'error', label: '仅错误' },
 ];
+
+const LOG_LEVEL_LABELS: Record<LogLevel, string> = {
+  debug: '详细',
+  info: '常规',
+  warn: '警告',
+  error: '仅错误',
+};
 
 export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
   const [assets, setAssets] = useState<AssetStatusItem[]>([]);
@@ -111,7 +116,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
     try {
       const res = await api.setLogLevel({ level: next, sync_mihomo: syncMihomo });
       setLogLevel(res.level);
-      toast.success(`日志级别已更新为 ${res.level}`);
+      toast.success(`日志级别已更新为「${LOG_LEVEL_LABELS[res.level] ?? res.level}」`);
     } catch (err) {
       setLogLevel(prev);
       toast.error(`修改日志级别失败：${err instanceof Error ? err.message : String(err)}`, {
@@ -139,7 +144,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
   };
 
   return (
-    <>
+    <div id="assets" className="space-y-4 scroll-mt-16">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
         <Panel padding="md" className="gap-3">
           <PanelHeader
@@ -150,23 +155,19 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
               <Button
                 variant="secondary"
                 size="xs"
-                disabled={assetsSyncing}
+                loading={assetsSyncing}
                 onClick={() => void handleSyncAssets()}
-                className="h-7 px-2.5"
+                className="h-7 px-2.5 text-xs"
               >
-                {assetsSyncing ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-3 w-3" />
-                )}
-                {assetsSyncing ? '同步中…' : '同步更新'}
+                <RefreshCw className="h-3 w-3" />
+                同步更新
               </Button>
             }
           />
 
           <ul className="divide-y divide-line-subtle border-t border-line-subtle text-xs flex-1">
             {assets.length === 0 ? (
-              <li className="py-4 text-center text-micro text-text-faint">
+              <li className="py-4 text-center text-xs text-text-faint">
                 暂未读取到资产状态
               </li>
             ) : (
@@ -180,7 +181,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       {typeof a.size_bytes === 'number' && a.size_bytes > 0 && (
-                        <span className="font-mono text-micro text-text-3 tabular-nums">
+                        <span className="font-mono text-xs text-text-3 tabular-nums">
                           {formatBytes(a.size_bytes)}
                         </span>
                       )}
@@ -199,24 +200,20 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           <PanelHeader
             icon={<Shield className="h-4 w-4" />}
             title="脱敏诊断包"
-            subtitle="仅打包白名单健康摘要与二次脱敏日志"
+            subtitle="仅打包白名单健康摘要与脱敏日志"
           />
-          <p className="text-xs text-text-3 leading-relaxed border-t border-line-subtle pt-3">
-            生成的 <code className="font-mono">.zip</code> 严格剔除订阅 URL、令牌、原始 YAML 与加密凭据，可放心用于反馈排障。
+          <p className="text-xs text-text-3 leading-relaxed border-t border-line-subtle pt-3 max-w-[68ch]">
+            导出的压缩包会自动剔除订阅链接、令牌、原始配置与凭据，可放心用于反馈排障。
           </p>
           <div className="mt-auto flex flex-wrap items-center gap-2 pt-2">
             <Button
               variant="primary"
               size="sm"
-              disabled={exportingDiag}
+              loading={exportingDiag}
               onClick={() => void handleExportDiag()}
             >
-              {exportingDiag ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              {exportingDiag ? '打包中…' : '导出脱敏诊断包'}
+              <Download className="h-3.5 w-3.5" />
+              导出脱敏诊断包
             </Button>
           </div>
         </Panel>
@@ -225,7 +222,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
       <Panel padding="md" className="h-auto space-y-4">
         <PanelHeader
           icon={<Database className="h-4 w-4" />}
-          title="日志与本地数据"
+          title="日志与本地历史数据"
           actions={
             <Button
               variant="secondary"
@@ -234,7 +231,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
                 setCleanupError(null);
                 setCleanupOpen(true);
               }}
-              className="h-7 px-2.5 border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
+              className="h-7 px-2.5 text-xs border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
             >
               <Trash2 className="h-3 w-3" />
               清理过期数据
@@ -242,48 +239,35 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           }
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div>
-            <div className="text-sm font-medium text-text">日志输出级别</div>
-            <div className="text-xs text-text-3">仅持久化 warn/error 到本地数据库。</div>
-          </div>
-          <SegmentedSwitch<LogLevel>
-            value={logLevel}
-            disabled={savingLevel}
-            onChange={(lv) => void handleLogLevelChange(lv)}
-            ariaLabel="日志级别"
-            options={LOG_LEVEL_OPTIONS}
-          />
-        </div>
-
-        <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div>
-            <div className="text-sm font-medium text-text">同步修改 Mihomo 内存级别</div>
-            <div className="text-xs text-text-3">仅在当前内核运行时内存中生效。</div>
-          </div>
-          <Switch.Root
-            checked={syncMihomo}
-            onCheckedChange={setSyncMihomo}
-            aria-label="同步修改 Mihomo 内存级别"
-            className={cn(
-              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-              syncMihomo
-                ? 'bg-accent border-accent-border'
-                : 'bg-sunken border-line-strong',
-            )}
-          >
-            <Switch.Thumb
-              className={cn(
-                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                syncMihomo ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-              )}
+        <div className="space-y-2.5 py-2 border-t border-line-subtle">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="text-sm font-medium text-text">日志输出级别</div>
+              <p className="text-xs text-text-3 max-w-[68ch]">仅持久化警告和错误级别至本地历史数据。</p>
+            </div>
+            <SegmentedSwitch<LogLevel>
+              value={logLevel}
+              disabled={savingLevel}
+              onChange={(lv) => void handleLogLevelChange(lv)}
+              ariaLabel="日志级别"
+              options={LOG_LEVEL_OPTIONS}
             />
-          </Switch.Root>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs text-text-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={syncMihomo}
+              onChange={(e) => setSyncMihomo(e.target.checked)}
+              className="h-4 w-4 rounded border-line bg-sunken accent-accent cursor-pointer"
+            />
+            <span>同步修改 Mihomo 内存级别（仅当前运行时生效）</span>
+          </label>
         </div>
 
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">SQLite 数据库大小</dt>
+            <dt className="text-micro text-text-3">本地历史数据占用</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {typeof runtime?.db_size_bytes === 'number'
                 ? formatBytes(runtime.db_size_bytes)
@@ -309,10 +293,10 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
         pending={cleanupPending}
         error={cleanupError}
         confirmLabel="确认清理"
-        description="将按当前保留策略清理 SQLite 中的过期历史记录。"
+        description="将按当前保留策略清理本地历史数据中的过期记录。"
         impact="清理操作不可逆，当前活跃连接不受影响。"
         onConfirm={handleCleanup}
       />
-    </>
+    </div>
   );
 }

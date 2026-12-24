@@ -1,12 +1,16 @@
 import { forwardRef, type ButtonHTMLAttributes } from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
+import { Loader2 } from 'lucide-react';
 import { cn } from '../../lib/format';
 
 export const buttonVariants = cva(
-  'inline-flex items-center justify-center border font-medium whitespace-nowrap shrink-0 cursor-pointer select-none transition-colors duration-150 disabled:opacity-55 disabled:pointer-events-none',
+  'relative inline-flex items-center justify-center border font-medium whitespace-nowrap shrink-0 cursor-pointer select-none transition-colors duration-150 disabled:bg-sunken disabled:text-text-faint disabled:border-line-subtle disabled:cursor-not-allowed disabled:hover:bg-sunken disabled:hover:text-text-faint disabled:hover:border-line-subtle',
   {
     variants: {
       variant: {
+        /** Strictly reserved for the single primary Decide CTA per screen. */
+        solid:
+          'border-transparent bg-accent text-on-accent hover:bg-accent-hover',
         primary:
           'border-accent-border bg-accent-soft text-accent hover:border-accent hover:bg-selected',
         secondary:
@@ -17,7 +21,7 @@ export const buttonVariants = cva(
           'border-err-border bg-err-soft text-err hover:border-err hover:bg-err-soft/80',
       },
       size: {
-        xs: 'h-6 gap-1 rounded-sm px-2 text-micro',
+        xs: 'h-6 gap-1 rounded-sm px-2 text-xs',
         sm: 'h-8 gap-1.5 rounded-md px-2.5 text-xs',
         md: 'h-9 gap-1.5 rounded-lg px-3.5 text-xs',
       },
@@ -31,17 +35,43 @@ export const buttonVariants = cva(
 
 export interface ButtonProps
   extends ButtonHTMLAttributes<HTMLButtonElement>,
-    VariantProps<typeof buttonVariants> {}
+    VariantProps<typeof buttonVariants> {
+  /** Renders a centered spinner overlay while keeping children laid out (Zero-CLS). */
+  loading?: boolean;
+}
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, type = 'button', ...props }, ref) => {
+  ({ className, variant, size = 'sm', type = 'button', loading = false, disabled, children, ...props }, ref) => {
+    const innerGap = size === 'xs' ? 'gap-1' : 'gap-1.5';
+    const spinnerSize = size === 'xs' ? 'h-3 w-3' : 'h-3.5 w-3.5';
+
     return (
       <button
         ref={ref}
         type={type}
+        disabled={disabled || loading}
+        aria-busy={loading || undefined}
         className={cn(buttonVariants({ variant, size }), className)}
         {...props}
-      />
+      >
+        <span
+          className={cn(
+            'inline-flex items-center justify-center whitespace-nowrap',
+            innerGap,
+            loading && 'invisible',
+          )}
+        >
+          {children}
+        </span>
+        {loading && (
+          <span
+            className="pointer-events-none absolute inset-0 inline-flex items-center justify-center"
+            aria-hidden="true"
+          >
+            <Loader2 className={cn('animate-spin shrink-0', spinnerSize)} />
+          </span>
+        )}
+      </button>
     );
   },
 );

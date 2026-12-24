@@ -241,128 +241,126 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
             : '当前连接暂无 1s 静默采样数据'}
         </div>
       ) : (
-        <Tooltip.Provider delayDuration={80}>
-          <div className="relative flex h-14 w-full items-end gap-[2px] rounded-md bg-sunken/80 px-2 pt-3.5 pb-1.5 overflow-hidden">
-            {slots.map(({ index, slotStartMs, seg }) => {
-              const isMajorTick = index > 0 && index % 10 === 0;
-              if (!seg) {
-                return (
-                  <div
-                    key={`empty-${index}`}
-                    title={`${formatTimeShort(new Date(slotStartMs).toISOString())} · 无采样`}
-                    className={cn(
-                      'flex h-full flex-1 min-w-0 flex-col items-center justify-end',
-                      isMajorTick && 'border-l border-line-subtle/45',
-                    )}
-                    aria-hidden="true"
-                  >
-                    <span className="h-[2px] w-full rounded-full bg-line-subtle/60" />
-                  </div>
-                );
-              }
-
-              const risk = isGroup ? idleRiskLevel(seg.idle_ms) : 'none';
-              const hasDrop = seg.state === 'drop' || (seg.drop_count ?? 0) > 0;
-              const hasCliff = Boolean(seg.cliff_bucket || (seg.cliff_count ?? 0) > 0);
+        <div className="relative flex h-14 w-full items-end gap-[2px] rounded-md bg-sunken/80 px-2 pt-3.5 pb-1.5 overflow-hidden">
+          {slots.map(({ index, slotStartMs, seg }) => {
+            const isMajorTick = index > 0 && index % 10 === 0;
+            if (!seg) {
               return (
-                <Tooltip.Root key={`slot-${index}-${seg.ts}`}>
-                  <Tooltip.Trigger asChild>
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      aria-label={`${formatTimeShort(seg.ts)} ${STATE_LABEL[seg.state]}`}
-                      className={cn(
-                        'relative flex h-full flex-1 min-w-0 flex-col items-center justify-end rounded-[1px] cursor-pointer focus-visible:outline-none hover:bg-hover/50',
-                        isMajorTick && 'border-l border-line-subtle/45',
-                        risk === 'drift' && 'ring-1 ring-inset ring-drift-border/60',
-                        risk === 'warn' && 'ring-1 ring-inset ring-warn-border/50',
-                      )}
-                    >
-                      {isGroup && risk === 'drift' && !hasDrop && (
+                <div
+                  key={`empty-${index}`}
+                  title={`${formatTimeShort(new Date(slotStartMs).toISOString())} · 无采样`}
+                  className={cn(
+                    'flex h-full flex-1 min-w-0 flex-col items-center justify-end',
+                    isMajorTick && 'border-l border-line-subtle/45',
+                  )}
+                  aria-hidden="true"
+                >
+                  <span className="h-[2px] w-full rounded-full bg-line-subtle/60" />
+                </div>
+              );
+            }
+
+            const risk = isGroup ? idleRiskLevel(seg.idle_ms) : 'none';
+            const hasDrop = seg.state === 'drop' || (seg.drop_count ?? 0) > 0;
+            const hasCliff = Boolean(seg.cliff_bucket || (seg.cliff_count ?? 0) > 0);
+            return (
+              <Tooltip.Root key={`slot-${index}-${seg.ts}`} delayDuration={80}>
+                <Tooltip.Trigger asChild>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={`${formatTimeShort(seg.ts)} ${STATE_LABEL[seg.state]}`}
+                    className={cn(
+                      'relative flex h-full flex-1 min-w-0 flex-col items-center justify-end rounded-[1px] cursor-pointer focus-visible:outline-none hover:bg-hover/50',
+                      isMajorTick && 'border-l border-line-subtle/45',
+                      risk === 'drift' && 'ring-1 ring-inset ring-drift-border/60',
+                      risk === 'warn' && 'ring-1 ring-inset ring-warn-border/50',
+                    )}
+                  >
+                    {isGroup && risk === 'drift' && !hasDrop && (
+                      <span
+                        className="absolute -top-2.5 text-micro font-mono font-bold leading-none text-drift"
+                        aria-hidden="true"
+                      >
+                        !
+                      </span>
+                    )}
+                    {isGroup && risk === 'warn' && !hasDrop && (
+                      <span
+                        className="absolute -top-1 h-[2px] w-full bg-warn rounded-full"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {hasDrop && (
+                      <>
                         <span
-                          className="absolute -top-2.5 text-micro font-mono font-bold leading-none text-drift"
-                          aria-hidden="true"
-                        >
-                          !
-                        </span>
-                      )}
-                      {isGroup && risk === 'warn' && !hasDrop && (
-                        <span
-                          className="absolute -top-1 h-[2px] w-full bg-warn rounded-full"
+                          className="fail-cross absolute -top-0.5 text-drift scale-75 z-10"
                           aria-hidden="true"
                         />
-                      )}
-                      {hasDrop && (
-                        <>
-                          <span
-                            className="fail-cross absolute -top-0.5 text-drift scale-75 z-10"
-                            aria-hidden="true"
-                          />
-                          <span
-                            className={cn(
-                              'w-[2px] rounded-full mb-0.5',
-                              hasCliff ? 'h-[42%] bg-activity-drop' : 'h-[28%] bg-activity-drop/60',
-                            )}
-                            aria-hidden="true"
-                          />
-                        </>
-                      )}
-                      <span
-                        className={cn(
-                          'w-full rounded-[1px] transition-opacity',
-                          segmentBarClass(seg),
-                        )}
-                      />
-                    </button>
-                  </Tooltip.Trigger>
-                  <Tooltip.Portal>
-                    <Tooltip.Content
-                      sideOffset={6}
-                      className="z-popover rounded-md border border-line bg-overlay px-2.5 py-2 text-micro text-text shadow-float space-y-1 tabular-nums"
-                    >
-                      <div className="flex items-center justify-between gap-4 font-mono">
-                        <span className="text-text-2">{formatTimeShort(seg.ts)}</span>
                         <span
                           className={cn(
-                            'font-medium',
-                            hasDrop
-                              ? 'text-drift'
-                              : seg.state === 'upload'
-                                ? 'text-accent'
-                                : seg.state === 'download'
-                                  ? 'text-activity-download'
-                                  : 'text-text-3',
+                            'w-[2px] rounded-full mb-0.5',
+                            hasCliff ? 'h-[42%] bg-activity-drop' : 'h-[28%] bg-activity-drop/60',
                           )}
-                        >
-                          主导活动: {STATE_LABEL[seg.state]}
-                        </span>
-                      </div>
-                      <div className="text-text-2 font-mono">
-                        ↑ {formatBytes(seg.up_delta)} · ↓ {formatBytes(seg.down_delta)}
-                      </div>
-                      <div className="text-text-2 font-mono">
-                        {isGroup ? '最大静默' : '静默时长'}: {formatDuration(seg.idle_ms)}
-                      </div>
-                      {(hasDrop || seg.cliff_bucket) && (
-                        <div className="text-drift font-mono">
-                          关闭 {seg.drop_count ?? 1}
-                          {seg.cliff_count ? ` · 异常中断 ${seg.cliff_count}` : ''}
-                          {seg.cliff_bucket ? ` (${seg.cliff_bucket})` : ''}
-                        </div>
+                          aria-hidden="true"
+                        />
+                      </>
+                    )}
+                    <span
+                      className={cn(
+                        'w-full rounded-[1px] transition-opacity',
+                        segmentBarClass(seg),
                       )}
-                      {seg.tail_node && (
-                        <div className="text-text-3 font-mono max-w-[260px] break-all">
-                          末跳: {seg.tail_node}
-                        </div>
-                      )}
-                      <Tooltip.Arrow className="fill-line" />
-                    </Tooltip.Content>
-                  </Tooltip.Portal>
-                </Tooltip.Root>
-              );
-            })}
-          </div>
-        </Tooltip.Provider>
+                    />
+                  </button>
+                </Tooltip.Trigger>
+                <Tooltip.Portal>
+                  <Tooltip.Content
+                    sideOffset={6}
+                    className="z-popover rounded-md border border-line bg-overlay px-2.5 py-2 text-micro text-text shadow-float space-y-1 tabular-nums"
+                  >
+                    <div className="flex items-center justify-between gap-4 font-mono">
+                      <span className="text-text-2">{formatTimeShort(seg.ts)}</span>
+                      <span
+                        className={cn(
+                          'font-medium',
+                          hasDrop
+                            ? 'text-drift'
+                            : seg.state === 'upload'
+                              ? 'text-accent'
+                              : seg.state === 'download'
+                                ? 'text-activity-download'
+                                : 'text-text-3',
+                        )}
+                      >
+                        主导活动: {STATE_LABEL[seg.state]}
+                      </span>
+                    </div>
+                    <div className="text-text-2 font-mono">
+                      ↑ {formatBytes(seg.up_delta)} · ↓ {formatBytes(seg.down_delta)}
+                    </div>
+                    <div className="text-text-2 font-mono">
+                      {isGroup ? '最大静默' : '静默时长'}: {formatDuration(seg.idle_ms)}
+                    </div>
+                    {(hasDrop || seg.cliff_bucket) && (
+                      <div className="text-drift font-mono">
+                        关闭 {seg.drop_count ?? 1}
+                        {seg.cliff_count ? ` · 异常中断 ${seg.cliff_count}` : ''}
+                        {seg.cliff_bucket ? ` (${seg.cliff_bucket})` : ''}
+                      </div>
+                    )}
+                    {seg.tail_node && (
+                      <div className="text-text-3 font-mono max-w-[260px] break-all">
+                        末跳: {seg.tail_node}
+                      </div>
+                    )}
+                    <Tooltip.Arrow className="fill-line" />
+                  </Tooltip.Content>
+                </Tooltip.Portal>
+              </Tooltip.Root>
+            );
+          })}
+        </div>
       )}
 
       {/* Footer timestamps */}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ArrowDown, Copy, Download, Pause, Play, Trash2 } from 'lucide-react';
+import { ArrowDown, ChevronDown, ChevronRight, Copy, Download, Pause, Play, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { LogEnvelope, LogLevel } from '../types';
 import type { LogStreamStatus } from '../api';
@@ -121,10 +121,21 @@ export function LogStream({
 }: LogStreamProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
+
+  const toggleExpanded = (id: number) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const rowVirtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => entries[index]?.id ?? index,
     estimateSize: () => 30,
     overscan: 16,
   });
@@ -274,7 +285,7 @@ export function LogStream({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="relative h-[560px] overflow-y-auto overscroll-contain bg-sunken font-mono text-micro"
+        className="relative min-h-[340px] h-[clamp(360px,calc(100vh-290px),680px)] overflow-y-auto overscroll-contain bg-sunken font-mono text-micro"
       >
         {entries.length === 0 ? (
           <div className="flex h-full items-center justify-center text-xs text-text-3 font-sans">
@@ -290,9 +301,10 @@ export function LogStream({
           >
             {rowVirtualizer.getVirtualItems().map((virtualRow) => {
               const entry = entries[virtualRow.index];
+              const isExpanded = expandedIds.has(entry.id);
               return (
                 <div
-                  key={`${entry.id}-${virtualRow.index}`}
+                  key={entry.id}
                   data-index={virtualRow.index}
                   ref={rowVirtualizer.measureElement}
                   style={{
@@ -303,44 +315,85 @@ export function LogStream({
                     transform: `translateY(${virtualRow.start}px)`,
                   }}
                   className={cn(
-                    'flex items-start gap-2 border-b border-line-subtle/60 px-3 py-1.5 hover:bg-hover/60',
+                    'border-b border-line-subtle/60 px-3 py-1.5 hover:bg-hover/60',
                     entry.level === 'error' && 'bg-err-soft/25',
                     entry.level === 'warn' && 'bg-warn-soft/15',
+                    isExpanded && 'bg-overlay/70',
                   )}
                 >
-                  <span className="w-[64px] shrink-0 text-text-faint tabular-nums">
-                    {formatTimeShort(entry.ts)}
-                  </span>
-                  <span
-                    className={cn(
-                      'inline-flex h-4 w-[48px] shrink-0 items-center justify-center rounded-sm border text-micro uppercase',
-                      LEVEL_BADGE[entry.level] ?? LEVEL_BADGE.info,
-                    )}
+                  <div
+                    className="flex items-start gap-2 cursor-pointer"
+                    onClick={() => {
+                      if (window.getSelection()?.toString()) return;
+                      toggleExpanded(entry.id);
+                    }}
                   >
-                    {entry.level}
-                  </span>
-                  <span className="w-[74px] shrink-0 text-text-3 cjk-truncate">
-                    {entry.source}
-                  </span>
-                  <span className="min-w-0 flex-1 break-all text-text-2 leading-relaxed">
-                    {renderInteractiveMessage(entry.message, onClickHost)}
-                    {entry.group &&
-                      (onClickGroup ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onClickGroup(entry.group!);
-                          }}
-                          title={`在路由页查看策略组 ${entry.group}`}
-                          className="ml-2 text-accent hover:underline underline-offset-2 cursor-pointer"
-                        >
-                          [{entry.group}]
-                        </button>
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      aria-label={isExpanded ? '收起日志详情' : '展开日志详情'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleExpanded(entry.id);
+                      }}
+                      className="mt-0.5 shrink-0 text-text-faint hover:text-text cursor-pointer"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="h-3 w-3" />
                       ) : (
-                        <span className="ml-2 text-accent">[{entry.group}]</span>
-                      ))}
-                  </span>
+                        <ChevronRight className="h-3 w-3" />
+                      )}
+                    </button>
+                    <span className="w-[64px] shrink-0 text-text-faint tabular-nums">
+                      {formatTimeShort(entry.ts)}
+                    </span>
+                    <span
+                      className={cn(
+                        'inline-flex h-4 w-[48px] shrink-0 items-center justify-center rounded-sm border text-micro uppercase',
+                        LEVEL_BADGE[entry.level] ?? LEVEL_BADGE.info,
+                      )}
+                    >
+                      {entry.level}
+                    </span>
+                    <span className="w-[74px] shrink-0 text-text-3 cjk-truncate">
+                      {entry.source}
+                    </span>
+                    <span className="min-w-0 flex-1 break-all text-text-2 leading-relaxed">
+                      {renderInteractiveMessage(entry.message, onClickHost)}
+                      {entry.group &&
+                        (onClickGroup ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onClickGroup(entry.group!);
+                            }}
+                            title={`在路由页查看策略组 ${entry.group}`}
+                            className="ml-2 text-accent hover:underline underline-offset-2 cursor-pointer"
+                          >
+                            [{entry.group}]
+                          </button>
+                        ) : (
+                          <span className="ml-2 text-accent">[{entry.group}]</span>
+                        ))}
+                    </span>
+                  </div>
+                  {isExpanded && (
+                    <div className="mt-1.5 ml-5 rounded-md bg-canvas/80 px-2.5 py-2 space-y-1 text-micro text-text-3">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <span className="tabular-nums">时间：{entry.ts}</span>
+                        <span>来源：{entry.source}</span>
+                        {entry.trace_id && <span>trace_id：{entry.trace_id}</span>}
+                        {entry.conn_id && <span>conn_id：{entry.conn_id}</span>}
+                        {entry.group && <span>策略组：{entry.group}</span>}
+                      </div>
+                      {entry.fields && Object.keys(entry.fields).length > 0 && (
+                        <pre className="whitespace-pre-wrap break-all font-mono text-text-2 leading-relaxed">
+                          {JSON.stringify(entry.fields, null, 2)}
+                        </pre>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

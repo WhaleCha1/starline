@@ -89,7 +89,7 @@ export function ImportClashDialog({
         activate: isFirstProfile,
       });
       if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
-        toast.warning('已导入配置：检测到 JS 脚本覆写并已安全拦截');
+        toast.warning('已导入配置：检测到自动化脚本并已安全拦截');
       } else {
         toast.success(`已导入「${res.profile.name}」`);
       }
@@ -123,8 +123,8 @@ export function ImportClashDialog({
             </Dialog.Close>
           </div>
 
-          <p className="text-xs text-text-3 leading-relaxed">
-            打开后会自动定位本机 Clash Verge 默认目录并优先导入当前生效配置，也可直接选择本地 YAML 文件。若包含不兼容的 JS 脚本覆写将自动跳过并给出清单提醒。
+          <p className="text-xs text-text-3 leading-relaxed max-w-[68ch]">
+            打开后会自动定位本机 Clash Verge 默认目录并优先导入当前生效配置，也可直接选择本地配置文件。若包含不兼容的自动化脚本将自动跳过并给出清单提醒。
           </p>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -195,12 +195,11 @@ export function ImportClashDialog({
               取消
             </Button>
             <Button
-              variant="primary"
+              variant="solid"
               size="sm"
-              disabled={pending}
+              loading={pending}
               onClick={() => void handleImportClash()}
             >
-              {pending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               开始导入
             </Button>
           </div>

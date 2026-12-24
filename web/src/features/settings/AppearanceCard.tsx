@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Monitor,
   Moon,
+  Palette,
   Sparkles,
   Sun,
 } from 'lucide-react';
@@ -66,13 +67,13 @@ export function AppearanceCard({
   }, []);
 
   return (
-    <>
+    <div id="appearance" className="space-y-4 scroll-mt-16">
       <Panel padding="md" className="h-auto space-y-4">
         <PanelHeader
-          icon={<Monitor className="h-4 w-4" />}
+          icon={<Palette className="h-4 w-4" />}
           title="界面与专业模式"
           actions={
-            <Button variant="secondary" size="xs" onClick={onOpenWizard} className="h-7 px-2.5">
+            <Button variant="secondary" size="xs" onClick={onOpenWizard} className="h-7 px-2.5 text-xs">
               <Sparkles className="h-3 w-3 text-accent" />
               重开首次向导
             </Button>
@@ -80,10 +81,7 @@ export function AppearanceCard({
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div>
-            <div className="text-sm font-medium text-text">主题</div>
-            <div className="text-xs text-text-3">深邃星图暗色 / 晨光纸感亮色双主题。</div>
-          </div>
+          <div className="text-sm font-medium text-text">主题</div>
           <SegmentedSwitch<ThemeMode>
             value={theme}
             onChange={onThemeChange}
@@ -107,15 +105,21 @@ export function AppearanceCard({
                   </span>
                 ),
               },
+              {
+                value: 'system',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Monitor className="h-3.5 w-3.5" />
+                    跟随系统
+                  </span>
+                ),
+              },
             ]}
           />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div>
-            <div className="text-sm font-medium text-text">信息密度</div>
-            <div className="text-xs text-text-3">调整表格行高、卡片内边距与栅格间距。</div>
-          </div>
+          <div className="text-sm font-medium text-text">信息密度</div>
           <SegmentedSwitch<DensityMode>
             value={density}
             onChange={onDensityChange}
@@ -128,13 +132,13 @@ export function AppearanceCard({
         </div>
 
         <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div className="space-y-0.5 min-w-0">
+          <div className="space-y-0.5 min-w-0 flex-1">
             <div className="text-sm font-medium text-text">开机静默自启</div>
-            <div className="text-xs text-text-3">
+            <p className="text-xs text-text-3 max-w-[68ch]">
               {launchAtLoginSupported
-                ? '登录系统后静默启动至托盘，不弹出主窗口，无需管理员权限。'
+                ? '登录系统后静默启动至托盘，无需管理员权限。'
                 : '当前平台不支持开机自启设置。'}
-            </div>
+            </p>
           </div>
           <Switch.Root
             checked={launchAtLogin}
@@ -163,11 +167,11 @@ export function AppearanceCard({
         </div>
 
         <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div className="space-y-0.5 min-w-0">
+          <div className="space-y-0.5 min-w-0 flex-1">
             <div className="text-sm font-medium text-text">专业视图模式</div>
-            <div className="text-xs text-text-3">
-              默认保持简洁 5 页导航；开启后解锁侧栏折叠「专业视图」分组，直达独立 <code className="font-mono">路由 (/routing)</code> 与 <code className="font-mono">规则 (/rules)</code> 页面。
-            </div>
+            <p className="text-xs text-text-3 max-w-[68ch]">
+              开启后解锁侧栏「专业视图」分组，直达独立路由与规则页面。
+            </p>
           </div>
           <Switch.Root
             checked={proMode}
@@ -194,13 +198,9 @@ export function AppearanceCard({
         <PanelHeader
           icon={<ExternalLink className="h-4 w-4" />}
           title="高级工具与外链"
-          subtitle="低频进阶调试入口（也可随时按 Ctrl+K 呼出）"
         />
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3 text-xs">
-          <div>
-            <div className="font-medium text-text">Zashboard 外部控制台</div>
-            <div className="text-micro text-text-3">第三方 Web 仪表盘，仅按需新标签打开。</div>
-          </div>
+          <div className="font-medium text-text">Zashboard 外部控制台</div>
           <a
             href={zashboardUrl}
             target="_blank"
@@ -237,6 +237,6 @@ export function AppearanceCard({
           </div>
         )}
       </Panel>
-    </>
+    </div>
   );
 }

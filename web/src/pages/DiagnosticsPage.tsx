@@ -355,7 +355,7 @@ export function DiagnosticsPage({
                   </div>
                 )}
                 {n.chain_head && n.chain_head !== n.name && (
-                  <div className="text-micro text-text-3 cjk-truncate">{n.chain_head}</div>
+                  <div className="text-xs text-text-3 cjk-truncate">{n.chain_head}</div>
                 )}
               </div>
             </div>
@@ -580,8 +580,10 @@ export function DiagnosticsPage({
           />
 
           {/* Node Reliability Table */}
-          <Panel padding="md" className="h-auto space-y-3">
+          <Panel padding="none" className="h-auto overflow-hidden">
             <PanelHeader
+              bordered
+              padded
               icon={<ShieldCheck className="h-4 w-4" />}
               title="节点可靠性"
               meta={
@@ -607,6 +609,7 @@ export function DiagnosticsPage({
                 </Button>
               }
               maxHeightClass="max-h-[420px]"
+              className="border-0 rounded-none"
             />
           </Panel>
         </div>

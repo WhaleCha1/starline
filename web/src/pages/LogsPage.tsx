@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Filter, Search } from 'lucide-react';
 import { api, LogStream as SseLogStream, type LogStreamStatus } from '../api';
 import type { LogEnvelope, LogLevel } from '../types';
-import { Badge, Button, Panel } from '../components/ui';
+import { Badge, Button, Panel, Select } from '../components/ui';
 import { LogStream } from '../components/LogStream';
 
 const REJECT_NOISE_RE = /\[REJECT\]|\bREJECT\b/i;
@@ -196,31 +196,23 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         padding="sm"
         className="h-auto flex-row flex-wrap items-center gap-2.5"
       >
-        <select
+        <Select
           value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value)}
-          aria-label="来源筛选"
-          className="h-8 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text"
-        >
-          {SOURCE_OPTIONS.map((o) => (
-            <option key={o.value || 'all'} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
+          onValueChange={setSourceFilter}
+          options={SOURCE_OPTIONS}
+          ariaLabel="来源筛选"
+          size="md"
+          className="min-w-[120px] font-mono"
+        />
 
-        <select
+        <Select
           value={levelFilter}
-          onChange={(e) => setLevelFilter(e.target.value as '' | LogLevel)}
-          aria-label="级别筛选"
-          className="h-8 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text"
-        >
-          {LEVEL_OPTIONS.map((o) => (
-            <option key={o.value || 'all'} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
+          onValueChange={(v) => setLevelFilter(v as '' | LogLevel)}
+          options={LEVEL_OPTIONS}
+          ariaLabel="级别筛选"
+          size="md"
+          className="min-w-[116px] font-mono"
+        />
 
         <div className="relative flex-1 min-w-[200px] max-w-[380px]">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />

@@ -28,7 +28,6 @@ import type {
 import { usePreferences } from './lib/preferences';
 import { formatTimeShort, formatUptime } from './lib/format';
 import {
-  Badge,
   Button,
   CommandPalette,
   ConfirmAction,
@@ -138,6 +137,7 @@ function WorkspaceShell() {
   const nowMs = useNowTicker(1000);
   const {
     theme,
+    effectiveTheme,
     density,
     sidebarCollapsed,
     setTheme,
@@ -206,7 +206,7 @@ function WorkspaceShell() {
   // Global keyboard shortcuts: Ctrl/Cmd+K command palette, Ctrl/Cmd+B sidebar toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -377,7 +377,10 @@ function WorkspaceShell() {
         toast.success(enable ? '系统代理已开启' : '系统代理已关闭并还原网络');
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换系统代理失败：${msg}`, { duration: Infinity });
+        toast.error(`切换系统代理失败：${msg}`, {
+          duration: Infinity,
+          action: { label: '重试', onClick: () => void handleToggleSysProxy(enable) },
+        });
       } finally {
         if (mountedRef.current) setSysProxyPending(false);
       }
@@ -395,6 +398,7 @@ function WorkspaceShell() {
     } catch (err) {
       toast.error(`恢复网络失败：${err instanceof Error ? err.message : String(err)}`, {
         duration: Infinity,
+        action: { label: '重试', onClick: () => void handleRecoverSysProxy() },
       });
     } finally {
       if (mountedRef.current) setSysProxyPending(false);
@@ -432,7 +436,10 @@ function WorkspaceShell() {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换 TUN 模式失败：${msg}`, { duration: Infinity });
+        toast.error(`切换 TUN 模式失败：${msg}`, {
+          duration: Infinity,
+          action: { label: '重试', onClick: () => void handleToggleTun(enabled) },
+        });
       } finally {
         if (mountedRef.current) setTunPending(false);
       }
@@ -453,6 +460,7 @@ function WorkspaceShell() {
       }
       toast.error(`启动内核失败：${err instanceof Error ? err.message : String(err)}`, {
         duration: Infinity,
+        action: { label: '重试', onClick: () => void handleStartKernel() },
       });
     }
   }, [handleRefresh, handleOpenPortConflict]);
@@ -470,7 +478,10 @@ function WorkspaceShell() {
         toast.success(`运行模式已切换为 ${res.mode}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`切换模式失败：${msg}`, { duration: Infinity });
+        toast.error(`切换模式失败：${msg}`, {
+          duration: Infinity,
+          action: { label: '重试', onClick: () => void handleModeChange(nextMode) },
+        });
       } finally {
         if (mountedRef.current) setModePending(false);
       }
@@ -757,10 +768,7 @@ function WorkspaceShell() {
                 Starline {health?.version ?? '—'} · 采样 {health?.sample_count ?? 0} · 运行{' '}
                 {formatUptime(health?.uptime_s)}
               </span>
-              <span className="inline-flex items-center gap-2">
-                <Badge tone="neutral" mono size="xs">
-                  {mixedProxyUrl.replace(/^https?:\/\//, '')}
-                </Badge>
+              <span>
                 {lastSyncMs > 0
                   ? `同步 ${formatTimeShort(new Date(lastSyncMs).toISOString())}`
                   : '等待同步'}
@@ -824,7 +832,7 @@ function WorkspaceShell() {
         onNavigate={(path) => navigate(path)}
         onModeChange={(m) => void handleModeChange(m)}
         onToggleSidebar={toggleSidebar}
-        onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        onToggleTheme={() => setTheme(effectiveTheme === 'dark' ? 'light' : 'dark')}
         proxyUrl={mixedProxyUrl}
         zashboardUrl={zashboardUrl}
       />
@@ -832,7 +840,8 @@ function WorkspaceShell() {
       {/* Sonner Toasts */}
       <Toaster
         position="bottom-right"
-        theme={theme}
+        theme={effectiveTheme}
+        closeButton
         toastOptions={{
           style: {
             background: 'var(--toast-bg)',

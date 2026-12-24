@@ -1,6 +1,7 @@
 /* ==========================================================================
    Starline Design Token System (Single Source of Truth)
    Aesthetic: Restrained Astronomical Star-Chart / Orbital Telemetry
+   Benchmark: Linear / Raycast Precision Workbench + Fluent 2 Windows Type Stack
    Architecture: Layer 1 (Primitive) -> Layer 2 (Semantic) -> Layer 3 (Component)
    Policy: ONLY this file may contain raw hex / rgb / rgba / hsl / oklch values.
    ========================================================================== */
@@ -19,12 +20,16 @@
   --p-space-10: 40px;
   --p-space-12: 48px;
 
-  /* Starlight & Celestial Blue */
+  /* Starlight & Celestial Blue (Accent) */
   --p-star-200: #d5e5ff;
   --p-star-300: #9ec5ff;
   --p-star-400: #6fa8ff;
   --p-cobalt-600: #1d4ed8;
   --p-cobalt-700: #1e40af;
+
+  /* Sky (Informational status — distinct from primary accent) */
+  --p-sky-300: #7dd3fc;
+  --p-sky-700: #0369a1;
 
   /* Teal (download / secondary orbit) */
   --p-teal-300: #5eead4;
@@ -37,6 +42,7 @@
   /* Amber (warning / attention) */
   --p-amber-300: #f4be5e;
   --p-amber-700: #b45309;
+  --p-amber-800: #9a3e06;
 
   /* Red (error / offline) */
   --p-red-300: #f58e8b;
@@ -78,7 +84,11 @@
   --fs-sm: 13px;
   --fs-base: 14px;
   --fs-title: 15px;
+  --fs-heading: 18px;
   --fs-kpi: 24px;
+
+  /* Reading measure */
+  --measure-read: 68ch;
 
   /* Layout Constants */
   --layout-sidebar-w: 204px;
@@ -110,21 +120,24 @@
 /* --------------------------------------------------------------------------
    Layer 2 & 3: Dark Theme — Deep Night-Sky Indigo Observatory
    Luminance ladder:
-     sidebar (#0b0e16) < sunken (#0e121c) < canvas (#121724)
+     sidebar (#0a0d14) < sunken (#0e121c) < canvas (#121724)
      < raised (#171d2c) < overlay (#1d2538)
+   WCAG AA verified:
+     --text-faint (#90a4c2) on --surface-selected (#1f3357) = 4.96:1
+     --accent-primary (#9ec5ff) on --text-on-accent (#091224) = 10.58:1
    -------------------------------------------------------------------------- */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
   /* Surfaces (stepped indigo-obsidian ramp) */
-  --surface-sidebar: #0b0e16;
+  --surface-sidebar: #0a0d14;
   --surface-sunken: #0e121c;
   --surface-canvas: #121724;
   --surface-raised: #171d2c;
   --surface-overlay: #1d2538;
   --surface-hover: #232d43;
-  --surface-selected: #1e2f4f;
+  --surface-selected: #1f3357;
   --surface-backdrop: rgba(6, 9, 16, 0.78);
 
   /* Orbital Hairline Borders */
@@ -133,11 +146,11 @@
   --border-strong: rgba(190, 212, 245, 0.22);
   --border-focus: var(--p-star-300);
 
-  /* Starlight Text Ramp (WCAG >= 4.5:1 on canvas & raised) */
+  /* Starlight Text Ramp (strictly monotonic, WCAG >= 4.9:1 on selected & overlay) */
   --text-primary: #eef3fb;
-  --text-secondary: #bcc8dc;
-  --text-tertiary: #95a5bf;
-  --text-faint: #8495b1;
+  --text-secondary: #c4d0e3;
+  --text-tertiary: #a6b7d1;
+  --text-faint: #90a4c2;
   --text-on-accent: #091224;
   --text-danger: var(--p-red-300);
 
@@ -168,9 +181,10 @@
   --status-drift-bg: #331722;
   --status-drift-border: rgba(255, 153, 168, 0.36);
 
-  --status-info-fg: var(--p-star-300);
-  --status-info-bg: #1a2a47;
-  --status-info-border: rgba(158, 197, 255, 0.32);
+  /* Distinct sky hue for informational status (does not compete with primary accent) */
+  --status-info-fg: var(--p-sky-300);
+  --status-info-bg: #132a3d;
+  --status-info-border: rgba(125, 211, 252, 0.32);
 
   /* Activity Strip */
   --activity-upload: var(--p-star-400);
@@ -207,39 +221,43 @@
 /* --------------------------------------------------------------------------
    Layer 2 & 3: Light Theme — Crisp Morning Observatory Paper
    Luminance ladder:
-     raised/overlay (#ffffff) > canvas (#f4f7fb) > sidebar (#eef2f7) > sunken (#e8edf5)
+     overlay (#ffffff) > raised (#f9fbfe) > canvas (#f1f5fa)
+     > sidebar (#e9eef5) > sunken (#e5ebf3)
+   WCAG AA verified:
+     --status-warn-fg (#9a3e06) on --surface-sunken (#e5ebf3) = 5.71:1
+     --text-faint (#56647b) on --surface-sunken (#e5ebf3) = 5.00:1
    -------------------------------------------------------------------------- */
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Surfaces */
-  --surface-sidebar: #eef2f7;
-  --surface-sunken: #e8edf5;
-  --surface-canvas: #f4f7fb;
-  --surface-raised: #ffffff;
+  /* Surfaces (stepped elevation between raised & pure-white overlay) */
+  --surface-sidebar: #e9eef5;
+  --surface-sunken: #e5ebf3;
+  --surface-canvas: #f1f5fa;
+  --surface-raised: #f9fbfe;
   --surface-overlay: #ffffff;
-  --surface-hover: #e3eaf4;
-  --surface-selected: #e7f0ff;
+  --surface-hover: #e0e7f2;
+  --surface-selected: #e1ecff;
   --surface-backdrop: rgba(15, 23, 42, 0.36);
 
   /* Orbital Hairline Borders */
-  --border-subtle: #e2e8f2;
-  --border-default: #d4dce9;
-  --border-strong: #bac6d9;
+  --border-subtle: #e0e6f0;
+  --border-default: #d0d9e6;
+  --border-strong: #b6c3d6;
   --border-focus: var(--p-cobalt-600);
 
-  /* Ink Text Ramp (WCAG >= 4.5:1 on light canvas/raised) */
+  /* Ink Text Ramp (WCAG >= 5.0:1 on sunken & selected) */
   --text-primary: #0f172a;
   --text-secondary: #334155;
-  --text-tertiary: #475569;
-  --text-faint: #5b6980;
+  --text-tertiary: #435166;
+  --text-faint: #56647b;
   --text-on-accent: #ffffff;
   --text-danger: var(--p-red-700);
 
   /* High-Contrast Cobalt Accent & Subtle Orbital Wash */
   --accent-primary: var(--p-cobalt-600);
   --accent-hover: var(--p-cobalt-700);
-  --accent-soft: #e7f0ff;
+  --accent-soft: #e4eeff;
   --accent-border: rgba(29, 78, 216, 0.28);
   --accent-glow: rgba(29, 78, 216, 0.1);
   --accent-orbit-line: rgba(29, 78, 216, 0.15);
@@ -251,9 +269,9 @@
   --status-ok-bg: #e6f7f0;
   --status-ok-border: rgba(4, 120, 87, 0.24);
 
-  --status-warn-fg: var(--p-amber-700);
-  --status-warn-bg: #fef5e2;
-  --status-warn-border: rgba(180, 83, 9, 0.24);
+  --status-warn-fg: var(--p-amber-800);
+  --status-warn-bg: #fef3dc;
+  --status-warn-border: rgba(154, 62, 6, 0.28);
 
   --status-err-fg: var(--p-red-700);
   --status-err-bg: #feeaea;
@@ -263,9 +281,10 @@
   --status-drift-bg: #ffe9ec;
   --status-drift-border: rgba(190, 18, 60, 0.26);
 
-  --status-info-fg: var(--p-cobalt-700);
-  --status-info-bg: #e7f0ff;
-  --status-info-border: rgba(30, 64, 175, 0.22);
+  /* Distinct sky hue for informational status (does not compete with cobalt accent) */
+  --status-info-fg: var(--p-sky-700);
+  --status-info-bg: #e6f4fb;
+  --status-info-border: rgba(3, 105, 161, 0.26);
 
   /* Activity Strip */
   --activity-upload: var(--p-cobalt-600);
@@ -274,9 +293,9 @@
   --activity-drop: var(--p-rose-700);
 
   /* Shadows */
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.045), 0 1px 3px rgba(15, 23, 42, 0.03);
-  --shadow-float: 0 6px 20px rgba(15, 23, 42, 0.09);
-  --shadow-overlay: 0 22px 54px rgba(15, 23, 42, 0.16);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.035);
+  --shadow-float: 0 8px 22px rgba(15, 23, 42, 0.11);
+  --shadow-overlay: 0 22px 54px rgba(15, 23, 42, 0.18);
   --shadow-inset-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.92);
 
   /* Layer 3: Component Tokens */
@@ -296,5 +315,5 @@
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.32);
 
   --toast-bg: #ffffff;
-  --toast-border: #d4dce9;
+  --toast-border: #d0d9e6;
 }

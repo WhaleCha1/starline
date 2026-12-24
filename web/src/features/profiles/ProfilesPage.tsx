@@ -29,6 +29,7 @@ export function ProfilesPage({
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<'activate' | 'refresh' | 'delete' | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProfileItem | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -36,6 +37,7 @@ export function ProfilesPage({
 
   const handleActivate = async (p: ProfileItem) => {
     setBusyId(p.id);
+    setBusyAction('activate');
     try {
       const res = await api.activateProfile(p.id);
       if (res.reload_error) {
@@ -54,11 +56,13 @@ export function ProfilesPage({
       toast.error(`激活失败：${msg}`, { duration: Infinity });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
     }
   };
 
   const handleRefreshProfile = async (p: ProfileItem) => {
     setBusyId(p.id);
+    setBusyAction('refresh');
     try {
       const res = await api.refreshProfile(p.id);
       if (res.reload_error) {
@@ -77,6 +81,7 @@ export function ProfilesPage({
       toast.error(`更新失败：${msg}`, { duration: Infinity });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
     }
   };
 
@@ -173,6 +178,7 @@ export function ProfilesPage({
               key={p.id}
               profile={p}
               busy={busyId === p.id}
+              busyAction={busyId === p.id ? busyAction : null}
               onActivate={(item) => void handleActivate(item)}
               onRefresh={(item) => void handleRefreshProfile(item)}
               onEditOverrides={setOverrideTarget}

@@ -145,7 +145,7 @@ export function Topbar({
           {onToggleSysProxy && (
             <div
               className={cn(
-                'inline-flex items-center gap-2 h-7 rounded-full border px-2.5 text-micro font-medium transition-colors',
+                'inline-flex items-center gap-2 h-7 rounded-md border px-2 text-xs font-medium transition-colors',
                 isSelfActive
                   ? 'border-accent-border bg-accent-soft text-accent'
                   : isExternalActive
@@ -181,7 +181,7 @@ export function Topbar({
               <span className="whitespace-nowrap hidden sm:inline">
                 {isExternalActive ? '其他代理' : '系统代理'}
               </span>
-              <span className="whitespace-nowrap font-mono tabular-nums">
+              <span className="whitespace-nowrap font-mono text-micro tabular-nums">
                 {isSelfActive ? '开' : isExternalActive ? (sysProxyServer ? sysProxyServer.split(':').pop() || '外' : '外') : '关'}
               </span>
               <Switch.Root
@@ -195,21 +195,26 @@ export function Topbar({
                       ? '接管系统代理'
                       : '开启系统代理'
                 }
-                className={cn(
-                  'relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:cursor-not-allowed',
-                  isSelfActive
-                    ? 'bg-accent border-accent-border'
-                    : 'bg-sunken border-line-strong',
-                )}
+                className="relative inline-flex h-6 w-8 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent disabled:cursor-not-allowed"
               >
-                <Switch.Thumb
+                <span
+                  aria-hidden="true"
                   className={cn(
-                    'block h-2.5 w-2.5 rounded-full shadow-card transition-transform',
+                    'inline-flex h-4 w-7 items-center rounded-full border transition-colors',
                     isSelfActive
-                      ? 'translate-x-[14px] bg-on-accent'
-                      : 'translate-x-[2px] bg-text-3',
+                      ? 'bg-accent border-accent-border'
+                      : 'bg-sunken border-line-strong',
                   )}
-                />
+                >
+                  <Switch.Thumb
+                    className={cn(
+                      'block h-2.5 w-2.5 rounded-full shadow-card transition-transform',
+                      isSelfActive
+                        ? 'translate-x-[14px] bg-on-accent'
+                        : 'translate-x-[2px] bg-text-3',
+                    )}
+                  />
+                </span>
               </Switch.Root>
             </div>
           )}

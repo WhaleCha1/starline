@@ -84,7 +84,11 @@
   --text-sm: var(--fs-sm);
   --text-base: var(--fs-base);
   --text-title: var(--fs-title);
+  --text-heading: var(--fs-heading);
   --text-kpi: var(--fs-kpi);
+
+  /* Reading measure */
+  --container-read: var(--measure-read);
 }
 
 @utility z-base {
@@ -129,8 +133,9 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* CJK labels rely on font weight & tone contrast, never positive letter-spacing */
 .cjk-label {
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
 }
 
 /* CJK-safe single-line clip (avoids slicing tall strokes).
@@ -266,10 +271,12 @@ body {
   );
 }
 
-/* Single crisp :focus-visible ring */
-:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
+/* Single crisp :focus-visible ring (placed in @layer base so utilities like focus-visible:outline-none win) */
+@layer base {
+  :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+  }
 }
 
 /* Minimal scrollbar */

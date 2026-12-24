@@ -90,7 +90,7 @@ export function ChainBreadcrumb({
                   setExpanded(true);
                 }}
                 aria-label={`展开完整代理链（${hops.length} 跳）`}
-                className="inline-flex items-center rounded-sm bg-sunken border border-line-subtle px-1 font-mono text-text-3 hover:text-text hover:border-line-strong cursor-pointer shrink-0"
+                className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-sm bg-sunken border border-line-subtle px-1.5 font-mono text-text-3 hover:text-text hover:border-line-strong cursor-pointer shrink-0"
               >
                 …
               </button>
@@ -125,19 +125,17 @@ export function ChainBreadcrumb({
   if (!canCollapse) return content;
 
   return (
-    <Tooltip.Provider delayDuration={240}>
-      <Tooltip.Root>
-        <Tooltip.Trigger asChild>{content}</Tooltip.Trigger>
-        <Tooltip.Portal>
-          <Tooltip.Content
-            sideOffset={6}
-            className="z-popover max-w-[420px] rounded-md border border-line bg-overlay px-2.5 py-1.5 font-mono text-micro text-text shadow-float break-all"
-          >
-            {fullText}
-            <Tooltip.Arrow className="fill-line" />
-          </Tooltip.Content>
-        </Tooltip.Portal>
-      </Tooltip.Root>
-    </Tooltip.Provider>
+    <Tooltip.Root delayDuration={240}>
+      <Tooltip.Trigger asChild>{content}</Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content
+          sideOffset={6}
+          className="z-popover max-w-[420px] rounded-md border border-line bg-overlay px-2.5 py-1.5 font-mono text-micro text-text shadow-float break-all"
+        >
+          {fullText}
+          <Tooltip.Arrow className="fill-line" />
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }

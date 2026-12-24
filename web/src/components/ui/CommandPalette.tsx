@@ -2,21 +2,18 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Command } from 'cmdk';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
-  Activity,
-  BookOpen,
-  ExternalLink,
-  FileCode2,
   GitBranch,
   Home,
   Layers,
   ListFilter,
   PanelLeft,
-  ScrollText,
+  Rss,
   Search,
   Settings,
   Stethoscope,
   SunMoon,
   Terminal,
+  ExternalLink,
 } from 'lucide-react';
 import type { ProxyMode } from '../../types';
 import { cn } from '../../lib/format';
@@ -46,16 +43,13 @@ export interface CommandPaletteProps {
 }
 
 const NAV_COMMANDS = [
-  { path: '/', label: '概览 · 今日状态与快捷检测', keywords: ['home', 'overview', 'dashboard', 'status'], icon: Home },
-  { path: '/proxies', label: '代理 · 策略组与节点', keywords: ['proxy', 'group', 'node', 'delay'], icon: Layers },
-  { path: '/routing', label: '路由 · Live Routing Flow', keywords: ['route', 'flow', 'topology'], icon: GitBranch },
-  { path: '/rules', label: '规则 · 路由模拟与列表', keywords: ['rule', 'match', 'simulate'], icon: ListFilter },
-  { path: '/connections', label: '连接 · 活跃与历史会话', keywords: ['conn', 'session', 'kill'], icon: Activity },
-  { path: '/diagnostics', label: '诊断 · 悬崖与保活探测', keywords: ['diag', 'cliff', 'probe', 'histogram'], icon: Stethoscope },
-  { path: '/logs', label: '日志 · SSE 实时日志流', keywords: ['log', 'stream', 'sse'], icon: ScrollText },
-  { path: '/config', label: '配置 · 校验与不变量体检', keywords: ['config', 'check', 'validate'], icon: FileCode2 },
-  { path: '/settings', label: '设置 · 主题密度与偏好', keywords: ['setting', 'theme', 'density'], icon: Settings },
-  { path: '/guide', label: '使用指南 · 引导与术语表', keywords: ['guide', 'help', 'onboarding', 'shortcut'], icon: BookOpen },
+  { path: '/', label: '首页 · 运行状态与常用线路', keywords: ['home', 'overview', 'dashboard', 'status'], icon: Home },
+  { path: '/proxies', label: '线路 · 策略组与节点切换', keywords: ['proxy', 'group', 'node', 'delay'], icon: Layers },
+  { path: '/profiles', label: '订阅 · 多源订阅与覆写', keywords: ['profile', 'subscription', 'sub', 'import', 'override'], icon: Rss },
+  { path: '/diagnostics', label: '诊断 · 断连、连接、规则与日志', keywords: ['diag', 'cliff', 'probe', 'histogram', 'connections', 'logs', 'rules'], icon: Stethoscope },
+  { path: '/settings', label: '设置 · 内核、TUN、阈值与外观', keywords: ['setting', 'theme', 'density', 'guide', 'config', 'tun'], icon: Settings },
+  { path: '/routing', label: '路由 · 实时流向拓扑（专业视图）', keywords: ['route', 'flow', 'topology'], icon: GitBranch },
+  { path: '/rules', label: '规则 · 独立规则模拟与列表（专业视图）', keywords: ['rule', 'match', 'simulate'], icon: ListFilter },
 ] as const;
 
 export function CommandPalette({
@@ -102,7 +96,7 @@ export function CommandPalette({
         >
           <Dialog.Title className="sr-only">命令面板</Dialog.Title>
           <Command label="全局命令面板" className="flex flex-col">
-            <div className="flex items-center gap-2 border-b border-line px-3 h-11">
+            <div className="flex items-center gap-2 border border-transparent border-b-line px-3 h-11 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-inset focus-within:ring-focus">
               <Search className="h-4 w-4 text-text-3 shrink-0" />
               <Command.Input
                 value={search}
@@ -115,7 +109,7 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            <Command.List className="max-h-[380px] overflow-y-auto p-2 space-y-2">
+            <Command.List className="max-h-[380px] overflow-y-auto overscroll-contain p-2 space-y-2">
               <Command.Empty className="py-8 text-center text-xs text-text-3">
                 未找到匹配的命令
               </Command.Empty>
@@ -237,7 +231,7 @@ export function CommandPalette({
                     className={itemClass}
                   >
                     <SunMoon className="h-4 w-4 text-text-3 shrink-0" />
-                    <span className="flex-1">切换暗色 / 亮色主题（Beta）</span>
+                    <span className="flex-1">切换暗色 / 亮色主题</span>
                   </Command.Item>
                 )}
                 {zashboardUrl && (

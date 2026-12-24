@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Sliders, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RefreshCw, Sliders, Trash2 } from 'lucide-react';
 import type { ProfileItem, ProfileKind } from '../../types';
 import { cn, formatBytes, formatTimeShort } from '../../lib/format';
 import { Badge, Button, Panel } from '../../components/ui';
@@ -6,6 +6,7 @@ import { Badge, Button, Panel } from '../../components/ui';
 export interface ProfileCardProps {
   profile: ProfileItem;
   busy: boolean;
+  busyAction?: 'activate' | 'refresh' | 'delete' | null;
   onActivate: (profile: ProfileItem) => void;
   onRefresh: (profile: ProfileItem) => void;
   onEditOverrides: (profile: ProfileItem) => void;
@@ -14,12 +15,11 @@ export interface ProfileCardProps {
 
 const KIND_LABELS: Record<ProfileKind, string> = {
   remote: '远程订阅',
-  local: '本地 YAML',
+  local: '本地配置',
   clash_import: 'Clash Verge 导入',
 };
 
-function formatExpire(expireAt?: string): string {
-  if (!expireAt) return '未提供到期时间';
+function formatExpire(expireAt: string): string {
   const d = new Date(expireAt);
   if (Number.isNaN(d.getTime())) return expireAt;
   return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -28,6 +28,7 @@ function formatExpire(expireAt?: string): string {
 export function ProfileCard({
   profile,
   busy,
+  busyAction = null,
   onActivate,
   onRefresh,
   onEditOverrides,
@@ -39,6 +40,7 @@ export function ProfileCard({
   const hasWarn = Boolean(
     profile.has_unsupported_scripts || (profile.warnings && profile.warnings.length > 0),
   );
+  const hasExpire = Boolean(profile.expire_at && profile.expire_at.trim());
 
   return (
     <Panel
@@ -69,12 +71,12 @@ export function ProfileCard({
               </Badge>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro text-text-3 font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 font-mono tabular-nums">
             {profile.url_host && <span>{profile.url_host}</span>}
             <span>
               更新：{profile.last_updated_at ? formatTimeShort(profile.last_updated_at) : '—'}
             </span>
-            <span>到期：{formatExpire(profile.expire_at)}</span>
+            {hasExpire && <span>到期：{formatExpire(profile.expire_at!)}</span>}
           </div>
         </div>
       </div>
@@ -82,7 +84,7 @@ export function ProfileCard({
       {/* Quota Bar */}
       {total > 0 && (
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-micro text-text-3 font-mono tabular-nums">
+          <div className="flex items-center justify-between text-xs text-text-3 font-mono tabular-nums">
             <span>
               已用 {formatBytes(used)} / {formatBytes(total)}
             </span>
@@ -102,16 +104,16 @@ export function ProfileCard({
 
       {/* Errors & Script Intercept Warnings */}
       {profile.last_error && (
-        <div className="rounded-md border border-err-border bg-err-soft/70 px-2.5 py-2 text-micro text-err">
+        <div className="rounded-md bg-err-soft/70 px-2.5 py-2 text-xs text-err">
           最近错误：{profile.last_error}
         </div>
       )}
 
       {hasWarn && (
-        <details className="rounded-md border border-warn-border bg-warn-soft/55 px-2.5 py-2 text-micro text-warn">
+        <details className="rounded-md bg-warn-soft/55 px-2.5 py-2 text-xs text-warn">
           <summary className="cursor-pointer font-medium select-none">
             {profile.has_unsupported_scripts
-              ? '检测到 JS 脚本覆写（已安全拦截，未执行）'
+              ? '检测到自动化脚本（已安全拦截，未执行）'
               : `导入提示（${profile.warnings?.length ?? 0} 项）`}
           </summary>
           {profile.warnings && profile.warnings.length > 0 && (
@@ -130,49 +132,45 @@ export function ProfileCard({
           {!profile.active && (
             <Button
               variant="primary"
-              size="xs"
+              size="sm"
+              loading={busy && busyAction === 'activate'}
               disabled={busy}
               onClick={() => onActivate(profile)}
-              className="h-7 px-2.5"
             >
-              {busy ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <CheckCircle2 className="h-3 w-3" />
-              )}
+              <CheckCircle2 className="h-3.5 w-3.5" />
               启用
             </Button>
           )}
           {profile.kind === 'remote' && (
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
+              loading={busy && busyAction === 'refresh'}
               disabled={busy}
               onClick={() => onRefresh(profile)}
-              className="h-7 px-2.5"
             >
-              <RefreshCw className={cn('h-3 w-3', busy && 'animate-spin')} />
+              <RefreshCw className="h-3.5 w-3.5" />
               更新
             </Button>
           )}
           <Button
             variant="secondary"
-            size="xs"
+            size="sm"
             onClick={() => onEditOverrides(profile)}
-            className="h-7 px-2.5"
           >
-            <Sliders className="h-3 w-3" />
+            <Sliders className="h-3.5 w-3.5" />
             覆写与优化
           </Button>
         </div>
 
         <Button
           variant="ghost"
-          size="xs"
+          size="sm"
+          loading={busy && busyAction === 'delete'}
           disabled={busy}
           aria-label={`删除 ${profile.name}`}
           onClick={() => onDelete(profile)}
-          className="h-7 text-text-3 hover:text-err"
+          className="text-text-3 hover:text-err"
         >
           <Trash2 className="h-3.5 w-3.5" />
         </Button>

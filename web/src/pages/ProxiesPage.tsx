@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ChevronDown,
@@ -81,12 +82,16 @@ const SECTION_META: Array<{
 ];
 
 export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPageProps) {
+  const [searchParams] = useSearchParams();
+  const targetGroupParam = searchParams.get('group');
   const [query, setQuery] = useState('');
   const [preset, setPreset] = useState<DelayPreset>('gstatic_204');
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [unpinningGroup, setUnpinningGroup] = useState<string | null>(null);
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
+  const groupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const handledGroupParamRef = useRef<string | null>(null);
 
   const [pendingSwitch, setPendingSwitch] = useState<{
     group: ProxyGroup;
@@ -94,6 +99,36 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   } | null>(null);
   const [switchPending, setSwitchPending] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!targetGroupParam) {
+      handledGroupParamRef.current = null;
+      return;
+    }
+    if (handledGroupParamRef.current === targetGroupParam) return;
+    const matched = groups.find((g) => !g.hidden && g.name === targetGroupParam);
+    if (!matched) return;
+
+    handledGroupParamRef.current = targetGroupParam;
+    const sectionId = classifySection(matched);
+    setExpandedGroup(matched.name);
+    if (sectionId === 'reject' || sectionId === 'pool') {
+      setExpandedSections((prev) => ({ ...prev, [sectionId]: true }));
+    }
+
+    const scrollBehavior: ScrollBehavior = window.matchMedia?.(
+      '(prefers-reduced-motion: reduce)',
+    ).matches
+      ? 'auto'
+      : 'smooth';
+
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const el = groupRefs.current.get(matched.name);
+        el?.scrollIntoView({ behavior: scrollBehavior, block: 'center' });
+      });
+    });
+  }, [targetGroupParam, groups]);
 
   const filteredGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -214,7 +249,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-micro text-text-3">测速端点</span>
+          <span className="text-xs text-text-3">测速端点</span>
           <SegmentedSwitch<DelayPreset>
             value={preset}
             onChange={setPreset}
@@ -266,7 +301,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                       }))
                     }
                     aria-expanded={!isCollapsed}
-                    className="inline-flex items-center gap-1.5 text-base font-semibold text-text cjk-label hover:text-accent cursor-pointer"
+                    className="inline-flex min-h-6 items-center gap-1.5 text-base font-semibold text-text cjk-label hover:text-accent cursor-pointer"
                   >
                     {isCollapsed ? (
                       <ChevronRight className="h-4 w-4 text-text-3 shrink-0" />
@@ -284,7 +319,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                   {section.items.length}
                 </Badge>
               </div>
-              <p className="text-micro text-text-3">{section.desc}</p>
+              <p className="text-xs text-text-3">{section.desc}</p>
             </div>
 
             {!isCollapsed && (
@@ -297,8 +332,18 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                 const delayHealth = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
 
                 return (
-                  <Panel
+                  <div
                     key={g.name}
+                    ref={(node) => {
+                      if (node) {
+                        groupRefs.current.set(g.name, node);
+                      } else {
+                        groupRefs.current.delete(g.name);
+                      }
+                    }}
+                    className="min-w-0 scroll-mt-20"
+                  >
+                  <Panel
                     padding="sm"
                     className={cn(
                       'gap-3',
@@ -328,7 +373,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                             </Badge>
                           )}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-micro text-text-3">
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3">
                           <span className="tabular-nums">{members.length} 候选</span>
                           {g.now && (
                             <span className="font-mono text-accent cjk-truncate max-w-[260px]" title={g.now}>
@@ -353,7 +398,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
                     {/* Divergence / fixed warning */}
                     {g.cache_diverged && (
-                      <div className="flex items-center gap-1.5 rounded-md border border-warn-border bg-warn-soft/50 px-2.5 py-1.5 text-micro text-warn">
+                      <div className="flex items-center gap-1.5 rounded-md bg-warn-soft/60 px-2.5 py-1.5 text-xs text-warn">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                         <span>
                           已选缓存偏离配置首选
@@ -368,23 +413,23 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                         <Button
                           variant="secondary"
                           size="xs"
-                          disabled={testingGroup === g.name}
+                          loading={testingGroup === g.name}
                           onClick={() => void handleDelayTest(g.name)}
-                          className="h-7 px-2.5"
+                          className="h-7 px-2.5 text-xs"
                         >
                           <Gauge className="h-3 w-3" />
-                          {testingGroup === g.name ? '测速中…' : '批量测速'}
+                          批量测速
                         </Button>
                         {pinned && (
                           <Button
                             variant="secondary"
                             size="xs"
-                            disabled={unpinningGroup === g.name}
+                            loading={unpinningGroup === g.name}
                             onClick={() => void handleUnpin(g.name)}
-                            className="h-7 border-warn-border bg-warn-soft px-2.5 text-warn hover:border-warn hover:bg-hover hover:text-warn"
+                            className="h-7 border-warn-border bg-warn-soft px-2.5 text-xs text-warn hover:border-warn hover:bg-hover hover:text-warn"
                           >
                             <Unlock className="h-3 w-3" />
-                            {unpinningGroup === g.name ? '解锁中…' : '解除锁定'}
+                            解除锁定
                           </Button>
                         )}
                       </div>
@@ -393,15 +438,15 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                         variant="ghost"
                         size="xs"
                         onClick={() => setExpandedGroup(isExpanded ? null : g.name)}
-                        className="text-accent hover:text-accent-hover"
+                        className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
                       >
                         {isExpanded ? '收起成员' : `展开成员 (${members.length})`}
                       </Button>
                     </div>
 
-                    {/* Member chips */}
+                    {/* Borderless member well & constant-weight tonal pills (Zero-CLS) */}
                     {isExpanded && members.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 rounded-lg border border-line-subtle bg-sunken p-2.5">
+                      <div className="flex flex-wrap gap-1.5 rounded-lg bg-sunken p-2.5">
                         {members.map((m) => {
                           const selected = m === g.now;
                           return (
@@ -412,12 +457,19 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               onClick={() => handleSelectMember(g, m)}
                               title={isAuto ? '自动组切换将设为已手动固定（自动切换暂停）' : m}
                               className={cn(
-                                'inline-flex items-center gap-1 h-7 max-w-full rounded-md border px-2.5 font-mono text-micro transition-colors',
+                                'inline-flex items-center gap-1.5 h-7 max-w-full rounded-md px-2.5 font-mono text-xs font-normal transition-colors',
                                 selected
-                                  ? 'border-accent-border bg-selected text-accent font-medium cursor-default'
-                                  : 'border-line-subtle bg-raised text-text-2 hover:border-line-strong hover:text-text cursor-pointer',
+                                  ? 'bg-selected text-accent cursor-default'
+                                  : 'bg-raised text-text-2 hover:bg-hover hover:text-text cursor-pointer',
                               )}
                             >
+                              <span
+                                className={cn(
+                                  'h-1.5 w-1.5 rounded-full shrink-0',
+                                  selected ? 'bg-accent' : 'bg-transparent',
+                                )}
+                                aria-hidden="true"
+                              />
                               <span className="cjk-truncate max-w-[240px]">{m}</span>
                             </button>
                           );
@@ -425,6 +477,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                       </div>
                     )}
                   </Panel>
+                  </div>
                 );
               })}
             </div>

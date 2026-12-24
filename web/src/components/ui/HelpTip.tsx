@@ -66,7 +66,7 @@ export function HelpTip({
           aria-label={label}
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-text-faint hover:text-accent focus-visible:text-accent cursor-help transition-colors align-middle',
+            'inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full text-text-faint hover:text-accent focus-visible:text-accent cursor-help transition-colors align-middle',
             className,
           )}
         >

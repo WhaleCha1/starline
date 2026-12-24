@@ -91,7 +91,7 @@ export function DataTable<TData>({
     return (
       <div
         className={cn(
-          'rounded-lg border border-line-subtle bg-sunken p-3 space-y-2',
+          'rounded-lg bg-sunken p-3 space-y-2',
           className,
         )}
       >
@@ -109,7 +109,7 @@ export function DataTable<TData>({
     return (
       <div
         className={cn(
-          'flex flex-col items-center justify-center gap-1.5 rounded-lg border border-line-subtle bg-sunken px-4 py-10 text-center',
+          'flex flex-col items-center justify-center gap-1.5 rounded-lg bg-sunken px-4 py-10 text-center',
           className,
         )}
       >
@@ -123,13 +123,13 @@ export function DataTable<TData>({
   return (
     <div
       className={cn(
-        'overflow-auto rounded-lg border border-line-subtle bg-sunken',
+        'overflow-auto overscroll-contain rounded-lg bg-sunken',
         maxHeightClass,
         className,
       )}
     >
       <table className="w-full text-left text-xs border-collapse">
-        <thead className={cn(stickyHeader && 'sticky top-0 z-10 bg-raised')}>
+        <thead className={cn(stickyHeader && 'sticky top-0 z-sticky bg-raised')}>
           {table.getHeaderGroups().map((hg) => (
             <tr
               key={hg.id}

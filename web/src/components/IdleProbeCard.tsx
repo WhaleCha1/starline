@@ -9,7 +9,7 @@ import {
   formatTimeShort,
   sanitizeHint,
 } from '../lib/format';
-import { Badge, Panel } from './ui';
+import { Badge, Panel, Select } from './ui';
 
 interface IdleProbeCardProps {
   probes: ProbeRecord[];
@@ -181,42 +181,40 @@ function ProbePhaseBar({
   };
 
   return (
-    <Tooltip.Provider delayDuration={120}>
-      <div className="mt-2 space-y-1.5 rounded-md bg-canvas/70 px-2.5 py-2">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro font-mono">
-          {PHASE_METAS.map((meta) => {
-            const { value, measured } = resolveValue(meta.key);
-            return (
-              <Tooltip.Root key={meta.key}>
-                <Tooltip.Trigger asChild>
-                  <span className="inline-flex items-center gap-1 cursor-help">
-                    <span
-                      className={cn(
-                        'h-1.5 w-1.5 rounded-full shrink-0',
-                        measured ? meta.toneClass : 'bg-line-strong',
-                      )}
-                    />
-                    <span className="text-text-3">{meta.label}</span>
-                    <span className={measured ? 'text-text tabular-nums' : 'text-text-faint'}>
-                      {value}
-                    </span>
+    <div className="mt-2 space-y-1.5 rounded-md bg-canvas/70 px-2.5 py-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro font-mono">
+        {PHASE_METAS.map((meta) => {
+          const { value, measured } = resolveValue(meta.key);
+          return (
+            <Tooltip.Root key={meta.key} delayDuration={120}>
+              <Tooltip.Trigger asChild>
+                <span className="inline-flex items-center gap-1 cursor-help">
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full shrink-0',
+                      measured ? meta.toneClass : 'bg-line-strong',
+                    )}
+                  />
+                  <span className="text-text-3">{meta.label}</span>
+                  <span className={measured ? 'text-text tabular-nums' : 'text-text-faint'}>
+                    {value}
                   </span>
-                </Tooltip.Trigger>
-                <Tooltip.Portal>
-                  <Tooltip.Content
-                    sideOffset={4}
-                    className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
-                  >
-                    {meta.tooltip(proxyDisplay)}
-                    <Tooltip.Arrow className="fill-line" />
-                  </Tooltip.Content>
-                </Tooltip.Portal>
-              </Tooltip.Root>
-            );
-          })}
-        </div>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  sideOffset={4}
+                  className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
+                >
+                  {meta.tooltip(proxyDisplay)}
+                  <Tooltip.Arrow className="fill-line" />
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          );
+        })}
       </div>
-    </Tooltip.Provider>
+    </div>
   );
 }
 
@@ -240,6 +238,14 @@ export function IdleProbeCard({
     );
     return cleaned.length > 0 ? cleaned : DEFAULT_PROBE_TARGETS;
   }, [probeTargets]);
+
+  const targetSelectOptions = useMemo(
+    () => [
+      ...targetOptions.map((h) => ({ value: h, label: h })),
+      { value: CUSTOM_TARGET_VALUE, label: '自定义主机…' },
+    ],
+    [targetOptions],
+  );
 
   const [selectedOption, setSelectedOption] = useState<string>(targetOptions[0]);
   const [customHost, setCustomHost] = useState('');
@@ -288,22 +294,14 @@ export function IdleProbeCard({
         {/* Full-width target selector */}
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="sr-only" htmlFor="probe-target-host">
-              探测目标主机
-            </label>
-            <select
-              id="probe-target-host"
+            <Select
               value={selectedOption}
-              onChange={(e) => setSelectedOption(e.target.value)}
-              className="h-8 flex-1 min-w-[200px] rounded-lg border border-line bg-sunken px-2.5 text-xs font-mono text-text hover:border-line-strong"
-            >
-              {targetOptions.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-              <option value={CUSTOM_TARGET_VALUE}>自定义主机…</option>
-            </select>
+              onValueChange={setSelectedOption}
+              options={targetSelectOptions}
+              ariaLabel="探测目标主机"
+              size="md"
+              className="flex-1 min-w-[200px] font-mono"
+            />
 
             {selectedOption === CUSTOM_TARGET_VALUE && (
               <input
@@ -465,33 +463,31 @@ export function IdleProbeCard({
           </div>
 
           {/* Compact phase timing legend */}
-          <Tooltip.Provider delayDuration={120}>
-            <div className="border-t border-line-subtle pt-2.5 space-y-1.5">
-              <div className="text-micro text-text-faint">分阶段耗时指标说明（悬停查看详情）</div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-micro font-mono">
-                {PHASE_METAS.map((meta) => (
-                  <Tooltip.Root key={meta.key}>
-                    <Tooltip.Trigger asChild>
-                      <span className="inline-flex items-center gap-1 cursor-help">
-                        <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', meta.toneClass)} />
-                        <span className="text-text-2">{meta.label}</span>
-                        <span className="text-text-faint font-sans">{meta.shortDesc}</span>
-                      </span>
-                    </Tooltip.Trigger>
-                    <Tooltip.Portal>
-                      <Tooltip.Content
-                        sideOffset={4}
-                        className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
-                      >
-                        {meta.tooltip(proxyDisplay)}
-                        <Tooltip.Arrow className="fill-line" />
-                      </Tooltip.Content>
-                    </Tooltip.Portal>
-                  </Tooltip.Root>
-                ))}
-              </div>
+          <div className="border-t border-line-subtle pt-2.5 space-y-1.5">
+            <div className="text-micro text-text-faint">分阶段耗时指标说明（悬停查看详情）</div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-micro font-mono">
+              {PHASE_METAS.map((meta) => (
+                <Tooltip.Root key={meta.key} delayDuration={120}>
+                  <Tooltip.Trigger asChild>
+                    <span className="inline-flex items-center gap-1 cursor-help">
+                      <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', meta.toneClass)} />
+                      <span className="text-text-2">{meta.label}</span>
+                      <span className="text-text-faint font-sans">{meta.shortDesc}</span>
+                    </span>
+                  </Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Content
+                      sideOffset={4}
+                      className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
+                    >
+                      {meta.tooltip(proxyDisplay)}
+                      <Tooltip.Arrow className="fill-line" />
+                    </Tooltip.Content>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              ))}
             </div>
-          </Tooltip.Provider>
+          </div>
         </div>
       ) : (
         <div className="flex-1 overflow-auto rounded-lg bg-sunken max-h-[260px]">

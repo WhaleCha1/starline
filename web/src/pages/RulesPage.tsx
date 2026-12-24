@@ -30,6 +30,8 @@ import {
   ChainBreadcrumb,
   Panel,
   PanelHeader,
+  SegmentedSwitch,
+  Select,
   StatusBanner,
 } from '../components/ui';
 
@@ -40,6 +42,10 @@ export interface RulesPageProps {
 
 const REDACTED_ADDR_RE = /\[(?:IP|IPv6|REDACTED)\](?:\/\d+)?/i;
 const TERMINAL_PROXIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS']);
+const SIM_NETWORK_OPTIONS = [
+  { value: 'tcp', label: 'tcp' },
+  { value: 'udp', label: 'udp' },
+] as const;
 
 const RULE_TYPE_HINTS: Record<string, string> = {
   Domain: '精确匹配完整域名',
@@ -112,7 +118,7 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
   // Simulator state
   const [simTarget, setSimTarget] = useState('');
   const [simPort, setSimPort] = useState('443');
-  const [simNetwork, setSimNetwork] = useState('tcp');
+  const [simNetwork, setSimNetwork] = useState<'tcp' | 'udp'>('tcp');
   const [simResult, setSimResult] = useState<RuleMatchResult | null>(null);
   const [simPending, setSimPending] = useState(false);
   const [simError, setSimError] = useState<string | null>(null);
@@ -211,6 +217,22 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
     return Array.from(s).sort();
   }, [rules]);
 
+  const groupSelectOptions = useMemo(
+    () => [
+      { value: '', label: '全部策略组' },
+      ...uniqueGroups.map((g) => ({ value: g, label: g })),
+    ],
+    [uniqueGroups],
+  );
+
+  const typeSelectOptions = useMemo(
+    () => [
+      { value: '', label: '全部类型' },
+      ...uniqueTypes.map((t) => ({ value: t, label: t })),
+    ],
+    [uniqueTypes],
+  );
+
   const activeRuleCount = useMemo(() => {
     let n = 0;
     for (const r of rules) {
@@ -255,6 +277,7 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
   const rowVirtualizer = useVirtualizer({
     count: filteredRules.length,
     getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => filteredRules[index]?.index ?? index,
     estimateSize: () => 34,
     overscan: 14,
   });
@@ -334,15 +357,14 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
             aria-label="目标端口"
             className="h-8 w-20 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text"
           />
-          <select
+          <SegmentedSwitch<'tcp' | 'udp'>
             value={simNetwork}
-            onChange={(e) => setSimNetwork(e.target.value)}
-            aria-label="协议"
-            className="h-8 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text"
-          >
-            <option value="tcp">tcp</option>
-            <option value="udp">udp</option>
-          </select>
+            onChange={setSimNetwork}
+            ariaLabel="协议"
+            size="sm"
+            options={SIM_NETWORK_OPTIONS}
+            className="h-8 font-mono"
+          />
           <Button
             type="submit"
             variant="primary"
@@ -715,33 +737,23 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
               />
             </div>
 
-            <select
+            <Select
               value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              aria-label="按规则类型筛选"
-              className="h-8 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text"
-            >
-              <option value="">全部类型</option>
-              {uniqueTypes.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
+              onValueChange={setTypeFilter}
+              options={typeSelectOptions}
+              ariaLabel="按规则类型筛选"
+              size="md"
+              className="min-w-[132px] font-mono"
+            />
 
-            <select
+            <Select
               value={groupFilter}
-              onChange={(e) => setGroupFilter(e.target.value)}
-              aria-label="按策略组筛选"
-              className="h-8 rounded-md border border-line bg-sunken px-2.5 text-xs text-text max-w-[200px]"
-            >
-              <option value="">全部策略组</option>
-              {uniqueGroups.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
+              onValueChange={setGroupFilter}
+              options={groupSelectOptions}
+              ariaLabel="按策略组筛选"
+              size="md"
+              className="min-w-[140px] max-w-[200px]"
+            />
 
             <button
               type="button"
@@ -837,7 +849,7 @@ export function RulesPage({ hostFilterChips, activeConns }: RulesPageProps = {})
                 const typeHint = getRuleTypeHint(r.type);
                 return (
                   <div
-                    key={`${r.index}-${vr.index}`}
+                    key={r.index}
                     data-index={vr.index}
                     ref={rowVirtualizer.measureElement}
                     style={{

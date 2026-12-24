@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Link2, Loader2, X } from 'lucide-react';
+import { Link2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
 import type { ProfileKind } from '../../types';
@@ -129,30 +129,31 @@ export function AddProfileDialog({
               <>
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-text-2">订阅 URL</span>
-                  <div className="relative">
-                    <Link2 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
+                  <div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-sunken px-3 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-focus">
+                    <Link2 className="h-3.5 w-3.5 text-text-faint shrink-0" />
                     <input
                       type="url"
                       value={url}
                       onChange={(e) => setUrl(e.target.value)}
                       placeholder="https://example.com/sub"
-                      className="h-9 w-full rounded-lg border border-line bg-sunken pl-8 pr-3 font-mono text-xs text-text placeholder:text-text-faint"
+                      className="h-full flex-1 min-w-0 bg-transparent border-0 font-mono text-xs text-text placeholder:text-text-faint outline-none focus:outline-none focus-visible:outline-none focus:ring-0"
                     />
                   </div>
                 </label>
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-text-2">自动更新频率</span>
-                  <select
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-text-2">自动更新频率</span>
+                  <SegmentedSwitch<string>
                     value={interval}
-                    onChange={(e) => setInterval(e.target.value)}
-                    className="h-9 w-full sm:w-56 rounded-lg border border-line bg-sunken px-3 text-xs text-text hover:border-line-strong"
-                  >
-                    <option value="720">每 12 小时（推荐）</option>
-                    <option value="360">每 6 小时</option>
-                    <option value="1440">每 24 小时</option>
-                    <option value="0">仅手动更新</option>
-                  </select>
-                </label>
+                    onChange={setInterval}
+                    ariaLabel="自动更新频率"
+                    options={[
+                      { value: '360', label: '6h' },
+                      { value: '720', label: '12h' },
+                      { value: '1440', label: '24h' },
+                      { value: '0', label: '手动' },
+                    ]}
+                  />
+                </div>
               </>
             ) : (
               <label className="block space-y-1">
@@ -179,12 +180,11 @@ export function AddProfileDialog({
               取消
             </Button>
             <Button
-              variant="primary"
+              variant="solid"
               size="sm"
-              disabled={pending}
+              loading={pending}
               onClick={() => void handleCreate()}
             >
-              {pending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               保存订阅
             </Button>
           </div>

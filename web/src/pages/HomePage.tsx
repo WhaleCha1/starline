@@ -14,12 +14,9 @@ import {
   Loader2,
   Play,
   RotateCcw,
-  Rss,
-  Settings,
   Shield,
   ShieldAlert,
   ShieldOff,
-  Stethoscope,
   Terminal,
   X,
   XCircle,
@@ -49,14 +46,12 @@ import {
 } from '../lib/format';
 import {
   Badge,
-  BentoGrid,
   Button,
   GLOSSARY,
   HelpTip,
   KpiSlab,
   Panel,
   PanelHeader,
-  ShortcutCard,
   resolveSysProxyState,
   sysProxyNeedsRecovery,
 } from '../components/ui';
@@ -82,33 +77,6 @@ export interface HomePageProps {
   onStartKernel: () => Promise<void>;
   onOpenPortConflict: (port: number) => void;
 }
-
-const SHORTCUTS = [
-  {
-    to: '/proxies',
-    title: '切换线路与测速',
-    desc: '手动选线、延迟测速与解锁固定节点。',
-    icon: Layers,
-  },
-  {
-    to: '/profiles',
-    title: '管理订阅与覆写',
-    desc: '导入订阅、长连接预设与节点过滤。',
-    icon: Rss,
-  },
-  {
-    to: '/diagnostics',
-    title: '断连与实时诊断',
-    desc: '异常断连分布、实时连接与规则模拟。',
-    icon: Stethoscope,
-  },
-  {
-    to: '/settings',
-    title: '内核与诊断包导出',
-    desc: '内核启停、端口切换与脱敏诊断包。',
-    icon: Settings,
-  },
-] as const;
 
 /** Extremely restrained astronomical orbital arc overlay (token-driven CSS only). */
 function HeroOrbitMotif() {
@@ -378,7 +346,7 @@ export function HomePage({
         beaconClass: 'bg-warn',
         badgeText: '运行中 · 需关注',
         title: '网络运行正常，存在稳定性提醒',
-        summary: `近 24h 长连接异常中断 ${todayAnomaly} 次，可前往诊断页查看详情与节点可靠性。`,
+        summary: '可前往诊断页查看异常连接分布与节点可靠性。',
         primaryAction: 'probe' as const,
       };
     }
@@ -388,11 +356,9 @@ export function HomePage({
       badgeText: kernelStatus?.state === 'external' ? '外部内核在线' : '星轨在线',
       title: '网络畅通',
       summary:
-        sysProxyInfo.state === 'self'
-          ? `系统代理已开启（${sysProxyInfo.actualServer}） · ${modeLabel}，近 24h 长连接稳定。`
-          : sysProxyInfo.state === 'external'
-            ? `当前系统代理正指向其他程序（${sysProxyInfo.actualServer}） · ${modeLabel}；顶部栏可切换由 Starline 接管。`
-            : `内核运行正常 · ${modeLabel}（顶部栏可一键开启系统代理）。`,
+        sysProxyInfo.state === 'external'
+          ? `当前系统代理正指向其他程序（${sysProxyInfo.actualServer}），可在顶部栏切换接管。`
+          : '',
       primaryAction: 'probe' as const,
     };
   }, [sysProxy, sysProxyInfo, kernelStatus, mihomoConnected, profiles.length, overview?.quick_health, todayAnomaly, modeLabel]);
@@ -523,12 +489,14 @@ export function HomePage({
               {heroState.title}
             </h2>
 
-            <p className="text-xs text-text-2 leading-relaxed max-w-[600px]">
-              {heroState.summary}
-            </p>
+            {heroState.summary && (
+              <p className="text-xs text-text-2 leading-relaxed max-w-[600px]">
+                {heroState.summary}
+              </p>
+            )}
 
             {portAutoShifted && (
-              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-info-border bg-info-soft/55 px-3 py-2 text-xs text-text-2 max-w-[680px]">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg bg-info-soft/55 px-3 py-2 text-xs text-text-2 max-w-[680px]">
                 <div className="flex items-start gap-2 min-w-0 flex-1">
                   <Info className="h-4 w-4 text-info shrink-0 mt-0.5" />
                   <span className="leading-relaxed">
@@ -546,26 +514,22 @@ export function HomePage({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={restorePortBusy}
+                  loading={restorePortBusy}
                   onClick={() => void handleRestorePreferredPort()}
-                  className="shrink-0"
+                  className="h-7 shrink-0 px-2.5 text-xs"
                 >
-                  {restorePortBusy ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <ArrowLeftRight className="h-3 w-3" />
-                  )}
+                  <ArrowLeftRight className="h-3 w-3" />
                   切回 {preferredPort}
                 </Button>
               </div>
             )}
 
             {showParallelTrial && coexistence && (
-              <div className="flex items-start gap-2.5 rounded-lg border border-warn-border bg-warn-soft/45 px-3 py-2 text-xs text-text-2 max-w-[640px]">
+              <div className="flex items-start gap-2.5 rounded-lg bg-warn-soft/45 px-3 py-2 text-xs text-text-2 max-w-[640px]">
                 <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
                 <div className="space-y-0.5 min-w-0">
                   <div className="font-medium text-text">{coexistence.summary}</div>
-                  <p className="text-micro text-text-3 leading-relaxed">
+                  <p className="text-xs text-text-3 leading-relaxed">
                     独立端口并行试用会将托管内核切至空闲端口{' '}
                     <span className="font-mono font-medium text-accent tabular-nums">
                       {coexistence.suggested_parallel_port}
@@ -580,8 +544,8 @@ export function HomePage({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => navigate('/diagnostics')}
-                className="inline-flex items-center gap-1.5 text-text-2 hover:text-accent transition-colors cursor-pointer"
+                onClick={() => navigate('/diagnostics?tab=connections')}
+                className="inline-flex min-h-6 items-center gap-1.5 text-text-2 hover:text-accent transition-colors cursor-pointer"
               >
                 <Activity className="h-3.5 w-3.5 text-accent shrink-0" />
                 <span className="tabular-nums">
@@ -593,7 +557,7 @@ export function HomePage({
                 <ArrowRight className="h-3 w-3 text-accent" />
               </button>
               {todayIdleRecycle > 0 && (
-                <span className="text-micro text-text-faint tabular-nums">
+                <span className="text-xs text-text-faint tabular-nums">
                   另含 {todayIdleRecycle} 次正常空闲回收
                 </span>
               )}
@@ -602,31 +566,42 @@ export function HomePage({
             {/* P2-B TUN quick status / toggle */}
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {serviceAvailable ? (
-                <div className="inline-flex items-center gap-2.5 rounded-lg border border-line bg-sunken/80 px-2.5 py-1.5">
+                <div className="inline-flex items-center gap-2 rounded-lg bg-sunken px-2.5 py-1">
                   <Shield className={cn('h-3.5 w-3.5 shrink-0', tunEnabled ? 'text-accent' : 'text-text-3')} />
-                  <span className="text-xs font-medium text-text">TUN 增强模式</span>
-                  <Switch.Root
-                    checked={tunEnabled}
-                    disabled={tunPending || !onToggleTun}
-                    onCheckedChange={(checked) => {
-                      if (onToggleTun) void onToggleTun(checked);
-                    }}
-                    aria-label="TUN 增强模式"
+                  <label
+                    htmlFor="home-tun-switch"
                     className={cn(
-                      'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50',
-                      tunEnabled
-                        ? 'bg-accent border-accent-border'
-                        : 'bg-raised border-line-strong',
+                      'text-xs font-medium text-text',
+                      !tunPending && onToggleTun ? 'cursor-pointer' : 'cursor-not-allowed opacity-70',
                     )}
                   >
-                    <Switch.Thumb
+                    TUN 增强模式
+                  </label>
+                  <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
+                    <Switch.Root
+                      id="home-tun-switch"
+                      checked={tunEnabled}
+                      disabled={tunPending || !onToggleTun}
+                      onCheckedChange={(checked) => {
+                        if (onToggleTun) void onToggleTun(checked);
+                      }}
+                      aria-label="TUN 增强模式"
                       className={cn(
-                        'block h-3 w-3 rounded-full shadow-card transition-transform',
-                        tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                        'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
+                        tunEnabled
+                          ? 'bg-accent border-accent-border'
+                          : 'bg-raised border-line-strong',
                       )}
-                    />
-                  </Switch.Root>
-                  <span className="font-mono text-micro text-text-3">
+                    >
+                      <Switch.Thumb
+                        className={cn(
+                          'block h-3 w-3 rounded-full shadow-card transition-transform',
+                          tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
+                        )}
+                      />
+                    </Switch.Root>
+                  </span>
+                  <span className="font-mono text-xs text-text-3">
                     {tunPending ? '切换中…' : tunEnabled ? '已开启' : '未开启'}
                   </span>
                 </div>
@@ -634,7 +609,7 @@ export function HomePage({
                 <button
                   type="button"
                   onClick={() => navigate('/settings#service-tun')}
-                  className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-accent-border bg-accent-soft/65 px-2.5 py-1.5 text-micro text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
+                  className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-lg bg-accent-soft/65 px-2.5 py-1.5 text-xs text-text-2 hover:bg-accent-soft transition-colors cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5 shrink-0 text-accent" />
                   <span className="font-medium text-text">启用 TUN 增强模式</span>
@@ -644,13 +619,13 @@ export function HomePage({
                   </span>
                 </button>
               ) : (
-                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line-subtle bg-sunken/55 px-2.5 py-1.5 text-micro text-text-faint">
+                <div className="inline-flex min-h-7 flex-wrap items-center gap-2 rounded-lg bg-sunken/70 px-2.5 py-1.5 text-xs text-text-faint">
                   <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
                   <span>TUN 增强模式（需安装服务）</span>
                   <button
                     type="button"
                     onClick={() => navigate('/settings#service-tun')}
-                    className="inline-flex items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+                    className="inline-flex min-h-6 items-center gap-1 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
                   >
                     <span>设置 → 服务与 TUN</span>
                     <ArrowRight className="h-3 w-3" />
@@ -662,41 +637,35 @@ export function HomePage({
 
           <div className="relative z-base flex flex-wrap items-center gap-2 shrink-0">
             <Button
-              variant="primary"
+              variant="solid"
               size="md"
-              disabled={probePending || actionBusy || parallelBusy}
+              loading={probePending || actionBusy}
+              disabled={parallelBusy}
               onClick={() => void handlePrimaryHeroAction()}
             >
-              {probePending || actionBusy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : heroState.primaryAction === 'recover' ? (
+              {heroState.primaryAction === 'recover' ? (
                 <RotateCcw className="h-3.5 w-3.5" />
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
               {heroState.primaryAction === 'wizard'
-                ? '开始 3 步配置'
+                ? '开始 2 步配置'
                 : heroState.primaryAction === 'recover'
                   ? '一键恢复网络'
                   : heroState.primaryAction === 'start'
                     ? '启动内核'
-                    : probePending
-                      ? '正在检测…'
-                      : '一键连通性检测'}
+                    : '一键连通性检测'}
             </Button>
 
             {showParallelTrial && coexistence && (
               <Button
                 variant="secondary"
                 size="md"
-                disabled={probePending || actionBusy || parallelBusy}
+                loading={parallelBusy}
+                disabled={probePending || actionBusy}
                 onClick={() => void handleStartParallelTrial()}
               >
-                {parallelBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Layers className="h-3.5 w-3.5 text-accent" />
-                )}
+                <Layers className="h-3.5 w-3.5 text-accent" />
                 独立端口并行试用 ({coexistence.suggested_parallel_port})
               </Button>
             )}
@@ -714,7 +683,7 @@ export function HomePage({
 
         {/* Technical details collapsed for calm trust */}
         {kernelStatus?.last_error && (
-          <details className="relative z-base rounded-lg border border-line-subtle bg-sunken/80 px-3 py-2 text-micro text-text-3">
+          <details className="relative z-base rounded-lg bg-sunken px-3 py-2 text-xs text-text-3">
             <summary className="cursor-pointer font-medium text-text-2 select-none">
               详情（内核状态信息）
             </summary>
@@ -744,12 +713,12 @@ export function HomePage({
                       <XCircle className="h-3.5 w-3.5 shrink-0" />
                     )}
                     <span className="font-medium text-text">{item.label}</span>
-                    <span className="font-mono text-micro tabular-nums">
+                    <span className="font-mono text-xs tabular-nums">
                       {item.ok ? formatDelay(item.latency_ms) : '不可达'}
                     </span>
                   </Badge>
                 ))}
-                <span className="ml-auto font-mono text-micro text-text-faint tabular-nums">
+                <span className="ml-auto font-mono text-xs text-text-faint tabular-nums">
                   耗时 {probeResult.elapsed_ms} ms
                 </span>
               </div>
@@ -758,9 +727,9 @@ export function HomePage({
         )}
       </section>
 
-      {/* 4-cell Telemetry KPI Slab */}
+      {/* 3-cell Telemetry KPI Slab (system proxy lives solely in Topbar) */}
       <KpiSlab
-        columns={4}
+        columns={3}
         loading={loading && !overview}
         items={[
           {
@@ -775,7 +744,10 @@ export function HomePage({
                   : 'err'
               : 'default',
             hint: fastest ? `${fastest.name} · ${fastest.now}` : '暂无已测速线路',
-            onClick: () => navigate('/proxies'),
+            onClick: () =>
+              navigate(
+                fastest ? `/proxies?group=${encodeURIComponent(fastest.name)}` : '/proxies',
+              ),
           },
           {
             label: '今日流量',
@@ -795,178 +767,177 @@ export function HomePage({
             unit: overview ? '次' : undefined,
             tone: todayAnomaly > 0 ? 'warn' : 'ok',
             hint: todayAnomaly > 0 ? '点击前往诊断页查详情' : '近 24h 长连接保持稳定',
-            onClick: () => navigate('/diagnostics'),
-          },
-          {
-            label: '系统代理',
-            value:
-              sysProxyInfo.state === 'self'
-                ? '已开启'
-                : sysProxyInfo.state === 'external'
-                  ? '其他代理'
-                  : '未开启',
-            tone:
-              sysProxyInfo.state === 'self'
-                ? 'ok'
-                : sysProxyInfo.state === 'external'
-                  ? 'warn'
-                  : 'default',
-            hint:
-              sysProxyInfo.state === 'external'
-                ? `${sysProxyInfo.actualServer || '未知地址'}（非本机 ${sysProxyInfo.expectedServer || mixedProxyUrl.replace(/^https?:\/\//, '')}）`
-                : sysProxyInfo.state === 'self'
-                  ? sysProxyInfo.actualServer || mixedProxyUrl.replace(/^https?:\/\//, '')
-                  : sysProxyInfo.expectedServer || mixedProxyUrl.replace(/^https?:\/\//, ''),
-            onClick: () => navigate('/settings'),
+            onClick: () => navigate('/diagnostics?tab=connections'),
           },
         ]}
       />
 
-      {/* Equal-height BentoGrid: Quick Line Switch + 2x2 Shortcuts */}
-      <BentoGrid columns="hero-split">
-        <Panel className="h-full gap-3" padding="md">
-          <PanelHeader
-            icon={<GitBranch className="h-4 w-4" />}
-            title="常用线路快切"
-            actions={
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => navigate('/proxies')}
-                className="text-accent hover:text-accent-hover"
-              >
-                全部线路
-                <ArrowRight className="h-3 w-3" />
-              </Button>
-            }
-          />
+      {/* Full-width Quick Line Switch */}
+      <Panel className="h-auto gap-3" padding="md">
+        <PanelHeader
+          icon={<GitBranch className="h-4 w-4" />}
+          title="常用线路快切"
+          actions={
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => navigate('/proxies')}
+              className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
+            >
+              全部线路
+              <ArrowRight className="h-3 w-3" />
+            </Button>
+          }
+        />
 
-          {/* Quick pills for primary group's first few candidates */}
-          {showPrimaryQuickCard && primaryGroup && (
-            <div className="space-y-2 rounded-lg bg-sunken/70 p-3">
-              <div className="flex items-center justify-between gap-2 text-micro text-text-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={cn(
-                      'h-2 w-2 rounded-full shrink-0',
-                      primaryGroup.alive ? 'bg-ok' : 'bg-err',
-                    )}
-                  />
-                  <span className="font-medium text-text-2 cjk-truncate">
-                    {primaryGroup.name}
-                  </span>
-                  <Badge tone="neutral" mono size="xs">
-                    {primaryGroup.type}
-                  </Badge>
-                </div>
-                <span className="font-mono tabular-nums shrink-0">
-                  {formatDelay(primaryGroup.delay_ms)}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(primaryGroup.all ?? []).slice(0, 6).map((member) => {
-                  const active = member === primaryGroup.now;
-                  const busy = switchingKey === `${primaryGroup.name}::${member}`;
-                  return (
-                    <button
-                      key={member}
-                      type="button"
-                      disabled={active || busy}
-                      onClick={() => void handleQuickSwitch(primaryGroup, member)}
-                      className={cn(
-                        'inline-flex h-7 items-center gap-1 rounded-md border px-2.5 font-mono text-micro transition-colors max-w-full',
-                        active
-                          ? 'border-accent-border bg-selected text-accent font-medium cursor-default'
-                          : 'border-line-subtle bg-raised text-text-2 hover:border-line-strong hover:text-text cursor-pointer',
-                      )}
-                    >
-                      {busy && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
-                      <span className="cjk-truncate max-w-[180px]">{member}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {businessGroups.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center rounded-lg bg-sunken/70 px-4 py-8 text-center text-xs text-text-3 gap-2">
-              <p>暂无可展示的策略组</p>
-              <Button variant="secondary" size="xs" onClick={() => navigate('/profiles')}>
-                前往订阅页导入
-              </Button>
-            </div>
-          ) : remainingGroups.length > 0 ? (
-            <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-3 divide-y divide-line-subtle flex-1">
-              {remainingGroups.map((g) => {
-                const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
-                return (
-                  <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => navigate('/proxies')}
-                      className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2 py-2.5 text-left hover:bg-hover/45 transition-colors cursor-pointer min-w-0"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
-                        <span
-                          className={cn(
-                            'h-2 w-2 rounded-full shrink-0',
-                            g.alive ? 'bg-ok' : 'bg-err',
-                          )}
-                        />
-                        <div className="min-w-0 flex-1 overflow-hidden">
-                          <div className="text-xs font-medium text-text cjk-truncate">
-                            {g.name}
-                          </div>
-                          <div className="font-mono text-micro text-text-3 cjk-truncate">
-                            {g.now || '—'}
-                          </div>
-                        </div>
-                      </div>
-                      <Badge tone="neutral" mono size="xs">
-                        {g.type}
-                      </Badge>
-                      <span
-                        className={cn(
-                          'font-mono text-xs tabular-nums whitespace-nowrap text-right',
-                          delayHealthTextClass(health),
-                        )}
-                      >
-                        {formatDelay(g.delay_ms)}
-                      </span>
-                      <ArrowRight className="h-3.5 w-3.5 text-text-faint group-hover:text-accent transition-colors shrink-0" />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-micro text-text-faint">
-              <span>当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。</span>
+        {/* Quick pills for primary group's first few candidates */}
+        {showPrimaryQuickCard && primaryGroup && (
+          <div className="space-y-2.5 rounded-lg bg-sunken p-3">
+            <div className="flex items-center justify-between gap-2 text-xs text-text-3">
               <button
                 type="button"
-                onClick={() => navigate('/proxies')}
-                className="inline-flex items-center gap-1 shrink-0 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+                onClick={() =>
+                  navigate(`/proxies?group=${encodeURIComponent(primaryGroup.name)}`)
+                }
+                className="flex min-h-6 items-center gap-2 min-w-0 hover:text-accent transition-colors cursor-pointer"
               >
-                <span>测速与管理</span>
-                <ArrowRight className="h-3 w-3" />
+                <span
+                  className={cn(
+                    'h-2 w-2 rounded-full shrink-0',
+                    primaryGroup.alive ? 'bg-ok' : 'bg-err',
+                  )}
+                />
+                <span className="font-medium text-text-2 cjk-truncate">
+                  {primaryGroup.name}
+                </span>
+                <Badge tone="neutral" mono size="xs">
+                  {primaryGroup.type}
+                </Badge>
               </button>
+              <span className="font-mono tabular-nums shrink-0">
+                {formatDelay(primaryGroup.delay_ms)}
+              </span>
             </div>
-          )}
-        </Panel>
+            <div className="flex flex-wrap gap-1.5">
+              {(primaryGroup.all ?? []).slice(0, 6).map((member) => {
+                const active = member === primaryGroup.now;
+                const busy = switchingKey === `${primaryGroup.name}::${member}`;
+                return (
+                  <button
+                    key={member}
+                    type="button"
+                    disabled={active || busy}
+                    onClick={() => void handleQuickSwitch(primaryGroup, member)}
+                    className={cn(
+                      'relative inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors max-w-full',
+                      active
+                        ? 'bg-selected text-accent cursor-default'
+                        : 'bg-raised text-text-2 hover:bg-hover hover:text-text cursor-pointer',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5 max-w-full',
+                        busy && 'invisible',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full shrink-0',
+                          active ? 'bg-accent' : 'bg-transparent',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span className="cjk-truncate max-w-[180px]">{member}</span>
+                    </span>
+                    {busy && (
+                      <span className="absolute inset-0 inline-flex items-center justify-center">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-        <div className="grid h-full grid-cols-1 sm:grid-cols-2 sm:grid-rows-2 gap-4 min-w-0">
-          {SHORTCUTS.map((item) => (
-            <ShortcutCard
-              key={item.to}
-              to={item.to}
-              icon={item.icon}
-              title={item.title}
-              description={item.desc}
-            />
-          ))}
-        </div>
-      </BentoGrid>
+        {businessGroups.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-lg bg-sunken px-4 py-8 text-center text-xs text-text-3 gap-2">
+            <p>暂无可展示的策略组</p>
+            <Button
+              variant="secondary"
+              size="xs"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => navigate('/profiles')}
+            >
+              前往订阅页导入
+            </Button>
+          </div>
+        ) : remainingGroups.length > 0 ? (
+          <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] content-start gap-x-3 divide-y divide-line-subtle">
+            {remainingGroups.map((g) => {
+              const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
+              return (
+                <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/proxies?group=${encodeURIComponent(g.name)}`)}
+                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2 py-2.5 text-left hover:bg-hover/45 transition-colors cursor-pointer min-w-0"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
+                      <span
+                        className={cn(
+                          'h-2 w-2 rounded-full shrink-0',
+                          g.alive ? 'bg-ok' : 'bg-err',
+                        )}
+                      />
+                      <div className="min-w-0 flex-1 overflow-hidden">
+                        <div className="text-xs font-medium text-text cjk-truncate">
+                          {g.name}
+                        </div>
+                        <div className="font-mono text-xs text-text-3 cjk-truncate">
+                          {g.now || '—'}
+                        </div>
+                      </div>
+                    </div>
+                    <Badge tone="neutral" mono size="xs">
+                      {g.type}
+                    </Badge>
+                    <span
+                      className={cn(
+                        'font-mono text-xs tabular-nums whitespace-nowrap text-right',
+                        delayHealthTextClass(health),
+                      )}
+                    >
+                      {formatDelay(g.delay_ms)}
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5 text-text-faint group-hover:text-accent transition-colors shrink-0" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-xs text-text-faint">
+            <span>当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。</span>
+            <button
+              type="button"
+              onClick={() =>
+                navigate(
+                  primaryGroup
+                    ? `/proxies?group=${encodeURIComponent(primaryGroup.name)}`
+                    : '/proxies',
+                )
+              }
+              className="inline-flex min-h-6 items-center gap-1 shrink-0 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
+            >
+              <span>测速与管理</span>
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+      </Panel>
 
       {/* Terminal Proxy Env Dialog */}
       <Dialog.Root open={envModalOpen} onOpenChange={setEnvModalOpen}>
@@ -987,7 +958,7 @@ export function HomePage({
               </Dialog.Close>
             </div>
             <p className="text-xs text-text-3 leading-relaxed">
-              当命令行工具（如 <code className="font-mono">git</code>、<code className="font-mono">curl</code>、<code className="font-mono">pnpm</code>）未走系统代理时，复制以下对应终端的命令即可临时接入本地 Mixed 端口。
+              当命令行工具（如 <code className="font-mono">git</code>、<code className="font-mono">curl</code>、<code className="font-mono">pnpm</code>）未走系统代理时，复制以下对应终端的命令即可临时接入本地代理端口。
             </p>
             <ProxyEnvCopy hideHeader proxyUrl={mixedProxyUrl} />
           </Dialog.Content>

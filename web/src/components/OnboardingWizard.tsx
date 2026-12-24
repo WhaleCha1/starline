@@ -43,7 +43,7 @@ export function OnboardingWizard({
   onCompleted,
   onPortConflict,
 }: OnboardingWizardProps) {
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [step, setStep] = useState<1 | 2>(1);
   const contentRef = useRef<HTMLDivElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
   const clashPathInputRef = useRef<HTMLInputElement>(null);
@@ -56,38 +56,36 @@ export function OnboardingWizard({
   const [clashPath, setClashPath] = useState('');
   const [detectingClash, setDetectingClash] = useState(false);
   const [clashCandidates, setClashCandidates] = useState<ClashCandidate[]>([]);
-  const [allowSkipScripts, setAllowSkipScripts] = useState(true);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [createdProfile, setCreatedProfile] = useState<ProfileItem | null>(null);
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
 
-  // Step 2: Check & Preset
+  // Step 2: Preset, optional probe & start
   const [preset, setPreset] = useState<OverridePreset>('long_conn');
-  const [applyingPreset, setApplyingPreset] = useState(false);
   const [probePending, setProbePending] = useState(false);
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
-
-  // Step 3: SysProxy / Coexistence parallel trial
   const [enablingProxy, setEnablingProxy] = useState(false);
+  const [skippingStart, setSkippingStart] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
   const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
   const [coexistenceLoading, setCoexistenceLoading] = useState(false);
   const [parallelStarting, setParallelStarting] = useState(false);
-  const [kernelAutoStarted, setKernelAutoStarted] = useState(false);
 
   useEffect(() => {
     if (open) {
       setImportError(null);
       setProbeError(null);
       setProxyError(null);
-      setKernelAutoStarted(false);
+      if (!createdProfile) {
+        setStep(1);
+      }
     }
-  }, [open]);
+  }, [open, createdProfile]);
 
   useEffect(() => {
-    if (!open || (step !== 2 && step !== 3)) return;
+    if (!open || step !== 2) return;
     let cancelled = false;
     const ctrl = new AbortController();
     setCoexistenceLoading(true);
@@ -119,7 +117,7 @@ export function OnboardingWizard({
         setClashPath((prev) => prev.trim() || list[0].path);
         if (!silent) toast.success(`已定位 ${list[0].label}`);
       } else if (!silent) {
-        setImportError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入配置文件');
+        setImportError('未在默认目录找到 Clash Verge，可点击「选择本地配置文件」直接导入');
       }
     } catch (err) {
       if (!silent) setImportError(err instanceof Error ? err.message : String(err));
@@ -134,7 +132,7 @@ export function OnboardingWizard({
     }
   }, [open, step, importMode]);
 
-  const handlePickLocalYAML = async (file: File | null) => {
+  const handlePickLocalConfig = async (file: File | null) => {
     if (!file) return;
     setImportError(null);
     setImportWarnings([]);
@@ -142,7 +140,7 @@ export function OnboardingWizard({
     try {
       const text = await file.text();
       if (!text.trim()) {
-        setImportError('所选 YAML 文件内容为空');
+        setImportError('所选配置文件内容为空');
         return;
       }
       const derivedName = name.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || '本地配置';
@@ -222,7 +220,7 @@ export function OnboardingWizard({
 
     const trimmedPath = clashPath.trim();
     if (!trimmedPath) {
-      setImportError('请填写 Clash Verge 配置目录或 YAML 文件完整路径');
+      setImportError('请填写 Clash Verge 配置目录或本地配置文件完整路径');
       return;
     }
     setImporting(true);
@@ -235,7 +233,7 @@ export function OnboardingWizard({
       setCreatedProfile(res.profile);
       setImportWarnings(res.warnings ?? []);
       if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
-        toast.warning('已导入配置（部分 JS 脚本已安全拦截）');
+        toast.warning('已导入配置，自动化脚本已自动跳过');
       } else {
         toast.success('已从 Clash Verge 导入配置');
       }
@@ -260,69 +258,22 @@ export function OnboardingWizard({
     }
   };
 
-  const handleApplyPresetAndNext = async () => {
-    if (!createdProfile) {
-      setStep(3);
-      return;
-    }
-    setApplyingPreset(true);
-    setProxyError(null);
+  const savePresetQuietly = async (apply: boolean): Promise<{ conflictPort?: number }> => {
+    if (!createdProfile) return {};
     try {
-      let detected = coexistence;
-      if (!detected) {
-        try {
-          detected = await api.coexistenceStatus();
-          setCoexistence(detected);
-        } catch {
-          // Proceed with exclusive default if coexistence probe is unavailable
-        }
-      }
-      const isConflict = Boolean(detected?.conflict_detected);
       const res = await api.updateProfileOverrides(createdProfile.id, {
         preset,
         patch: {},
-        apply: !isConflict,
+        apply,
       });
       if (res.reload_error) {
         toast.warning(`预设已保存，但重载提示：${res.reload_error}`);
-      } else {
-        toast.success(
-          preset === 'long_conn' ? '已启用「长连接稳定」优化预设' : '已启用「均衡」预设',
-        );
       }
-      if (!isConflict) {
-        try {
-          await api.kernelStart();
-          setKernelAutoStarted(true);
-        } catch (startErr) {
-          if (extractPortInUse(startErr)) {
-            try {
-              const latest = await api.coexistenceStatus();
-              setCoexistence(latest);
-            } catch {
-              // Ignore probe failure
-            }
-          }
-        }
-      }
-      setStep(3);
+      return {};
     } catch (err) {
       const conflictPort = extractPortInUse(err);
-      if (conflictPort) {
-        try {
-          const latest = await api.coexistenceStatus();
-          setCoexistence(latest);
-        } catch {
-          // Keep existing snapshot
-        }
-        setStep(3);
-        return;
-      }
-      toast.error(`应用预设失败：${err instanceof Error ? err.message : String(err)}`, {
-        duration: Infinity,
-      });
-    } finally {
-      setApplyingPreset(false);
+      if (conflictPort) return { conflictPort };
+      throw err;
     }
   };
 
@@ -332,14 +283,13 @@ export function OnboardingWizard({
     setParallelStarting(true);
     setProxyError(null);
     try {
+      await savePresetQuietly(false);
       await api.kernelSwitchPort(port);
       if (createdProfile?.id) {
         await api.activateProfile(createdProfile.id);
       }
       await api.kernelStart();
-      toast.success(
-        `已在独立端口 ${port} 并行启动（智能避让，未改动现有系统代理；旧客户端退出后可一键切回）`,
-      );
+      toast.success(`已在端口 ${port} 并行启动，未改动现有系统代理`);
       onCompleted();
       onOpenChange(false);
     } catch (err) {
@@ -349,15 +299,69 @@ export function OnboardingWizard({
     }
   };
 
-  const handleFinish = async (enableSysProxy: boolean) => {
-    if (!enableSysProxy) {
+  const handleSkipStart = async () => {
+    setSkippingStart(true);
+    setProxyError(null);
+    try {
+      if (createdProfile) {
+        try {
+          await savePresetQuietly(false);
+        } catch {
+          // Best-effort save so closing is never blocked
+        }
+      }
       onCompleted();
       onOpenChange(false);
-      return;
+    } finally {
+      setSkippingStart(false);
     }
+  };
+
+  const handleEnableAndFinish = async () => {
     setEnablingProxy(true);
     setProxyError(null);
     try {
+      let detected = coexistence;
+      if (!detected) {
+        try {
+          detected = await api.coexistenceStatus();
+          setCoexistence(detected);
+        } catch {
+          // Proceed with exclusive default if probe is unavailable
+        }
+      }
+      if (detected?.conflict_detected) {
+        return;
+      }
+
+      const presetRes = await savePresetQuietly(true);
+      if (presetRes.conflictPort) {
+        try {
+          const latest = await api.coexistenceStatus();
+          setCoexistence(latest);
+        } catch {
+          // Keep snapshot
+        }
+        setProxyError(`端口 ${presetRes.conflictPort} 正被占用，请改用并行试用`);
+        return;
+      }
+
+      try {
+        await api.kernelStart();
+      } catch (startErr) {
+        const conflictPort = extractPortInUse(startErr);
+        if (conflictPort) {
+          try {
+            const latest = await api.coexistenceStatus();
+            setCoexistence(latest);
+          } catch {
+            // Keep snapshot
+          }
+          setProxyError(`端口 ${conflictPort} 正被占用，请改用并行试用`);
+          return;
+        }
+      }
+
       await api.setSysProxy({ action: 'enable' });
       toast.success('系统代理已开启，Starline 已就绪');
       onCompleted();
@@ -371,13 +375,13 @@ export function OnboardingWizard({
 
   const hasConflict = Boolean(coexistence?.conflict_detected);
   const parallelPort = coexistence?.suggested_parallel_port ?? 0;
+  const step2Busy = parallelStarting || enablingProxy || skippingStart;
   // Keep optional prop referenced without altering external caller contract
   void onPortConflict;
 
   const steps = [
-    { num: 1, label: '导入订阅' },
-    { num: 2, label: '体检与预设' },
-    { num: 3, label: '开启代理' },
+    { num: 1, label: '导入配置' },
+    { num: 2, label: '优化预设与启动' },
   ] as const;
 
   return (
@@ -404,7 +408,7 @@ export function OnboardingWizard({
           <div className="starline-hero-card border-b border-line-subtle px-5 py-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent shrink-0">
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-accent-soft text-accent shrink-0">
                   <StarlineMark className="h-6 w-6" />
                 </span>
                 <div className="min-w-0">
@@ -412,7 +416,7 @@ export function OnboardingWizard({
                     欢迎使用 Starline
                   </Dialog.Title>
                   <p className="text-xs text-text-3">
-                    3 步完成配置导入、稳定性优化与系统代理接管
+                    2 步完成配置导入、稳定性优化与代理启动
                   </p>
                 </div>
               </div>
@@ -423,8 +427,8 @@ export function OnboardingWizard({
               </Dialog.Close>
             </div>
 
-            {/* Stepper */}
-            <div className="mt-4 flex items-center gap-2">
+            {/* 2-Step Stepper */}
+            <div className="mt-4 flex items-center gap-3">
               {steps.map((s, idx) => {
                 const done = step > s.num;
                 const active = step === s.num;
@@ -432,7 +436,7 @@ export function OnboardingWizard({
                   <div key={s.num} className="flex items-center gap-2 flex-1 min-w-0">
                     <div
                       className={cn(
-                        'inline-flex h-6 w-6 items-center justify-center rounded-full border text-micro font-mono font-semibold shrink-0 transition-colors',
+                        'inline-flex h-6 w-6 items-center justify-center rounded-full border text-xs font-mono font-semibold shrink-0 transition-colors',
                         done && 'border-ok-border bg-ok-soft text-ok',
                         active && 'border-accent-border bg-accent-soft text-accent',
                         !done && !active && 'border-line bg-sunken text-text-faint',
@@ -478,7 +482,7 @@ export function OnboardingWizard({
                     <Link2 className="h-4 w-4 text-accent shrink-0" />
                     <div className="min-w-0">
                       <div className="text-xs font-medium">粘贴订阅链接</div>
-                      <div className="text-micro text-text-3">远程 YAML 自动加密存储</div>
+                      <div className="text-xs text-text-3">自动加密保存</div>
                     </div>
                   </button>
                   <button
@@ -497,7 +501,7 @@ export function OnboardingWizard({
                     <FolderInput className="h-4 w-4 text-accent shrink-0" />
                     <div className="min-w-0">
                       <div className="text-xs font-medium">从 Clash Verge 导入</div>
-                      <div className="text-micro text-text-3">一键定位本机配置或选 YAML</div>
+                      <div className="text-xs text-text-3">或选本地配置文件</div>
                     </div>
                   </button>
                 </div>
@@ -536,14 +540,12 @@ export function OnboardingWizard({
                           type="button"
                           variant="secondary"
                           size="xs"
-                          disabled={detectingClash || importing}
+                          loading={detectingClash}
+                          disabled={importing}
                           onClick={() => void handleDetectClash(false)}
+                          className="h-7 px-2.5 text-xs"
                         >
-                          {detectingClash ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Search className="h-3.5 w-3.5" />
-                          )}
+                          <Search className="h-3.5 w-3.5" />
                           重新检测 Clash Verge 目录
                         </Button>
                         <Button
@@ -552,16 +554,17 @@ export function OnboardingWizard({
                           size="xs"
                           disabled={importing}
                           onClick={() => fileInputRef.current?.click()}
+                          className="h-7 px-2.5 text-xs"
                         >
                           <Upload className="h-3.5 w-3.5" />
-                          选择本地 YAML 文件
+                          选择本地配置文件
                         </Button>
                         <input
                           ref={fileInputRef}
                           type="file"
                           accept=".yaml,.yml"
                           className="hidden"
-                          onChange={(e) => void handlePickLocalYAML(e.target.files?.[0] ?? null)}
+                          onChange={(e) => void handlePickLocalConfig(e.target.files?.[0] ?? null)}
                         />
                       </div>
 
@@ -573,10 +576,10 @@ export function OnboardingWizard({
                               type="button"
                               onClick={() => setClashPath(c.path)}
                               className={cn(
-                                'rounded-md border px-2 py-1 text-micro transition-colors cursor-pointer',
+                                'rounded-md px-2.5 py-1 text-xs transition-colors cursor-pointer',
                                 clashPath === c.path
-                                  ? 'border-accent-border bg-selected text-text'
-                                  : 'border-line bg-sunken text-text-3 hover:border-line-strong',
+                                  ? 'bg-selected text-accent'
+                                  : 'bg-sunken text-text-3 hover:bg-hover hover:text-text',
                               )}
                             >
                               {c.label}
@@ -587,7 +590,7 @@ export function OnboardingWizard({
 
                       <label className="block space-y-1">
                         <span className="text-xs font-medium text-text-2">
-                          Clash Verge 配置目录或 YAML 文件路径
+                          Clash Verge 配置目录或本地配置文件路径
                         </span>
                         <input
                           ref={clashPathInputRef}
@@ -597,23 +600,11 @@ export function OnboardingWizard({
                             setClashPath(e.target.value);
                             if (importError) setImportError(null);
                           }}
-                          placeholder="点击上方按钮自动填入，或粘贴目录 / YAML 路径"
+                          placeholder="点击上方按钮自动填入，或粘贴目录 / 文件路径"
                           className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
                         />
-                        <span className="block text-micro text-text-faint">
-                          将自动识别当前生效订阅，跳过应用自身设置文件；也可直接选择任意本地 YAML 导入。
-                        </span>
-                      </label>
-
-                      <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-sunken/70 px-3 py-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={allowSkipScripts}
-                          onChange={(e) => setAllowSkipScripts(e.target.checked)}
-                          className="mt-0.5 accent-accent"
-                        />
-                        <span className="text-micro text-text-2 leading-relaxed">
-                          同意读取上述目录配置；若原配置包含 JS 脚本覆写，自动跳过脚本并保留节点与分流规则（可在下一步改用内置预设）
+                        <span className="block text-xs text-text-faint leading-relaxed">
+                          将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。
                         </span>
                       </label>
                     </div>
@@ -621,7 +612,7 @@ export function OnboardingWizard({
                 </div>
 
                 {importError && (
-                  <div className="rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
+                  <div className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
                     {importError}
                   </div>
                 )}
@@ -629,13 +620,13 @@ export function OnboardingWizard({
             )}
 
             {step === 2 && (
-              <div className="space-y-4">
+              <div className="space-y-3.5">
                 {importWarnings.length > 0 && (
-                  <div className="flex items-start gap-2 rounded-lg border border-warn-border bg-warn-soft px-3 py-2.5 text-xs text-warn">
+                  <div className="flex items-start gap-2 rounded-lg bg-warn-soft px-3 py-2.5 text-xs text-warn">
                     <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                     <div className="space-y-1 min-w-0">
-                      <div className="font-medium">导入时已安全拦截部分不支持的内容</div>
-                      <ul className="list-disc pl-4 space-y-0.5 text-micro">
+                      <div className="font-medium">导入时已跳过部分不兼容项（自动化脚本已跳过）</div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-xs">
                         {importWarnings.map((w, i) => (
                           <li key={i}>{w}</li>
                         ))}
@@ -645,7 +636,14 @@ export function OnboardingWizard({
                 )}
 
                 <div className="space-y-2">
-                  <div className="text-xs font-medium text-text-2">选择推荐优化预设</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-text-2">选择推荐优化预设</span>
+                    {createdProfile && (
+                      <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
+                        当前配置：<span className="text-text">{createdProfile.name}</span>
+                      </span>
+                    )}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
@@ -661,8 +659,8 @@ export function OnboardingWizard({
                         <span className="text-xs font-semibold text-text">长连接稳定</span>
                         <Badge tone="accent" size="xs">推荐</Badge>
                       </div>
-                      <p className="text-micro text-text-3 leading-relaxed">
-                        启用保活心跳、统一测速、关键前置防休眠，减少对话/流式连接意外断连。
+                      <p className="text-xs text-text-3 leading-relaxed">
+                        启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。
                       </p>
                     </button>
 
@@ -680,14 +678,15 @@ export function OnboardingWizard({
                         <span className="text-xs font-semibold text-text">均衡日常</span>
                         <Badge tone="neutral" size="xs">轻量</Badge>
                       </div>
-                      <p className="text-micro text-text-3 leading-relaxed">
+                      <p className="text-xs text-text-3 leading-relaxed">
                         并发握手与基础保活，适合日常浏览、下载与多终端办公场景。
                       </p>
                     </button>
                   </div>
                 </div>
 
-                <div className="rounded-lg border border-line-subtle bg-sunken p-3 space-y-2.5">
+                {/* Optional quick probe */}
+                <div className="rounded-lg bg-sunken p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-medium text-text flex items-center gap-1.5">
                       <Sparkles className="h-3.5 w-3.5 text-accent" />
@@ -696,16 +695,14 @@ export function OnboardingWizard({
                     <Button
                       variant="secondary"
                       size="xs"
-                      disabled={probePending}
+                      loading={probePending}
                       onClick={() => void handleRunProbe()}
+                      className="h-7 px-2.5 text-xs"
                     >
-                      {probePending && <Loader2 className="h-3 w-3 animate-spin" />}
-                      {probePending ? '体检中…' : '立即检测'}
+                      立即检测
                     </Button>
                   </div>
-                  {probeError && (
-                    <p className="text-micro text-err">{probeError}</p>
-                  )}
+                  {probeError && <p className="text-xs text-err">{probeError}</p>}
                   {probeResult && (
                     <div className="flex flex-wrap gap-1.5">
                       {probeResult.results.map((r) => (
@@ -716,40 +713,24 @@ export function OnboardingWizard({
                     </div>
                   )}
                   {!probeResult && !probeError && (
-                    <p className="text-micro text-text-faint">
-                      可在导入后直接检测常用目标连通性，也可跳过稍后在首页执行。
+                    <p className="text-xs text-text-faint">
+                      可在导入后快速检测常用目标连通性，也可跳过稍后在首页执行。
                     </p>
                   )}
                 </div>
 
-                {hasConflict && (
-                  <div className="flex items-start gap-2 rounded-lg border border-warn-border bg-warn-soft/50 px-3 py-2 text-xs text-text-2">
-                    <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-medium text-text">检测到外部代理正在运行</div>
-                      <p className="text-micro text-text-3 leading-relaxed">
-                        {coexistence?.summary} 默认已启用「智能避让」，下一步可在独立端口
-                        {parallelPort > 0 ? ` ${parallelPort} ` : ''}并行运行，不撞端口也不影响现有客户端。
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {step === 3 && (
-              <div className="space-y-4 py-1">
+                {/* Coexistence / Launch status */}
                 {coexistenceLoading && !coexistence ? (
-                  <div className="flex items-center justify-center gap-2 rounded-xl border border-line-subtle bg-sunken px-4 py-8 text-xs text-text-3">
+                  <div className="flex items-center justify-center gap-2 rounded-lg bg-sunken px-4 py-4 text-xs text-text-3">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     正在检测本地端口与代理环境…
                   </div>
                 ) : hasConflict ? (
-                  <div className="space-y-3 rounded-xl border border-warn-border bg-warn-soft/45 p-4">
-                    <div className="flex items-start gap-3">
-                      <ShieldAlert className="h-5 w-5 text-warn shrink-0 mt-0.5" />
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="text-sm font-semibold text-text">
+                  <div className="space-y-2 rounded-lg bg-warn-soft/55 p-3">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-text">
                           检测到其他代理客户端正在运行
                         </div>
                         <p className="text-xs text-text-2 leading-relaxed">
@@ -766,11 +747,6 @@ export function OnboardingWizard({
                               外部系统代理
                             </Badge>
                           )}
-                          {coexistence?.external_kernels && coexistence.external_kernels.length > 0 && (
-                            <Badge tone="neutral" mono size="xs">
-                              {coexistence.external_kernels.join(', ')}
-                            </Badge>
-                          )}
                           {coexistence?.has_wintun_adapter && (
                             <Badge tone="warn" size="xs">
                               检测到 TUN 网卡
@@ -779,47 +755,25 @@ export function OnboardingWizard({
                         </div>
                       </div>
                     </div>
-
-                    <div className="rounded-lg border border-line-subtle bg-raised/75 px-3 py-2.5 text-micro text-text-2 leading-relaxed">
-                      在「智能避让」策略下，点击「独立端口并行试用」会在空闲端口{' '}
-                      <span className="font-mono font-semibold text-accent tabular-nums">
-                        {parallelPort}
-                      </span>{' '}
-                      并行启动内核，<strong>不会修改现有系统代理或 TUN</strong>，不影响当前运行的客户端；待旧客户端退出后，可在首页或设置页一键切回首选端口{' '}
-                      <span className="font-mono font-medium text-text tabular-nums">
-                        {coexistence?.default_port ?? 7897}
-                      </span>。
-                    </div>
+                    <p className="text-xs text-text-3 leading-relaxed">
+                      点击「在 {parallelPort} 并行试用」将使用空闲端口并行启动，不修改现有系统代理或 TUN。
+                    </p>
                   </div>
                 ) : (
-                  <div className="flex items-start gap-3.5 rounded-xl border border-ok-border bg-ok-soft/60 p-4">
-                    <ShieldCheck className="h-5 w-5 text-ok shrink-0 mt-0.5" />
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-text">配置已准备就绪</span>
-                        {kernelAutoStarted && (
-                          <Badge tone="ok" size="xs" dot>
-                            内核已启动
-                          </Badge>
-                        )}
-                      </div>
+                  <div className="flex items-start gap-2.5 rounded-lg bg-ok-soft/60 p-3">
+                    <ShieldCheck className="h-4 w-4 text-ok shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-semibold text-text">配置已准备就绪</div>
                       <p className="text-xs text-text-2 leading-relaxed">
-                        开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流。若程序异常退出，下次启动会自动检测并协助恢复原始网络设置。
+                        开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流；异常退出后下次启动会自动协助恢复网络。
                       </p>
                     </div>
                   </div>
                 )}
 
-                {createdProfile && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2.5 text-xs">
-                    <span className="text-text-3">当前配置</span>
-                    <span className="font-medium text-text cjk-truncate">{createdProfile.name}</span>
-                  </div>
-                )}
-
                 {proxyError && (
-                  <div className="rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
-                    {hasConflict ? `并行试用启动失败：${proxyError}` : `开启系统代理失败：${proxyError}`}
+                  <div className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
+                    {hasConflict ? `并行试用启动失败：${proxyError}` : `启动或开启系统代理失败：${proxyError}`}
                   </div>
                 )}
               </div>
@@ -837,8 +791,8 @@ export function OnboardingWizard({
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={parallelStarting || enablingProxy}
-                  onClick={() => setStep(step === 3 ? 2 : 1)}
+                  disabled={step2Busy}
+                  onClick={() => setStep(1)}
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   上一步
@@ -849,77 +803,59 @@ export function OnboardingWizard({
             <div className="flex items-center gap-2">
               {step === 1 && (
                 <Button
-                  variant="primary"
+                  variant="solid"
                   size="sm"
-                  disabled={importing || (importMode === 'clash' && !allowSkipScripts)}
+                  loading={importing}
                   onClick={() => void handleImport()}
                 >
-                  {importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {importing ? '导入中…' : '导入并继续'}
-                  {!importing && <ArrowRight className="h-3.5 w-3.5" />}
+                  导入并继续
+                  <ArrowRight className="h-3.5 w-3.5" />
                 </Button>
               )}
 
-              {step === 2 && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={applyingPreset}
-                  onClick={() => void handleApplyPresetAndNext()}
-                >
-                  {applyingPreset && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  应用预设并继续
-                  {!applyingPreset && <ArrowRight className="h-3.5 w-3.5" />}
-                </Button>
-              )}
-
-              {step === 3 && hasConflict && (
+              {step === 2 && hasConflict && (
                 <>
                   <Button
                     variant="secondary"
                     size="sm"
+                    loading={skippingStart}
                     disabled={parallelStarting}
-                    onClick={() => void handleFinish(false)}
+                    onClick={() => void handleSkipStart()}
                   >
-                    暂不启动，等退出旧客户端后再接管
+                    暂不启动
                   </Button>
                   <Button
-                    variant="primary"
+                    variant="solid"
                     size="sm"
-                    disabled={parallelStarting || parallelPort <= 0}
+                    loading={parallelStarting}
+                    disabled={skippingStart || parallelPort <= 0}
                     onClick={() => void handleStartParallelTrial()}
                   >
-                    {parallelStarting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                    独立端口并行试用（推荐，用 {parallelPort}）
+                    <Sparkles className="h-3.5 w-3.5" />
+                    在 {parallelPort} 并行试用
                   </Button>
                 </>
               )}
 
-              {step === 3 && !hasConflict && (
+              {step === 2 && !hasConflict && (
                 <>
                   <Button
                     variant="secondary"
                     size="sm"
+                    loading={skippingStart}
                     disabled={enablingProxy || (coexistenceLoading && !coexistence)}
-                    onClick={() => void handleFinish(false)}
+                    onClick={() => void handleSkipStart()}
                   >
-                    暂不开启
+                    暂不启动
                   </Button>
                   <Button
-                    variant="primary"
+                    variant="solid"
                     size="sm"
-                    disabled={enablingProxy || (coexistenceLoading && !coexistence)}
-                    onClick={() => void handleFinish(true)}
+                    loading={enablingProxy}
+                    disabled={skippingStart || (coexistenceLoading && !coexistence)}
+                    onClick={() => void handleEnableAndFinish()}
                   >
-                    {enablingProxy ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Globe className="h-3.5 w-3.5" />
-                    )}
+                    <Globe className="h-3.5 w-3.5" />
                     开启系统代理并完成
                   </Button>
                 </>

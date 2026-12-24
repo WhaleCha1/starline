@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
-export type ThemeMode = 'dark' | 'light';
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type EffectiveTheme = 'dark' | 'light';
 export type DensityMode = 'comfortable' | 'compact';
 
 const THEME_KEY = 'starline:theme';
@@ -28,10 +29,20 @@ function readBoolStorage(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
-export function applyTheme(theme: ThemeMode): void {
+export function resolveEffectiveTheme(mode: ThemeMode): EffectiveTheme {
+  if (mode === 'dark' || mode === 'light') return mode;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return 'dark';
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+export function applyTheme(theme: ThemeMode): EffectiveTheme {
+  const effective = resolveEffectiveTheme(theme);
   const root = document.documentElement;
-  root.dataset.theme = theme;
-  root.classList.toggle('dark', theme === 'dark');
+  root.dataset.theme = effective;
+  root.classList.toggle('dark', effective === 'dark');
+  return effective;
 }
 
 export function applyDensity(density: DensityMode): void {
@@ -40,6 +51,7 @@ export function applyDensity(density: DensityMode): void {
 
 export interface PreferencesState {
   theme: ThemeMode;
+  effectiveTheme: EffectiveTheme;
   density: DensityMode;
   sidebarCollapsed: boolean;
   setTheme: (theme: ThemeMode) => void;
@@ -50,7 +62,16 @@ export interface PreferencesState {
 
 export function usePreferences(): PreferencesState {
   const [theme, setThemeState] = useState<ThemeMode>(() =>
-    typeof window === 'undefined' ? 'dark' : readStorage(THEME_KEY, ['dark', 'light'], 'dark'),
+    typeof window === 'undefined'
+      ? 'dark'
+      : readStorage(THEME_KEY, ['dark', 'light', 'system'], 'dark'),
+  );
+  const [effectiveTheme, setEffectiveTheme] = useState<EffectiveTheme>(() =>
+    resolveEffectiveTheme(
+      typeof window === 'undefined'
+        ? 'dark'
+        : readStorage(THEME_KEY, ['dark', 'light', 'system'], 'dark'),
+    ),
   );
   const [density, setDensityState] = useState<DensityMode>(() =>
     typeof window === 'undefined'
@@ -62,12 +83,24 @@ export function usePreferences(): PreferencesState {
   );
 
   useEffect(() => {
-    applyTheme(theme);
+    const resolved = applyTheme(theme);
+    setEffectiveTheme(resolved);
     try {
       window.localStorage.setItem(THEME_KEY, theme);
     } catch {
       // ignore
     }
+
+    if (theme !== 'system' || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => {
+      setEffectiveTheme(applyTheme('system'));
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   }, [theme]);
 
   useEffect(() => {
@@ -94,6 +127,7 @@ export function usePreferences(): PreferencesState {
 
   return {
     theme,
+    effectiveTheme,
     density,
     sidebarCollapsed,
     setTheme,

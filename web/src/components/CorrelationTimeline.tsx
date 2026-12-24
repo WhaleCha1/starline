@@ -22,7 +22,7 @@ import {
   resolveCloseReason,
   sanitizeHint,
 } from '../lib/format';
-import { Badge, Button, Panel, PanelHeader } from './ui';
+import { Badge, Button, Panel, PanelHeader, Select } from './ui';
 import type { SelectedBucket } from './DurationHistogram';
 
 export type TimelineFilter = 'all' | 'anomaly_only' | (string & {});
@@ -233,6 +233,14 @@ export function CorrelationTimeline({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'en'));
   }, [availableProcesses, events, selectedProcess]);
 
+  const processSelectOptions = useMemo(
+    () => [
+      { value: '', label: '全部进程' },
+      ...processOptions.map((proc) => ({ value: proc, label: proc })),
+    ],
+    [processOptions],
+  );
+
   const derivedHosts = useMemo(() => {
     const countsMap = new Map<string, number>();
     for (const ev of events) {
@@ -339,19 +347,14 @@ export function CorrelationTimeline({
         actions={
           <div className="flex flex-wrap items-center gap-1.5">
             {onProcessChange && (
-              <select
+              <Select
                 value={selectedProcess}
-                onChange={(e) => onProcessChange(e.target.value)}
-                aria-label="按进程筛选"
-                className="h-7 rounded-md border border-line bg-sunken px-2 font-mono text-micro text-text max-w-[160px]"
-              >
-                <option value="">全部进程</option>
-                {processOptions.map((proc) => (
-                  <option key={proc} value={proc}>
-                    {proc}
-                  </option>
-                ))}
-              </select>
+                onValueChange={onProcessChange}
+                options={processSelectOptions}
+                ariaLabel="按进程筛选"
+                size="sm"
+                className="max-w-[160px] font-mono"
+              />
             )}
             <Button
               variant="secondary"

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { BarChart3, X } from 'lucide-react';
 import {
   Bar,
@@ -108,6 +108,28 @@ function formatCompactCount(val: number): string {
   return String(val);
 }
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    setReduced(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+
+  return reduced;
+}
+
 export function DurationHistogram({
   buckets,
   loading,
@@ -119,6 +141,7 @@ export function DurationHistogram({
   onSelectBucket,
 }: DurationHistogramProps) {
   const [scaleMode, setScaleMode] = useState<ScaleMode>('linear');
+  const prefersReducedMotion = usePrefersReducedMotion();
 
   const displayBuckets = buckets.length > 0 ? buckets : DEFAULT_BUCKETS;
   const totalCount = displayBuckets.reduce((acc, b) => acc + b.count, 0);
@@ -491,6 +514,7 @@ export function DurationHistogram({
                 />
                 <Bar
                   dataKey="plotCount"
+                  isAnimationActive={!prefersReducedMotion}
                   radius={[3, 3, 0, 0]}
                   maxBarSize={42}
                   minPointSize={(val: unknown) => (Number(val) > 0 ? 4 : 0)}
@@ -548,7 +572,7 @@ export function DurationHistogram({
             </div>
             <span>
               {totalCount === 0
-                ? '等待已关闭连接写入 SQLite 后生成分布'
+                ? '等待已关闭连接写入本地历史数据后生成分布'
                 : onSelectBucket
                   ? selectedBucket
                     ? '下方时间线已限定至所选时长区间'
