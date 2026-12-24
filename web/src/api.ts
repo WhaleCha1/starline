@@ -12,6 +12,7 @@ import type {
   CreateProfileRequest,
   DelayTestRequest,
   DelayTestResponse,
+  DetectClashResponse,
   DetectionSettingsResponse,
   DiagScope,
   HealthResponse,
@@ -433,6 +434,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  detectClashPaths: (signal?: AbortSignal) =>
+    fetchJson<DetectClashResponse>('/api/profiles/detect-clash', { signal }),
   importClashProfile: (body: ImportClashRequest) =>
     fetchJson<ImportClashResponse>('/api/profiles/import-clash', {
       method: 'POST',

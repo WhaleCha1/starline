@@ -37,6 +37,7 @@ import {
   StatusBanner,
   Topbar,
   resolveSysProxyState,
+  sysProxyNeedsRecovery,
   type NavBadgeState,
   type StatusPillState,
 } from './components/ui';
@@ -339,6 +340,10 @@ function WorkspaceShell() {
 
   const handleToggleSysProxy = useCallback(
     async (enable: boolean) => {
+      if (enable && !mihomoConnected) {
+        toast.warning('内核尚未启动，请先导入订阅并启动内核后再开启系统代理');
+        return;
+      }
       setSysProxyPending(true);
       try {
         const res = await api.setSysProxy({ action: enable ? 'enable' : 'disable' });
@@ -351,7 +356,7 @@ function WorkspaceShell() {
         if (mountedRef.current) setSysProxyPending(false);
       }
     },
-    [],
+    [mihomoConnected],
   );
 
   const handleRecoverSysProxy = useCallback(async () => {
@@ -414,19 +419,26 @@ function WorkspaceShell() {
     }
   }, [handleRefresh, handleOpenPortConflict]);
 
-  const handleModeChange = useCallback(async (nextMode: ProxyMode) => {
-    setModePending(true);
-    try {
-      const res = await api.setMode({ mode: nextMode });
-      if (mountedRef.current) setMode(res.mode);
-      toast.success(`运行模式已切换为 ${res.mode}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`切换模式失败：${msg}`, { duration: Infinity });
-    } finally {
-      if (mountedRef.current) setModePending(false);
-    }
-  }, []);
+  const handleModeChange = useCallback(
+    async (nextMode: ProxyMode) => {
+      if (!mihomoConnected) {
+        toast.warning('内核尚未启动，请先导入订阅并启动内核后再切换运行模式');
+        return;
+      }
+      setModePending(true);
+      try {
+        const res = await api.setMode({ mode: nextMode });
+        if (mountedRef.current) setMode(res.mode);
+        toast.success(`运行模式已切换为 ${res.mode}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(`切换模式失败：${msg}`, { duration: Infinity });
+      } finally {
+        if (mountedRef.current) setModePending(false);
+      }
+    },
+    [mihomoConnected],
+  );
 
   const handleJumpToCliffSessions = useCallback(() => {
     setJumpCliffFlag(true);
@@ -517,6 +529,7 @@ function WorkspaceShell() {
           onToggleSysProxy={(next) => void handleToggleSysProxy(next)}
           mode={mode}
           modePending={modePending}
+          modeDisabled={!mihomoConnected}
           onModeChange={(m) => void handleModeChange(m)}
           onOpenCommand={() => setCmdOpen(true)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -538,12 +551,12 @@ function WorkspaceShell() {
               />
             )}
 
-            {!daemonOffline && sysProxy?.dirty && (
+            {!daemonOffline && sysProxyNeedsRecovery(sysProxy, mihomoConnected) && (
               <StatusBanner
                 tone="warn"
                 icon={<AlertTriangle className="h-5 w-5" />}
-                title="检测到上次异常退出残留的系统代理"
-                summary="为避免断网，建议立即还原系统原始代理设置。"
+                title="检测到残留的系统代理设置"
+                summary="内核未运行但系统代理仍指向 Starline，建议立即还原网络。"
                 actions={
                   <Button
                     variant="primary"

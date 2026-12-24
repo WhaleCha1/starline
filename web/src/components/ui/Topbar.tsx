@@ -34,11 +34,13 @@ export function resolveSysProxyState(
       expectedServer: expected || expectedRaw,
     };
   }
-  if (actual && expected && actual !== expected) {
+  // If Starline has NOT marked sysproxy as owned (dirty=false), an active OS proxy
+  // belongs to another application (e.g. Clash Verge Rev) even if it shares port 7897.
+  if (!sysProxy.dirty || (actual && expected && actual !== expected)) {
     return {
       state: 'external',
-      actualServer: actual,
-      expectedServer: expected,
+      actualServer: actual || actualRaw,
+      expectedServer: expected || expectedRaw,
     };
   }
   return {
@@ -46,6 +48,16 @@ export function resolveSysProxyState(
     actualServer: actual || expected,
     expectedServer: expected || actual,
   };
+}
+
+export function sysProxyNeedsRecovery(
+  sysProxy: SysProxyStatusResponse | null | undefined,
+  kernelConnected: boolean,
+): boolean {
+  if (!sysProxy?.dirty) return false;
+  // Normal runtime: Starline enabled sysproxy AND kernel is running -> healthy, not crash residue.
+  if (sysProxy.enabled && kernelConnected) return false;
+  return true;
 }
 
 const MODE_OPTIONS: ReadonlyArray<SegmentedOption<ProxyMode>> = [
@@ -66,6 +78,7 @@ export interface TopbarProps {
   onToggleSysProxy?: (next: boolean) => void;
   mode?: ProxyMode;
   modePending?: boolean;
+  modeDisabled?: boolean;
   onModeChange?: (mode: ProxyMode) => void;
   onOpenCommand?: () => void;
   onOpenMobileMenu?: () => void;
@@ -85,6 +98,7 @@ export function Topbar({
   onToggleSysProxy,
   mode,
   modePending = false,
+  modeDisabled = false,
   onModeChange,
   onOpenCommand,
   onOpenMobileMenu,
@@ -201,12 +215,15 @@ export function Topbar({
           )}
 
           {mode && onModeChange && (
-            <div className="hidden sm:inline-flex items-center">
+            <div
+              className="hidden sm:inline-flex items-center"
+              title={modeDisabled ? '内核尚未启动，请先导入配置并启动内核' : undefined}
+            >
               <SegmentedSwitch<ProxyMode>
                 value={mode}
                 options={MODE_OPTIONS}
                 onChange={onModeChange}
-                disabled={modePending}
+                disabled={modePending || modeDisabled}
                 size="sm"
                 ariaLabel="运行模式"
               />

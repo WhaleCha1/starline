@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import {
@@ -13,8 +13,10 @@ import {
   RefreshCw,
   Rss,
   Save,
+  Search,
   Sliders,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -105,7 +107,9 @@ export function ProfilesPage({
   const [importPath, setImportPath] = useState('');
   const [importName, setImportName] = useState('');
   const [importPending, setImportPending] = useState(false);
+  const [importDetecting, setImportDetecting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const localFileInputRef = useRef<HTMLInputElement>(null);
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProfileItem | null>(null);
@@ -193,6 +197,49 @@ export function ProfilesPage({
       setAddError(err instanceof Error ? err.message : String(err));
     } finally {
       setAddPending(false);
+    }
+  };
+
+  const handleDetectClashPath = async () => {
+    setImportDetecting(true);
+    setImportError(null);
+    try {
+      const res = await api.detectClashPaths();
+      if (res.candidates && res.candidates.length > 0) {
+        setImportPath(res.candidates[0].path);
+        toast.success(`已填入 ${res.candidates[0].label}`);
+      } else {
+        setImportError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入');
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportDetecting(false);
+    }
+  };
+
+  const handleImportLocalFile = async (file: File | null) => {
+    if (!file) return;
+    setImportError(null);
+    setImportPending(true);
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setImportError('所选 YAML 文件为空');
+        return;
+      }
+      const derived = importName.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || '本地配置';
+      await api.createProfile({ name: derived, kind: 'local', content_yaml: text });
+      toast.success(`已导入本地配置：${derived}`);
+      setImportOpen(false);
+      setImportPath('');
+      setImportName('');
+      onRefresh();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportPending(false);
+      if (localFileInputRef.current) localFileInputRef.current.value = '';
     }
   };
 
@@ -677,8 +724,42 @@ export function ProfilesPage({
             </div>
 
             <p className="text-xs text-text-3 leading-relaxed">
-              请手动填写 Clash Verge 配置目录或某个 YAML 文件的完整路径。Starline 不会在后台自动扫描你的硬盘；若配置含 JS 脚本覆写，将被安全拦截并列出提醒。
+              点击下方按钮自动填入本机 Clash Verge 目录、选择本地 YAML 文件，或手动粘贴路径。仅在你主动操作时读取，检测到 JS 脚本覆写将被安全拦截并提示。
             </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={importDetecting || importPending}
+                onClick={() => void handleDetectClashPath()}
+              >
+                {importDetecting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5" />
+                )}
+                自动填入 Clash Verge 目录
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={importPending}
+                onClick={() => localFileInputRef.current?.click()}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                选择本地 YAML 文件
+              </Button>
+              <input
+                ref={localFileInputRef}
+                type="file"
+                accept=".yaml,.yml"
+                className="hidden"
+                onChange={(e) => void handleImportLocalFile(e.target.files?.[0] ?? null)}
+              />
+            </div>
 
             <div className="space-y-3">
               <label className="block space-y-1">
@@ -687,7 +768,7 @@ export function ProfilesPage({
                   type="text"
                   value={importPath}
                   onChange={(e) => setImportPath(e.target.value)}
-                  placeholder="C:\Users\<你>\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev"
+                  placeholder="点击上方按钮自动填入，或粘贴目录 / YAML 路径"
                   className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint"
                 />
               </label>

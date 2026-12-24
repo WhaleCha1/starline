@@ -781,6 +781,16 @@ export interface ImportClashResponse {
   has_unsupported_scripts?: boolean;
 }
 
+export interface ClashCandidate {
+  label: string;
+  path: string;
+  has_profiles_yaml: boolean;
+}
+
+export interface DetectClashResponse {
+  candidates: ClashCandidate[];
+}
+
 export interface ProfileTypedPatch {
   mixed_port?: number;
   allow_lan?: boolean;

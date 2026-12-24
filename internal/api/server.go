@@ -239,6 +239,7 @@ func (s *Server) routes() {
 	// P2-A managed VPN control-plane endpoints (all protected by withSecurity Bearer/Cookie+CSRF middleware)
 	s.mux.HandleFunc("GET /api/profiles", s.handleListProfiles)
 	s.mux.HandleFunc("POST /api/profiles", s.handleCreateProfile)
+	s.mux.HandleFunc("GET /api/profiles/detect-clash", s.handleDetectClashPaths)
 	s.mux.HandleFunc("POST /api/profiles/import-clash", s.handleImportClashProfile)
 	s.mux.HandleFunc("GET /api/profiles/{id}", s.handleGetProfile)
 	s.mux.HandleFunc("PUT /api/profiles/{id}", s.handleUpdateProfile)

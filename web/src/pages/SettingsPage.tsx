@@ -52,6 +52,7 @@ import {
   Panel,
   PanelHeader,
   SegmentedSwitch,
+  sysProxyNeedsRecovery,
 } from '../components/ui';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 import { GuidePage } from './GuidePage';
@@ -836,9 +837,9 @@ export function SettingsPage({
         </div>
 
         {/* SysProxy Recovery Row */}
-        {sysProxy?.dirty && (
+        {sysProxyNeedsRecovery(sysProxy, Boolean(kernelStatus?.connected)) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft px-3.5 py-2.5 text-xs text-warn">
-            <span>检测到异常退出残留的系统代理标记，可一键还原。</span>
+            <span>内核未运行但系统代理仍指向 Starline，可一键还原网络。</span>
             <Button
               variant="secondary"
               size="xs"

@@ -11,6 +11,7 @@ import (
 	"starline/internal/assets"
 	"starline/internal/config"
 	"starline/internal/diagbundle"
+	"starline/internal/kernel"
 	"starline/internal/redact"
 	"starline/internal/sysproxy"
 )
@@ -89,6 +90,16 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 	var opErr error
 	switch action {
 	case "enable":
+		if s.kernel != nil {
+			st, stErr := s.kernel.Status(r.Context())
+			if stErr == nil && (st.State == kernel.StateStopped || st.State == kernel.StateDegraded) {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": "内核尚未启动，请先导入配置并启动内核后再开启系统代理",
+					"code":  "kernel_not_running",
+				})
+				return
+			}
+		}
 		server := strings.TrimSpace(req.Server)
 		if server == "" {
 			server = s.expectedProxyServer()

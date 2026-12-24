@@ -638,6 +638,15 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// GET /api/profiles/detect-clash
+// Runs strictly when the user explicitly clicks "Detect Clash Verge" in the UI.
+func (s *Server) handleDetectClashPaths(w http.ResponseWriter, r *http.Request) {
+	candidates := profile.DetectClashCandidates()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"candidates": candidates,
+	})
+}
+
 // POST /api/profiles/import-clash
 func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()

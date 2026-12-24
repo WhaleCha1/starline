@@ -53,6 +53,7 @@ import {
   PanelHeader,
   ShortcutCard,
   resolveSysProxyState,
+  sysProxyNeedsRecovery,
 } from '../components/ui';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 
@@ -81,25 +82,25 @@ const SHORTCUTS = [
   {
     to: '/proxies',
     title: '切换线路与测速',
-    desc: '按策略组手动选线、批量延迟测试或解除固定锁定。',
+    desc: '手动选线、延迟测速与解锁固定节点。',
     icon: Layers,
   },
   {
     to: '/profiles',
     title: '管理订阅与覆写',
-    desc: '导入订阅或迁移 Clash 配置，启用长连接预设与过滤芯片。',
+    desc: '导入订阅、长连接预设与节点过滤。',
     icon: Rss,
   },
   {
     to: '/diagnostics',
     title: '断连与实时诊断',
-    desc: '查看异常中断直方图、实时连接、规则模拟与 SSE 日志流。',
+    desc: '异常断连分布、实时连接与规则模拟。',
     icon: Stethoscope,
   },
   {
     to: '/settings',
     title: '内核与诊断包导出',
-    desc: '内核启停、端口切换、配置回滚与一键导出脱敏排障包。',
+    desc: '内核启停、端口切换与脱敏诊断包。',
     icon: Settings,
   },
 ] as const;
@@ -291,13 +292,13 @@ export function HomePage({
 
   // Determine hero status state in plain language
   const heroState = useMemo(() => {
-    if (sysProxy?.dirty) {
+    if (sysProxyNeedsRecovery(sysProxy, mihomoConnected)) {
       return {
         tone: 'warn' as const,
         beaconClass: 'bg-warn',
         badgeText: '需恢复网络',
-        title: '检测到上次异常退出残留的系统代理',
-        summary: '建议一键恢复网络设置，确保直连与代理流量不会中断。',
+        title: '检测到残留的系统代理设置',
+        summary: '内核未运行但系统代理仍指向 Starline，建议一键还原网络设置。',
         primaryAction: 'recover' as const,
       };
     }

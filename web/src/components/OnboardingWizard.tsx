@@ -9,13 +9,15 @@ import {
   Globe,
   Link2,
   Loader2,
+  Search,
   ShieldCheck,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../api';
-import type { OverridePreset, ProfileItem, QuickProbeResponse } from '../types';
+import type { ClashCandidate, OverridePreset, ProfileItem, QuickProbeResponse } from '../types';
 import { cn, formatDelay } from '../lib/format';
 import { Badge, Button, StarlineMark } from './ui';
 
@@ -38,12 +40,15 @@ export function OnboardingWizard({
   const contentRef = useRef<HTMLDivElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
   const clashPathInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Step 1: Import
   const [importMode, setImportMode] = useState<ImportMode>('remote');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [clashPath, setClashPath] = useState('');
+  const [detectingClash, setDetectingClash] = useState(false);
+  const [clashCandidates, setClashCandidates] = useState<ClashCandidate[]>([]);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [createdProfile, setCreatedProfile] = useState<ProfileItem | null>(null);
@@ -67,6 +72,69 @@ export function OnboardingWizard({
       setProxyError(null);
     }
   }, [open]);
+
+  const handleDetectClash = async () => {
+    setDetectingClash(true);
+    setImportError(null);
+    try {
+      const res = await api.detectClashPaths();
+      const list = res.candidates ?? [];
+      setClashCandidates(list);
+      if (list.length > 0) {
+        setClashPath(list[0].path);
+        toast.success(`已找到 ${list[0].label}`);
+      } else {
+        setImportError('未在默认目录找到 Clash Verge，可点击「选择本地 YAML 文件」直接导入配置文件');
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDetectingClash(false);
+    }
+  };
+
+  const handlePickLocalYAML = async (file: File | null) => {
+    if (!file) return;
+    setImportError(null);
+    setImportWarnings([]);
+    setImporting(true);
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setImportError('所选 YAML 文件内容为空');
+        return;
+      }
+      const derivedName = name.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || '本地配置';
+      const created = await api.createProfile({
+        name: derivedName,
+        kind: 'local',
+        content_yaml: text,
+      });
+      setCreatedProfile(created);
+      if (created.warnings && created.warnings.length > 0) setImportWarnings(created.warnings);
+      try {
+        const act = await api.activateProfile(created.id);
+        if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
+      } catch (actErr) {
+        const conflictPort = extractPortInUse(actErr);
+        if (conflictPort) {
+          onPortConflict?.(conflictPort);
+        } else {
+          setImportWarnings((prev) => [
+            ...prev,
+            actErr instanceof Error ? actErr.message : String(actErr),
+          ]);
+        }
+      }
+      toast.success(`已导入本地配置：${derivedName}`);
+      setStep(2);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
 
   const handleImport = async () => {
     setImportError(null);
@@ -366,25 +434,81 @@ export function OnboardingWizard({
                       />
                     </label>
                   ) : (
-                    <label className="block space-y-1">
-                      <span className="text-xs font-medium text-text-2">
-                        Clash Verge 配置目录或 YAML 文件路径
-                      </span>
-                      <input
-                        ref={clashPathInputRef}
-                        type="text"
-                        value={clashPath}
-                        onChange={(e) => {
-                          setClashPath(e.target.value);
-                          if (importError) setImportError(null);
-                        }}
-                        placeholder="例如：C:\Users\<你>\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev"
-                        className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
-                      />
-                      <span className="block text-micro text-text-faint">
-                        出于安全考量，Starline 不会自动扫描磁盘。检测到 JS 脚本覆写时将安全拦截并给出提示。
-                      </span>
-                    </label>
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="xs"
+                          disabled={detectingClash || importing}
+                          onClick={() => void handleDetectClash()}
+                        >
+                          {detectingClash ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Search className="h-3.5 w-3.5" />
+                          )}
+                          自动填入 Clash Verge 目录
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="xs"
+                          disabled={importing}
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          选择本地 YAML 文件
+                        </Button>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept=".yaml,.yml"
+                          className="hidden"
+                          onChange={(e) => void handlePickLocalYAML(e.target.files?.[0] ?? null)}
+                        />
+                      </div>
+
+                      {clashCandidates.length > 1 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {clashCandidates.map((c) => (
+                            <button
+                              key={c.path}
+                              type="button"
+                              onClick={() => setClashPath(c.path)}
+                              className={cn(
+                                'rounded-md border px-2 py-1 text-micro transition-colors cursor-pointer',
+                                clashPath === c.path
+                                  ? 'border-accent-border bg-selected text-text'
+                                  : 'border-line bg-sunken text-text-3 hover:border-line-strong',
+                              )}
+                            >
+                              {c.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-text-2">
+                          Clash Verge 配置目录或 YAML 文件路径
+                        </span>
+                        <input
+                          ref={clashPathInputRef}
+                          type="text"
+                          value={clashPath}
+                          onChange={(e) => {
+                            setClashPath(e.target.value);
+                            if (importError) setImportError(null);
+                          }}
+                          placeholder="点击上方按钮自动填入，或粘贴目录 / YAML 路径"
+                          className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                        />
+                        <span className="block text-micro text-text-faint">
+                          仅在你主动点击时查找标准安装目录；检测到 JS 脚本覆写时将安全拦截并提示。
+                        </span>
+                      </label>
+                    </div>
                   )}
                 </div>
 

@@ -51,6 +51,84 @@ func isYAMLExt(ext string) bool {
 	}
 }
 
+// ClashCandidate describes a standard Clash Verge installation directory found
+// strictly when the user explicitly triggers detection.
+type ClashCandidate struct {
+	Label           string `json:"label"`
+	Path            string `json:"path"`
+	HasProfilesYAML bool   `json:"has_profiles_yaml"`
+}
+
+// DetectClashCandidates checks standard Clash Verge data directories ONLY when
+// explicitly requested by the user. It never runs automatically at startup.
+func DetectClashCandidates() []ClashCandidate {
+	type probe struct {
+		label string
+		path  string
+	}
+	var probes []probe
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		probes = append(probes,
+			probe{label: "Clash Verge Rev (默认目录)", path: filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev")},
+			probe{label: "Clash Verge (旧版目录)", path: filepath.Join(appData, "clash-verge")},
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		probes = append(probes,
+			probe{label: "Clash Verge Rev (~/.local)", path: filepath.Join(home, ".local", "share", "io.github.clash-verge-rev.clash-verge-rev")},
+			probe{label: "Clash Verge (~/.config)", path: filepath.Join(home, ".config", "clash-verge")},
+		)
+	}
+	seen := make(map[string]bool)
+	out := make([]ClashCandidate, 0, len(probes))
+	for _, p := range probes {
+		clean := filepath.Clean(p.path)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		info, err := os.Stat(clean)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		seen[key] = true
+		_, pErr := os.Stat(filepath.Join(clean, "profiles.yaml"))
+		out = append(out, ClashCandidate{
+			Label:           p.label,
+			Path:            clean,
+			HasProfilesYAML: pErr == nil,
+		})
+	}
+	return out
+}
+
+func isClashAppMetaFile(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "verge.yaml", "verge.yml",
+		"clash-verge.yaml", "clash-verge.yml",
+		"config.yaml", "config.yml",
+		"dns_config.yaml", "dns_config.yml",
+		"profiles.yaml", "profiles.yml",
+		"misc.yaml", "misc.yml":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeMihomoConfig(root *yaml.Node) bool {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		switch strings.ToLower(strings.TrimSpace(root.Content[i].Value)) {
+		case "proxies", "proxy-providers", "proxy-groups", "rules", "rule-providers":
+			return true
+		}
+	}
+	return false
+}
+
 // ImportClashDir imports Clash/Mihomo YAML profiles strictly from the explicit
 // dirOrFile path provided by the caller. It never scans parent directories or
 // well-known OS locations. Any .js files or script:/Script keys are recorded
@@ -106,20 +184,27 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	}
 
 	nameByFile := make(map[string]string)
+	currentFiles := make(map[string]bool)
+	hasProfilesIndex := false
 	// First check if a Clash Verge style profiles.yaml index exists in dirOrFile.
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		if strings.EqualFold(entry.Name(), "profiles.yaml") || strings.EqualFold(entry.Name(), "profiles.yml") {
+			hasProfilesIndex = true
 			indexPath := filepath.Join(absPath, entry.Name())
-			metaNames, scriptRefs, warns, err := inspectProfilesIndex(indexPath)
+			metaNames, activeFile, scriptRefs, warns, err := inspectProfilesIndex(indexPath)
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("failed to parse %s: %v", entry.Name(), err))
 				continue
 			}
 			for k, v := range metaNames {
 				nameByFile[k] = v
+			}
+			if activeFile != "" {
+				currentFiles[strings.ToLower(filepath.Base(activeFile))] = true
+				currentFiles[strings.ToLower(filepath.ToSlash(activeFile))] = true
 			}
 			if len(scriptRefs) > 0 {
 				bundle.HasUnsupportedScripts = true
@@ -137,7 +222,9 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		{dir: absPath, prefix: ""},
 	}
 	profilesSub := filepath.Join(absPath, "profiles")
+	hasProfilesSub := false
 	if subInfo, err := os.Stat(profilesSub); err == nil && subInfo.IsDir() {
+		hasProfilesSub = true
 		scanDirs = append(scanDirs, struct {
 			dir    string
 			prefix string
@@ -160,8 +247,12 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 				continue
 			}
 			name := entry.Name()
-			// Skip index file already inspected for metadata.
+			// Skip index file already inspected for metadata, and skip Clash Verge GUI/app
+			// metadata YAML files when importing a Clash Verge directory with profiles/.
 			if sd.prefix == "" && (strings.EqualFold(name, "profiles.yaml") || strings.EqualFold(name, "profiles.yml")) {
+				continue
+			}
+			if sd.prefix == "" && (hasProfilesIndex || hasProfilesSub) && isClashAppMetaFile(name) {
 				continue
 			}
 			relName := sd.prefix + name
@@ -186,9 +277,13 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			if displayName == "" {
 				displayName = nameByFile[strings.ToLower(relName)]
 			}
-			prof, err := loadImportedYAML(fullPath, relName, displayName)
+			prof, isMihomo, err := loadImportedYAMLChecked(fullPath, relName, displayName)
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid YAML %s: %v", relName, err))
+				continue
+			}
+			if (hasProfilesIndex || hasProfilesSub) && !isMihomo {
+				// Skip non-proxy auxiliary YAML (e.g. Merge.yaml or GUI settings) in directory imports.
 				continue
 			}
 			if prof.HasScripts {
@@ -199,7 +294,15 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		}
 	}
 
+	isCurrent := func(p ImportedProfile) bool {
+		return currentFiles[strings.ToLower(filepath.Base(p.SourceFile))] ||
+			currentFiles[strings.ToLower(filepath.ToSlash(p.SourceFile))]
+	}
 	sort.Slice(bundle.Profiles, func(i, j int) bool {
+		ci, cj := isCurrent(bundle.Profiles[i]), isCurrent(bundle.Profiles[j])
+		if ci != cj {
+			return ci
+		}
 		if bundle.Profiles[i].Name != bundle.Profiles[j].Name {
 			return bundle.Profiles[i].Name < bundle.Profiles[j].Name
 		}
@@ -211,16 +314,21 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 }
 
 func loadImportedYAML(fullPath, relName, displayName string) (ImportedProfile, error) {
+	prof, _, err := loadImportedYAMLChecked(fullPath, relName, displayName)
+	return prof, err
+}
+
+func loadImportedYAMLChecked(fullPath, relName, displayName string) (ImportedProfile, bool, error) {
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
-		return ImportedProfile{}, fmt.Errorf("read %s: %w", relName, err)
+		return ImportedProfile{}, false, fmt.Errorf("read %s: %w", relName, err)
 	}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
-		return ImportedProfile{}, fmt.Errorf("parse YAML %s: %w", relName, err)
+		return ImportedProfile{}, false, fmt.Errorf("parse YAML %s: %w", relName, err)
 	}
 	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return ImportedProfile{}, fmt.Errorf("YAML %s must be a mapping document", relName)
+		return ImportedProfile{}, false, fmt.Errorf("YAML %s must be a mapping document", relName)
 	}
 
 	name := strings.TrimSpace(displayName)
@@ -243,7 +351,7 @@ func loadImportedYAML(fullPath, relName, displayName string) (ImportedProfile, e
 			prof.Warnings = append(prof.Warnings, fmt.Sprintf("%s contains unsupported script field %q (not executed)", relName, k))
 		}
 	}
-	return prof, nil
+	return prof, looksLikeMihomoConfig(root.Content[0]), nil
 }
 
 func detectScriptKeys(node *yaml.Node, prefix string) []string {
@@ -287,26 +395,33 @@ func detectScriptKeys(node *yaml.Node, prefix string) []string {
 	return hits
 }
 
-func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, scriptRefs []string, warnings []string, err error) {
+func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
 	data, err := os.ReadFile(indexPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, "", nil, nil, err
 	}
 	var idx struct {
-		Items []struct {
+		Current string `yaml:"current"`
+		Items   []struct {
+			UID  string `yaml:"uid"`
 			Name string `yaml:"name"`
 			File string `yaml:"file"`
 			Type string `yaml:"type"`
 		} `yaml:"items"`
 	}
 	if err := yaml.Unmarshal(data, &idx); err != nil {
-		return nil, nil, nil, err
+		return nil, "", nil, nil, err
 	}
+	currentUID := strings.TrimSpace(idx.Current)
 	nameByFile = make(map[string]string, len(idx.Items))
 	for _, it := range idx.Items {
 		file := strings.TrimSpace(it.File)
 		typ := strings.ToLower(strings.TrimSpace(it.Type))
 		name := strings.TrimSpace(it.Name)
+		uid := strings.TrimSpace(it.UID)
+		if currentUID != "" && uid == currentUID && file != "" {
+			activeFile = file
+		}
 		if file != "" && name != "" {
 			nameByFile[strings.ToLower(filepath.Base(file))] = name
 			nameByFile[strings.ToLower(filepath.ToSlash(file))] = name
@@ -323,5 +438,5 @@ func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, scrip
 			warnings = append(warnings, fmt.Sprintf("profiles index references unsupported script item %q (not executed)", label))
 		}
 	}
-	return nameByFile, scriptRefs, warnings, nil
+	return nameByFile, activeFile, scriptRefs, warnings, nil
 }
