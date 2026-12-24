@@ -266,6 +266,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/assets/sync", s.handleSyncAssets)
 
 	// P2-B privileged service, TUN, signed kernel upgrade, and UWP exemption endpoints
+	s.mux.HandleFunc("GET /api/coexistence/status", s.handleCoexistenceStatus)
 	s.mux.HandleFunc("GET /api/service/status", s.handleServiceStatus)
 	s.mux.HandleFunc("POST /api/tun", s.handleSetTUN)
 	s.mux.HandleFunc("POST /api/kernel/upgrade", s.handleKernelUpgrade)

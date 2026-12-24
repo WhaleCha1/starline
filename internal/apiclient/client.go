@@ -1,4 +1,4 @@
-package main
+package apiclient
 
 import (
 	"bufio"
@@ -18,16 +18,18 @@ import (
 	"starline/internal/config"
 )
 
-// apiClient is a pure HTTP thin client for the starline daemon control plane.
+// Client is a pure HTTP thin client for the starline daemon control plane.
 // It never acquires the daemon Named Mutex or touches SQLite directly.
-type apiClient struct {
+type Client struct {
 	baseURL    string
 	authToken  string
 	httpClient *http.Client
 	sseClient  *http.Client
 }
 
-func resolveClientToken(tokenFile string) (string, error) {
+// ResolveToken resolves the daemon auth token from STARLINE_AUTH_TOKEN or the token file.
+// A missing default token file is ignored; an explicitly specified missing token file fails with ExitAuthFail.
+func ResolveToken(tokenFile string) (string, error) {
 	if envTok := strings.TrimSpace(os.Getenv("STARLINE_AUTH_TOKEN")); envTok != "" {
 		return envTok, nil
 	}
@@ -41,24 +43,30 @@ func resolveClientToken(tokenFile string) (string, error) {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
-		return "", wrapExitErr(ExitAuthFail, fmt.Sprintf("read token file %s", path), err)
+		return "", WrapExitErr(ExitAuthFail, fmt.Sprintf("read token file %s", path), err)
 	}
 	return tok, nil
 }
 
-func newAPIClientWithToken(baseURL string, timeout time.Duration, authToken string) (*apiClient, error) {
+// New creates a Client without an auth token.
+func New(baseURL string, timeout time.Duration) (*Client, error) {
+	return NewWithToken(baseURL, timeout, "")
+}
+
+// NewWithToken creates a Client targeting baseURL with an optional Bearer token.
+func NewWithToken(baseURL string, timeout time.Duration, authToken string) (*Client, error) {
 	raw := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if raw == "" {
 		raw = "http://127.0.0.1:9099"
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, exitErr(ExitBadArgs, "invalid --addr %q (expected http(s)://host:port)", baseURL)
+		return nil, ExitErr(ExitBadArgs, "invalid --addr %q (expected http(s)://host:port)", baseURL)
 	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	return &apiClient{
+	return &Client{
 		baseURL:    raw,
 		authToken:  strings.TrimSpace(authToken),
 		httpClient: &http.Client{Timeout: timeout},
@@ -66,7 +74,7 @@ func newAPIClientWithToken(baseURL string, timeout time.Duration, authToken stri
 	}, nil
 }
 
-func (c *apiClient) buildURL(path string, query url.Values) string {
+func (c *Client) buildURL(path string, query url.Values) string {
 	var b strings.Builder
 	b.WriteString(c.baseURL)
 	if !strings.HasPrefix(path, "/") {
@@ -80,7 +88,8 @@ func (c *apiClient) buildURL(path string, query url.Values) string {
 	return b.String()
 }
 
-func (c *apiClient) applyAuthAndJSONHeaders(req *http.Request, method, accept string) {
+// Mutating requests always send Content-Type: application/json and NEVER send Origin.
+func (c *Client) applyAuthAndJSONHeaders(req *http.Request, method, accept string) {
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
@@ -93,19 +102,20 @@ func (c *apiClient) applyAuthAndJSONHeaders(req *http.Request, method, accept st
 	}
 }
 
-func (c *apiClient) doJSON(ctx context.Context, method, path string, query url.Values, bodyObj any, out any) (int, []byte, error) {
+// DoJSON executes an HTTP request and optionally decodes JSON into out.
+func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Values, bodyObj any, out any) (int, []byte, error) {
 	var reqBody io.Reader
 	if bodyObj != nil {
 		raw, err := json.Marshal(bodyObj)
 		if err != nil {
-			return 0, nil, wrapExitErr(ExitBadArgs, "encode request body", err)
+			return 0, nil, WrapExitErr(ExitBadArgs, "encode request body", err)
 		}
 		reqBody = bytes.NewReader(raw)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.buildURL(path, query), reqBody)
 	if err != nil {
-		return 0, nil, wrapExitErr(ExitBadArgs, "build request", err)
+		return 0, nil, WrapExitErr(ExitBadArgs, "build request", err)
 	}
 	c.applyAuthAndJSONHeaders(req, method, "application/json")
 
@@ -127,19 +137,19 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, query url.V
 
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return resp.StatusCode, data, wrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", method, path), err)
+			return resp.StatusCode, data, WrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", method, path), err)
 		}
 	}
 	return resp.StatusCode, data, nil
 }
 
-// downloadZIP executes a POST request expecting application/zip and writes the body into dst.
-func (c *apiClient) downloadZIP(ctx context.Context, method, path string, bodyObj any, dst io.Writer) (int64, string, error) {
+// DownloadZIP executes a request expecting application/zip and writes the body into dst.
+func (c *Client) DownloadZIP(ctx context.Context, method, path string, bodyObj any, dst io.Writer) (int64, string, error) {
 	var reqBody io.Reader
 	if bodyObj != nil {
 		raw, err := json.Marshal(bodyObj)
 		if err != nil {
-			return 0, "", wrapExitErr(ExitBadArgs, "encode request body", err)
+			return 0, "", WrapExitErr(ExitBadArgs, "encode request body", err)
 		}
 		reqBody = bytes.NewReader(raw)
 	} else if method != http.MethodGet && method != http.MethodHead {
@@ -148,7 +158,7 @@ func (c *apiClient) downloadZIP(ctx context.Context, method, path string, bodyOb
 
 	req, err := http.NewRequestWithContext(ctx, method, c.buildURL(path, nil), reqBody)
 	if err != nil {
-		return 0, "", wrapExitErr(ExitBadArgs, "build request", err)
+		return 0, "", WrapExitErr(ExitBadArgs, "build request", err)
 	}
 	c.applyAuthAndJSONHeaders(req, method, "application/zip, application/json")
 
@@ -165,15 +175,16 @@ func (c *apiClient) downloadZIP(ctx context.Context, method, path string, bodyOb
 
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, 128<<20))
 	if err != nil {
-		return n, "", wrapExitErr(ExitRuntimeErr, "stream diagnostic bundle", err)
+		return n, "", WrapExitErr(ExitRuntimeErr, "stream diagnostic bundle", err)
 	}
 	return n, resp.Header.Get("Content-Disposition"), nil
 }
 
-func (c *apiClient) streamSSE(ctx context.Context, path string, query url.Values, onData func([]byte) error) error {
+// StreamSSE connects to an SSE endpoint and invokes onData for each `data:` payload.
+func (c *Client) StreamSSE(ctx context.Context, path string, query url.Values, onData func([]byte) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL(path, query), nil)
 	if err != nil {
-		return wrapExitErr(ExitBadArgs, "build SSE request", err)
+		return WrapExitErr(ExitBadArgs, "build SSE request", err)
 	}
 	c.applyAuthAndJSONHeaders(req, http.MethodGet, "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -213,6 +224,7 @@ func (c *apiClient) streamSSE(ctx context.Context, path string, query url.Values
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
+			// SSE comment / keepalive ping.
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
@@ -235,43 +247,43 @@ func (c *apiClient) streamSSE(ctx context.Context, path string, query url.Values
 
 func classifyTransportErr(err error, addr string) error {
 	if errors.Is(err, context.DeadlineExceeded) {
-		return wrapExitErr(ExitTimeout, "request timed out", err)
+		return WrapExitErr(ExitTimeout, "request timed out", err)
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return wrapExitErr(ExitTimeout, "request timed out", err)
+		return WrapExitErr(ExitTimeout, "request timed out", err)
 	}
-	return wrapExitErr(ExitUnreachable, fmt.Sprintf("starline unreachable at %s", addr), err)
+	return WrapExitErr(ExitUnreachable, fmt.Sprintf("starline unreachable at %s", addr), err)
 }
 
 func classifyHTTPErr(status int, path, msg string) error {
 	switch status {
 	case http.StatusBadRequest:
-		if isConfirmMessage(msg) {
-			return exitErr(ExitConfirmRefused, "%s", msg)
+		if IsConfirmMessage(msg) {
+			return ExitErr(ExitConfirmRefused, "%s", msg)
 		}
-		return exitErr(ExitBadArgs, "%s", msg)
+		return ExitErr(ExitBadArgs, "%s", msg)
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return exitErr(ExitAuthFail, "%s", msg)
+		return ExitErr(ExitAuthFail, "%s", msg)
 	case http.StatusConflict:
 		if strings.Contains(path, "/config/publish") || strings.Contains(path, "/activate") {
 			if !strings.Contains(strings.ToLower(msg), "port") {
-				return exitErr(ExitValidationFail, "%s", msg)
+				return ExitErr(ExitValidationFail, "%s", msg)
 			}
 		}
-		return exitErr(ExitBusy, "%s", msg)
+		return ExitErr(ExitBusy, "%s", msg)
 	case http.StatusLocked:
-		return exitErr(ExitBusy, "%s", msg)
+		return ExitErr(ExitBusy, "%s", msg)
 	case http.StatusUnprocessableEntity:
-		return exitErr(ExitValidationFail, "%s", msg)
+		return ExitErr(ExitValidationFail, "%s", msg)
 	case http.StatusTooManyRequests:
-		return exitErr(ExitRuntimeErr, "%s (rate limited / cooldown)", msg)
+		return ExitErr(ExitRuntimeErr, "%s (rate limited / cooldown)", msg)
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
-		return exitErr(ExitUnreachable, "%s", msg)
+		return ExitErr(ExitUnreachable, "%s", msg)
 	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
-		return exitErr(ExitTimeout, "%s", msg)
+		return ExitErr(ExitTimeout, "%s", msg)
 	default:
-		return exitErr(ExitRuntimeErr, "%s", msg)
+		return ExitErr(ExitRuntimeErr, "%s", msg)
 	}
 }
 

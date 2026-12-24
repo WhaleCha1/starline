@@ -1,0 +1,157 @@
+import type {
+  AssetsStatusResponse,
+  AssetsSyncResponse,
+  CoexistenceStatusResponse,
+  DetectionSettingsResponse,
+  KernelActionResponse,
+  KernelStatusResponse,
+  KernelUpgradeRequest,
+  KernelUpgradeResponse,
+  RollbackResponse,
+  RuntimeConfigResponse,
+  ServiceStatusResponse,
+  SetLogLevelRequest,
+  SetLogLevelResponse,
+  SysProxyActionRequest,
+  SysProxyStatusResponse,
+  SystemCleanupResponse,
+  TunToggleRequest,
+  TunToggleResponse,
+  UpdateDetectionRequest,
+  UwpExemptRequest,
+  UwpExemptResponse,
+} from '../types';
+import { ApiError, fetchJson, fetchSessionToken } from './client';
+
+export const systemApi = {
+  /* Runtime & Log Level */
+  runtimeConfig: (signal?: AbortSignal) =>
+    fetchJson<RuntimeConfigResponse>('/api/config/runtime', { signal }),
+  setLogLevel: (body: SetLogLevelRequest) =>
+    fetchJson<SetLogLevelResponse>('/api/system/log-level', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  /* System Cleanup */
+  cleanupSystem: () =>
+    fetchJson<SystemCleanupResponse>('/api/system/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  /* Detection Settings */
+  detectionSettings: (signal?: AbortSignal) =>
+    fetchJson<DetectionSettingsResponse>('/api/settings/detection', { signal }),
+  updateDetectionSettings: (body: UpdateDetectionRequest) =>
+    fetchJson<DetectionSettingsResponse>('/api/settings/detection', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  resetDetectionSettings: () =>
+    fetchJson<DetectionSettingsResponse>('/api/settings/detection', {
+      method: 'DELETE',
+    }),
+
+  /* Kernel Lifecycle & Port Control */
+  kernelStatus: (signal?: AbortSignal) =>
+    fetchJson<KernelStatusResponse>('/api/kernel/status', { signal }),
+  kernelStart: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelStop: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelRestart: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/restart', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelReload: () =>
+    fetchJson<KernelActionResponse>('/api/kernel/reload', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  kernelSwitchPort: (port: number) =>
+    fetchJson<KernelActionResponse>('/api/kernel/switch-port', {
+      method: 'POST',
+      body: JSON.stringify({ port, confirm: true }),
+    }),
+
+  /* System Proxy */
+  sysProxy: (signal?: AbortSignal) =>
+    fetchJson<SysProxyStatusResponse>('/api/sysproxy', { signal }),
+  setSysProxy: (body: SysProxyActionRequest) =>
+    fetchJson<SysProxyStatusResponse>('/api/sysproxy', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /* Rollback & Assets */
+  rollbackConfig: () =>
+    fetchJson<RollbackResponse>('/api/rollback', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  assetsStatus: (signal?: AbortSignal) =>
+    fetchJson<AssetsStatusResponse>('/api/assets/status', { signal }),
+  syncAssets: () =>
+    fetchJson<AssetsSyncResponse>('/api/assets/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  /* Privileged Service, Coexistence, TUN, Signed Upgrade & UWP Loopback */
+  serviceStatus: (signal?: AbortSignal) =>
+    fetchJson<ServiceStatusResponse>('/api/service/status', { signal }),
+  coexistenceStatus: (signal?: AbortSignal) =>
+    fetchJson<CoexistenceStatusResponse>('/api/coexistence/status', { signal }),
+  setTun: (body: TunToggleRequest) =>
+    fetchJson<TunToggleResponse>('/api/tun', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  upgradeKernel: (body: KernelUpgradeRequest) =>
+    fetchJson<KernelUpgradeResponse>('/api/kernel/upgrade', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  uwpExempt: (body: UwpExemptRequest = {}) =>
+    fetchJson<UwpExemptResponse>('/api/uwp/exempt', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /* Redacted Diagnostic Bundle Export */
+  exportDiagBundle: async (): Promise<{ blob: Blob; filename: string }> => {
+    const token = await fetchSessionToken(false);
+    const res = await fetch('/api/diag/export', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Starline-CSRF': token,
+      },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      let detail = `导出诊断包失败 (${res.status})`;
+      try {
+        const body = await res.json();
+        if (body?.error) detail = body.error;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new ApiError(detail, res.status);
+    }
+    const cd = res.headers.get('Content-Disposition') ?? '';
+    const match = cd.match(/filename="?([^";]+)"?/i);
+    const filename = match?.[1] || `starline-diag-${new Date().toISOString().slice(0, 10)}.zip`;
+    const blob = await res.blob();
+    return { blob, filename };
+  },
+};

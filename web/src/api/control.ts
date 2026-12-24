@@ -1,0 +1,71 @@
+import type {
+  CloseConnectionsRequest,
+  CloseConnectionsResponse,
+  DelayTestRequest,
+  DelayTestResponse,
+  RoutingResponse,
+  RuleMatchResult,
+  RulesResponse,
+  SetModeRequest,
+  SetModeResponse,
+  SwitchProxyRequest,
+  SwitchProxyResponse,
+  TimeWindow,
+  UnpinProxyResponse,
+} from '../types';
+import { buildQuery, fetchJson } from './client';
+
+export const controlApi = {
+  /* Routing Flow */
+  routing: (
+    params: {
+      group?: string;
+      conn_id?: string;
+      window?: TimeWindow;
+      date?: string;
+    },
+    signal?: AbortSignal,
+  ) => fetchJson<RoutingResponse>(`/api/routing${buildQuery(params)}`, { signal }),
+
+  /* Proxy Controls */
+  switchProxy: (group: string, body: SwitchProxyRequest) =>
+    fetchJson<SwitchProxyResponse>(`/api/proxies/${encodeURIComponent(group)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  unpinProxy: (group: string) =>
+    fetchJson<UnpinProxyResponse>(`/api/proxies/${encodeURIComponent(group)}/fixed`, {
+      method: 'DELETE',
+    }),
+  testDelay: (body: DelayTestRequest) =>
+    fetchJson<DelayTestResponse>('/api/proxies/delay', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /* Connection Controls */
+  closeConnection: (id: string) =>
+    fetchJson<{ ok?: boolean; id?: string }>(`/api/connections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  closeConnections: (body: CloseConnectionsRequest) =>
+    fetchJson<CloseConnectionsResponse>('/api/connections/close', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /* Mode */
+  setMode: (body: SetModeRequest) =>
+    fetchJson<SetModeResponse>('/api/mode', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  /* Rules & Simulator */
+  rules: (params?: { group?: string; type?: string }, signal?: AbortSignal) =>
+    fetchJson<RulesResponse>(`/api/rules${buildQuery(params ?? {})}`, { signal }),
+  matchRule: (
+    params: { target: string; port?: number | string; network?: string },
+    signal?: AbortSignal,
+  ) => fetchJson<RuleMatchResult>(`/api/rules/match${buildQuery(params)}`, { signal }),
+};

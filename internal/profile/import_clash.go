@@ -5,11 +5,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+var (
+	errEmptyYAML = errors.New("empty YAML document")
+	noopMainJSRe = regexp.MustCompile(`^function\s+main\s*\(\s*config(?:\s*,\s*profileName)?\s*\)\s*\{\s*return\s+config\s*;?\s*\}\s*;?$`)
+)
+
+const customJSWarningFmt = "已跳过自定义 JS 脚本 %s（未执行，可在覆写面板改用内置预设）"
 
 // ImportedProfile represents a single YAML config or subscription file imported
 // from a user-supplied local path.
@@ -49,6 +57,137 @@ func isYAMLExt(ext string) bool {
 	default:
 		return false
 	}
+}
+
+func normalizeScriptKey(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Base(strings.ReplaceAll(s, "\\", "/")))
+}
+
+func formatCustomJSWarning(name string) string {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		clean = "(unnamed script)"
+	}
+	return fmt.Sprintf(customJSWarningFmt, clean)
+}
+
+// stripJSComments removes // line comments and /* */ block comments while
+// respecting single-quoted, double-quoted, and template string literals.
+func stripJSComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	const (
+		stateNormal = iota
+		stateLineComment
+		stateBlockComment
+		stateSingleQuote
+		stateDoubleQuote
+		stateTemplate
+	)
+	state := stateNormal
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		var next byte
+		if i+1 < len(src) {
+			next = src[i+1]
+		}
+		switch state {
+		case stateNormal:
+			if c == '/' && next == '/' {
+				state = stateLineComment
+				i++
+				b.WriteByte(' ')
+				continue
+			}
+			if c == '/' && next == '*' {
+				state = stateBlockComment
+				i++
+				b.WriteByte(' ')
+				continue
+			}
+			switch c {
+			case '\'':
+				state = stateSingleQuote
+			case '"':
+				state = stateDoubleQuote
+			case '`':
+				state = stateTemplate
+			}
+			b.WriteByte(c)
+		case stateLineComment:
+			if c == '\n' || c == '\r' {
+				state = stateNormal
+				b.WriteByte(c)
+			}
+		case stateBlockComment:
+			if c == '*' && next == '/' {
+				state = stateNormal
+				i++
+			}
+		case stateSingleQuote:
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == '\'' {
+				state = stateNormal
+			}
+		case stateDoubleQuote:
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == '"' {
+				state = stateNormal
+			}
+		case stateTemplate:
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == '`' {
+				state = stateNormal
+			}
+		}
+	}
+	return b.String()
+}
+
+// isNoopJSTemplate reports whether a JS script is effectively empty or matches
+// Clash Verge Rev's harmless default pass-through main(config[, profileName]) stub.
+func isNoopJSTemplate(data []byte) bool {
+	s := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	stripped := strings.TrimSpace(stripJSComments(s))
+	if stripped == "" {
+		return true
+	}
+	return noopMainJSRe.MatchString(stripped)
+}
+
+func resolveScriptFile(baseDir, ref string) (string, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", false
+	}
+	candidates := make([]string, 0, 2)
+	if filepath.IsAbs(ref) {
+		candidates = append(candidates, ref)
+	} else {
+		rel := filepath.FromSlash(strings.ReplaceAll(ref, "\\", "/"))
+		candidates = append(candidates, filepath.Join(baseDir, "profiles", rel))
+		candidates = append(candidates, filepath.Join(baseDir, rel))
+	}
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err == nil && !info.IsDir() {
+			return cand, true
+		}
+	}
+	return "", false
 }
 
 // ClashCandidate describes a standard Clash Verge installation directory found
@@ -157,13 +296,23 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		base := filepath.Base(absPath)
 		switch {
 		case isScriptExt(ext):
+			data, err := os.ReadFile(absPath)
+			if err != nil {
+				return ImportedBundle{}, fmt.Errorf("read script %s: %w", base, err)
+			}
+			if isNoopJSTemplate(data) {
+				return bundle, nil
+			}
 			bundle.ScriptFiles = append(bundle.ScriptFiles, base)
 			bundle.HasUnsupportedScripts = true
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("unsupported script file detected and not executed: %s", base))
+			bundle.Warnings = append(bundle.Warnings, formatCustomJSWarning(base))
 			return bundle, nil
 		case isYAMLExt(ext):
 			prof, err := loadImportedYAML(absPath, base, "")
 			if err != nil {
+				if errors.Is(err, errEmptyYAML) {
+					return bundle, nil
+				}
 				return ImportedBundle{}, err
 			}
 			bundle.Profiles = append(bundle.Profiles, prof)
@@ -185,6 +334,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 
 	nameByFile := make(map[string]string)
 	currentFiles := make(map[string]bool)
+	seenScripts := make(map[string]bool)
 	hasProfilesIndex := false
 	// First check if a Clash Verge style profiles.yaml index exists in dirOrFile.
 	for _, entry := range entries {
@@ -206,9 +356,17 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 				currentFiles[strings.ToLower(filepath.Base(activeFile))] = true
 				currentFiles[strings.ToLower(filepath.ToSlash(activeFile))] = true
 			}
-			if len(scriptRefs) > 0 {
+			for _, ref := range scriptRefs {
+				key := normalizeScriptKey(ref)
+				if key != "" && seenScripts[key] {
+					continue
+				}
+				if key != "" {
+					seenScripts[key] = true
+				}
 				bundle.HasUnsupportedScripts = true
-				bundle.ScriptFiles = append(bundle.ScriptFiles, scriptRefs...)
+				bundle.ScriptFiles = append(bundle.ScriptFiles, ref)
+				bundle.Warnings = append(bundle.Warnings, formatCustomJSWarning(ref))
 			}
 			bundle.Warnings = append(bundle.Warnings, warns...)
 		}
@@ -229,11 +387,6 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			dir    string
 			prefix string
 		}{dir: profilesSub, prefix: "profiles/"})
-	}
-
-	seenScripts := make(map[string]bool)
-	for _, sf := range bundle.ScriptFiles {
-		seenScripts[strings.ToLower(sf)] = true
 	}
 
 	for _, sd := range scanDirs {
@@ -260,12 +413,20 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			ext := filepath.Ext(name)
 
 			if isScriptExt(ext) {
-				if !seenScripts[strings.ToLower(relName)] && !seenScripts[strings.ToLower(name)] {
-					seenScripts[strings.ToLower(relName)] = true
-					bundle.ScriptFiles = append(bundle.ScriptFiles, relName)
+				data, rErr := os.ReadFile(fullPath)
+				if rErr == nil && isNoopJSTemplate(data) {
+					continue
 				}
+				key := normalizeScriptKey(relName)
+				if key != "" && seenScripts[key] {
+					continue
+				}
+				if key != "" {
+					seenScripts[key] = true
+				}
+				bundle.ScriptFiles = append(bundle.ScriptFiles, relName)
 				bundle.HasUnsupportedScripts = true
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("unsupported script file detected and not executed: %s", relName))
+				bundle.Warnings = append(bundle.Warnings, formatCustomJSWarning(name))
 				continue
 			}
 
@@ -279,6 +440,9 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			}
 			prof, isMihomo, err := loadImportedYAMLChecked(fullPath, relName, displayName)
 			if err != nil {
+				if errors.Is(err, errEmptyYAML) {
+					continue
+				}
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid YAML %s: %v", relName, err))
 				continue
 			}
@@ -327,7 +491,14 @@ func loadImportedYAMLChecked(fullPath, relName, displayName string) (ImportedPro
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return ImportedProfile{}, false, fmt.Errorf("parse YAML %s: %w", relName, err)
 	}
-	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+	if len(root.Content) == 0 {
+		// Pure comment or empty YAML (e.g. Clash Verge default Merge template m*.yaml).
+		return ImportedProfile{}, false, errEmptyYAML
+	}
+	if root.Content[0].Kind == yaml.ScalarNode && root.Content[0].Tag == "!!null" && strings.TrimSpace(root.Content[0].Value) == "" {
+		return ImportedProfile{}, false, errEmptyYAML
+	}
+	if root.Content[0].Kind != yaml.MappingNode {
 		return ImportedProfile{}, false, fmt.Errorf("YAML %s must be a mapping document", relName)
 	}
 
@@ -412,6 +583,7 @@ func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activ
 	if err := yaml.Unmarshal(data, &idx); err != nil {
 		return nil, "", nil, nil, err
 	}
+	baseDir := filepath.Dir(indexPath)
 	currentUID := strings.TrimSpace(idx.Current)
 	nameByFile = make(map[string]string, len(idx.Items))
 	for _, it := range idx.Items {
@@ -427,15 +599,23 @@ func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activ
 			nameByFile[strings.ToLower(filepath.ToSlash(file))] = name
 		}
 		if typ == "script" || isScriptExt(filepath.Ext(file)) {
+			if file != "" {
+				if resolved, ok := resolveScriptFile(baseDir, file); ok {
+					if scriptData, rErr := os.ReadFile(resolved); rErr == nil && isNoopJSTemplate(scriptData) {
+						continue
+					}
+				}
+			}
 			label := file
-			if label == "" {
+			if label != "" {
+				label = filepath.Base(filepath.ToSlash(label))
+			} else {
 				label = name
 			}
 			if label == "" {
 				label = "(unnamed script)"
 			}
 			scriptRefs = append(scriptRefs, label)
-			warnings = append(warnings, fmt.Sprintf("profiles index references unsupported script item %q (not executed)", label))
 		}
 	}
 	return nameByFile, activeFile, scriptRefs, warnings, nil

@@ -1,0 +1,261 @@
+import type { LogEnvelope, LogLevel, SessionResponse } from '../types';
+
+export class ApiError extends Error {
+  status: number;
+  payload?: unknown;
+  constructor(message: string, status: number, payload?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+export function extractPortInUse(err: unknown): number | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.status !== 409) return null;
+  const p = err.payload as { code?: string; port?: number } | undefined;
+  if (p && (p.code === 'port_in_use' || typeof p.port === 'number') && typeof p.port === 'number') {
+    return p.port;
+  }
+  return null;
+}
+
+let cachedCsrfToken: string | null = null;
+let inflightSessionPromise: Promise<string> | null = null;
+
+export async function fetchSessionToken(forceRefresh = false): Promise<string> {
+  if (cachedCsrfToken && !forceRefresh) {
+    return cachedCsrfToken;
+  }
+  if (inflightSessionPromise && !forceRefresh) {
+    return inflightSessionPromise;
+  }
+  inflightSessionPromise = (async () => {
+    const res = await fetch('/api/session', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new ApiError(
+          '未授权 (401)：会话已失效或缺少访问凭据，请从 Starline 桌面工作台重新打开页面',
+          res.status,
+        );
+      }
+      throw new ApiError(`无法获取会话令牌 (${res.status})`, res.status);
+    }
+    const data = (await res.json()) as SessionResponse;
+    if (!data?.csrf_token) {
+      throw new ApiError('会话令牌为空', 500);
+    }
+    cachedCsrfToken = data.csrf_token;
+    return cachedCsrfToken;
+  })().finally(() => {
+    inflightSessionPromise = null;
+  });
+  return inflightSessionPromise;
+}
+
+export function resetCsrfToken(): void {
+  cachedCsrfToken = null;
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+  _retriedCsrf = false,
+): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const isMutating = MUTATING_METHODS.has(method);
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+
+  if (isMutating) {
+    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+    const token = await fetchSessionToken(false);
+    headers['X-Starline-CSRF'] = token;
+  } else if (init?.body) {
+    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    method,
+    credentials: 'same-origin',
+    headers,
+  });
+
+  if (res.status === 403 && isMutating && !_retriedCsrf) {
+    // Token may have rotated after daemon restart; refresh once and retry.
+    cachedCsrfToken = null;
+    await fetchSessionToken(true);
+    return fetchJson<T>(url, init, true);
+  }
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      cachedCsrfToken = null;
+    }
+    let detail =
+      res.status === 401
+        ? '未授权 (401)：会话已失效或缺少访问凭据，请从 Starline 桌面工作台重新打开页面'
+        : `${res.status} ${res.statusText}`;
+    let payload: unknown;
+    try {
+      const body = await res.json();
+      payload = body;
+      if (res.status !== 401) {
+        if (body && typeof body.error === 'string' && body.error) {
+          detail = body.error;
+        } else if (body && typeof body.message === 'string' && body.message) {
+          detail = body.message;
+        }
+      }
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new ApiError(detail, res.status, payload);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export function buildQuery(
+  params: Record<string, string | number | boolean | undefined | null>,
+): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue;
+    q.set(k, String(v));
+  }
+  const str = q.toString();
+  return str ? `?${str}` : '';
+}
+
+/* --------------------------------------------------------------------------
+   SSE LogStream Client (with exponential backoff reconnect)
+   -------------------------------------------------------------------------- */
+
+export type LogStreamStatus = 'connecting' | 'open' | 'reconnecting' | 'closed';
+
+export interface LogStreamOptions {
+  source?: string;
+  level?: LogLevel;
+  q?: string;
+  conn_id?: string;
+  group?: string;
+  since_id?: number;
+  onEntry: (entry: LogEnvelope) => void;
+  onStatus?: (status: LogStreamStatus) => void;
+  onDropped?: (droppedCount: number) => void;
+  onError?: (err: Event) => void;
+}
+
+export class LogStream {
+  private opts: LogStreamOptions;
+  private es: EventSource | null = null;
+  private closed = false;
+  private attempt = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private lastId: number | undefined;
+
+  constructor(opts: LogStreamOptions) {
+    this.opts = opts;
+    this.lastId = opts.since_id;
+  }
+
+  start(): void {
+    this.closed = false;
+    this.connect(false);
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    this.opts.onStatus?.('closed');
+  }
+
+  private connect(isRetry: boolean): void {
+    if (this.closed) return;
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    this.opts.onStatus?.(isRetry ? 'reconnecting' : 'connecting');
+
+    const query = buildQuery({
+      source: this.opts.source,
+      level: this.opts.level,
+      q: this.opts.q,
+      conn_id: this.opts.conn_id,
+      group: this.opts.group,
+      since_id: this.lastId,
+    });
+
+    const es = new EventSource(`/api/logs/stream${query}`, { withCredentials: true });
+    this.es = es;
+
+    es.onopen = () => {
+      this.attempt = 0;
+      this.opts.onStatus?.('open');
+    };
+
+    const handleMessage = (ev: MessageEvent<string>) => {
+      if (!ev.data) return;
+      try {
+        const parsed = JSON.parse(ev.data) as LogEnvelope & { dropped_count?: number };
+        if (typeof parsed.dropped_count === 'number' && parsed.dropped_count > 0) {
+          this.opts.onDropped?.(parsed.dropped_count);
+        }
+        if (typeof parsed.id === 'number') {
+          this.lastId = parsed.id;
+        }
+        if (parsed.message !== undefined && parsed.level !== undefined) {
+          this.opts.onEntry(parsed);
+        }
+      } catch {
+        // ignore malformed keepalive/event frames
+      }
+    };
+
+    es.onmessage = handleMessage;
+    es.addEventListener('log', handleMessage as EventListener);
+
+    es.onerror = (ev) => {
+      this.opts.onError?.(ev);
+      if (this.closed) return;
+      es.close();
+      this.es = null;
+      this.scheduleReconnect();
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed) return;
+    this.opts.onStatus?.('reconnecting');
+    const base = Math.min(15_000, 1000 * Math.pow(1.8, this.attempt));
+    const jitter = Math.random() * 400;
+    this.attempt += 1;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.connect(true);
+    }, base + jitter);
+  }
+}

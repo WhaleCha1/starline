@@ -199,6 +199,16 @@ func (a *ManagedMihomoAdapter) MixedPort() int {
 	return a.mixedPort
 }
 
+// PID returns the currently supervised kernel process ID, or 0 if not running.
+func (a *ManagedMihomoAdapter) PID() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.cmd != nil && a.cmd.Process != nil {
+		return a.cmd.Process.Pid
+	}
+	return 0
+}
+
 func (a *ManagedMihomoAdapter) ActiveConfigPath() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()

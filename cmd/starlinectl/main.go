@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+
+	"starline/internal/apiclient"
 )
 
 func main() {
@@ -11,7 +13,7 @@ func main() {
 	}
 	root := newRootCmd(opts)
 	if err := root.Execute(); err != nil {
-		code := reportCLIError(opts.err, opts.jsonOut, err)
+		code := apiclient.ReportError(opts.err, opts.jsonOut, err)
 		os.Exit(code)
 	}
 }

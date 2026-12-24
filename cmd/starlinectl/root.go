@@ -1,13 +1,13 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 	"starline/internal/config"
 )
 
@@ -96,45 +96,24 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	return root
 }
 
-func (o *cliOptions) client() (*apiClient, error) {
-	token, err := resolveClientToken(o.tokenFile)
+func (o *cliOptions) client() (*apiclient.Client, error) {
+	token, err := apiclient.ResolveToken(o.tokenFile)
 	if err != nil {
 		return nil, err
 	}
-	return newAPIClientWithToken(o.addr, o.timeout, token)
+	return apiclient.NewWithToken(o.addr, o.timeout, token)
 }
 
 func (o *cliOptions) writeJSONOr(raw []byte, human func() error) error {
 	if o.jsonOut {
-		return printRawJSON(o.out, raw)
+		return apiclient.PrintRawJSON(o.out, raw)
 	}
 	return human()
 }
 
 func (o *cliOptions) writeObj(v any, human func() error) error {
 	if o.jsonOut {
-		return printJSON(o.out, v)
+		return apiclient.PrintJSON(o.out, v)
 	}
 	return human()
-}
-
-func reportCLIError(w io.Writer, jsonOut bool, err error) int {
-	code := ExitRuntimeErr
-	msg := err.Error()
-	if ce, ok := err.(*CLIError); ok {
-		code = ce.Code
-		msg = ce.Error()
-	} else if strings.Contains(msg, "unknown command") || strings.Contains(msg, "unknown flag") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires ") {
-		code = ExitBadArgs
-	}
-	if jsonOut {
-		_ = printJSON(w, map[string]any{
-			"ok":        false,
-			"exit_code": code,
-			"error":     msg,
-		})
-	} else {
-		_, _ = fmt.Fprintf(w, "error (exit %d): %s\n", code, msg)
-	}
-	return code
 }

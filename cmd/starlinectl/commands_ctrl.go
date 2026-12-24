@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 )
 
 func newSwitchCmd(opts *cliOptions) *cobra.Command {
@@ -16,7 +17,7 @@ func newSwitchCmd(opts *cliOptions) *cobra.Command {
 		Short: "切换策略组成员",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
-				return validateArgsErr("expected <group> and <target> arguments")
+				return apiclient.ValidateArgsErr("expected <group> and <target> arguments")
 			}
 			return nil
 		},
@@ -28,10 +29,10 @@ func newSwitchCmd(opts *cliOptions) *cobra.Command {
 			}
 			groupType := ""
 			var proxiesResp map[string]any
-			if _, _, pErr := c.doJSON(cmd.Context(), http.MethodGet, "/api/proxies", nil, nil, &proxiesResp); pErr == nil {
-				for _, it := range asSlice(proxiesResp, "groups") {
-					if m, ok := it.(map[string]any); ok && asString(m, "name") == group {
-						groupType = asString(m, "type")
+			if _, _, pErr := c.DoJSON(cmd.Context(), http.MethodGet, "/api/proxies", nil, nil, &proxiesResp); pErr == nil {
+				for _, it := range apiclient.AsSlice(proxiesResp, "groups") {
+					if m, ok := it.(map[string]any); ok && apiclient.AsString(m, "name") == group {
+						groupType = apiclient.AsString(m, "type")
 						break
 					}
 				}
@@ -47,17 +48,17 @@ func newSwitchCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			if (willPin || closeConns) && !opts.yes {
-				return exitErr(ExitConfirmRefused, "switching %s (will_pin=%v, close_conns=%v) requires --yes", group, willPin, closeConns)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "switching %s (will_pin=%v, close_conns=%v) requires --yes", group, willPin, closeConns)
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPut, "/api/proxies/"+url.PathEscape(group), nil, map[string]any{
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/proxies/"+url.PathEscape(group), nil, map[string]any{
 				"target": target, "close_conns": closeConns,
 			}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "switched %s: %s -> %s\n", asString(res, "group"), asString(res, "previous"), asString(res, "now"))
+				fmt.Fprintf(opts.out, "switched %s: %s -> %s\n", apiclient.AsString(res, "group"), apiclient.AsString(res, "previous"), apiclient.AsString(res, "now"))
 				return nil
 			})
 		},
@@ -72,7 +73,7 @@ func newUnpinCmd(opts *cliOptions) *cobra.Command {
 		Short: "解除策略组 fixed 锁定",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-				return validateArgsErr("expected single <group> argument")
+				return apiclient.ValidateArgsErr("expected single <group> argument")
 			}
 			return nil
 		},
@@ -89,12 +90,12 @@ func newUnpinCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodDelete, "/api/proxies/"+url.PathEscape(group)+"/fixed", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodDelete, "/api/proxies/"+url.PathEscape(group)+"/fixed", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "unpinned %s (now=%s)\n", group, asString(res, "now"))
+				fmt.Fprintf(opts.out, "unpinned %s (now=%s)\n", group, apiclient.AsString(res, "now"))
 				return nil
 			})
 		},
@@ -110,17 +111,17 @@ func newDelayCmd(opts *cliOptions) *cobra.Command {
 		Short: "延迟测试（gstatic_204 | cloudflare_204）",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-				return validateArgsErr("expected single <group|node> argument")
+				return apiclient.ValidateArgsErr("expected single <group|node> argument")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := args[0]
 			if preset != "gstatic_204" && preset != "cloudflare_204" {
-				return validateArgsErr(fmt.Sprintf("invalid --preset %q (allowed: gstatic_204, cloudflare_204)", preset))
+				return apiclient.ValidateArgsErr(fmt.Sprintf("invalid --preset %q (allowed: gstatic_204, cloudflare_204)", preset))
 			}
 			if forceGroup && forceNode {
-				return validateArgsErr("cannot specify both --group and --node")
+				return apiclient.ValidateArgsErr("cannot specify both --group and --node")
 			}
 			c, err := opts.client()
 			if err != nil {
@@ -129,9 +130,9 @@ func newDelayCmd(opts *cliOptions) *cobra.Command {
 			isGroup := forceGroup
 			if !forceGroup && !forceNode {
 				var proxiesResp map[string]any
-				if _, _, pErr := c.doJSON(cmd.Context(), http.MethodGet, "/api/proxies", nil, nil, &proxiesResp); pErr == nil {
-					for _, it := range asSlice(proxiesResp, "groups") {
-						if m, ok := it.(map[string]any); ok && asString(m, "name") == target {
+				if _, _, pErr := c.DoJSON(cmd.Context(), http.MethodGet, "/api/proxies", nil, nil, &proxiesResp); pErr == nil {
+					for _, it := range apiclient.AsSlice(proxiesResp, "groups") {
+						if m, ok := it.(map[string]any); ok && apiclient.AsString(m, "name") == target {
 							isGroup = true
 							break
 						}
@@ -152,17 +153,17 @@ func newDelayCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/proxies/delay", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/proxies/delay", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				for _, it := range asSlice(res, "results") {
+				for _, it := range apiclient.AsSlice(res, "results") {
 					if m, ok := it.(map[string]any); ok {
-						if errMsg := asString(m, "error"); errMsg != "" {
-							fmt.Fprintf(opts.out, "  %-28s err=%s\n", asString(m, "name"), errMsg)
+						if errMsg := apiclient.AsString(m, "error"); errMsg != "" {
+							fmt.Fprintf(opts.out, "  %-28s err=%s\n", apiclient.AsString(m, "name"), errMsg)
 						} else {
-							fmt.Fprintf(opts.out, "  %-28s %dms\n", asString(m, "name"), asInt(m, "delay_ms"))
+							fmt.Fprintf(opts.out, "  %-28s %dms\n", apiclient.AsString(m, "name"), apiclient.AsInt(m, "delay_ms"))
 						}
 					}
 				}
@@ -185,10 +186,10 @@ func newKillCmd(opts *cliOptions) *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 && scope != "" {
-				return validateArgsErr("specify either <conn_id> or --scope, not both")
+				return apiclient.ValidateArgsErr("specify either <conn_id> or --scope, not both")
 			}
 			if len(args) == 0 && scope == "" {
-				return validateArgsErr("expected <conn_id> or --scope <host|group|process|all>")
+				return apiclient.ValidateArgsErr("expected <conn_id> or --scope <host|group|process|all>")
 			}
 			c, err := opts.client()
 			if err != nil {
@@ -203,7 +204,7 @@ func newKillCmd(opts *cliOptions) *cobra.Command {
 					})
 				}
 				var res map[string]any
-				_, raw, err := c.doJSON(cmd.Context(), http.MethodDelete, "/api/connections/"+url.PathEscape(id), nil, nil, &res)
+				_, raw, err := c.DoJSON(cmd.Context(), http.MethodDelete, "/api/connections/"+url.PathEscape(id), nil, nil, &res)
 				if err != nil {
 					return err
 				}
@@ -214,33 +215,33 @@ func newKillCmd(opts *cliOptions) *cobra.Command {
 			}
 			scope = strings.ToLower(strings.TrimSpace(scope))
 			if scope != "all" && strings.TrimSpace(value) == "" {
-				return validateArgsErr(fmt.Sprintf("--scope %s requires --value", scope))
+				return apiclient.ValidateArgsErr(fmt.Sprintf("--scope %s requires --value", scope))
 			}
 			if opts.dryRun {
 				var res map[string]any
-				_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/connections/close", nil, map[string]any{"scope": scope, "value": value, "dry_run": true}, &res)
+				_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/connections/close", nil, map[string]any{"scope": scope, "value": value, "dry_run": true}, &res)
 				if err != nil {
 					return err
 				}
 				return opts.writeJSONOr(raw, func() error {
-					fmt.Fprintf(opts.out, "[dry-run] matched_count=%d\n", asInt(res, "matched_count"))
+					fmt.Fprintf(opts.out, "[dry-run] matched_count=%d\n", apiclient.AsInt(res, "matched_count"))
 					return nil
 				})
 			}
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "bulk close (scope=%s) requires --yes", scope)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "bulk close (scope=%s) requires --yes", scope)
 			}
 			body := map[string]any{"scope": scope, "value": value}
 			if scope == "all" {
 				body["confirm"] = "close_all"
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/connections/close", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/connections/close", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "closed %d connection(s)\n", asInt(res, "closed_count"))
+				fmt.Fprintf(opts.out, "closed %d connection(s)\n", apiclient.AsInt(res, "closed_count"))
 				return nil
 			})
 		},
@@ -259,7 +260,7 @@ func newProbeCmd(opts *cliOptions) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if waitSec < 10 || waitSec > 240 {
-				return validateArgsErr("--wait must be between 10 and 240")
+				return apiclient.ValidateArgsErr("--wait must be between 10 and 240")
 			}
 			body := map[string]any{"wait_seconds": waitSec, "target_host": strings.TrimSpace(host)}
 			if opts.dryRun {
@@ -274,12 +275,12 @@ func newProbeCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/probe/idle", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/probe/idle", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "probe started: id=%v status=%s\n", res["id"], asString(res, "status"))
+				fmt.Fprintf(opts.out, "probe started: id=%v status=%s\n", res["id"], apiclient.AsString(res, "status"))
 				return nil
 			})
 		},
@@ -295,14 +296,14 @@ func newModeCmd(opts *cliOptions) *cobra.Command {
 		Short: "切换运行模式（rule | global | direct）",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
-				return validateArgsErr("expected mode: rule | global | direct")
+				return apiclient.ValidateArgsErr("expected mode: rule | global | direct")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode := strings.ToLower(strings.TrimSpace(args[0]))
 			if mode != "rule" && mode != "global" && mode != "direct" {
-				return validateArgsErr(fmt.Sprintf("invalid mode %q (allowed: rule, global, direct)", args[0]))
+				return apiclient.ValidateArgsErr(fmt.Sprintf("invalid mode %q (allowed: rule, global, direct)", args[0]))
 			}
 			if opts.dryRun {
 				return opts.writeObj(map[string]any{"dry_run": true, "mode": mode}, func() error {
@@ -315,12 +316,12 @@ func newModeCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPut, "/api/mode", nil, map[string]any{"mode": mode}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/mode", nil, map[string]any{"mode": mode}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "mode: %s\n", asString(res, "mode"))
+				fmt.Fprintf(opts.out, "mode: %s\n", apiclient.AsString(res, "mode"))
 				return nil
 			})
 		},

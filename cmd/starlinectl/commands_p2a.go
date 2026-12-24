@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 )
 
 /* --------------------------------------------------------------------------
@@ -45,12 +46,12 @@ func newProfileListCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/profiles", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				profiles := asSlice(res, "profiles")
+				profiles := apiclient.AsSlice(res, "profiles")
 				if len(profiles) == 0 {
 					fmt.Fprintln(opts.out, "no profiles")
 					return nil
@@ -61,16 +62,16 @@ func newProfileListCmd(opts *cliOptions) *cobra.Command {
 						continue
 					}
 					mark := " "
-					if asBool(m, "active") {
+					if apiclient.AsBool(m, "active") {
 						mark = "*"
 					}
 					fmt.Fprintf(opts.out, "%s %-18s %-12s %-20s has_url=%-5v host=%s\n",
 						mark,
-						asString(m, "id"),
-						asString(m, "kind"),
-						asString(m, "name"),
-						asBool(m, "has_url"),
-						asString(m, "url_host"),
+						apiclient.AsString(m, "id"),
+						apiclient.AsString(m, "kind"),
+						apiclient.AsString(m, "name"),
+						apiclient.AsBool(m, "has_url"),
+						apiclient.AsString(m, "url_host"),
 					)
 				}
 				return nil
@@ -90,15 +91,15 @@ func newProfileGetCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0]), nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0]), nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "id=%s name=%s kind=%s active=%v has_url=%v host=%s\n",
-					asString(res, "id"), asString(res, "name"), asString(res, "kind"),
-					asBool(res, "active"), asBool(res, "has_url"), asString(res, "url_host"))
-				if le := asString(res, "last_error"); le != "" {
+					apiclient.AsString(res, "id"), apiclient.AsString(res, "name"), apiclient.AsString(res, "kind"),
+					apiclient.AsBool(res, "active"), apiclient.AsBool(res, "has_url"), apiclient.AsString(res, "url_host"))
+				if le := apiclient.AsString(res, "last_error"); le != "" {
 					fmt.Fprintf(opts.out, "last_error: %s\n", le)
 				}
 				return nil
@@ -118,10 +119,10 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind = strings.ToLower(strings.TrimSpace(kind))
 			if strings.TrimSpace(name) == "" {
-				return validateArgsErr("--name is required")
+				return apiclient.ValidateArgsErr("--name is required")
 			}
 			if kind != "remote" && kind != "local" {
-				return validateArgsErr("--kind must be remote or local")
+				return apiclient.ValidateArgsErr("--kind must be remote or local")
 			}
 			body := map[string]any{
 				"name":                strings.TrimSpace(name),
@@ -131,17 +132,17 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 			}
 			if kind == "remote" {
 				if strings.TrimSpace(subURL) == "" {
-					return validateArgsErr("--url is required for --kind remote")
+					return apiclient.ValidateArgsErr("--url is required for --kind remote")
 				}
 				body["url"] = strings.TrimSpace(subURL)
 				body["fetch_now"] = fetchNow
 			} else {
 				if strings.TrimSpace(filePath) == "" {
-					return validateArgsErr("--file is required for --kind local")
+					return apiclient.ValidateArgsErr("--file is required for --kind local")
 				}
 				data, err := os.ReadFile(filePath)
 				if err != nil {
-					return wrapExitErr(ExitBadArgs, "read local yaml file", err)
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "read local yaml file", err)
 				}
 				body["content_yaml"] = string(data)
 			}
@@ -167,13 +168,13 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "added profile: id=%s name=%s kind=%s\n",
-					asString(res, "id"), asString(res, "name"), asString(res, "kind"))
+					apiclient.AsString(res, "id"), apiclient.AsString(res, "name"), apiclient.AsString(res, "kind"))
 				return nil
 			})
 		},
@@ -206,14 +207,14 @@ func newProfileActivateCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/activate", nil, map[string]any{}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/activate", nil, map[string]any{}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "activated profile %s (reloaded=%v filtered=%d)\n",
-					asString(res, "profile_id"), asBool(res, "reloaded"), asInt(res, "filtered_count"))
-				for _, w := range asStringSlice(res, "warnings") {
+					apiclient.AsString(res, "profile_id"), apiclient.AsBool(res, "reloaded"), apiclient.AsInt(res, "filtered_count"))
+				for _, w := range apiclient.AsStringSlice(res, "warnings") {
 					fmt.Fprintf(opts.out, "  warning: %s\n", w)
 				}
 				return nil
@@ -240,7 +241,7 @@ func newProfileRefreshCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/refresh", nil, map[string]any{}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/refresh", nil, map[string]any{}, &res)
 			if err != nil {
 				return err
 			}
@@ -266,14 +267,14 @@ func newProfileDeleteCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "deleting profile %s requires --yes", id)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "deleting profile %s requires --yes", id)
 			}
 			c, err := opts.client()
 			if err != nil {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodDelete, "/api/profiles/"+url.PathEscape(id), nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodDelete, "/api/profiles/"+url.PathEscape(id), nil, nil, &res)
 			if err != nil {
 				return err
 			}
@@ -295,7 +296,7 @@ func newProfileImportClashCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := strings.TrimSpace(args[0])
 			if p == "" {
-				return validateArgsErr("explicit path argument is required")
+				return apiclient.ValidateArgsErr("explicit path argument is required")
 			}
 			body := map[string]any{"path": p, "activate": activate}
 			if strings.TrimSpace(name) != "" {
@@ -312,15 +313,15 @@ func newProfileImportClashCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/profiles/import-clash", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles/import-clash", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				prof := asMap(res, "profile")
+				prof := apiclient.AsMap(res, "profile")
 				fmt.Fprintf(opts.out, "imported profile: id=%s name=%s unsupported_scripts=%v\n",
-					asString(prof, "id"), asString(prof, "name"), asBool(res, "has_unsupported_scripts"))
-				for _, w := range asStringSlice(res, "warnings") {
+					apiclient.AsString(prof, "id"), apiclient.AsString(prof, "name"), apiclient.AsBool(res, "has_unsupported_scripts"))
+				for _, w := range apiclient.AsStringSlice(res, "warnings") {
 					fmt.Fprintf(opts.out, "  warning: %s\n", w)
 				}
 				return nil
@@ -356,13 +357,13 @@ func newOverrideGetCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0])+"/overrides", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/profiles/"+url.PathEscape(args[0])+"/overrides", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "profile_id=%s preset=%s updated_at=%s\n",
-					asString(res, "profile_id"), asString(res, "preset"), asString(res, "updated_at"))
+					apiclient.AsString(res, "profile_id"), apiclient.AsString(res, "preset"), apiclient.AsString(res, "updated_at"))
 				return nil
 			})
 		},
@@ -382,21 +383,21 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 			if cmd.Flags().Changed("preset") {
 				p := strings.ToLower(strings.TrimSpace(preset))
 				if p != "balanced" && p != "long_conn" {
-					return validateArgsErr("--preset must be balanced or long_conn")
+					return apiclient.ValidateArgsErr("--preset must be balanced or long_conn")
 				}
 				body["preset"] = p
 			}
 			if cmd.Flags().Changed("patch") {
 				var parsed map[string]any
 				if err := json.Unmarshal([]byte(patchJSON), &parsed); err != nil {
-					return wrapExitErr(ExitBadArgs, "invalid --patch JSON", err)
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "invalid --patch JSON", err)
 				}
 				body["patch"] = parsed
 			}
 			if cmd.Flags().Changed("custom-yaml") {
 				data, err := os.ReadFile(customYAMLFile)
 				if err != nil {
-					return wrapExitErr(ExitBadArgs, "read --custom-yaml file", err)
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "read --custom-yaml file", err)
 				}
 				body["custom_yaml"] = string(data)
 			}
@@ -411,12 +412,12 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPut, "/api/profiles/"+url.PathEscape(id)+"/overrides", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/profiles/"+url.PathEscape(id)+"/overrides", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "updated overrides for %s (applied=%v)\n", id, asBool(res, "applied"))
+				fmt.Fprintf(opts.out, "updated overrides for %s (applied=%v)\n", id, apiclient.AsBool(res, "applied"))
 				return nil
 			})
 		},
@@ -459,15 +460,15 @@ func newKernelStatusCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/kernel/status", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/kernel/status", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "state=%s mode=%s connected=%v version=%s mixed_port=%d restarts=%d\n",
-					asString(res, "state"), asString(res, "mode"), asBool(res, "connected"),
-					asString(res, "version"), asInt(res, "mixed_port"), asInt(res, "restart_count"))
-				if le := asString(res, "last_error"); le != "" {
+					apiclient.AsString(res, "state"), apiclient.AsString(res, "mode"), apiclient.AsBool(res, "connected"),
+					apiclient.AsString(res, "version"), apiclient.AsInt(res, "mixed_port"), apiclient.AsInt(res, "restart_count"))
+				if le := apiclient.AsString(res, "last_error"); le != "" {
 					fmt.Fprintf(opts.out, "last_error: %s\n", le)
 				}
 				return nil
@@ -493,12 +494,12 @@ func newKernelActionCmd(opts *cliOptions, use, short, endpoint string) *cobra.Co
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, endpoint, nil, map[string]any{}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, endpoint, nil, map[string]any{}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "kernel %s ok (state=%s)\n", use, asString(res, "state"))
+				fmt.Fprintf(opts.out, "kernel %s ok (state=%s)\n", use, apiclient.AsString(res, "state"))
 				return nil
 			})
 		},
@@ -513,7 +514,7 @@ func newKernelSwitchPortCmd(opts *cliOptions) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if port < 1 || port > 65535 {
-				return validateArgsErr("--port must be between 1 and 65535")
+				return apiclient.ValidateArgsErr("--port must be between 1 and 65535")
 			}
 			if opts.dryRun {
 				return opts.writeObj(map[string]any{"dry_run": true, "action": "kernel.switch-port", "port": port}, func() error {
@@ -522,14 +523,14 @@ func newKernelSwitchPortCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "switching mixed-port to %d requires --yes", port)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "switching mixed-port to %d requires --yes", port)
 			}
 			c, err := opts.client()
 			if err != nil {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/kernel/switch-port", nil, map[string]any{
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/kernel/switch-port", nil, map[string]any{
 				"port":    port,
 				"confirm": true,
 			}, &res)
@@ -538,7 +539,7 @@ func newKernelSwitchPortCmd(opts *cliOptions) *cobra.Command {
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "mixed-port switched to %d (%s, sysproxy_updated=%v)\n",
-					asInt(res, "port"), asString(res, "mixed_proxy_url"), asBool(res, "sysproxy_updated"))
+					apiclient.AsInt(res, "port"), apiclient.AsString(res, "mixed_proxy_url"), apiclient.AsBool(res, "sysproxy_updated"))
 				return nil
 			})
 		},
@@ -576,13 +577,13 @@ func newSysproxyStatusCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/sysproxy", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/sysproxy", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "supported=%v enabled=%v server=%s dirty=%v\n",
-					asBool(res, "supported"), asBool(res, "enabled"), asString(res, "server"), asBool(res, "dirty"))
+					apiclient.AsBool(res, "supported"), apiclient.AsBool(res, "enabled"), apiclient.AsString(res, "server"), apiclient.AsBool(res, "dirty"))
 				return nil
 			})
 		},
@@ -615,13 +616,13 @@ func newSysproxyActionCmd(opts *cliOptions, action, short string) *cobra.Command
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/sysproxy", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/sysproxy", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "sysproxy %s ok (enabled=%v dirty=%v)\n",
-					action, asBool(res, "enabled"), asBool(res, "dirty"))
+					action, apiclient.AsBool(res, "enabled"), apiclient.AsBool(res, "dirty"))
 				return nil
 			})
 		},
@@ -654,12 +655,12 @@ func newRollbackCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/rollback", nil, map[string]any{}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/rollback", nil, map[string]any{}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "rollback ok (active=%s)\n", asString(res, "active_config_path"))
+				fmt.Fprintf(opts.out, "rollback ok (active=%s)\n", apiclient.AsString(res, "active_config_path"))
 				return nil
 			})
 		},
@@ -684,7 +685,7 @@ func newExportDiagCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			if _, err := os.Stat(target); err == nil && !opts.yes {
-				return exitErr(ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
 			}
 			c, err := opts.client()
 			if err != nil {
@@ -692,15 +693,15 @@ func newExportDiagCmd(opts *cliOptions) *cobra.Command {
 			}
 			if dir := filepath.Dir(target); dir != "" && dir != "." {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
-					return wrapExitErr(ExitRuntimeErr, "create output directory", err)
+					return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "create output directory", err)
 				}
 			}
 			tmpPath := target + ".tmp"
 			f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 			if err != nil {
-				return wrapExitErr(ExitRuntimeErr, "create temp zip file", err)
+				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "create temp zip file", err)
 			}
-			n, _, dlErr := c.downloadZIP(cmd.Context(), http.MethodPost, "/api/diag/export", map[string]any{}, f)
+			n, _, dlErr := c.DownloadZIP(cmd.Context(), http.MethodPost, "/api/diag/export", map[string]any{}, f)
 			closeErr := f.Close()
 			if dlErr != nil {
 				_ = os.Remove(tmpPath)
@@ -708,11 +709,11 @@ func newExportDiagCmd(opts *cliOptions) *cobra.Command {
 			}
 			if closeErr != nil {
 				_ = os.Remove(tmpPath)
-				return wrapExitErr(ExitRuntimeErr, "close diagnostic zip file", closeErr)
+				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "close diagnostic zip file", closeErr)
 			}
 			if err := os.Rename(tmpPath, target); err != nil {
 				_ = os.Remove(tmpPath)
-				return wrapExitErr(ExitRuntimeErr, "finalize diagnostic zip file", err)
+				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "finalize diagnostic zip file", err)
 			}
 			return opts.writeObj(map[string]any{"ok": true, "output": target, "bytes": n}, func() error {
 				fmt.Fprintf(opts.out, "exported diagnostic bundle: %s (%d bytes)\n", target, n)
@@ -740,15 +741,15 @@ func newAssetsCmd(opts *cliOptions) *cobra.Command {
 					return err
 				}
 				var res map[string]any
-				_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/assets/status", nil, nil, &res)
+				_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/assets/status", nil, nil, &res)
 				if err != nil {
 					return err
 				}
 				return opts.writeJSONOr(raw, func() error {
-					for _, it := range asSlice(res, "assets") {
+					for _, it := range apiclient.AsSlice(res, "assets") {
 						if m, ok := it.(map[string]any); ok {
 							fmt.Fprintf(opts.out, "%-22s exists=%-5v size=%d\n",
-								asString(m, "name"), asBool(m, "exists"), asInt(m, "size_bytes"))
+								apiclient.AsString(m, "name"), apiclient.AsBool(m, "exists"), apiclient.AsInt(m, "size_bytes"))
 						}
 					}
 					return nil
@@ -771,12 +772,12 @@ func newAssetsCmd(opts *cliOptions) *cobra.Command {
 					return err
 				}
 				var res map[string]any
-				_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/assets/sync", nil, map[string]any{}, &res)
+				_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/assets/sync", nil, map[string]any{}, &res)
 				if err != nil {
 					return err
 				}
 				return opts.writeJSONOr(raw, func() error {
-					fmt.Fprintf(opts.out, "assets synced: ok=%v\n", asBool(res, "ok"))
+					fmt.Fprintf(opts.out, "assets synced: ok=%v\n", apiclient.AsBool(res, "ok"))
 					return nil
 				})
 			},

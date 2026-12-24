@@ -1,4 +1,4 @@
-package main
+package apiclient
 
 import (
 	"encoding/json"
@@ -7,37 +7,46 @@ import (
 	"strings"
 )
 
-func printJSON(w io.Writer, v any) error {
+func PrintJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
 }
 
-func printRawJSON(w io.Writer, raw []byte) error {
+func PrintRawJSON(w io.Writer, raw []byte) error {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		_, err = fmt.Fprintf(w, "%s\n", string(raw))
 		return err
 	}
-	return printJSON(w, parsed)
+	return PrintJSON(w, parsed)
 }
 
-func asString(m map[string]any, key string) string {
+func AsString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
 	if v, ok := m[key]; ok && v != nil {
 		return fmt.Sprint(v)
 	}
 	return ""
 }
 
-func asBool(m map[string]any, key string) bool {
+func AsBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
 	if v, ok := m[key].(bool); ok {
 		return v
 	}
 	return false
 }
 
-func asFloat(m map[string]any, key string) (float64, bool) {
+func AsFloat(m map[string]any, key string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
 	v, ok := m[key]
 	if !ok || v == nil {
 		return 0, false
@@ -57,29 +66,35 @@ func asFloat(m map[string]any, key string) (float64, bool) {
 	}
 }
 
-func asInt(m map[string]any, key string) int {
-	if f, ok := asFloat(m, key); ok {
+func AsInt(m map[string]any, key string) int {
+	if f, ok := AsFloat(m, key); ok {
 		return int(f)
 	}
 	return 0
 }
 
-func asSlice(m map[string]any, key string) []any {
+func AsSlice(m map[string]any, key string) []any {
+	if m == nil {
+		return nil
+	}
 	if v, ok := m[key].([]any); ok {
 		return v
 	}
 	return nil
 }
 
-func asMap(m map[string]any, key string) map[string]any {
+func AsMap(m map[string]any, key string) map[string]any {
+	if m == nil {
+		return nil
+	}
 	if v, ok := m[key].(map[string]any); ok {
 		return v
 	}
 	return nil
 }
 
-func asStringSlice(m map[string]any, key string) []string {
-	raw := asSlice(m, key)
+func AsStringSlice(m map[string]any, key string) []string {
+	raw := AsSlice(m, key)
 	if len(raw) == 0 {
 		return nil
 	}
@@ -92,7 +107,7 @@ func asStringSlice(m map[string]any, key string) []string {
 	return out
 }
 
-func formatBytes(b float64) string {
+func FormatBytes(b float64) string {
 	switch {
 	case b >= 1<<30:
 		return fmt.Sprintf("%.1f GiB", b/(1<<30))
@@ -105,7 +120,7 @@ func formatBytes(b float64) string {
 	}
 }
 
-func formatDurationMs(ms float64) string {
+func FormatDurationMs(ms float64) string {
 	if ms < 1000 {
 		return fmt.Sprintf("%.0fms", ms)
 	}
@@ -123,16 +138,23 @@ func formatDurationMs(ms float64) string {
 	return fmt.Sprintf("%dh%02dm", h, m)
 }
 
-func shortTS(ts string) string {
+func ShortTS(ts string) string {
 	if len(ts) >= 19 {
 		return strings.ReplaceAll(ts[:19], "T", " ")
 	}
 	return ts
 }
 
-func joinChain(chain []string) string {
+func JoinChain(chain []string, sep string) string {
 	if len(chain) == 0 {
 		return "-"
 	}
-	return strings.Join(chain, " › ")
+	return strings.Join(chain, sep)
+}
+
+func TruncateID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }

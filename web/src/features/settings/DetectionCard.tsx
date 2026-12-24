@@ -1,0 +1,466 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  RotateCcw,
+  Save,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../api';
+import type {
+  DetectionConfig,
+  DetectionPreset,
+  DetectionSettingsResponse,
+} from '../../types';
+import {
+  Badge,
+  Button,
+  ConfirmAction,
+  Panel,
+  PanelHeader,
+  SegmentedSwitch,
+} from '../../components/ui';
+
+const DETECTION_PRESETS: Record<'standard' | 'long_conn', DetectionConfig> = {
+  standard: {
+    preset: 'standard',
+    anomaly_windows_s: [60],
+    recycle_windows_s: [90, 120, 180],
+    window_tolerance_s: 5,
+    min_idle_ms: 40000,
+    min_idle_long_ms: 45000,
+    correlation_window_s: 5,
+    delay_ok_ms: 300,
+    delay_warn_ms: 600,
+    long_conn_min_s: 60,
+  },
+  long_conn: {
+    preset: 'long_conn',
+    anomaly_windows_s: [60, 90, 120],
+    recycle_windows_s: [180],
+    window_tolerance_s: 5,
+    min_idle_ms: 40000,
+    min_idle_long_ms: 45000,
+    correlation_window_s: 10,
+    delay_ok_ms: 250,
+    delay_warn_ms: 500,
+    long_conn_min_s: 60,
+  },
+};
+
+function sameNumList(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameDetectionConfig(a: DetectionConfig, b: DetectionConfig): boolean {
+  return (
+    a.preset === b.preset &&
+    sameNumList(a.anomaly_windows_s, b.anomaly_windows_s) &&
+    sameNumList(a.recycle_windows_s, b.recycle_windows_s) &&
+    a.window_tolerance_s === b.window_tolerance_s &&
+    a.min_idle_ms === b.min_idle_ms &&
+    a.min_idle_long_ms === b.min_idle_long_ms &&
+    a.correlation_window_s === b.correlation_window_s &&
+    a.delay_ok_ms === b.delay_ok_ms &&
+    a.delay_warn_ms === b.delay_warn_ms &&
+    a.long_conn_min_s === b.long_conn_min_s
+  );
+}
+
+function cloneConfig(cfg: DetectionConfig): DetectionConfig {
+  return {
+    ...cfg,
+    anomaly_windows_s: [...(cfg.anomaly_windows_s ?? [])],
+    recycle_windows_s: [...(cfg.recycle_windows_s ?? [])],
+  };
+}
+
+function WindowTagInput({
+  id,
+  values,
+  onChange,
+  disabled,
+  placeholder,
+}: {
+  id: string;
+  values: number[];
+  onChange: (next: number[]) => void;
+  disabled?: boolean;
+  placeholder: string;
+}) {
+  const [input, setInput] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+
+  const handleAdd = () => {
+    const raw = input.trim();
+    if (!raw) return;
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 10 || num > 3600) {
+      setErr('请输入 10–3600 之间的整数秒');
+      return;
+    }
+    if (values.includes(num)) {
+      setErr('该窗口已存在');
+      return;
+    }
+    if (values.length >= 10) {
+      setErr('最多支持 10 个窗口');
+      return;
+    }
+    setErr(null);
+    setInput('');
+    onChange([...values, num].sort((a, b) => a - b));
+  };
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {values.length === 0 ? (
+          <span className="text-micro text-text-faint">未设置窗口</span>
+        ) : (
+          values.map((v) => (
+            <Badge key={v} tone="neutral" mono size="sm" className="gap-1 pr-1">
+              <span>{v}s</span>
+              <button
+                type="button"
+                disabled={disabled}
+                aria-label={`移除 ${v} 秒`}
+                onClick={() => onChange(values.filter((item) => item !== v))}
+                className="rounded-sm p-0.5 text-text-faint hover:text-err cursor-pointer disabled:opacity-40"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </Badge>
+          ))
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <input
+          id={id}
+          type="number"
+          min={10}
+          max={3600}
+          step={1}
+          disabled={disabled || values.length >= 10}
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (err) setErr(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              handleAdd();
+            }
+          }}
+          placeholder={placeholder}
+          className="h-8 w-36 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint disabled:opacity-50"
+        />
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={disabled || !input.trim() || values.length >= 10}
+          onClick={handleAdd}
+        >
+          <Plus className="h-3.5 w-3.5" />
+          添加
+        </Button>
+      </div>
+      {err && <p className="text-micro text-err">{err}</p>}
+    </div>
+  );
+}
+
+export function DetectionCard() {
+  const [detection, setDetection] = useState<DetectionSettingsResponse | null>(null);
+  const [detectionDraft, setDetectionDraft] = useState<DetectionConfig | null>(null);
+  const [detectionExpanded, setDetectionExpanded] = useState(false);
+  const [detectionSaving, setDetectionSaving] = useState(false);
+  const [detectionError, setDetectionError] = useState<string | null>(null);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetPending, setResetPending] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+
+  const loadDetection = useCallback(async () => {
+    try {
+      const res = await api.detectionSettings();
+      setDetection(res);
+      setDetectionDraft(cloneConfig(res.effective));
+      setDetectionExpanded(res.preset === 'custom');
+      setDetectionError(null);
+    } catch {
+      // offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDetection();
+  }, [loadDetection]);
+
+  const detectionDirty = useMemo(() => {
+    if (!detection || !detectionDraft) return false;
+    return !sameDetectionConfig(detectionDraft, detection.effective);
+  }, [detection, detectionDraft]);
+
+  const detectionValidationError = useMemo(() => {
+    if (!detectionDraft) return null;
+    if (detectionDraft.anomaly_windows_s.length > 10 || detectionDraft.recycle_windows_s.length > 10) {
+      return '每个窗口列表最多支持 10 项';
+    }
+    if (
+      !Number.isInteger(detectionDraft.correlation_window_s) ||
+      detectionDraft.correlation_window_s < 0 ||
+      detectionDraft.correlation_window_s > 60
+    ) {
+      return '报错关联窗需为 0–60 秒之间的整数';
+    }
+    if (
+      !Number.isFinite(detectionDraft.delay_ok_ms) ||
+      !Number.isFinite(detectionDraft.delay_warn_ms) ||
+      detectionDraft.delay_ok_ms <= 0 ||
+      detectionDraft.delay_ok_ms >= detectionDraft.delay_warn_ms
+    ) {
+      return '延迟良好阈值须大于 0 且小于偏高阈值';
+    }
+    return null;
+  }, [detectionDraft]);
+
+  const handlePresetChange = (next: DetectionPreset) => {
+    if (!detectionDraft) return;
+    if (next === 'standard' || next === 'long_conn') {
+      setDetectionDraft(cloneConfig(DETECTION_PRESETS[next]));
+      setDetectionExpanded(false);
+    } else {
+      setDetectionDraft({ ...cloneConfig(detectionDraft), preset: 'custom' });
+      setDetectionExpanded(true);
+    }
+    setDetectionError(null);
+  };
+
+  const patchDetectionField = <K extends keyof DetectionConfig>(
+    key: K,
+    value: DetectionConfig[K],
+  ) => {
+    setDetectionDraft((prev) => {
+      if (!prev) return prev;
+      return { ...prev, preset: 'custom', [key]: value };
+    });
+    setDetectionError(null);
+  };
+
+  const handleSaveDetection = async () => {
+    if (!detectionDraft || detectionValidationError) return;
+    setDetectionSaving(true);
+    setDetectionError(null);
+    try {
+      const payload =
+        detectionDraft.preset === 'standard' || detectionDraft.preset === 'long_conn'
+          ? { preset: detectionDraft.preset }
+          : {
+              preset: 'custom' as const,
+              anomaly_windows_s: detectionDraft.anomaly_windows_s,
+              recycle_windows_s: detectionDraft.recycle_windows_s,
+              window_tolerance_s: detectionDraft.window_tolerance_s,
+              min_idle_ms: detectionDraft.min_idle_ms,
+              min_idle_long_ms: detectionDraft.min_idle_long_ms,
+              correlation_window_s: detectionDraft.correlation_window_s,
+              delay_ok_ms: detectionDraft.delay_ok_ms,
+              delay_warn_ms: detectionDraft.delay_warn_ms,
+              long_conn_min_s: detectionDraft.long_conn_min_s,
+            };
+      const res = await api.updateDetectionSettings(payload);
+      setDetection(res);
+      setDetectionDraft(cloneConfig(res.effective));
+      setDetectionExpanded(res.preset === 'custom');
+      toast.success('检测与阈值偏好已保存并立即生效');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setDetectionError(msg);
+      toast.error(`保存检测设置失败：${msg}`, { duration: Infinity });
+    } finally {
+      setDetectionSaving(false);
+    }
+  };
+
+  const handleResetDetection = async () => {
+    setResetPending(true);
+    setResetError(null);
+    try {
+      const res = await api.resetDetectionSettings();
+      setDetection(res);
+      setDetectionDraft(cloneConfig(res.effective));
+      setDetectionExpanded(res.preset === 'custom');
+      setResetOpen(false);
+      toast.success('已恢复默认检测阈值');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setResetError(msg);
+      toast.error(`恢复默认失败：${msg}`, { duration: Infinity });
+    } finally {
+      setResetPending(false);
+    }
+  };
+
+  return (
+    <>
+      <Panel padding="md" className="h-auto space-y-4">
+        <PanelHeader
+          icon={<SlidersHorizontal className="h-4 w-4" />}
+          title="异常中断检测阈值"
+          subtitle="决定哪些连接关闭归为「异常中断」，哪些归为正常的「空闲回收」。"
+          meta={
+            detection ? (
+              <Badge tone={detection.source === 'ui' ? 'accent' : 'neutral'} size="xs">
+                {detection.source === 'ui'
+                  ? '已覆写（UI）'
+                  : detection.source === 'profile'
+                    ? 'Profile'
+                    : '默认'}
+              </Badge>
+            ) : (
+              <Badge tone="neutral" size="xs">
+                离线
+              </Badge>
+            )
+          }
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
+          <div>
+            <div className="text-sm font-medium text-text">检测预设</div>
+            <div className="text-xs text-text-3">
+              标准模式将 90s / 120s / 180s 无报错释放视为正常空闲回收。
+            </div>
+          </div>
+          <SegmentedSwitch<DetectionPreset>
+            value={detectionDraft?.preset ?? 'standard'}
+            disabled={!detectionDraft || detectionSaving}
+            onChange={handlePresetChange}
+            ariaLabel="检测预设"
+            options={[
+              { value: 'standard', label: '标准（推荐）' },
+              { value: 'long_conn', label: '长连接敏感' },
+              { value: 'custom', label: '自定义' },
+            ]}
+          />
+        </div>
+
+        <div className="border-t border-line-subtle pt-3 space-y-3">
+          <button
+            type="button"
+            aria-expanded={detectionExpanded}
+            onClick={() => setDetectionExpanded((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-text-2 hover:text-text cursor-pointer"
+          >
+            {detectionExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-text-3" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-text-3" />
+            )}
+            高级阈值参数
+          </button>
+
+          {detectionExpanded && detectionDraft && (
+            <div className="space-y-3 rounded-lg bg-sunken/70 p-3.5">
+              <div className="space-y-1.5 pb-3 border-b border-line-subtle">
+                <label htmlFor="det-anomaly-input" className="text-xs font-medium text-text">
+                  异常断连窗 (s)
+                </label>
+                <WindowTagInput
+                  id="det-anomaly-input"
+                  values={detectionDraft.anomaly_windows_s}
+                  disabled={detectionSaving}
+                  placeholder="例如 60"
+                  onChange={(next) => patchDetectionField('anomaly_windows_s', next)}
+                />
+              </div>
+              <div className="space-y-1.5 pb-3 border-b border-line-subtle">
+                <label htmlFor="det-recycle-input" className="text-xs font-medium text-text">
+                  空闲回收窗 (s)
+                </label>
+                <WindowTagInput
+                  id="det-recycle-input"
+                  values={detectionDraft.recycle_windows_s}
+                  disabled={detectionSaving}
+                  placeholder="例如 90"
+                  onChange={(next) => patchDetectionField('recycle_windows_s', next)}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs font-medium text-text">报错关联窗 (±s)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={detectionDraft.correlation_window_s}
+                  onChange={(e) =>
+                    patchDetectionField(
+                      'correlation_window_s',
+                      e.target.value === '' ? 0 : Math.trunc(Number(e.target.value)),
+                    )
+                  }
+                  className="h-8 w-24 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-text tabular-nums"
+                />
+              </div>
+            </div>
+          )}
+
+          {(detectionValidationError || detectionError) && (
+            <div className="rounded-md bg-err-soft/70 px-3 py-2 text-xs text-err">
+              {detectionValidationError || detectionError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!detection || detectionSaving || detection.source !== 'ui'}
+              onClick={() => {
+                setResetError(null);
+                setResetOpen(true);
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              恢复默认
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={
+                !detectionDraft ||
+                detectionSaving ||
+                !detectionDirty ||
+                Boolean(detectionValidationError)
+              }
+              onClick={() => void handleSaveDetection()}
+            >
+              <Save className="h-3.5 w-3.5" />
+              {detectionSaving ? '保存中…' : '保存并生效'}
+            </Button>
+          </div>
+        </div>
+      </Panel>
+
+      <ConfirmAction
+        open={resetOpen}
+        onOpenChange={setResetOpen}
+        title="恢复默认检测阈值"
+        tone="warn"
+        pending={resetPending}
+        error={resetError}
+        confirmLabel="确认恢复默认"
+        description="将移除界面中保存的自定义检测覆写，回退至内置标准预设。"
+        impact="恢复后诊断统计与时间线分类会立即按默认阈值重新计算。"
+        onConfirm={handleResetDetection}
+      />
+    </>
+  );
+}

@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 )
 
 func newStatusCmd(opts *cliOptions) *cobra.Command {
@@ -27,14 +28,14 @@ func newStatusCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx := cmd.Context()
 			var health map[string]any
-			if _, _, err := c.doJSON(ctx, http.MethodGet, "/api/health", nil, nil, &health); err != nil {
+			if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/health", nil, nil, &health); err != nil {
 				return err
 			}
 			q := url.Values{"window": {opts.window}}
 			var overview map[string]any
-			_, _, ovErr := c.doJSON(ctx, http.MethodGet, "/api/overview", q, nil, &overview)
+			_, _, ovErr := c.DoJSON(ctx, http.MethodGet, "/api/overview", q, nil, &overview)
 			var runtimeCfg map[string]any
-			_, _, _ = c.doJSON(ctx, http.MethodGet, "/api/config/runtime", nil, nil, &runtimeCfg)
+			_, _, _ = c.DoJSON(ctx, http.MethodGet, "/api/config/runtime", nil, nil, &runtimeCfg)
 
 			combined := map[string]any{
 				"health": health,
@@ -47,27 +48,27 @@ func newStatusCmd(opts *cliOptions) *cobra.Command {
 			}
 			return opts.writeObj(combined, func() error {
 				fmt.Fprintf(opts.out, "starline %s  mihomo=%v  samples=%d  uptime=%.0fs\n",
-					asString(health, "version"),
-					asBool(health, "mihomo_connected"),
-					asInt(health, "sample_count"),
-					func() float64 { f, _ := asFloat(health, "uptime_s"); return f }(),
+					apiclient.AsString(health, "version"),
+					apiclient.AsBool(health, "mihomo_connected"),
+					apiclient.AsInt(health, "sample_count"),
+					func() float64 { f, _ := apiclient.AsFloat(health, "uptime_s"); return f }(),
 				)
-				if mode := asString(runtimeCfg, "mode"); mode != "" {
+				if mode := apiclient.AsString(runtimeCfg, "mode"); mode != "" {
 					fmt.Fprintf(opts.out, "mode: %s\n", mode)
 				}
 				if overview != nil {
-					longMs, _ := asFloat(overview, "longest_ai_duration_ms")
+					longMs, _ := apiclient.AsFloat(overview, "longest_ai_duration_ms")
 					fmt.Fprintf(opts.out, "window %s: active=%d closed=%d cliff_drops=%d agy_retries=%d longest_ai=%s\n",
-						asString(overview, "window"),
-						asInt(overview, "active_count"),
-						asInt(overview, "closed_count"),
-						asInt(overview, "cliff_drop_count"),
-						asInt(overview, "agy_retry_count"),
-						formatDurationMs(longMs),
+						apiclient.AsString(overview, "window"),
+						apiclient.AsInt(overview, "active_count"),
+						apiclient.AsInt(overview, "closed_count"),
+						apiclient.AsInt(overview, "cliff_drop_count"),
+						apiclient.AsInt(overview, "agy_retry_count"),
+						apiclient.FormatDurationMs(longMs),
 					)
-					for _, item := range asSlice(overview, "current_chains") {
+					for _, item := range apiclient.AsSlice(overview, "current_chains") {
 						if m, ok := item.(map[string]any); ok {
-							fmt.Fprintf(opts.out, "  %-18s %s\n", asString(m, "group"), joinChain(asStringSlice(m, "chain")))
+							fmt.Fprintf(opts.out, "  %-18s %s\n", apiclient.AsString(m, "group"), apiclient.JoinChain(apiclient.AsStringSlice(m, "chain"), " › "))
 						}
 					}
 				}
@@ -98,7 +99,7 @@ func newRouteCmd(opts *cliOptions) *cobra.Command {
 		Short: "确定性域名路由模拟（默认基于 live /rules，不发起 DNS）",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-				return validateArgsErr("expected single <domain[:port]> argument")
+				return apiclient.ValidateArgsErr("expected single <domain[:port]> argument")
 			}
 			return nil
 		},
@@ -108,7 +109,7 @@ func newRouteCmd(opts *cliOptions) *cobra.Command {
 				port = parsedPort
 			}
 			if target == "" {
-				return validateArgsErr("empty target domain")
+				return apiclient.ValidateArgsErr("empty target domain")
 			}
 			q := url.Values{"target": {target}}
 			if port != "" {
@@ -122,7 +123,7 @@ func newRouteCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/rules/match", q, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/rules/match", q, nil, &res)
 			if err != nil {
 				return err
 			}
@@ -131,20 +132,20 @@ func newRouteCmd(opts *cliOptions) *cobra.Command {
 				if port != "" || network != "" {
 					fmt.Fprintf(opts.out, "meta:       port=%s network=%s\n", port, network)
 				}
-				conf := asString(res, "confidence")
-				exact := asBool(res, "exact")
+				conf := apiclient.AsString(res, "confidence")
+				exact := apiclient.AsBool(res, "exact")
 				fmt.Fprintf(opts.out, "confidence: %s (exact=%v)\n", conf, exact)
-				if m := asMap(res, "rule"); m != nil {
+				if m := apiclient.AsMap(res, "rule"); m != nil {
 					fmt.Fprintf(opts.out, "rule:       #%d %s,%s -> %s\n",
-						asInt(m, "index"), asString(m, "type"), asString(m, "payload"), asString(m, "proxy"))
-				} else if m := asMap(res, "match"); m != nil {
+						apiclient.AsInt(m, "index"), apiclient.AsString(m, "type"), apiclient.AsString(m, "payload"), apiclient.AsString(m, "proxy"))
+				} else if m := apiclient.AsMap(res, "match"); m != nil {
 					fmt.Fprintf(opts.out, "rule:       #%d %s,%s -> %s\n",
-						asInt(m, "index"), asString(m, "type"), asString(m, "payload"), asString(m, "proxy"))
+						apiclient.AsInt(m, "index"), apiclient.AsString(m, "type"), apiclient.AsString(m, "payload"), apiclient.AsString(m, "proxy"))
 				}
-				if chain := asStringSlice(res, "chain"); len(chain) > 0 {
-					fmt.Fprintf(opts.out, "chain:      %s\n", joinChain(chain))
+				if chain := apiclient.AsStringSlice(res, "chain"); len(chain) > 0 {
+					fmt.Fprintf(opts.out, "chain:      %s\n", apiclient.JoinChain(chain, " › "))
 				}
-				if skipped := asSlice(res, "prior_skipped_rules"); len(skipped) > 0 {
+				if skipped := apiclient.AsSlice(res, "prior_skipped_rules"); len(skipped) > 0 {
 					fmt.Fprintf(opts.out, "prior_skipped_rules (%d):\n", len(skipped))
 					for i, s := range skipped {
 						if i >= 10 {
@@ -152,16 +153,16 @@ func newRouteCmd(opts *cliOptions) *cobra.Command {
 							break
 						}
 						if m, ok := s.(map[string]any); ok {
-							fmt.Fprintf(opts.out, "  #%d %s (%s)\n", asInt(m, "index"), asString(m, "type"), asString(m, "reason"))
+							fmt.Fprintf(opts.out, "  #%d %s (%s)\n", apiclient.AsInt(m, "index"), apiclient.AsString(m, "type"), apiclient.AsString(m, "reason"))
 						} else {
 							fmt.Fprintf(opts.out, "  %v\n", s)
 						}
 					}
 				}
-				if diff := asMap(res, "rule_diff"); diff != nil {
+				if diff := apiclient.AsMap(res, "rule_diff"); diff != nil {
 					fmt.Fprintf(opts.out, "live_vs_repo_rule_diff: live=%d repo=%d\n",
-						asInt(diff, "live_count"), asInt(diff, "repo_count"))
-				} else if n, ok := asFloat(res, "live_vs_repo_rule_diff"); ok && n > 0 {
+						apiclient.AsInt(diff, "live_count"), apiclient.AsInt(diff, "repo_count"))
+				} else if n, ok := apiclient.AsFloat(res, "live_vs_repo_rule_diff"); ok && n > 0 {
 					fmt.Fprintf(opts.out, "live_vs_repo_rule_diff: %.0f\n", n)
 				}
 				return nil
@@ -198,39 +199,39 @@ func newRoutingCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/routing", q, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/routing", q, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "rationale: %s\n", asString(res, "rationale"))
-				fmt.Fprintf(opts.out, "isolation: %s\n", asString(res, "isolation_status"))
-				if g := asMap(res, "group"); g != nil {
+				fmt.Fprintf(opts.out, "rationale: %s\n", apiclient.AsString(res, "rationale"))
+				fmt.Fprintf(opts.out, "isolation: %s\n", apiclient.AsString(res, "isolation_status"))
+				if g := apiclient.AsMap(res, "group"); g != nil {
 					fmt.Fprintf(opts.out, "group:     %s (%s) now=%s fixed=%q diverged=%v store_selected=%v delay=%dms\n",
-						asString(g, "name"), asString(g, "type"), asString(g, "now"),
-						asString(g, "fixed"), asBool(g, "cache_diverged"), asBool(g, "store_selected"), asInt(g, "delay_ms"))
+						apiclient.AsString(g, "name"), apiclient.AsString(g, "type"), apiclient.AsString(g, "now"),
+						apiclient.AsString(g, "fixed"), apiclient.AsBool(g, "cache_diverged"), apiclient.AsBool(g, "store_selected"), apiclient.AsInt(g, "delay_ms"))
 				}
-				if act := asMap(res, "activity"); act != nil {
-					idleMs, _ := asFloat(act, "max_idle_ms")
+				if act := apiclient.AsMap(res, "activity"); act != nil {
+					idleMs, _ := apiclient.AsFloat(act, "max_idle_ms")
 					fmt.Fprintf(opts.out, "activity:  scope=%s res=%ds bucketed=%v max_idle=%s segments=%d\n",
-						asString(act, "scope"), asInt(act, "resolution_s"), asBool(act, "bucketed"),
-						formatDurationMs(idleMs), len(asSlice(act, "segments")))
+						apiclient.AsString(act, "scope"), apiclient.AsInt(act, "resolution_s"), apiclient.AsBool(act, "bucketed"),
+						apiclient.FormatDurationMs(idleMs), len(apiclient.AsSlice(act, "segments")))
 				}
-				if cands := asSlice(res, "candidates"); len(cands) > 0 {
+				if cands := apiclient.AsSlice(res, "candidates"); len(cands) > 0 {
 					fmt.Fprintf(opts.out, "candidates (%d):\n", len(cands))
 					for _, it := range cands {
 						if m, ok := it.(map[string]any); ok {
 							mark := " "
-							if asBool(m, "is_active") {
+							if apiclient.AsBool(m, "is_active") {
 								mark = "*"
 							}
-							surv, hasSurv := asFloat(m, "over_60s_survival_pct")
+							surv, hasSurv := apiclient.AsFloat(m, "over_60s_survival_pct")
 							survStr := "-"
 							if hasSurv {
 								survStr = fmt.Sprintf("%.1f%%", surv)
 							}
 							fmt.Fprintf(opts.out, "  %s %-26s alive=%-5v delay=%4dms >60s=%6s cliffs=%d\n",
-								mark, asString(m, "name"), asBool(m, "alive"), asInt(m, "delay_ms"), survStr, asInt(m, "cliff_drops"))
+								mark, apiclient.AsString(m, "name"), apiclient.AsBool(m, "alive"), apiclient.AsInt(m, "delay_ms"), survStr, apiclient.AsInt(m, "cliff_drops"))
 						}
 					}
 				}
@@ -271,31 +272,31 @@ func newDropsCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/sessions", q, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/sessions", q, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				sessions := asSlice(res, "sessions")
+				sessions := apiclient.AsSlice(res, "sessions")
 				fmt.Fprintf(opts.out, "sessions: %d (window=%s, cliff_only=%v)\n", len(sessions), opts.window, cliffOnly)
 				for _, it := range sessions {
 					m, ok := it.(map[string]any)
 					if !ok {
 						continue
 					}
-					dur, _ := asFloat(m, "duration_ms")
-					idle, _ := asFloat(m, "idle_before_close_ms")
-					cliff := asString(m, "cliff_bucket")
+					dur, _ := apiclient.AsFloat(m, "duration_ms")
+					idle, _ := apiclient.AsFloat(m, "idle_before_close_ms")
+					cliff := apiclient.AsString(m, "cliff_bucket")
 					if cliff == "" {
 						cliff = "-"
 					}
 					fmt.Fprintf(opts.out, "%s  %-4s  dur=%-7s idle=%-7s %-32s %s\n",
-						shortTS(asString(m, "close_ts")),
+						apiclient.ShortTS(apiclient.AsString(m, "close_ts")),
 						cliff,
-						formatDurationMs(dur),
-						formatDurationMs(idle),
-						asString(m, "host"),
-						joinChain(asStringSlice(m, "chain")),
+						apiclient.FormatDurationMs(dur),
+						apiclient.FormatDurationMs(idle),
+						apiclient.AsString(m, "host"),
+						apiclient.JoinChain(apiclient.AsStringSlice(m, "chain"), " › "),
 					)
 				}
 				return nil
@@ -329,12 +330,12 @@ func newTimelineCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/timeline", q, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/timeline", q, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				events := asSlice(res, "events")
+				events := apiclient.AsSlice(res, "events")
 				fmt.Fprintf(opts.out, "events: %d (window=%s)\n", len(events), opts.window)
 				for _, it := range events {
 					m, ok := it.(map[string]any)
@@ -342,11 +343,11 @@ func newTimelineCmd(opts *cliOptions) *cobra.Command {
 						continue
 					}
 					fmt.Fprintf(opts.out, "%s  [%-5s] %-12s %-28s %s\n",
-						shortTS(asString(m, "ts")),
-						asString(m, "severity"),
-						asString(m, "kind"),
-						asString(m, "host"),
-						asString(m, "title"),
+						apiclient.ShortTS(apiclient.AsString(m, "ts")),
+						apiclient.AsString(m, "severity"),
+						apiclient.AsString(m, "kind"),
+						apiclient.AsString(m, "host"),
+						apiclient.AsString(m, "title"),
 					)
 				}
 				return nil
@@ -370,11 +371,11 @@ func newActiveCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, _, err = c.doJSON(cmd.Context(), http.MethodGet, "/api/active", nil, nil, &res)
+			_, _, err = c.DoJSON(cmd.Context(), http.MethodGet, "/api/active", nil, nil, &res)
 			if err != nil {
 				return err
 			}
-			rawConns := asSlice(res, "connections")
+			rawConns := apiclient.AsSlice(res, "connections")
 			filtered := make([]any, 0, len(rawConns))
 			hostFilter := strings.ToLower(strings.TrimSpace(host))
 			groupFilter := strings.TrimSpace(group)
@@ -383,12 +384,12 @@ func newActiveCmd(opts *cliOptions) *cobra.Command {
 				if !ok {
 					continue
 				}
-				if hostFilter != "" && !strings.Contains(strings.ToLower(asString(m, "host")), hostFilter) {
+				if hostFilter != "" && !strings.Contains(strings.ToLower(apiclient.AsString(m, "host")), hostFilter) {
 					continue
 				}
 				if groupFilter != "" {
 					matched := false
-					for _, hop := range asStringSlice(m, "chain") {
+					for _, hop := range apiclient.AsStringSlice(m, "chain") {
 						if strings.EqualFold(hop, groupFilter) || strings.Contains(hop, groupFilter) {
 							matched = true
 							break
@@ -405,18 +406,18 @@ func newActiveCmd(opts *cliOptions) *cobra.Command {
 				fmt.Fprintf(opts.out, "active connections: %d\n", len(filtered))
 				for _, it := range filtered {
 					m := it.(map[string]any)
-					dur, _ := asFloat(m, "duration_ms")
-					idle, _ := asFloat(m, "idle_ms")
-					up, _ := asFloat(m, "up_bytes")
-					down, _ := asFloat(m, "down_bytes")
+					dur, _ := apiclient.AsFloat(m, "duration_ms")
+					idle, _ := apiclient.AsFloat(m, "idle_ms")
+					up, _ := apiclient.AsFloat(m, "up_bytes")
+					down, _ := apiclient.AsFloat(m, "down_bytes")
 					fmt.Fprintf(opts.out, "%-10s dur=%-7s idle=%-7s up=%-8s down=%-8s %-30s %s\n",
-						truncateID(asString(m, "id")),
-						formatDurationMs(dur),
-						formatDurationMs(idle),
-						formatBytes(up),
-						formatBytes(down),
-						asString(m, "host"),
-						joinChain(asStringSlice(m, "chain")),
+						apiclient.TruncateID(apiclient.AsString(m, "id")),
+						apiclient.FormatDurationMs(dur),
+						apiclient.FormatDurationMs(idle),
+						apiclient.FormatBytes(up),
+						apiclient.FormatBytes(down),
+						apiclient.AsString(m, "host"),
+						apiclient.JoinChain(apiclient.AsStringSlice(m, "chain"), " › "),
 					)
 				}
 				return nil
@@ -426,13 +427,6 @@ func newActiveCmd(opts *cliOptions) *cobra.Command {
 	cmd.Flags().StringVar(&group, "group", "", "filter by proxy group/chain hop")
 	cmd.Flags().StringVar(&host, "host", "", "filter by host substring")
 	return cmd
-}
-
-func truncateID(id string) string {
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
 }
 
 func newLogsCmd(opts *cliOptions) *cobra.Command {
@@ -471,14 +465,14 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 
 			if !follow {
 				var res map[string]any
-				_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/logs", q, nil, &res)
+				_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/logs", q, nil, &res)
 				if err != nil {
 					return err
 				}
 				return opts.writeJSONOr(raw, func() error {
-					entries := asSlice(res, "entries")
+					entries := apiclient.AsSlice(res, "entries")
 					if entries == nil {
-						entries = asSlice(res, "logs")
+						entries = apiclient.AsSlice(res, "logs")
 					}
 					for _, it := range entries {
 						if m, ok := it.(map[string]any); ok {
@@ -493,7 +487,7 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			q.Del("limit")
-			return c.streamSSE(ctx, "/api/logs/stream", q, func(data []byte) error {
+			return c.StreamSSE(ctx, "/api/logs/stream", q, func(data []byte) error {
 				if opts.jsonOut {
 					fmt.Fprintf(opts.out, "%s\n", strings.TrimSpace(string(data)))
 					return nil
@@ -519,11 +513,11 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 }
 
 func printLogLine(opts *cliOptions, m map[string]any) {
-	ts := shortTS(asString(m, "ts"))
-	lvl := strings.ToUpper(asString(m, "level"))
-	src := asString(m, "source")
-	msg := asString(m, "message")
-	if g := asString(m, "group"); g != "" {
+	ts := apiclient.ShortTS(apiclient.AsString(m, "ts"))
+	lvl := strings.ToUpper(apiclient.AsString(m, "level"))
+	src := apiclient.AsString(m, "source")
+	msg := apiclient.AsString(m, "message")
+	if g := apiclient.AsString(m, "group"); g != "" {
 		fmt.Fprintf(opts.out, "%s [%-5s] %-9s [%s] %s\n", ts, lvl, src, g, msg)
 		return
 	}

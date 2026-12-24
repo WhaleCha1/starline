@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"starline/internal/coexist"
 	"starline/internal/collector"
 	"starline/internal/kernel"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
 	"starline/internal/store"
+	"starline/internal/sysproxy"
 	"starline/internal/updater"
 )
 
@@ -199,6 +201,14 @@ func TestP2BServiceUnavailableGraceful(t *testing.T) {
 }
 
 func TestP2BServiceAvailableFlowsAndValidation(t *testing.T) {
+	t.Cleanup(setCoexistDetectorForTest(func(coexist.DetectOptions) coexist.Status {
+		return coexist.Status{
+			DefaultPort:           7897,
+			SuggestedParallelPort: 7898,
+			RecommendedMode:       coexist.ModeExclusive,
+			Summary:               "clean",
+		}
+	}))
 	sk := &fakeServiceKernel{
 		state:   kernel.StateRunning,
 		version: "v1.19.0",
@@ -305,5 +315,222 @@ func TestP2BServiceAvailableFlowsAndValidation(t *testing.T) {
 	w = doP2BReq(t, nilSrv, http.MethodGet, "/api/service/status", nilTok, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("nil kernel service status = %d, want 200", w.Code)
+	}
+}
+
+func TestCoexistenceStatusAndTUNConflictGuard(t *testing.T) {
+	t.Cleanup(setCoexistDetectorForTest(func(coexist.DetectOptions) coexist.Status {
+		return coexist.Status{
+			DefaultPort:            7897,
+			PortInUse:              true,
+			SuggestedParallelPort:  7898,
+			ExternalSysProxy:       true,
+			ExternalSysProxyServer: "127.0.0.1:7897",
+			ExternalKernels:        []string{"verge-mihomo.exe"},
+			HasWintunAdapter:       true,
+			ConflictDetected:       true,
+			RecommendedMode:        coexist.ModeParallelTrial,
+			Summary:                "检测到外部代理内核进程（verge-mihomo.exe）",
+		}
+	}))
+
+	sk := &fakeServiceKernel{state: kernel.StateRunning, version: "v1.19.0"}
+	srv, _, tok := newP2BTestServer(t, sk, nil)
+
+	// GET /api/coexistence/status requires auth.
+	w := doP2BReq(t, srv, http.MethodGet, "/api/coexistence/status", "", nil)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/coexistence/status without auth = %d, want 401", w.Code)
+	}
+
+	// GET /api/coexistence/status returns exact JSON payload.
+	w = doP2BReq(t, srv, http.MethodGet, "/api/coexistence/status", tok, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/coexistence/status = %d: %s", w.Code, w.Body.String())
+	}
+	var st coexist.Status
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.ConflictDetected || st.RecommendedMode != coexist.ModeParallelTrial || st.SuggestedParallelPort != 7898 {
+		t.Fatalf("unexpected coexistence status: %+v", st)
+	}
+	if len(st.ExternalKernels) != 1 || st.ExternalKernels[0] != "verge-mihomo.exe" {
+		t.Fatalf("unexpected external kernels: %+v", st.ExternalKernels)
+	}
+
+	// POST /api/tun enabled=true without force returns 409 tun_conflict.
+	w = doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]any{"enabled": true})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST /api/tun with conflict = %d, want 409: %s", w.Code, w.Body.String())
+	}
+	var conflict tunConflictResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &conflict); err != nil {
+		t.Fatal(err)
+	}
+	if conflict.Code != "tun_conflict" || conflict.Error != tunConflictMessage || len(conflict.ExternalKernels) != 1 {
+		t.Fatalf("unexpected conflict response: %+v", conflict)
+	}
+	if sk.setTUNCalls != 0 {
+		t.Fatalf("expected SetTUN not to be called on conflict, got %d", sk.setTUNCalls)
+	}
+
+	// Adapter-only conflict also triggers 409 tun_conflict.
+	t.Cleanup(setCoexistDetectorForTest(func(coexist.DetectOptions) coexist.Status {
+		return coexist.Status{
+			DefaultPort:      7897,
+			HasWintunAdapter: true,
+			ConflictDetected: true,
+			RecommendedMode:  coexist.ModeParallelTrial,
+		}
+	}))
+	w = doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]any{"enabled": true})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST /api/tun with adapter conflict = %d, want 409: %s", w.Code, w.Body.String())
+	}
+
+	// force=true bypasses conflict guard.
+	w = doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]any{"enabled": true, "force": true})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/tun with force=true = %d: %s", w.Code, w.Body.String())
+	}
+	if sk.setTUNCalls != 1 || !sk.tunEnabled {
+		t.Fatalf("expected SetTUN called once with force=true, calls=%d enabled=%v", sk.setTUNCalls, sk.tunEnabled)
+	}
+
+	// enabled=false never blocked by conflict guard.
+	w = doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]any{"enabled": false})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/tun enabled=false = %d: %s", w.Code, w.Body.String())
+	}
+	if sk.setTUNCalls != 2 || sk.tunEnabled {
+		t.Fatalf("expected SetTUN called twice for disable, calls=%d enabled=%v", sk.setTUNCalls, sk.tunEnabled)
+	}
+}
+
+type fakePIDPrimingKernel struct {
+	fakeServiceKernel
+	pid         int
+	pidOnStatus int
+	statusCalls int
+}
+
+func (f *fakePIDPrimingKernel) PID() int { return f.pid }
+
+func (f *fakePIDPrimingKernel) Status(ctx context.Context) (kernel.Status, error) {
+	f.statusCalls++
+	if f.pid == 0 && f.pidOnStatus > 0 {
+		f.pid = f.pidOnStatus
+	}
+	return f.fakeServiceKernel.Status(ctx)
+}
+
+func TestTUNConflictPrimesServicePIDBeforeDetect(t *testing.T) {
+	var sawManagedPID int
+	t.Cleanup(setCoexistDetectorForTest(func(opts coexist.DetectOptions) coexist.Status {
+		sawManagedPID = opts.ManagedPID
+		if opts.ManagedPID != 4242 {
+			return coexist.Status{
+				DefaultPort:      7897,
+				ExternalKernels:  []string{"mihomo.exe"},
+				ConflictDetected: true,
+				RecommendedMode:  coexist.ModeParallelTrial,
+			}
+		}
+		return coexist.Status{
+			DefaultPort:     7897,
+			RecommendedMode: coexist.ModeExclusive,
+		}
+	}))
+
+	sk := &fakePIDPrimingKernel{
+		fakeServiceKernel: fakeServiceKernel{state: kernel.StateRunning, version: "v1.19.0"},
+		pid:               0,
+		pidOnStatus:       4242,
+	}
+	srv, _, tok := newP2BTestServer(t, sk, nil)
+
+	w := doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]any{"enabled": true})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/tun after PID priming = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if sk.statusCalls != 1 {
+		t.Fatalf("expected 1 Status() call to prime PID, got %d", sk.statusCalls)
+	}
+	if sawManagedPID != 4242 {
+		t.Fatalf("expected coexist detector to receive ManagedPID=4242, got %d", sawManagedPID)
+	}
+	if sk.setTUNCalls != 1 || !sk.tunEnabled {
+		t.Fatalf("expected SetTUN called once, calls=%d enabled=%v", sk.setTUNCalls, sk.tunEnabled)
+	}
+}
+
+type coexistFakeSysProxyBackend struct {
+	cur sysproxy.ProxySettings
+}
+
+func (b *coexistFakeSysProxyBackend) Supported() bool                     { return true }
+func (b *coexistFakeSysProxyBackend) Read() (sysproxy.ProxySettings, error) { return b.cur, nil }
+func (b *coexistFakeSysProxyBackend) Write(s sysproxy.ProxySettings) error  { b.cur = s; return nil }
+func (b *coexistFakeSysProxyBackend) Notify() error                       { return nil }
+
+func TestDetectCoexistenceExternalSysProxyWhenIdle(t *testing.T) {
+	t.Cleanup(setCoexistDetectorForTest(func(opts coexist.DetectOptions) coexist.Status {
+		opts.PortChecker = func(int) bool { return false }
+		opts.ProcessLister = func() ([]coexist.ProcessInfo, error) { return nil, nil }
+		opts.AdapterLister = func() ([]string, error) { return nil, nil }
+		return coexist.Detect(opts)
+	}))
+
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "coexist.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sp := sysproxy.NewManager(tmp, &coexistFakeSysProxyBackend{
+		cur: sysproxy.ProxySettings{Enabled: true, Server: "127.0.0.1:7897"},
+	})
+	fk := &fakeManagedKernel{state: kernel.StateStopped, mixedPort: 7897}
+	const tok = "coexist-idle-token"
+	srv := NewServerWithDeps(Deps{
+		Store:    st,
+		Tracker:  collector.NewConnTracker(nil, st, 0),
+		Proxies:  collector.NewProxyPoller(nil, st, 0),
+		Kernel:   fk,
+		SysProxy: sp,
+		Options:  ServerOptions{AuthToken: tok},
+	})
+
+	// Idle Starline (managedPID==0, sysProxy.Dirty==false) must treat 127.0.0.1:7897 as external.
+	w := doP2BReq(t, srv, http.MethodGet, "/api/coexistence/status", tok, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/coexistence/status = %d: %s", w.Code, w.Body.String())
+	}
+	var got coexist.Status
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.ExternalSysProxy || got.ExternalSysProxyServer != "127.0.0.1:7897" {
+		t.Fatalf("expected ExternalSysProxy=true for 127.0.0.1:7897 when idle, got %+v", got)
+	}
+	if !got.ConflictDetected || got.RecommendedMode != coexist.ModeParallelTrial {
+		t.Fatalf("expected parallel_trial conflict when external sysproxy active, got %+v", got)
+	}
+
+	// Once Starline owns the sysproxy snapshot (Dirty==true), 127.0.0.1:7897 is no longer external.
+	if err := sp.Enable("127.0.0.1:7897", sysproxy.DefaultBypass); err != nil {
+		t.Fatal(err)
+	}
+	w = doP2BReq(t, srv, http.MethodGet, "/api/coexistence/status", tok, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/coexistence/status after Enable = %d: %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalSysProxy {
+		t.Fatalf("expected ExternalSysProxy=false when Starline owns sysproxy snapshot, got %+v", got)
 	}
 }

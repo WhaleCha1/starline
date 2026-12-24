@@ -16,7 +16,22 @@ import (
 const (
 	defaultServiceInstallHint = "以管理员身份运行 starline-svc.exe install 安装特权服务以启用 TUN 增强模式"
 	codeServiceUnavailable    = "service_unavailable"
+	codeTUNConflict           = "tun_conflict"
+	tunConflictMessage        = "检测到宿主机已有其他代理内核或 TUN 网卡正在运行，同时开启 TUN 会导致路由冲突断网。请先退出旧客户端后再开启。"
 )
+
+type tunRequestBody struct {
+	Enabled *bool `json:"enabled"`
+	Force   bool  `json:"force"`
+}
+
+type tunConflictResponse struct {
+	OK              bool     `json:"ok"`
+	TUNEnabled      bool     `json:"tun_enabled"`
+	Error           string   `json:"error"`
+	Code            string   `json:"code"`
+	ExternalKernels []string `json:"external_kernels"`
+}
 
 // KernelUpgrader executes a signed kernel upgrade by locked semver version string only.
 type KernelUpgrader interface {
@@ -133,7 +148,7 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 // POST /api/tun
 func (s *Server) handleSetTUN(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	var req TUNRequest
+	var req tunRequestBody
 	if err := decodeJSONBody(w, r, 4096, &req, true); err != nil {
 		writeJSON(w, http.StatusBadRequest, TUNResponse{
 			OK:    false,
@@ -164,6 +179,33 @@ func (s *Server) handleSetTUN(w http.ResponseWriter, r *http.Request) {
 			Code:       codeServiceUnavailable,
 		})
 		return
+	}
+
+	if enabled && !req.Force {
+		// In service mode, prime adapter PID and TUN state if starline restarted
+		// while starline-svc was already supervising a mihomo process.
+		if s.kernel.Mode() == "service" && s.managedKernelPID() == 0 {
+			cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			_, _ = s.kernel.Status(cctx)
+			cancel()
+			prev = s.kernelTUNEnabled()
+		}
+		coSt := s.detectCoexistence()
+		if len(coSt.ExternalKernels) > 0 || (coSt.HasWintunAdapter && !prev) {
+			kernels := coSt.ExternalKernels
+			if kernels == nil {
+				kernels = []string{}
+			}
+			s.writeAudit(ctx, r, "tun_toggle", "tun", map[string]any{"tun_enabled": prev}, map[string]any{"tun_enabled": enabled, "external_kernels": kernels, "has_wintun_adapter": coSt.HasWintunAdapter}, "err", started, codeTUNConflict)
+			writeJSON(w, http.StatusConflict, tunConflictResponse{
+				OK:              false,
+				TUNEnabled:      prev,
+				Error:           tunConflictMessage,
+				Code:            codeTUNConflict,
+				ExternalKernels: kernels,
+			})
+			return
+		}
 	}
 
 	if err := s.kernel.SetTUN(ctx, enabled); err != nil {

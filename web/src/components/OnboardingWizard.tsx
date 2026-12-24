@@ -10,6 +10,7 @@ import {
   Link2,
   Loader2,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -17,7 +18,13 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../api';
-import type { ClashCandidate, OverridePreset, ProfileItem, QuickProbeResponse } from '../types';
+import type {
+  ClashCandidate,
+  CoexistenceStatusResponse,
+  OverridePreset,
+  ProfileItem,
+  QuickProbeResponse,
+} from '../types';
 import { cn, formatDelay } from '../lib/format';
 import { Badge, Button, StarlineMark } from './ui';
 
@@ -62,17 +69,44 @@ export function OnboardingWizard({
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
 
-  // Step 3: SysProxy
+  // Step 3: SysProxy / Coexistence parallel trial
   const [enablingProxy, setEnablingProxy] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
+  const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
+  const [coexistenceLoading, setCoexistenceLoading] = useState(false);
+  const [parallelStarting, setParallelStarting] = useState(false);
+  const [kernelAutoStarted, setKernelAutoStarted] = useState(false);
 
   useEffect(() => {
     if (open) {
       setImportError(null);
       setProbeError(null);
       setProxyError(null);
+      setKernelAutoStarted(false);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || (step !== 2 && step !== 3)) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    setCoexistenceLoading(true);
+    const loadCoexistence = async () => {
+      try {
+        const res = await api.coexistenceStatus(ctrl.signal);
+        if (!cancelled) setCoexistence(res);
+      } catch {
+        // Keep last snapshot (or null) so unavailable status never blocks the wizard
+      } finally {
+        if (!cancelled) setCoexistenceLoading(false);
+      }
+    };
+    void loadCoexistence();
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [open, step]);
 
   const handleDetectClash = async (silent = false) => {
     setDetectingClash(true);
@@ -124,9 +158,7 @@ export function OnboardingWizard({
         if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
       } catch (actErr) {
         const conflictPort = extractPortInUse(actErr);
-        if (conflictPort) {
-          onPortConflict?.(conflictPort);
-        } else {
+        if (!conflictPort) {
           setImportWarnings((prev) => [
             ...prev,
             actErr instanceof Error ? actErr.message : String(actErr),
@@ -171,9 +203,7 @@ export function OnboardingWizard({
           if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
         } catch (actErr) {
           const conflictPort = extractPortInUse(actErr);
-          if (conflictPort) {
-            onPortConflict?.(conflictPort);
-          } else {
+          if (!conflictPort) {
             setImportWarnings((prev) => [
               ...prev,
               actErr instanceof Error ? actErr.message : String(actErr),
@@ -236,11 +266,22 @@ export function OnboardingWizard({
       return;
     }
     setApplyingPreset(true);
+    setProxyError(null);
     try {
+      let detected = coexistence;
+      if (!detected) {
+        try {
+          detected = await api.coexistenceStatus();
+          setCoexistence(detected);
+        } catch {
+          // Proceed with exclusive default if coexistence probe is unavailable
+        }
+      }
+      const isConflict = Boolean(detected?.conflict_detected);
       const res = await api.updateProfileOverrides(createdProfile.id, {
         preset,
         patch: {},
-        apply: true,
+        apply: !isConflict,
       });
       if (res.reload_error) {
         toast.warning(`预设已保存，但重载提示：${res.reload_error}`);
@@ -249,11 +290,31 @@ export function OnboardingWizard({
           preset === 'long_conn' ? '已启用「长连接稳定」优化预设' : '已启用「均衡」预设',
         );
       }
+      if (!isConflict) {
+        try {
+          await api.kernelStart();
+          setKernelAutoStarted(true);
+        } catch (startErr) {
+          if (extractPortInUse(startErr)) {
+            try {
+              const latest = await api.coexistenceStatus();
+              setCoexistence(latest);
+            } catch {
+              // Ignore probe failure
+            }
+          }
+        }
+      }
       setStep(3);
     } catch (err) {
       const conflictPort = extractPortInUse(err);
       if (conflictPort) {
-        onPortConflict?.(conflictPort);
+        try {
+          const latest = await api.coexistenceStatus();
+          setCoexistence(latest);
+        } catch {
+          // Keep existing snapshot
+        }
         setStep(3);
         return;
       }
@@ -262,6 +323,27 @@ export function OnboardingWizard({
       });
     } finally {
       setApplyingPreset(false);
+    }
+  };
+
+  const handleStartParallelTrial = async () => {
+    const port = coexistence?.suggested_parallel_port;
+    if (!port) return;
+    setParallelStarting(true);
+    setProxyError(null);
+    try {
+      await api.kernelSwitchPort(port);
+      if (createdProfile?.id) {
+        await api.activateProfile(createdProfile.id);
+      }
+      await api.kernelStart();
+      toast.success(`已在独立端口 ${port} 启动并行试用（未开启系统代理）`);
+      onCompleted();
+      onOpenChange(false);
+    } catch (err) {
+      setProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setParallelStarting(false);
     }
   };
 
@@ -284,6 +366,11 @@ export function OnboardingWizard({
       setEnablingProxy(false);
     }
   };
+
+  const hasConflict = Boolean(coexistence?.conflict_detected);
+  const parallelPort = coexistence?.suggested_parallel_port ?? 0;
+  // Keep optional prop referenced without altering external caller contract
+  void onPortConflict;
 
   const steps = [
     { num: 1, label: '导入订阅' },
@@ -632,20 +719,91 @@ export function OnboardingWizard({
                     </p>
                   )}
                 </div>
+
+                {hasConflict && (
+                  <div className="flex items-start gap-2 rounded-lg border border-warn-border bg-warn-soft/50 px-3 py-2 text-xs text-text-2">
+                    <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium text-text">检测到外部代理正在运行</div>
+                      <p className="text-micro text-text-3 leading-relaxed">
+                        {coexistence?.summary} 下一步可选择独立端口
+                        {parallelPort > 0 ? ` ${parallelPort} ` : ''}并行试用，不会撞端口或影响现有客户端。
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             {step === 3 && (
               <div className="space-y-4 py-1">
-                <div className="flex items-start gap-3.5 rounded-xl border border-ok-border bg-ok-soft/60 p-4">
-                  <ShieldCheck className="h-5 w-5 text-ok shrink-0 mt-0.5" />
-                  <div className="space-y-1 min-w-0">
-                    <div className="text-sm font-semibold text-text">配置已准备就绪</div>
-                    <p className="text-xs text-text-2 leading-relaxed">
-                      开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流。若程序异常退出，下次启动会自动检测并协助恢复原始网络设置。
-                    </p>
+                {coexistenceLoading && !coexistence ? (
+                  <div className="flex items-center justify-center gap-2 rounded-xl border border-line-subtle bg-sunken px-4 py-8 text-xs text-text-3">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    正在检测本地端口与代理环境…
                   </div>
-                </div>
+                ) : hasConflict ? (
+                  <div className="space-y-3 rounded-xl border border-warn-border bg-warn-soft/45 p-4">
+                    <div className="flex items-start gap-3">
+                      <ShieldAlert className="h-5 w-5 text-warn shrink-0 mt-0.5" />
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-text">
+                          检测到其他代理客户端正在运行
+                        </div>
+                        <p className="text-xs text-text-2 leading-relaxed">
+                          {coexistence?.summary}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {coexistence?.port_in_use && (
+                            <Badge tone="warn" mono size="xs">
+                              端口 {coexistence.default_port} 已占用
+                            </Badge>
+                          )}
+                          {coexistence?.external_sysproxy && (
+                            <Badge tone="warn" size="xs">
+                              外部系统代理
+                            </Badge>
+                          )}
+                          {coexistence?.external_kernels && coexistence.external_kernels.length > 0 && (
+                            <Badge tone="neutral" mono size="xs">
+                              {coexistence.external_kernels.join(', ')}
+                            </Badge>
+                          )}
+                          {coexistence?.has_wintun_adapter && (
+                            <Badge tone="warn" size="xs">
+                              检测到 TUN 网卡
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-line-subtle bg-raised/75 px-3 py-2.5 text-micro text-text-2 leading-relaxed">
+                      选择「独立端口并行试用」会将托管内核切换至空闲端口{' '}
+                      <span className="font-mono font-semibold text-accent tabular-nums">
+                        {parallelPort}
+                      </span>{' '}
+                      并启动，<strong>不会开启系统代理或 TUN</strong>，不影响当前运行的客户端，你可以立即测速、查看路由与诊断。
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-3.5 rounded-xl border border-ok-border bg-ok-soft/60 p-4">
+                    <ShieldCheck className="h-5 w-5 text-ok shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-text">配置已准备就绪</span>
+                        {kernelAutoStarted && (
+                          <Badge tone="ok" size="xs" dot>
+                            内核已启动
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-xs text-text-2 leading-relaxed">
+                        开启系统代理后，浏览器和常用桌面应用将自动经由 Starline 分流。若程序异常退出，下次启动会自动检测并协助恢复原始网络设置。
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {createdProfile && (
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-sunken px-3 py-2.5 text-xs">
@@ -656,7 +814,7 @@ export function OnboardingWizard({
 
                 {proxyError && (
                   <div className="rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
-                    开启系统代理失败：{proxyError}
+                    {hasConflict ? `并行试用启动失败：${proxyError}` : `开启系统代理失败：${proxyError}`}
                   </div>
                 )}
               </div>
@@ -674,6 +832,7 @@ export function OnboardingWizard({
                 <Button
                   variant="ghost"
                   size="sm"
+                  disabled={parallelStarting || enablingProxy}
                   onClick={() => setStep(step === 3 ? 2 : 1)}
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
@@ -709,12 +868,38 @@ export function OnboardingWizard({
                 </Button>
               )}
 
-              {step === 3 && (
+              {step === 3 && hasConflict && (
                 <>
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={enablingProxy}
+                    disabled={parallelStarting}
+                    onClick={() => void handleFinish(false)}
+                  >
+                    暂不启动，等退出旧客户端后再接管
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={parallelStarting || parallelPort <= 0}
+                    onClick={() => void handleStartParallelTrial()}
+                  >
+                    {parallelStarting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    独立端口并行试用（推荐，用 {parallelPort}）
+                  </Button>
+                </>
+              )}
+
+              {step === 3 && !hasConflict && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={enablingProxy || (coexistenceLoading && !coexistence)}
                     onClick={() => void handleFinish(false)}
                   >
                     暂不开启
@@ -722,7 +907,7 @@ export function OnboardingWizard({
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={enablingProxy}
+                    disabled={enablingProxy || (coexistenceLoading && !coexistence)}
                     onClick={() => void handleFinish(true)}
                   >
                     {enablingProxy ? (

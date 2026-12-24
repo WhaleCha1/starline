@@ -201,3 +201,128 @@ proxies: []
 		t.Fatalf("unexpected single yaml bundle: %+v", yamlBundle)
 	}
 }
+
+func TestImportClashDirIgnoresNoopTemplatesAndDedupsCustomJS(t *testing.T) {
+	dir := t.TempDir()
+	profilesDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profilesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default Clash Verge Rev pass-through JS stub (~96 bytes) and pure-comment Merge YAML (~54 bytes).
+	defaultJS := "// Define main function (script entry)\n\nfunction main(config, profileName) {\n  return config;\n}"
+	emptyMergeYAML := "# Profile Enhancement Merge Template for Clash Verge\n"
+	indexYAML := `current: "u1"
+items:
+  - uid: "u1"
+    name: "Clean Profile"
+    file: "main.yaml"
+    type: "remote"
+  - uid: "s1"
+    name: "Global Extend Script"
+    file: "Script.js"
+    type: "script"
+  - uid: "m1"
+    name: "Merge"
+    file: "m123456.yaml"
+    type: "merge"
+`
+	mainYAML := `mixed-port: 7897
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+`
+	if err := os.WriteFile(filepath.Join(dir, "profiles.yaml"), []byte(indexYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "main.yaml"), []byte(mainYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "Script.js"), []byte(defaultJS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "m123456.yaml"), []byte(emptyMergeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := ImportClashDir(dir)
+	if err != nil {
+		t.Fatalf("ImportClashDir clean: %v", err)
+	}
+	if len(bundle.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings for default noop JS + empty Merge YAML, got %v", bundle.Warnings)
+	}
+	if bundle.HasUnsupportedScripts {
+		t.Fatalf("expected HasUnsupportedScripts=false, got true (scripts=%v)", bundle.ScriptFiles)
+	}
+	if len(bundle.Profiles) != 1 || bundle.Profiles[0].Name != "Clean Profile" {
+		t.Fatalf("unexpected profiles: %+v", bundle.Profiles)
+	}
+
+	// Single noop JS and empty YAML paths also produce zero warnings.
+	if b, err := ImportClashDir(filepath.Join(profilesDir, "Script.js")); err != nil || b.HasUnsupportedScripts || len(b.Warnings) != 0 {
+		t.Fatalf("single noop JS should be silent: err=%v bundle=%+v", err, b)
+	}
+	if b, err := ImportClashDir(filepath.Join(profilesDir, "m123456.yaml")); err != nil || len(b.Warnings) != 0 || len(b.Profiles) != 0 {
+		t.Fatalf("single empty YAML should be silent: err=%v bundle=%+v", err, b)
+	}
+
+	// Real custom JS referenced in both profiles.yaml and profiles/ emits exactly 1 deduplicated Chinese warning.
+	customIndex := `items:
+  - name: "Main"
+    file: "main.yaml"
+    type: "remote"
+  - name: "Custom"
+    file: "custom.js"
+    type: "script"
+`
+	customJS := "function main(config, profileName) { config.dns = { enable: true }; return config; }"
+	if err := os.WriteFile(filepath.Join(dir, "profiles.yaml"), []byte(customIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "custom.js"), []byte(customJS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle2, err := ImportClashDir(dir)
+	if err != nil {
+		t.Fatalf("ImportClashDir custom js: %v", err)
+	}
+	if !bundle2.HasUnsupportedScripts {
+		t.Fatal("expected HasUnsupportedScripts=true for custom JS")
+	}
+	wantWarn := "已跳过自定义 JS 脚本 custom.js（未执行，可在覆写面板改用内置预设）"
+	if len(bundle2.Warnings) != 1 || bundle2.Warnings[0] != wantWarn {
+		t.Fatalf("got warnings %v, want single %q", bundle2.Warnings, wantWarn)
+	}
+	if len(bundle2.ScriptFiles) != 1 {
+		t.Fatalf("expected 1 deduplicated script file, got %v", bundle2.ScriptFiles)
+	}
+}
+
+func TestIsNoopJSTemplateEdgeCases(t *testing.T) {
+	noopCases := []string{
+		"",
+		"   \n\t  ",
+		"// only line comment\n/* block\ncomment */",
+		"\xef\xbb\xbf// BOM comment\nfunction main(config) { return config }",
+		"function main(config, profileName) { /* noop */ return config; };",
+	}
+	for _, src := range noopCases {
+		if !isNoopJSTemplate([]byte(src)) {
+			t.Fatalf("expected noop template for %q", src)
+		}
+	}
+
+	realCases := []string{
+		`function main(config) { config.port = 7890; return config; }`,
+		`const x = "/*";`,
+		`const a = 1; // function main(config) { return config; }`,
+		`function main(config) { return Object.assign({}, config); }`,
+	}
+	for _, src := range realCases {
+		if isNoopJSTemplate([]byte(src)) {
+			t.Fatalf("expected real script (non-noop) for %q", src)
+		}
+	}
+}

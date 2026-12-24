@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BrowserRouter,
   Navigate,
@@ -43,12 +43,38 @@ import {
 } from './components/ui';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { HomePage } from './pages/HomePage';
-import { RoutingPage } from './pages/RoutingPage';
-import { RulesPage } from './pages/RulesPage';
 import { ProxiesPage } from './pages/ProxiesPage';
-import { ProfilesPage } from './pages/ProfilesPage';
-import { DiagnosticsPage } from './pages/DiagnosticsPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const ProfilesPage = lazy(() =>
+  import('./pages/ProfilesPage').then((m) => ({ default: m.ProfilesPage })),
+);
+const DiagnosticsPage = lazy(() =>
+  import('./pages/DiagnosticsPage').then((m) => ({ default: m.DiagnosticsPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const RoutingPage = lazy(() =>
+  import('./pages/RoutingPage').then((m) => ({ default: m.RoutingPage })),
+);
+const RulesPage = lazy(() =>
+  import('./pages/RulesPage').then((m) => ({ default: m.RulesPage })),
+);
+
+function RouteFallback() {
+  return (
+    <div
+      role="status"
+      aria-label="页面加载中"
+      className="flex min-h-[240px] flex-1 items-center justify-center rounded-xl border border-line-subtle bg-raised/50"
+    >
+      <span className="inline-flex items-center gap-2 text-xs text-text-3">
+        <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
+        页面加载中…
+      </span>
+    </div>
+  );
+}
 
 const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
 const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
@@ -570,147 +596,149 @@ function WorkspaceShell() {
               />
             )}
 
-            <Routes>
-              <Route
-                path="/"
-                element={
-                  <HomePage
-                    health={health}
-                    mihomoConnected={mihomoConnected}
-                    kernelStatus={kernelStatus}
-                    sysProxy={sysProxy}
-                    serviceStatus={serviceStatus}
-                    tunPending={tunPending}
-                    onToggleTun={handleToggleTun}
-                    profiles={profiles}
-                    proxyGroups={proxyGroups}
-                    activeConns={activeConns}
-                    runtimeConfig={runtimeConfig}
-                    mode={mode}
-                    refreshTick={refreshTick}
-                    onRefresh={handleRefresh}
-                    onOpenWizard={() => {
-                      writeWizardDismissed(false);
-                      setWizardOpen(true);
-                    }}
-                    onRecoverSysProxy={handleRecoverSysProxy}
-                    onStartKernel={handleStartKernel}
-                    onOpenPortConflict={handleOpenPortConflict}
-                  />
-                }
-              />
-              <Route
-                path="/proxies"
-                element={
-                  <ProxiesPage
-                    groups={proxyGroups}
-                    loading={proxiesLoading}
-                    error={proxiesError}
-                    onRefresh={handleRefresh}
-                  />
-                }
-              />
-              <Route
-                path="/profiles"
-                element={
-                  <ProfilesPage
-                    profiles={profiles}
-                    loading={profilesLoading}
-                    error={profilesError}
-                    onRefresh={handleRefresh}
-                    onPortConflict={handleOpenPortConflict}
-                    onOpenWizard={() => {
-                      writeWizardDismissed(false);
-                      setWizardOpen(true);
-                    }}
-                  />
-                }
-              />
-              <Route
-                path="/diagnostics"
-                element={
-                  <DiagnosticsPage
-                    windowRange={windowRange}
-                    onWindowRangeChange={setWindowRange}
-                    probes={probes}
-                    probesLoading={probesLoading}
-                    probesError={probesError}
-                    nowMs={nowMs}
-                    refreshTick={refreshTick}
-                    onRefresh={handleRefresh}
-                    onJumpToCliffSessions={handleJumpToCliffSessions}
-                    hostFilterChips={runtimeUi?.host_filter_chips}
-                    probeTargets={runtimeUi?.probe_targets}
-                    proxyGroups={proxyGroups}
-                    defaultGroup={runtimeUi?.default_group}
-                    mixedProxyUrl={mixedProxyUrl}
-                    activeConns={activeConns}
-                    activeLoading={activeLoading}
-                    activeError={activeError}
-                    lastActiveFetchMs={lastActiveFetchMs}
-                    noiseGroups={runtimeUi?.noise_groups}
-                    noiseHosts={runtimeUi?.noise_hosts}
-                    initialCliffOnly={jumpCliffFlag}
-                  />
-                }
-              />
-              <Route
-                path="/settings"
-                element={
-                  <SettingsPage
-                    theme={theme}
-                    density={density}
-                    onThemeChange={setTheme}
-                    onDensityChange={setDensity}
-                    proMode={proMode}
-                    onProModeChange={handleProModeChange}
-                    kernelStatus={kernelStatus}
-                    sysProxy={sysProxy}
-                    serviceStatus={serviceStatus}
-                    tunPending={tunPending}
-                    onToggleTun={handleToggleTun}
-                    zashboardUrl={zashboardUrl}
-                    onRefreshGlobal={handleRefresh}
-                    onOpenWizard={() => {
-                      writeWizardDismissed(false);
-                      setWizardOpen(true);
-                    }}
-                    onPortConflict={handleOpenPortConflict}
-                  />
-                }
-              />
+            <Suspense fallback={<RouteFallback />}>
+              <Routes>
+                <Route
+                  path="/"
+                  element={
+                    <HomePage
+                      health={health}
+                      mihomoConnected={mihomoConnected}
+                      kernelStatus={kernelStatus}
+                      sysProxy={sysProxy}
+                      serviceStatus={serviceStatus}
+                      tunPending={tunPending}
+                      onToggleTun={handleToggleTun}
+                      profiles={profiles}
+                      proxyGroups={proxyGroups}
+                      activeConns={activeConns}
+                      runtimeConfig={runtimeConfig}
+                      mode={mode}
+                      refreshTick={refreshTick}
+                      onRefresh={handleRefresh}
+                      onOpenWizard={() => {
+                        writeWizardDismissed(false);
+                        setWizardOpen(true);
+                      }}
+                      onRecoverSysProxy={handleRecoverSysProxy}
+                      onStartKernel={handleStartKernel}
+                      onOpenPortConflict={handleOpenPortConflict}
+                    />
+                  }
+                />
+                <Route
+                  path="/proxies"
+                  element={
+                    <ProxiesPage
+                      groups={proxyGroups}
+                      loading={proxiesLoading}
+                      error={proxiesError}
+                      onRefresh={handleRefresh}
+                    />
+                  }
+                />
+                <Route
+                  path="/profiles"
+                  element={
+                    <ProfilesPage
+                      profiles={profiles}
+                      loading={profilesLoading}
+                      error={profilesError}
+                      onRefresh={handleRefresh}
+                      onPortConflict={handleOpenPortConflict}
+                      onOpenWizard={() => {
+                        writeWizardDismissed(false);
+                        setWizardOpen(true);
+                      }}
+                    />
+                  }
+                />
+                <Route
+                  path="/diagnostics"
+                  element={
+                    <DiagnosticsPage
+                      windowRange={windowRange}
+                      onWindowRangeChange={setWindowRange}
+                      probes={probes}
+                      probesLoading={probesLoading}
+                      probesError={probesError}
+                      nowMs={nowMs}
+                      refreshTick={refreshTick}
+                      onRefresh={handleRefresh}
+                      onJumpToCliffSessions={handleJumpToCliffSessions}
+                      hostFilterChips={runtimeUi?.host_filter_chips}
+                      probeTargets={runtimeUi?.probe_targets}
+                      proxyGroups={proxyGroups}
+                      defaultGroup={runtimeUi?.default_group}
+                      mixedProxyUrl={mixedProxyUrl}
+                      activeConns={activeConns}
+                      activeLoading={activeLoading}
+                      activeError={activeError}
+                      lastActiveFetchMs={lastActiveFetchMs}
+                      noiseGroups={runtimeUi?.noise_groups}
+                      noiseHosts={runtimeUi?.noise_hosts}
+                      initialCliffOnly={jumpCliffFlag}
+                    />
+                  }
+                />
+                <Route
+                  path="/settings"
+                  element={
+                    <SettingsPage
+                      theme={theme}
+                      density={density}
+                      onThemeChange={setTheme}
+                      onDensityChange={setDensity}
+                      proMode={proMode}
+                      onProModeChange={handleProModeChange}
+                      kernelStatus={kernelStatus}
+                      sysProxy={sysProxy}
+                      serviceStatus={serviceStatus}
+                      tunPending={tunPending}
+                      onToggleTun={handleToggleTun}
+                      zashboardUrl={zashboardUrl}
+                      onRefreshGlobal={handleRefresh}
+                      onOpenWizard={() => {
+                        writeWizardDismissed(false);
+                        setWizardOpen(true);
+                      }}
+                      onPortConflict={handleOpenPortConflict}
+                    />
+                  }
+                />
 
-              {/* Pro-mode standalone routes (unlocked in collapsible Sidebar group) */}
-              <Route
-                path="/routing"
-                element={
-                  <RoutingPage
-                    groups={proxyGroups}
-                    activeConns={activeConns}
-                    windowRange={windowRange}
-                    onRefreshGlobal={handleRefresh}
-                    sidebarCollapsed={sidebarCollapsed}
-                    defaultGroup={runtimeUi?.default_group}
-                  />
-                }
-              />
-              <Route
-                path="/rules"
-                element={
-                  <RulesPage
-                    hostFilterChips={runtimeUi?.host_filter_chips}
-                    activeConns={activeConns}
-                  />
-                }
-              />
+                {/* Pro-mode standalone routes (unlocked in collapsible Sidebar group) */}
+                <Route
+                  path="/routing"
+                  element={
+                    <RoutingPage
+                      groups={proxyGroups}
+                      activeConns={activeConns}
+                      windowRange={windowRange}
+                      onRefreshGlobal={handleRefresh}
+                      sidebarCollapsed={sidebarCollapsed}
+                      defaultGroup={runtimeUi?.default_group}
+                    />
+                  }
+                />
+                <Route
+                  path="/rules"
+                  element={
+                    <RulesPage
+                      hostFilterChips={runtimeUi?.host_filter_chips}
+                      activeConns={activeConns}
+                    />
+                  }
+                />
 
-              {/* Legacy route redirects into Diagnostics tabs & Settings */}
-              <Route path="/connections" element={<Navigate to="/diagnostics?tab=connections" replace />} />
-              <Route path="/logs" element={<Navigate to="/diagnostics?tab=logs" replace />} />
-              <Route path="/config" element={<Navigate to="/profiles" replace />} />
-              <Route path="/guide" element={<Navigate to="/settings#guide" replace />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                {/* Legacy route redirects into Diagnostics tabs & Settings */}
+                <Route path="/connections" element={<Navigate to="/diagnostics?tab=connections" replace />} />
+                <Route path="/logs" element={<Navigate to="/diagnostics?tab=logs" replace />} />
+                <Route path="/config" element={<Navigate to="/profiles" replace />} />
+                <Route path="/guide" element={<Navigate to="/settings#guide" replace />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
 
             <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pb-2 pt-4 text-micro text-text-faint font-mono tabular-nums">
               <span>

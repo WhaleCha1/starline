@@ -1,16 +1,18 @@
-package main
+package apiclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestAPIClientMutatingHeadersNoOrigin(t *testing.T) {
+func TestClientMutatingHeadersNoOrigin(t *testing.T) {
 	var gotMethod, gotCT, gotOrigin string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
@@ -21,15 +23,15 @@ func TestAPIClientMutatingHeadersNoOrigin(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := newAPIClient(srv.URL, 5*time.Second)
+	c, err := New(srv.URL, 5*time.Second)
 	if err != nil {
-		t.Fatalf("newAPIClient: %v", err)
+		t.Fatalf("New: %v", err)
 	}
 
 	var out map[string]any
-	_, _, err = c.doJSON(context.Background(), http.MethodDelete, "/api/proxies/test/fixed", nil, nil, &out)
+	_, _, err = c.DoJSON(context.Background(), http.MethodDelete, "/api/proxies/test/fixed", nil, nil, &out)
 	if err != nil {
-		t.Fatalf("doJSON DELETE: %v", err)
+		t.Fatalf("DoJSON DELETE: %v", err)
 	}
 	if gotMethod != http.MethodDelete {
 		t.Errorf("method = %q, want DELETE", gotMethod)
@@ -42,7 +44,7 @@ func TestAPIClientMutatingHeadersNoOrigin(t *testing.T) {
 	}
 }
 
-func TestAPIClientExitCodeMapping(t *testing.T) {
+func TestClientExitCodeMapping(t *testing.T) {
 	cases := []struct {
 		name     string
 		status   int
@@ -55,7 +57,10 @@ func TestAPIClientExitCodeMapping(t *testing.T) {
 		{"unauthorized 401", 401, "/api/overview", `{"error":"unauthorized"}`, ExitAuthFail},
 		{"csrf forbidden", 403, "/api/mode", `{"error":"forbidden"}`, ExitAuthFail},
 		{"publish conflict", 409, "/api/config/publish", `{"error":"validation failed"}`, ExitValidationFail},
+		{"activate validation conflict", 409, "/api/profiles/p1/activate", `{"error":"schema invalid"}`, ExitValidationFail},
+		{"activate port conflict", 409, "/api/profiles/p1/activate", `{"error":"port 7897 already in use"}`, ExitBusy},
 		{"conflict busy", 409, "/api/proxies/test", `{"error":"busy"}`, ExitBusy},
+		{"unprocessable entity", 422, "/api/profiles/p1/activate", `{"error":"invalid yaml"}`, ExitValidationFail},
 		{"locked busy", 423, "/api/mode", `{"error":"locked"}`, ExitBusy},
 		{"service unavailable", 503, "/api/proxies", `{"error":"mihomo down"}`, ExitUnreachable},
 		{"gateway timeout", 504, "/api/proxies/delay", `{"error":"timeout"}`, ExitTimeout},
@@ -70,8 +75,8 @@ func TestAPIClientExitCodeMapping(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			c, _ := newAPIClient(srv.URL, 5*time.Second)
-			_, _, err := c.doJSON(context.Background(), http.MethodPost, tc.path, nil, map[string]any{}, nil)
+			c, _ := New(srv.URL, 5*time.Second)
+			_, _, err := c.DoJSON(context.Background(), http.MethodPost, tc.path, nil, map[string]any{}, nil)
 			if err == nil {
 				t.Fatalf("expected error")
 			}
@@ -86,29 +91,28 @@ func TestAPIClientExitCodeMapping(t *testing.T) {
 	}
 }
 
-func TestAPIClientTimeoutAndUnreachable(t *testing.T) {
+func TestClientTimeoutAndUnreachable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(150 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
-	c, _ := newAPIClient(srv.URL, 40*time.Millisecond)
-	_, _, err := c.doJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil)
+	c, _ := New(srv.URL, 40*time.Millisecond)
+	_, _, err := c.DoJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil)
 	var ce *CLIError
 	if !errors.As(err, &ce) || ce.Code != ExitTimeout {
 		t.Fatalf("expected ExitTimeout, got %v", err)
 	}
 
-	// Closed port -> unreachable.
-	c2, _ := newAPIClient("http://127.0.0.1:1", 200*time.Millisecond)
-	_, _, err2 := c2.doJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil)
+	c2, _ := New("http://127.0.0.1:1", 200*time.Millisecond)
+	_, _, err2 := c2.DoJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil)
 	if !errors.As(err2, &ce) || ce.Code != ExitUnreachable {
 		t.Fatalf("expected ExitUnreachable, got %v", err2)
 	}
 }
 
-func TestAPIClientStreamSSE(t *testing.T) {
+func TestClientStreamSSE(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
@@ -121,29 +125,28 @@ func TestAPIClientStreamSSE(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, _ := newAPIClient(srv.URL, 5*time.Second)
+	c, _ := New(srv.URL, 5*time.Second)
 	var got []string
-	err := c.streamSSE(context.Background(), "/api/logs/stream", nil, func(b []byte) error {
+	err := c.StreamSSE(context.Background(), "/api/logs/stream", nil, func(b []byte) error {
 		got = append(got, string(b))
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("streamSSE: %v", err)
+		t.Fatalf("StreamSSE: %v", err)
 	}
 	if len(got) != 2 {
 		t.Fatalf("got %d events, want 2: %v", len(got), got)
 	}
 }
 
-func TestSplitHostPortArg(t *testing.T) {
-	// Sanity test for client URL validation.
-	if _, err := newAPIClient("ftp://127.0.0.1:9099", time.Second); err == nil {
+func TestClientURLValidation(t *testing.T) {
+	if _, err := New("ftp://127.0.0.1:9099", time.Second); err == nil {
 		t.Errorf("expected invalid scheme error")
 	}
 }
 
-func TestAPIClientBearerHeader(t *testing.T) {
-	var gotJSONAuth, gotSSEAuth string
+func TestClientBearerHeaderAndDownloadZIP(t *testing.T) {
+	var gotJSONAuth, gotSSEAuth, gotZIPAuth, gotZIPOrigin string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/health":
@@ -154,27 +157,62 @@ func TestAPIClientBearerHeader(t *testing.T) {
 			gotSSEAuth = r.Header.Get("Authorization")
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: {\"id\":1}\n\n"))
+		case "/api/diag/export":
+			gotZIPAuth = r.Header.Get("Authorization")
+			gotZIPOrigin = r.Header.Get("Origin")
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", `attachment; filename="diag.zip"`)
+			_, _ = w.Write([]byte("PK\x03\x04fake"))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	c, err := newAPIClientWithToken(srv.URL, 5*time.Second, "test-token-value")
+	c, err := NewWithToken(srv.URL, 5*time.Second, "test-token-value")
 	if err != nil {
-		t.Fatalf("newAPIClientWithToken: %v", err)
+		t.Fatalf("NewWithToken: %v", err)
 	}
-	if _, _, err := c.doJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil); err != nil {
-		t.Fatalf("doJSON: %v", err)
+	if _, _, err := c.DoJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil); err != nil {
+		t.Fatalf("DoJSON: %v", err)
 	}
-	if err := c.streamSSE(context.Background(), "/api/logs/stream", nil, func([]byte) error { return nil }); err != nil {
-		t.Fatalf("streamSSE: %v", err)
+	if err := c.StreamSSE(context.Background(), "/api/logs/stream", nil, func([]byte) error { return nil }); err != nil {
+		t.Fatalf("StreamSSE: %v", err)
+	}
+	var zipBuf bytes.Buffer
+	n, cd, err := c.DownloadZIP(context.Background(), http.MethodPost, "/api/diag/export", nil, &zipBuf)
+	if err != nil {
+		t.Fatalf("DownloadZIP: %v", err)
+	}
+	if n != int64(len("PK\x03\x04fake")) || !strings.Contains(cd, "diag.zip") {
+		t.Errorf("DownloadZIP got n=%d cd=%q", n, cd)
 	}
 	want := "Bearer test-token-value"
-	if gotJSONAuth != want {
-		t.Errorf("doJSON Authorization = %q, want %q", gotJSONAuth, want)
+	if gotJSONAuth != want || gotSSEAuth != want || gotZIPAuth != want {
+		t.Errorf("auth headers = (%q, %q, %q), want %q", gotJSONAuth, gotSSEAuth, gotZIPAuth, want)
 	}
-	if gotSSEAuth != want {
-		t.Errorf("streamSSE Authorization = %q, want %q", gotSSEAuth, want)
+	if gotZIPOrigin != "" {
+		t.Errorf("DownloadZIP Origin = %q, want empty", gotZIPOrigin)
+	}
+}
+
+func TestFormatAndReportHelpers(t *testing.T) {
+	if got := JoinChain([]string{"A", "B"}, " › "); got != "A › B" {
+		t.Errorf("JoinChain = %q", got)
+	}
+	if got := JoinChain(nil, " > "); got != "-" {
+		t.Errorf("JoinChain nil = %q", got)
+	}
+	if got := TruncateID("1234567890"); got != "12345678" {
+		t.Errorf("TruncateID = %q", got)
+	}
+	if AsString(nil, "k") != "" || AsBool(nil, "k") || AsInt(nil, "k") != 0 || AsSlice(nil, "k") != nil || AsMap(nil, "k") != nil {
+		t.Errorf("nil map helpers should return zero values")
+	}
+
+	var buf bytes.Buffer
+	code := ReportError(&buf, true, ValidateArgsErr("bad flag"))
+	if code != ExitBadArgs || !strings.Contains(buf.String(), `"exit_code": 2`) {
+		t.Errorf("ReportError JSON = code %d body %q", code, buf.String())
 	}
 }

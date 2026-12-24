@@ -14,6 +14,7 @@ import {
   Rss,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldOff,
   Stethoscope,
   Terminal,
@@ -24,6 +25,7 @@ import { toast } from 'sonner';
 import { api } from '../api';
 import type {
   ActiveConnection,
+  CoexistenceStatusResponse,
   HealthResponse,
   KernelStatusResponse,
   OverviewResponse,
@@ -171,6 +173,32 @@ export function HomePage({
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
+  const [parallelBusy, setParallelBusy] = useState(false);
+
+  useEffect(() => {
+    if (mihomoConnected || profiles.length === 0) {
+      setCoexistence(null);
+      return;
+    }
+    let cancelled = false;
+    const ctrl = new AbortController();
+
+    const loadCoexistence = async () => {
+      try {
+        const res = await api.coexistenceStatus(ctrl.signal);
+        if (!cancelled) setCoexistence(res);
+      } catch {
+        if (!cancelled) setCoexistence(null);
+      }
+    };
+
+    void loadCoexistence();
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [mihomoConnected, profiles.length, refreshTick]);
 
   useEffect(() => {
     let cancelled = false;
@@ -387,6 +415,35 @@ export function HomePage({
     await handleRunQuickProbe();
   };
 
+  const handleStartParallelTrial = async () => {
+    const port = coexistence?.suggested_parallel_port;
+    if (!port) return;
+    setParallelBusy(true);
+    let activated = false;
+    try {
+      await api.kernelSwitchPort(port);
+      if (!profiles.some((p) => p.active) && profiles.length > 0) {
+        await api.activateProfile(profiles[0].id);
+        activated = true;
+      }
+      await api.kernelStart();
+      toast.success(`已在独立端口 ${port} 启动并行试用（不影响当前运行的 Clash Verge）`);
+      onRefresh();
+    } catch (err) {
+      if (activated) onRefresh();
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`并行试用启动失败：${msg}`, { duration: Infinity });
+    } finally {
+      setParallelBusy(false);
+    }
+  };
+
+  const showParallelTrial =
+    !mihomoConnected &&
+    profiles.length > 0 &&
+    heroState.primaryAction === 'start' &&
+    Boolean(coexistence?.conflict_detected && coexistence.suggested_parallel_port > 0);
+
   return (
     <div className="space-y-4 min-w-0">
       {/* Starline Orbital Hero Status Card */}
@@ -440,6 +497,22 @@ export function HomePage({
             <p className="text-xs text-text-2 leading-relaxed max-w-[600px]">
               {heroState.summary}
             </p>
+
+            {showParallelTrial && coexistence && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-warn-border bg-warn-soft/45 px-3 py-2 text-xs text-text-2 max-w-[640px]">
+                <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium text-text">{coexistence.summary}</div>
+                  <p className="text-micro text-text-3 leading-relaxed">
+                    独立端口并行试用会将托管内核切至空闲端口{' '}
+                    <span className="font-mono font-medium text-accent tabular-nums">
+                      {coexistence.suggested_parallel_port}
+                    </span>{' '}
+                    并启动，不开启系统代理或 TUN，不影响当前运行的 Clash Verge。
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* Human-readable 24h stability summary line */}
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
@@ -516,7 +589,7 @@ export function HomePage({
             <Button
               variant="primary"
               size="md"
-              disabled={probePending || actionBusy}
+              disabled={probePending || actionBusy || parallelBusy}
               onClick={() => void handlePrimaryHeroAction()}
             >
               {probePending || actionBusy ? (
@@ -536,6 +609,22 @@ export function HomePage({
                       ? '正在检测…'
                       : '一键连通性检测'}
             </Button>
+
+            {showParallelTrial && coexistence && (
+              <Button
+                variant="secondary"
+                size="md"
+                disabled={probePending || actionBusy || parallelBusy}
+                onClick={() => void handleStartParallelTrial()}
+              >
+                {parallelBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 text-accent" />
+                )}
+                独立端口并行试用 ({coexistence.suggested_parallel_port})
+              </Button>
+            )}
 
             <Button
               variant="secondary"

@@ -16,14 +16,15 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 	"starline/internal/config"
 )
 
 var validateCountRE = regexp.MustCompile(`PASS:\s*(\d+)\s*\|\s*WARN:\s*(\d+)\s*\|\s*FAIL:\s*(\d+)`)
 
-func callConfigCheck(ctx context.Context, c *apiClient) (map[string]any, []byte, bool, error) {
+func callConfigCheck(ctx context.Context, c *apiclient.Client) (map[string]any, []byte, bool, error) {
 	var res map[string]any
-	status, raw, apiErr := c.doJSON(ctx, http.MethodPost, "/api/config/check", nil, map[string]any{}, &res)
+	status, raw, apiErr := c.DoJSON(ctx, http.MethodPost, "/api/config/check", nil, map[string]any{}, &res)
 	if apiErr == nil {
 		return res, raw, false, nil
 	}
@@ -56,8 +57,8 @@ func newValidateCmd(opts *cliOptions) *cobra.Command {
 			if live {
 				return apiErr
 			}
-			var ce *CLIError
-			if errors.As(apiErr, &ce) && ce.Code != ExitUnreachable {
+			var ce *apiclient.CLIError
+			if errors.As(apiErr, &ce) && ce.Code != apiclient.ExitUnreachable {
 				return apiErr
 			}
 			// Offline fallback: run mihomo -t and optional custom validator script directly.
@@ -75,7 +76,7 @@ func newValidateCmd(opts *cliOptions) *cobra.Command {
 
 func runOfflineValidate(ctx context.Context, cfg config.Config) (map[string]any, error) {
 	if err := config.ResolvePathsAndSecrets(&cfg); err != nil {
-		return nil, wrapExitErr(ExitValidationFail, "resolve config paths", err)
+		return nil, apiclient.WrapExitErr(apiclient.ExitValidationFail, "resolve config paths", err)
 	}
 	result := map[string]any{
 		"mode":             "offline",
@@ -127,7 +128,7 @@ func runOfflineValidate(ctx context.Context, cfg config.Config) (map[string]any,
 			result["warn_count"] = w
 			result["fail_count"] = f
 		}
-		if runErr == nil && asInt(result, "fail_count") == 0 {
+		if runErr == nil && apiclient.AsInt(result, "fail_count") == 0 {
 			result["validator_ok"] = true
 		}
 	} else {
@@ -138,39 +139,39 @@ func runOfflineValidate(ctx context.Context, cfg config.Config) (map[string]any,
 }
 
 func handleCheckOutput(opts *cliOptions, res map[string]any, raw []byte, cooldown bool) error {
-	syntaxOK := asBool(res, "mihomo_syntax_ok")
-	validatorOK := asBool(res, "validator_ok")
-	failCount := asInt(res, "fail_count")
+	syntaxOK := apiclient.AsBool(res, "mihomo_syntax_ok")
+	validatorOK := apiclient.AsBool(res, "validator_ok")
+	failCount := apiclient.AsInt(res, "fail_count")
 	passed := syntaxOK && validatorOK && failCount == 0
 
 	var err error
 	if opts.jsonOut && len(raw) > 0 {
-		err = printRawJSON(opts.out, raw)
+		err = apiclient.PrintRawJSON(opts.out, raw)
 	} else if opts.jsonOut {
-		err = printJSON(opts.out, res)
+		err = apiclient.PrintJSON(opts.out, res)
 	} else {
 		if cooldown {
-			if cd := asInt(res, "cooldown_s"); cd > 0 {
+			if cd := apiclient.AsInt(res, "cooldown_s"); cd > 0 {
 				fmt.Fprintf(opts.err, "note: config check cooldown active (%ds remaining); showing cached result\n", cd)
 			} else {
 				fmt.Fprintln(opts.err, "note: config check cooldown active; showing cached result")
 			}
 		}
 		fmt.Fprintf(opts.out, "config check: mihomo_syntax_ok=%v validator_ok=%v PASS=%d WARN=%d FAIL=%d\n",
-			syntaxOK, validatorOK, asInt(res, "pass_count"), asInt(res, "warn_count"), failCount)
-		for _, it := range asSlice(res, "invariants") {
+			syntaxOK, validatorOK, apiclient.AsInt(res, "pass_count"), apiclient.AsInt(res, "warn_count"), failCount)
+		for _, it := range apiclient.AsSlice(res, "invariants") {
 			if m, ok := it.(map[string]any); ok {
-				status := asString(m, "status")
+				status := apiclient.AsString(m, "status")
 				if status == "" {
-					status = asString(m, "level")
+					status = apiclient.AsString(m, "level")
 				}
-				fmt.Fprintf(opts.out, "  [%-4s] %-24s %s\n", status, asString(m, "name"), asString(m, "detail"))
+				fmt.Fprintf(opts.out, "  [%-4s] %-24s %s\n", status, apiclient.AsString(m, "name"), apiclient.AsString(m, "detail"))
 			}
 		}
-		if diff := asMap(res, "rule_diff"); diff != nil {
+		if diff := apiclient.AsMap(res, "rule_diff"); diff != nil {
 			fmt.Fprintf(opts.out, "live_vs_repo_rule_diff: live=%d repo=%d\n",
-				asInt(diff, "live_count"), asInt(diff, "repo_count"))
-		} else if n, ok := asFloat(res, "live_vs_repo_rule_diff"); ok && n > 0 {
+				apiclient.AsInt(diff, "live_count"), apiclient.AsInt(diff, "repo_count"))
+		} else if n, ok := apiclient.AsFloat(res, "live_vs_repo_rule_diff"); ok && n > 0 {
 			fmt.Fprintf(opts.out, "live_vs_repo_rule_diff: %.0f\n", n)
 		}
 	}
@@ -178,7 +179,7 @@ func handleCheckOutput(opts *cliOptions, res map[string]any, raw []byte, cooldow
 		return err
 	}
 	if !passed {
-		return exitErr(ExitValidationFail, "configuration validation failed (syntax=%v, validator=%v, fail_count=%d)", syntaxOK, validatorOK, failCount)
+		return apiclient.ExitErr(apiclient.ExitValidationFail, "configuration validation failed (syntax=%v, validator=%v, fail_count=%d)", syntaxOK, validatorOK, failCount)
 	}
 	return nil
 }
@@ -221,7 +222,7 @@ func newConfigModeCmd(opts *cliOptions) *cobra.Command {
 		Short: "切换 Mihomo 运行模式（rule | global | direct）",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
-				return validateArgsErr("expected single mode argument: rule | global | direct")
+				return apiclient.ValidateArgsErr("expected single mode argument: rule | global | direct")
 			}
 			return nil
 		},
@@ -230,7 +231,7 @@ func newConfigModeCmd(opts *cliOptions) *cobra.Command {
 			switch mode {
 			case "rule", "global", "direct":
 			default:
-				return validateArgsErr(fmt.Sprintf("invalid mode %q (allowed: rule, global, direct)", args[0]))
+				return apiclient.ValidateArgsErr(fmt.Sprintf("invalid mode %q (allowed: rule, global, direct)", args[0]))
 			}
 			if opts.dryRun {
 				preview := map[string]any{"dry_run": true, "action": "mode", "mode": mode}
@@ -244,12 +245,12 @@ func newConfigModeCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPut, "/api/mode", nil, map[string]any{"mode": mode}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/mode", nil, map[string]any{"mode": mode}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "mode: %s\n", asString(res, "mode"))
+				fmt.Fprintf(opts.out, "mode: %s\n", apiclient.AsString(res, "mode"))
 				return nil
 			})
 		},
@@ -272,7 +273,7 @@ func newConfigPublishCmd(opts *cliOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				ready := asBool(checkRes, "mihomo_syntax_ok") && asBool(checkRes, "validator_ok") && asInt(checkRes, "fail_count") == 0
+				ready := apiclient.AsBool(checkRes, "mihomo_syntax_ok") && apiclient.AsBool(checkRes, "validator_ok") && apiclient.AsInt(checkRes, "fail_count") == 0
 				preview := map[string]any{
 					"dry_run":    true,
 					"action":     "publish",
@@ -282,19 +283,19 @@ func newConfigPublishCmd(opts *cliOptions) *cobra.Command {
 				}
 				if err := opts.writeObj(preview, func() error {
 					fmt.Fprintf(opts.out, "[dry-run] publish ready=%v skip_fetch=%v (PASS=%d WARN=%d FAIL=%d)\n",
-						ready, skipFetch, asInt(checkRes, "pass_count"), asInt(checkRes, "warn_count"), asInt(checkRes, "fail_count"))
+						ready, skipFetch, apiclient.AsInt(checkRes, "pass_count"), apiclient.AsInt(checkRes, "warn_count"), apiclient.AsInt(checkRes, "fail_count"))
 					return nil
 				}); err != nil {
 					return err
 				}
 				if !ready {
-					return exitErr(ExitValidationFail, "publish pre-check failed")
+					return apiclient.ExitErr(apiclient.ExitValidationFail, "publish pre-check failed")
 				}
 				return nil
 			}
 
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "config publish modifies remote subscription and requires --yes")
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "config publish modifies remote subscription and requires --yes")
 			}
 
 			c, err := opts.client()
@@ -306,13 +307,13 @@ func newConfigPublishCmd(opts *cliOptions) *cobra.Command {
 				"skip_fetch": skipFetch,
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/config/publish", nil, body, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/config/publish", nil, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "published: ok=%v HTTP %d, %d bytes, %d rules (audit_id=%v)\n",
-					asBool(res, "ok"), asInt(res, "http_status"), asInt(res, "bytes"), asInt(res, "rule_count"), res["audit_id"])
+					apiclient.AsBool(res, "ok"), apiclient.AsInt(res, "http_status"), apiclient.AsInt(res, "bytes"), apiclient.AsInt(res, "rule_count"), res["audit_id"])
 				return nil
 			})
 		},

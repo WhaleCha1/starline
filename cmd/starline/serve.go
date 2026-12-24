@@ -20,11 +20,11 @@ import (
 
 	"github.com/spf13/cobra"
 	"starline/internal/api"
+	"starline/internal/apiclient"
 	"starline/internal/assets"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/config"
-	"starline/internal/kernel"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
 	"starline/internal/netguard"
@@ -34,79 +34,9 @@ import (
 	"starline/internal/redact"
 	"starline/internal/rules"
 	"starline/internal/store"
-	"starline/internal/svcpipc"
-	"starline/internal/svcproto"
 	"starline/internal/sysproxy"
 	"starline/internal/winapp"
 )
-
-type svcpipcKernelClient struct {
-	c *svcpipc.Client
-}
-
-func convertServiceStatus(s svcproto.StatusResult) kernel.ServiceStatus {
-	return kernel.ServiceStatus{
-		Running:        s.Running,
-		State:          s.State,
-		PID:            s.PID,
-		ControllerURL:  s.ControllerURL,
-		Secret:         s.Secret,
-		MixedPort:      s.MixedPort,
-		TUNEnabled:     s.TUNEnabled,
-		KernelVersion:  s.KernelVersion,
-		Meta:           s.Meta,
-		LastError:      s.LastError,
-		ServiceVersion: s.ServiceVersion,
-		Warnings:       append([]string(nil), s.Warnings...),
-	}
-}
-
-func (b svcpipcKernelClient) Status(ctx context.Context) (kernel.ServiceStatus, error) {
-	res, err := b.c.Status(ctx)
-	return convertServiceStatus(res), err
-}
-
-func (b svcpipcKernelClient) Start(ctx context.Context, configYAML []byte, mixedPort int, enableTUN *bool) (kernel.ServiceStatus, error) {
-	res, err := b.c.Start(ctx, svcproto.StartParams{
-		YAML:      configYAML,
-		MixedPort: mixedPort,
-		EnableTUN: enableTUN,
-	})
-	return convertServiceStatus(res), err
-}
-
-func (b svcpipcKernelClient) Stop(ctx context.Context) error {
-	_, err := b.c.Stop(ctx)
-	return err
-}
-
-func (b svcpipcKernelClient) Reload(ctx context.Context, configYAML []byte) (kernel.ServiceStatus, error) {
-	res, err := b.c.Reload(ctx, configYAML)
-	return convertServiceStatus(res), err
-}
-
-func (b svcpipcKernelClient) SetTUN(ctx context.Context, enabled bool) (kernel.ServiceStatus, error) {
-	res, err := b.c.SetTUN(ctx, enabled)
-	return convertServiceStatus(res), err
-}
-
-func (b svcpipcKernelClient) UpgradeKernel(ctx context.Context, version string) (kernel.ServiceUpgradeResult, error) {
-	res, err := b.c.UpgradeKernel(ctx, version)
-	return kernel.ServiceUpgradeResult{
-		Version:         res.Version,
-		PreviousVersion: res.PreviousVersion,
-		Applied:         res.Applied,
-	}, err
-}
-
-func (b svcpipcKernelClient) UWPExempt(ctx context.Context, packageFamily string, enable bool) (kernel.ServiceUWPExemptResult, error) {
-	res, err := b.c.UWPExempt(ctx, packageFamily, enable)
-	return kernel.ServiceUWPExemptResult{
-		PackageFamily: res.PackageFamily,
-		Enabled:       res.Enabled,
-		Message:       res.Message,
-	}, err
-}
 
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
@@ -152,8 +82,7 @@ func envFlagTrue(key string) bool {
 	}
 }
 
-func runServe(cmd *cobra.Command, opts *cliOptions) error {
-	cfg := opts.serveCfg.cfg
+func applyPortablePaths(cmd *cobra.Command, opts *cliOptions, cfg *config.Config) {
 	if cmd.Flags().Changed("portable") && cfg.Portable && os.Getenv("STARLINE_DATA_DIR") == "" {
 		base := "data"
 		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
@@ -176,11 +105,43 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if tf := strings.TrimSpace(opts.tokenFile); tf != "" {
 		cfg.TokenFile = tf
 	}
+}
+
+func buildAgyTailers(cfg config.Config, st *store.Store, logMgr *logging.Manager) []*collector.AgyTailer {
+	var tailers []*collector.AgyTailer
+	for _, tc := range cfg.Profile.LogTailers {
+		if tc.Dir == "" {
+			continue
+		}
+		if tc.Kind != "" && !strings.EqualFold(tc.Kind, "agy_cli") {
+			continue
+		}
+		tl := collector.NewAgyTailerWithConfig(collector.TailerConfig{
+			Name:        tc.Name,
+			Dir:         tc.Dir,
+			Glob:        tc.Glob,
+			SkipHosts:   tc.SkipHosts,
+			DefaultHost: tc.DefaultHost,
+		}, st, cfg.AgyPollInterval, cfg.AgyInitialFiles, cfg.AgyMaxBackfillKB)
+		tl.SetLogger(logMgr)
+		tailers = append(tailers, tl)
+	}
+	if len(tailers) == 0 && strings.TrimSpace(cfg.AgyLogDir) != "" {
+		tl := collector.NewAgyTailer(cfg.AgyLogDir, st, cfg.AgyPollInterval, cfg.AgyInitialFiles, cfg.AgyMaxBackfillKB)
+		tl.SetLogger(logMgr)
+		tailers = append(tailers, tl)
+	}
+	return tailers
+}
+
+func runServe(cmd *cobra.Command, opts *cliOptions) error {
+	cfg := opts.serveCfg.cfg
+	applyPortablePaths(cmd, opts, &cfg)
 	if err := config.ResolvePathsAndSecrets(&cfg); err != nil {
-		return wrapExitErr(ExitRuntimeErr, "config error", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "config error", err)
 	}
 	if !isLoopbackAddr(cfg.ListenAddr) {
-		return exitErr(ExitBadArgs, "refusing non-loopback listen address %q (only 127.0.0.1/localhost/::1 allowed)", cfg.ListenAddr)
+		return apiclient.ExitErr(apiclient.ExitBadArgs, "refusing non-loopback listen address %q (only 127.0.0.1/localhost/::1 allowed)", cfg.ListenAddr)
 	}
 
 	port := winapp.ExtractPort(cfg.ListenAddr, 9099)
@@ -189,11 +150,11 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	// Single-instance Named Mutex (port-independent) — strictly in serve mode!
 	releaseMutex, alreadyRunning, err := winapp.AcquireSingleInstance()
 	if err != nil {
-		return wrapExitErr(ExitRuntimeErr, "single-instance lock failed", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "single-instance lock failed", err)
 	}
 	if alreadyRunning {
 		if opts.serveCfg.noTray {
-			return exitErr(ExitBusy, "starline is already running (single-instance lock held)")
+			return apiclient.ExitErr(apiclient.ExitBusy, "starline is already running (single-instance lock held)")
 		}
 		fmt.Fprintf(opts.out, "starline already running; opening dashboard window\n")
 		if openErr := winapp.OpenAppWindow(dashboardURL); openErr != nil {
@@ -207,7 +168,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if authToken == "" {
 		tok, err := generateAuthToken()
 		if err != nil {
-			return wrapExitErr(ExitRuntimeErr, "auth token generation failed", err)
+			return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "auth token generation failed", err)
 		}
 		authToken = tok
 	}
@@ -224,7 +185,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		tokenFile = config.DefaultTokenFile(runDir)
 	}
 	if err := config.WriteTokenFile(tokenFile, authToken); err != nil {
-		return wrapExitErr(ExitRuntimeErr, "write auth token file failed", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "write auth token file failed", err)
 	}
 	defer config.RemoveTokenFile(tokenFile)
 
@@ -242,7 +203,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 
 	logMgr, err := logging.NewManager(cfg.LogDir, cfg.LogLevel)
 	if err != nil {
-		return wrapExitErr(ExitRuntimeErr, "logging init failed", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "logging init failed", err)
 	}
 	defer func() { _ = logMgr.Close() }()
 
@@ -268,7 +229,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
-		return wrapExitErr(ExitRuntimeErr, "sqlite open failed", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "sqlite open failed", err)
 	}
 	defer func() { _ = st.Close() }()
 
@@ -311,14 +272,6 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Select kernel mode: default ManagedMihomoAdapter; fall back to ExternalMihomoAdapter
-	// only when STARLINE_EXTERNAL=1 or an explicit --mihomo-url is supplied with no local core binary.
-	explicitExternal := envFlagTrue("STARLINE_EXTERNAL")
-	explicitMihomoURL := cmd.Flags().Changed("mihomo-url") || strings.TrimSpace(os.Getenv("STARLINE_MIHOMO_URL")) != ""
-	resolvedExe := kernel.ResolveExePath(cfg.MihomoExePath, dataDir)
-	useExternal := explicitExternal || (explicitMihomoURL && resolvedExe == "")
-
-	var kernelMgr kernel.Manager
 	var tracker *collector.ConnTracker
 	var proxyPoller *collector.ProxyPoller
 	var checker *cfgcheck.Checker
@@ -376,74 +329,16 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		mihomoLogsMu.Unlock()
 	}
 
-	serviceAvailable := false
-	if useExternal {
-		kernelMgr = kernel.NewExternalMihomoAdapter(mihomo.NewClient(cfg.MihomoURL, cfg.Secret), cfg.MihomoURL).WithProxyURL(cfg.ProxyURL)
-		logMgr.Info("system", fmt.Sprintf("kernel mode=external (controller=%s)", cfg.MihomoURL))
-	} else {
-		mixedPort := parsePortFromURL(cfg.ProxyURL, kernel.DefaultMixedPort)
-		if !cmd.Flags().Changed("proxy-url") && strings.TrimSpace(os.Getenv("STARLINE_PROXY_URL")) == "" {
-			if saved, found, gErr := st.GetAppState(ctx, "mixed_port"); gErr == nil && found {
-				if p, pErr := strconv.Atoi(strings.TrimSpace(saved)); pErr == nil && p > 0 && p <= 65535 {
-					mixedPort = p
-				}
-			}
-		}
-		ctrlPort := parsePortFromURL(cfg.MihomoURL, kernel.DefaultControllerPort)
-		onStateChange := func(state string) {
-			logMgr.Info("kernel", fmt.Sprintf("kernel state -> %s", state))
-			if state == kernel.StateRunning {
-				syncRuntimeClient(kernelMgr.Client())
-			} else if state == kernel.StateStopped || state == kernel.StateDegraded {
-				syncRuntimeClient(nil)
-			}
-		}
-		kernelLogger := func(level, msg string) {
-			logMgr.Emit("kernel", level, msg)
-		}
-
-		// Only opt into ServiceMihomoAdapter when an installed starline-svc pipe explicitly responds.
-		// Portable mode and STARLINE_NO_SERVICE=1 always stay in userspace managed mode.
-		if !cfg.Portable && !envFlagTrue("STARLINE_NO_SERVICE") {
-			svcClient := svcpipc.NewClient(svcpipc.ClientOptions{
-				PipeName: svcproto.DefaultPipeName,
-				Timeout:  800 * time.Millisecond,
-			})
-			probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
-			if svcSt, probeErr := svcClient.Status(probeCtx); probeErr == nil {
-				serviceAvailable = true
-				activeCfg := filepath.Join(configDir, "active.yaml")
-				kernelMgr = kernel.NewServiceMihomoAdapter(svcpipcKernelClient{c: svcClient}, kernel.ServiceAdapterOptions{
-					MixedPort:        mixedPort,
-					ActiveConfigPath: activeCfg,
-					Logger:           kernelLogger,
-					OnStateChange:    onStateChange,
-				})
-				logMgr.Info("system", fmt.Sprintf("kernel mode=service (pipe=%s, state=%s, tun_enabled=%v)", svcproto.DefaultPipeName, svcSt.State, svcSt.TUNEnabled))
-			} else {
-				logMgr.Info("system", "starline-svc pipe unavailable; falling back to managed userspace kernel")
-			}
-			probeCancel()
-		}
-
-		if kernelMgr == nil {
-			kernelMgr = kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{
-				ExePath:        cfg.MihomoExePath,
-				DataDir:        dataDir,
-				WorkDir:        coreDir,
-				ConfigDir:      configDir,
-				MixedPort:      mixedPort,
-				ControllerPort: ctrlPort,
-				Logger:         kernelLogger,
-				OnStateChange:  onStateChange,
-			})
-			if resolvedExe == "" {
-				logMgr.Info("system", fmt.Sprintf("kernel mode=managed (state=stopped, place mihomo binary under %s)", coreDir))
-			} else {
-				logMgr.Info("system", fmt.Sprintf("kernel mode=managed (exe=%s, mixed_port=%d)", resolvedExe, mixedPort))
-			}
-		}
-	}
+	kernelMgr, serviceAvailable := initKernelManager(ctx, kernelInitOptions{
+		cmd:        cmd,
+		cfg:        cfg,
+		dataDir:    dataDir,
+		coreDir:    coreDir,
+		configDir:  configDir,
+		st:         st,
+		logMgr:     logMgr,
+		onClientFn: syncRuntimeClient,
+	})
 
 	assetsMgr := assets.NewManager(assets.Options{CoreDir: coreDir})
 	subFetcher := profile.NewFetcher(netguard.Options{}, profile.DefaultMaxBodyBytes)
@@ -454,29 +349,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	proxyPoller = collector.NewProxyPoller(kernelMgr.Client(), st, cfg.ProxyInterval)
 	proxyPoller.SetLogger(logMgr)
 
-	var tailers []*collector.AgyTailer
-	for _, tc := range cfg.Profile.LogTailers {
-		if tc.Dir == "" {
-			continue
-		}
-		if tc.Kind != "" && !strings.EqualFold(tc.Kind, "agy_cli") {
-			continue
-		}
-		tl := collector.NewAgyTailerWithConfig(collector.TailerConfig{
-			Name:        tc.Name,
-			Dir:         tc.Dir,
-			Glob:        tc.Glob,
-			SkipHosts:   tc.SkipHosts,
-			DefaultHost: tc.DefaultHost,
-		}, st, cfg.AgyPollInterval, cfg.AgyInitialFiles, cfg.AgyMaxBackfillKB)
-		tl.SetLogger(logMgr)
-		tailers = append(tailers, tl)
-	}
-	if len(tailers) == 0 && strings.TrimSpace(cfg.AgyLogDir) != "" {
-		tl := collector.NewAgyTailer(cfg.AgyLogDir, st, cfg.AgyPollInterval, cfg.AgyInitialFiles, cfg.AgyMaxBackfillKB)
-		tl.SetLogger(logMgr)
-		tailers = append(tailers, tl)
-	}
+	tailers := buildAgyTailers(cfg, st, logMgr)
 
 	probeProxyURL := cfg.ProxyURL
 	if mp := kernelMgr.MixedPort(); mp > 0 {
@@ -484,7 +357,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 	probeRunner, err := probe.NewRunner(ctx, probeProxyURL, st, tracker.FindChainByHost)
 	if err != nil {
-		return wrapExitErr(ExitRuntimeErr, "probe runner init failed", err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "probe runner init failed", err)
 	}
 	probeRunner.SetLogger(logMgr)
 
@@ -492,18 +365,13 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 
 	var currentMode atomic.Value
 	currentMode.Store("rule")
-	refreshMode := func(rctx context.Context) {
-		mc := kernelMgr.Client()
-		if mc == nil {
-			return
-		}
-		cctx, cancel := context.WithTimeout(rctx, 3*time.Second)
-		defer cancel()
+	if mc := kernelMgr.Client(); mc != nil {
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		if rc, err := mc.GetConfigs(cctx); err == nil && rc.Mode != "" {
 			currentMode.Store(strings.ToLower(rc.Mode))
 		}
+		cancel()
 	}
-	refreshMode(ctx)
 
 	var wg sync.WaitGroup
 	startBG := func(fn func(context.Context)) {
@@ -543,6 +411,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	} else {
 		defer netWatcher.Stop()
 	}
+
 	for _, tl := range tailers {
 		t := tl
 		startBG(t.Run)
@@ -595,25 +464,25 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 	webFS := embeddedWebFS()
 	srv := api.NewServerWithDeps(api.Deps{
-		Store:         st,
-		Tracker:       tracker,
-		Proxies:       proxyPoller,
-		ProbeRunner:   probeRunner,
-		WebDistDir:    cfg.WebDistDir,
-		WebFS:         webFS,
-		Mihomo:        kernelMgr.Client(),
-		MihomoURL:     cfg.MihomoURL,
-		Kernel:        kernelMgr,
-		Logs:          logMgr,
-		PolicyMeta:    policyMetaPtr,
-		RepoRules:     repoRules,
-		RuleMatcher:   ruleMatcher,
-		Checker:       checker,
-		Profile:       profilePtr,
-		ProfileLoaded: cfg.ProfileLoaded,
-		SysProxy:      sysProxyMgr,
-		Assets:        assetsMgr,
-		Fetcher:       subFetcher,
+		Store:            st,
+		Tracker:          tracker,
+		Proxies:          proxyPoller,
+		ProbeRunner:      probeRunner,
+		WebDistDir:       cfg.WebDistDir,
+		WebFS:            webFS,
+		Mihomo:           kernelMgr.Client(),
+		MihomoURL:        cfg.MihomoURL,
+		Kernel:           kernelMgr,
+		Logs:             logMgr,
+		PolicyMeta:       policyMetaPtr,
+		RepoRules:        repoRules,
+		RuleMatcher:      ruleMatcher,
+		Checker:          checker,
+		Profile:          profilePtr,
+		ProfileLoaded:    cfg.ProfileLoaded,
+		SysProxy:         sysProxyMgr,
+		Assets:           assetsMgr,
+		Fetcher:          subFetcher,
 		DataDir:          dataDir,
 		ConfigDir:        configDir,
 		ServiceAvailable: &serviceAvailable,
@@ -643,7 +512,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		stop()
-		return wrapExitErr(ExitRuntimeErr, fmt.Sprintf("listen %s failed", cfg.ListenAddr), err)
+		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, fmt.Sprintf("listen %s failed", cfg.ListenAddr), err)
 	}
 
 	errCh := make(chan error, 1)
@@ -651,130 +520,20 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		errCh <- httpSrv.Serve(ln)
 	}()
 
-	// Optional Windows system tray (--no-tray skips cleanly for headless/automation).
 	var tray *winapp.Tray
 	if !opts.serveCfg.noTray {
-		tray = winapp.NewTrayWithConfig("starline — Starline 网络工作台", winapp.TrayConfig{
-			OnOpenDashboard: func() {
-				if err := winapp.OpenAppWindow(dashboardURL); err != nil {
-					logMgr.Warn("system", fmt.Sprintf("open dashboard failed: %v", err))
-				}
-			},
-			OnSwitchMode: func(mode string) {
-				mc := kernelMgr.Client()
-				if mc == nil {
-					logMgr.Warn("system", "tray switch mode ignored: kernel client not active")
-					return
-				}
-				mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				prev, _ := currentMode.Load().(string)
-				start := time.Now()
-				err := mc.PatchMode(mctx, mode)
-				result := "ok"
-				errMsg := ""
-				if err != nil {
-					result = "err"
-					errMsg = redact.Text(err.Error())
-					logMgr.Warn("system", fmt.Sprintf("tray switch mode to %s failed: %s", mode, errMsg))
-				} else {
-					currentMode.Store(mode)
-					logMgr.Info("system", fmt.Sprintf("tray switched mode: %s -> %s", prev, mode))
-				}
-				_, _ = st.InsertControlAudit(context.Background(), store.ControlAuditRecord{
-					TS:         time.Now().UTC(),
-					Actor:      "ui",
-					Action:     "tray_set_mode",
-					Target:     mode,
-					BeforeJSON: fmt.Sprintf(`{"mode":%q}`, prev),
-					AfterJSON:  fmt.Sprintf(`{"mode":%q}`, mode),
-					Result:     result,
-					ElapsedMS:  time.Since(start).Milliseconds(),
-					ErrorMsg:   errMsg,
-				})
-			},
-			OnHealthCheck: func() {
-				hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				status, err := kernelMgr.Status(hctx)
-				if err != nil || !status.Connected {
-					tray.UpdateTooltip(fmt.Sprintf("starline — 内核 %s", status.State))
-					logMgr.Warn("system", fmt.Sprintf("tray health check: kernel disconnected (state=%s)", status.State))
-					return
-				}
-				if status.Mode != "" {
-					currentMode.Store(strings.ToLower(status.Mode))
-				}
-				tray.UpdateTooltip(fmt.Sprintf("starline — %s | Mihomo %s", status.Mode, status.Version))
-				logMgr.Info("system", fmt.Sprintf("tray health check: ok (mode=%s, version=%s)", status.Mode, status.Version))
-			},
-			OnOpenLogs: func() {
-				if err := winapp.OpenFolder(cfg.LogDir); err != nil {
-					logMgr.Warn("system", fmt.Sprintf("open logs folder failed: %v", err))
-				}
-			},
-			OnToggleSysProxy: func() {
-				stProxy, err := sysProxyMgr.Status()
-				if err != nil {
-					logMgr.Warn("system", fmt.Sprintf("tray sysproxy status failed: %v", err))
-					return
-				}
-				if stProxy.Dirty && stProxy.Enabled {
-					if err := sysProxyMgr.Disable(); err != nil {
-						logMgr.Warn("system", fmt.Sprintf("tray sysproxy disable failed: %v", err))
-						return
-					}
-					logMgr.Info("system", "tray disabled system proxy")
-					return
-				}
-				mp := kernelMgr.MixedPort()
-				if mp <= 0 {
-					mp = parsePortFromURL(cfg.ProxyURL, kernel.DefaultMixedPort)
-				}
-				server := fmt.Sprintf("127.0.0.1:%d", mp)
-				if err := sysProxyMgr.Enable(server, sysproxy.DefaultBypass); err != nil {
-					logMgr.Warn("system", fmt.Sprintf("tray sysproxy enable failed: %v", err))
-					return
-				}
-				logMgr.Info("system", fmt.Sprintf("tray enabled system proxy (%s)", server))
-			},
-			OnResume: func() {
-				logMgr.Info("system", "system resumed from sleep; checking kernel status")
-				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				if status, err := kernelMgr.Status(rctx); err == nil {
-					logMgr.Info("system", fmt.Sprintf("post-resume kernel state=%s connected=%v", status.State, status.Connected))
-				}
-			},
-			OnShutdown: func() {
-				logMgr.Info("system", "WM_ENDSESSION received; restoring system proxy and shutting down")
-				safeDisableSysProxy()
-				if kernelMgr.Capabilities().ManageLifecycle {
-					sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					_ = kernelMgr.Stop(sctx)
-					cancel()
-				}
-				stop()
-			},
-			OnQuit: func() {
-				logMgr.Info("system", "tray quit requested")
-				stop()
-			},
-			CurrentMode: func() string {
-				if v, ok := currentMode.Load().(string); ok {
-					return v
-				}
-				return "rule"
-			},
-			SysProxyEnabled: func() bool {
-				stProxy, err := sysProxyMgr.Status()
-				return err == nil && stProxy.Enabled
-			},
+		tray = startTray(ctx, trayWiring{
+			dashboardURL:        dashboardURL,
+			logDir:              cfg.LogDir,
+			fallbackProxyURL:    cfg.ProxyURL,
+			kernelMgr:           kernelMgr,
+			sysProxyMgr:         sysProxyMgr,
+			st:                  st,
+			logMgr:              logMgr,
+			currentMode:         &currentMode,
+			safeDisableSysProxy: safeDisableSysProxy,
+			stop:                stop,
 		})
-		if err := tray.Start(); err != nil {
-			logMgr.Warn("system", fmt.Sprintf("system tray disabled: %v", err))
-			tray = nil
-		}
 	}
 
 	shouldOpen := opts.serveCfg.open || (!opts.serveCfg.noTray && !opts.serveCfg.silent)
@@ -790,7 +549,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr = wrapExitErr(ExitRuntimeErr, "http server error", err)
+			serveErr = apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "http server error", err)
 		}
 	case <-ctx.Done():
 	}

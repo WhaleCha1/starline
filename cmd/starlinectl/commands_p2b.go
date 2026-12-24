@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"starline/internal/apiclient"
 	"starline/internal/svcproto"
 )
 
@@ -33,20 +34,20 @@ func newServiceStatusCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/service/status", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/service/status", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "available=%v connected=%v state=%s tun_enabled=%v mode=%s kernel_version=%s\n",
-					asBool(res, "available"),
-					asBool(res, "connected"),
-					asString(res, "state"),
-					asBool(res, "tun_enabled"),
-					asString(res, "mode"),
-					asString(res, "kernel_version"),
+					apiclient.AsBool(res, "available"),
+					apiclient.AsBool(res, "connected"),
+					apiclient.AsString(res, "state"),
+					apiclient.AsBool(res, "tun_enabled"),
+					apiclient.AsString(res, "mode"),
+					apiclient.AsString(res, "kernel_version"),
 				)
-				if hint := asString(res, "install_hint"); hint != "" {
+				if hint := apiclient.AsString(res, "install_hint"); hint != "" {
 					fmt.Fprintf(opts.out, "hint: %s\n", hint)
 				}
 				return nil
@@ -83,15 +84,15 @@ func newTunStatusCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodGet, "/api/service/status", nil, nil, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/service/status", nil, nil, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "tun_enabled=%v available=%v state=%s\n",
-					asBool(res, "tun_enabled"), asBool(res, "available"), asString(res, "state"))
-				if !asBool(res, "available") {
-					if hint := asString(res, "install_hint"); hint != "" {
+					apiclient.AsBool(res, "tun_enabled"), apiclient.AsBool(res, "available"), apiclient.AsString(res, "state"))
+				if !apiclient.AsBool(res, "available") {
+					if hint := apiclient.AsString(res, "install_hint"); hint != "" {
 						fmt.Fprintf(opts.out, "hint: %s\n", hint)
 					}
 				}
@@ -114,19 +115,19 @@ func newTunToggleCmd(opts *cliOptions, use, short string, enabled bool) *cobra.C
 				})
 			}
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "tun %s requires --yes", use)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "tun %s requires --yes", use)
 			}
 			c, err := opts.client()
 			if err != nil {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/tun", nil, map[string]any{"enabled": enabled}, &res)
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/tun", nil, map[string]any{"enabled": enabled}, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "tun %s ok (tun_enabled=%v)\n", use, asBool(res, "tun_enabled"))
+				fmt.Fprintf(opts.out, "tun %s ok (tun_enabled=%v)\n", use, apiclient.AsBool(res, "tun_enabled"))
 				return nil
 			})
 		},
@@ -145,7 +146,7 @@ func newKernelUpgradeCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			version := strings.TrimSpace(args[0])
 			if err := svcproto.ValidateSemver(version); err != nil {
-				return validateArgsErr("invalid version: must be a safe semver string (no URL or path)")
+				return apiclient.ValidateArgsErr("invalid version: must be a safe semver string (no URL or path)")
 			}
 			if opts.dryRun {
 				return opts.writeObj(map[string]any{"dry_run": true, "action": "kernel.upgrade", "version": version}, func() error {
@@ -154,14 +155,14 @@ func newKernelUpgradeCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 			if !opts.yes {
-				return exitErr(ExitConfirmRefused, "upgrading kernel to %s requires --yes", version)
+				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "upgrading kernel to %s requires --yes", version)
 			}
 			c, err := opts.client()
 			if err != nil {
 				return err
 			}
 			var res map[string]any
-			_, raw, err := c.doJSON(cmd.Context(), http.MethodPost, "/api/kernel/upgrade", nil, map[string]any{
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/kernel/upgrade", nil, map[string]any{
 				"version": version,
 				"confirm": true,
 			}, &res)
@@ -169,7 +170,7 @@ func newKernelUpgradeCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "kernel upgrade ok (version=%s ok=%v)\n", asString(res, "version"), asBool(res, "ok"))
+				fmt.Fprintf(opts.out, "kernel upgrade ok (version=%s ok=%v)\n", apiclient.AsString(res, "version"), apiclient.AsBool(res, "ok"))
 				return nil
 			})
 		},

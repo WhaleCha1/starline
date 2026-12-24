@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"starline/internal/apiclient"
 )
 
 func execCtl(t *testing.T, args ...string) (string, string, int) {
@@ -20,15 +22,15 @@ func execCtl(t *testing.T, args ...string) (string, string, int) {
 	root.SetArgs(args)
 	err := root.Execute()
 	if err == nil {
-		return out.String(), errBuf.String(), ExitOK
+		return out.String(), errBuf.String(), apiclient.ExitOK
 	}
-	code := reportCLIError(&errBuf, opts.jsonOut, err)
+	code := apiclient.ReportError(&errBuf, opts.jsonOut, err)
 	return out.String(), errBuf.String(), code
 }
 
 func TestStarlinectlHelpListsCommands(t *testing.T) {
 	out, _, code := execCtl(t, "--help")
-	if code != ExitOK {
+	if code != apiclient.ExitOK {
 		t.Fatalf("--help exited %d", code)
 	}
 	for _, sub := range []string{
@@ -98,29 +100,29 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 	t.Setenv("STARLINE_AUTH_TOKEN", "")
 
 	out, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "list")
-	if code != ExitOK || !strings.Contains(out, "sub.example.com") || lastAuth != "Bearer test-tok-xyz" {
+	if code != apiclient.ExitOK || !strings.Contains(out, "sub.example.com") || lastAuth != "Bearer test-tok-xyz" {
 		t.Fatalf("profile list failed: code=%d auth=%q out=%q", code, lastAuth, out)
 	}
 
 	// Delete requires --yes.
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "delete", "p1"); code != ExitConfirmRefused {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "delete", "p1"); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("profile delete without --yes = %d, want 4", code)
 	}
 
 	// Import clash explicit path.
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "import-clash", `C:\fake\clash.yaml`)
-	if code != ExitOK || !strings.Contains(out, "JS script ignored") || lastBody["path"] != `C:\fake\clash.yaml` {
+	if code != apiclient.ExitOK || !strings.Contains(out, "JS script ignored") || lastBody["path"] != `C:\fake\clash.yaml` {
 		t.Fatalf("import-clash unexpected: code=%d body=%v out=%q", code, lastBody, out)
 	}
 
 	// Dry-run profile add must not leak URL.
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--dry-run", "profile", "add", "--name", "X", "--kind", "remote", "--url", "https://secret.example.com/tok123")
-	if code != ExitOK || strings.Contains(out, "tok123") {
+	if code != apiclient.ExitOK || strings.Contains(out, "tok123") {
 		t.Fatalf("profile add dry-run leaked secret URL: code=%d out=%q", code, out)
 	}
 
 	// Override set.
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "long_conn"); code != ExitOK {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "long_conn"); code != apiclient.ExitOK {
 		t.Fatalf("override set exited %d", code)
 	}
 	if lastMethod != http.MethodPut || lastPath != "/api/profiles/p1/overrides" || lastBody["preset"] != "long_conn" {
@@ -128,25 +130,25 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 	}
 
 	// Switch-port requires --yes.
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "switch-port", "--port", "7899"); code != ExitConfirmRefused {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "switch-port", "--port", "7899"); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("switch-port without --yes = %d, want 4", code)
 	}
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "switch-port", "--port", "7899", "--yes")
-	if code != ExitOK || lastBody["confirm"] != true || !strings.Contains(out, "7899") {
+	if code != apiclient.ExitOK || lastBody["confirm"] != true || !strings.Contains(out, "7899") {
 		t.Fatalf("switch-port unexpected: code=%d body=%v out=%q", code, lastBody, out)
 	}
 
 	// Sysproxy enable & rollback.
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "sysproxy", "enable"); code != ExitOK {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "sysproxy", "enable"); code != apiclient.ExitOK {
 		t.Fatalf("sysproxy enable exited %d", code)
 	}
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rollback"); code != ExitOK {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rollback"); code != apiclient.ExitOK {
 		t.Fatalf("rollback exited %d", code)
 	}
 
 	// export-diag writes valid zip atomically and refuses overwrite without --yes.
 	zipPath := filepath.Join(t.TempDir(), "diag.zip")
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != ExitOK {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != apiclient.ExitOK {
 		t.Fatalf("export-diag exited %d", code)
 	}
 	zr, err := zip.OpenReader(zipPath)
@@ -157,7 +159,7 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 		t.Fatalf("unexpected zip entries: %v", zr.File)
 	}
 	_ = zr.Close()
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != ExitConfirmRefused {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("overwrite without --yes = %d, want 4", code)
 	}
 }
@@ -175,25 +177,25 @@ func TestStarlinectlExitCodes(t *testing.T) {
 	_ = os.WriteFile(tokPath, []byte("tok\n"), 0o600)
 	t.Setenv("STARLINE_AUTH_TOKEN", "")
 
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", filepath.Join(t.TempDir(), "missing"), "health"); code != ExitAuthFail {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", filepath.Join(t.TempDir(), "missing"), "health"); code != apiclient.ExitAuthFail {
 		t.Fatalf("missing token = %d, want 7", code)
 	}
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "status"); code != ExitAuthFail {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "status"); code != apiclient.ExitAuthFail {
 		t.Fatalf("401 = %d, want 7", code)
 	}
 	status = http.StatusConflict
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "start"); code != ExitBusy {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "start"); code != apiclient.ExitBusy {
 		t.Fatalf("409 port conflict = %d, want 8", code)
 	}
 	status = http.StatusUnprocessableEntity
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "activate", "p1"); code != ExitValidationFail {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "activate", "p1"); code != apiclient.ExitValidationFail {
 		t.Fatalf("422 = %d, want 5", code)
 	}
 	status = http.StatusGatewayTimeout
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "reload"); code != ExitTimeout {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "reload"); code != apiclient.ExitTimeout {
 		t.Fatalf("504 = %d, want 6", code)
 	}
-	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "invalid"); code != ExitBadArgs {
+	if _, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "invalid"); code != apiclient.ExitBadArgs {
 		t.Fatalf("bad preset = %d, want 2", code)
 	}
 }
@@ -245,49 +247,49 @@ func TestStarlinectlP2BServiceTunAndUpgrade(t *testing.T) {
 
 	// service status --json
 	out, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "service", "status")
-	if code != ExitOK || !strings.Contains(out, `"available": true`) {
+	if code != apiclient.ExitOK || !strings.Contains(out, `"available": true`) {
 		t.Fatalf("service status failed: code=%d out=%q", code, out)
 	}
 
 	// tun status
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "status")
-	if code != ExitOK || !strings.Contains(out, "tun_enabled=false") {
+	if code != apiclient.ExitOK || !strings.Contains(out, "tun_enabled=false") {
 		t.Fatalf("tun status failed: code=%d out=%q", code, out)
 	}
 
 	// tun enable requires --yes
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "enable"); code != ExitConfirmRefused {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "enable"); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("tun enable without --yes = %d, want 4", code)
 	}
 
 	// tun enable --yes
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "enable", "--yes")
-	if code != ExitOK || lastMethod != http.MethodPost || lastPath != "/api/tun" || lastBody["enabled"] != true || !strings.Contains(out, "tun_enabled=true") {
+	if code != apiclient.ExitOK || lastMethod != http.MethodPost || lastPath != "/api/tun" || lastBody["enabled"] != true || !strings.Contains(out, "tun_enabled=true") {
 		t.Fatalf("tun enable failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
 	}
 
 	// tun disable --yes
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "tun", "disable", "--yes")
-	if code != ExitOK || lastBody["enabled"] != false || !strings.Contains(out, "tun_enabled=false") {
+	if code != apiclient.ExitOK || lastBody["enabled"] != false || !strings.Contains(out, "tun_enabled=false") {
 		t.Fatalf("tun disable failed: code=%d body=%v out=%q", code, lastBody, out)
 	}
 
 	// kernel upgrade rejects URL/path before hitting server
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "https://evil.example/m.exe", "--yes"); code != ExitBadArgs {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "https://evil.example/m.exe", "--yes"); code != apiclient.ExitBadArgs {
 		t.Fatalf("kernel upgrade URL = %d, want 2", code)
 	}
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "../v1.19.5", "--yes"); code != ExitBadArgs {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "../v1.19.5", "--yes"); code != apiclient.ExitBadArgs {
 		t.Fatalf("kernel upgrade traversal = %d, want 2", code)
 	}
 
 	// kernel upgrade requires --yes
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "v1.19.5"); code != ExitConfirmRefused {
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "kernel", "upgrade", "v1.19.5"); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("kernel upgrade without --yes = %d, want 4", code)
 	}
 
 	// kernel upgrade --yes --json
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "kernel", "upgrade", "v1.19.5", "--yes")
-	if code != ExitOK || lastMethod != http.MethodPost || lastPath != "/api/kernel/upgrade" || lastBody["version"] != "v1.19.5" || lastBody["confirm"] != true || !strings.Contains(out, `"version": "v1.19.5"`) {
+	if code != apiclient.ExitOK || lastMethod != http.MethodPost || lastPath != "/api/kernel/upgrade" || lastBody["version"] != "v1.19.5" || lastBody["confirm"] != true || !strings.Contains(out, `"version": "v1.19.5"`) {
 		t.Fatalf("kernel upgrade failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
 	}
 }

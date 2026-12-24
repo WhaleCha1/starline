@@ -1,0 +1,184 @@
+import type { ProxyMode } from './core';
+import type { RuleDiff } from './routing';
+
+export interface ProfileDiscoverResponse {
+  profile_loaded: boolean;
+  example_available: boolean;
+  suggested_default_group: string;
+  detected_business_groups: string[];
+  detected_business_group_count?: number;
+  detected_group_count: number;
+  config_hint: string;
+}
+
+export interface InvariantResult {
+  id: string;
+  name: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface ConfigDiffEntry {
+  section: string;
+  key: string;
+  change: 'added' | 'removed' | 'modified';
+  summary: string;
+}
+
+export interface ConfigCheckResult {
+  mihomo_syntax_ok: boolean;
+  validator_ok: boolean;
+  pass_count: number;
+  warn_count: number;
+  fail_count: number;
+  invariants: InvariantResult[];
+  live_vs_repo_rule_diff?: number;
+  rule_diff?: RuleDiff;
+  diff_summary?: ConfigDiffEntry[];
+  checked_at?: string;
+  cooldown_s?: number;
+}
+
+export interface ConfigPublishRequest {
+  confirm: 'publish';
+  skip_fetch?: boolean;
+}
+
+export interface ConfigPublishResult {
+  ok: boolean;
+  http_status: number;
+  bytes: number;
+  rule_count: number;
+  audit_id?: number | string;
+}
+
+export type ProfileKind = 'remote' | 'local' | 'clash_import';
+export type OverridePreset = 'balanced' | 'long_conn';
+
+export interface ProfileItem {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  has_url?: boolean;
+  url_host?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+  etag?: string;
+  last_updated_at?: string;
+  last_error?: string;
+  upload_bytes?: number;
+  download_bytes?: number;
+  total_bytes?: number;
+  expire_at?: string;
+  active: boolean;
+  warnings?: string[];
+  has_unsupported_scripts?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ProfilesListResponse {
+  profiles: ProfileItem[];
+}
+
+export interface CreateProfileRequest {
+  name: string;
+  kind: ProfileKind;
+  url?: string;
+  content_yaml?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+  fetch_now?: boolean;
+}
+
+export interface UpdateProfileRequest {
+  name?: string;
+  url?: string;
+  content_yaml?: string;
+  user_agent?: string;
+  update_interval_min?: number;
+}
+
+export interface ImportClashRequest {
+  path: string;
+  name?: string;
+  activate?: boolean;
+}
+
+export interface ImportClashResponse {
+  profile: ProfileItem;
+  imported_count?: number;
+  warnings?: string[];
+  has_unsupported_scripts?: boolean;
+}
+
+export interface ClashCandidate {
+  label: string;
+  path: string;
+  has_profiles_yaml: boolean;
+}
+
+export interface DetectClashResponse {
+  candidates: ClashCandidate[];
+}
+
+export interface ProfileTypedPatch {
+  mixed_port?: number;
+  allow_lan?: boolean;
+  mode?: ProxyMode;
+  log_level?: string;
+  ipv6?: boolean;
+  tcp_concurrent?: boolean;
+  unified_delay?: boolean;
+  keep_alive_idle?: number;
+  keep_alive_interval?: number;
+  exclude_high_rate?: boolean;
+  exclude_low_rate?: boolean;
+  exclude_regions?: string[];
+  exclude_protocols?: string[];
+  extra_exclude?: string[];
+  disable_default_info_exclude?: boolean;
+}
+
+export interface ProfileOverride {
+  profile_id: string;
+  preset: OverridePreset;
+  patch: ProfileTypedPatch;
+  custom_yaml?: string;
+  updated_at?: string;
+}
+
+export interface UpdateProfileOverrideRequest {
+  preset: OverridePreset;
+  patch: ProfileTypedPatch;
+  custom_yaml?: string;
+  apply?: boolean;
+}
+
+export interface ProfileActivateResult {
+  ok: boolean;
+  profile_id?: string;
+  active_config_path?: string;
+  warnings?: string[];
+  invariants?: ConfigCheckResult;
+  filtered_count?: number;
+  reloaded?: boolean;
+  reload_error?: string;
+  error?: string;
+}
+
+export interface ProfileRefreshResult {
+  profile: ProfileItem;
+  warnings?: string[];
+  reloaded?: boolean;
+  reload_error?: string;
+}
+
+export interface ProfileOverrideSaveResult {
+  override: ProfileOverride;
+  applied?: boolean;
+  warnings?: string[];
+  invariants?: ConfigCheckResult;
+  filtered_count?: number;
+  reload_error?: string;
+}
