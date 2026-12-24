@@ -197,25 +197,47 @@ type ProxyHistoryPoint struct {
 	Delay int    `json:"delay"`
 }
 
+type ProxyChainHopDTO struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Kind        string `json:"kind"` // "group" | "relay_exit" | "leaf" | "builtin"
+	DelayMS     int    `json:"delay_ms"`
+	Alive       bool   `json:"alive"`
+	DialerProxy string `json:"dialer_proxy,omitempty"`
+	Switchable  bool   `json:"switchable"`
+}
+
+type ProxyMemberMetaDTO struct {
+	Type        string `json:"type"`
+	DelayMS     int    `json:"delay_ms"`
+	Alive       bool   `json:"alive"`
+	IsGroup     bool   `json:"is_group"`
+	DialerProxy string `json:"dialer_proxy,omitempty"`
+}
+
 type ProxyGroupDTO struct {
-	Name            string              `json:"name"`
-	Type            string              `json:"type"`
-	Tier            string              `json:"tier,omitempty"`
-	Now             string              `json:"now"`
-	All             []string            `json:"all"`
-	Alive           bool                `json:"alive"`
-	DelayMS         int                 `json:"delay_ms"`
-	DelayHealth     string              `json:"delay_health,omitempty"`
-	History         []ProxyHistoryPoint `json:"history"`
-	DialerProxy     string              `json:"dialer_proxy,omitempty"`
-	Fixed           string              `json:"fixed,omitempty"`
-	Hidden          bool                `json:"hidden,omitempty"`
-	ProviderName    string              `json:"provider_name,omitempty"`
-	TestURL         string              `json:"test_url,omitempty"`
-	ConfiguredFirst  string              `json:"configured_first,omitempty"`
-	CacheDiverged    bool                `json:"cache_diverged,omitempty"`
-	StoreSelected    bool                `json:"store_selected,omitempty"`
-	AttentionReasons []string            `json:"attention_reasons,omitempty"`
+	Name             string                        `json:"name"`
+	Type             string                        `json:"type"`
+	Tier             string                        `json:"tier,omitempty"`
+	Now              string                        `json:"now"`
+	All              []string                      `json:"all"`
+	Alive            bool                          `json:"alive"`
+	DelayMS          int                           `json:"delay_ms"`
+	DelayHealth      string                        `json:"delay_health,omitempty"`
+	History          []ProxyHistoryPoint           `json:"history"`
+	DialerProxy      string                        `json:"dialer_proxy,omitempty"`
+	Fixed            string                        `json:"fixed,omitempty"`
+	Hidden           bool                          `json:"hidden,omitempty"`
+	ProviderName     string                        `json:"provider_name,omitempty"`
+	TestURL          string                        `json:"test_url,omitempty"`
+	ConfiguredFirst  string                        `json:"configured_first,omitempty"`
+	CacheDiverged    bool                          `json:"cache_diverged,omitempty"`
+	StoreSelected    bool                          `json:"store_selected,omitempty"`
+	AttentionReasons []string                      `json:"attention_reasons,omitempty"`
+	ResolvedChain    []ProxyChainHopDTO            `json:"resolved_chain,omitempty"`
+	IsChained        bool                          `json:"is_chained"`
+	HasDialerChain   bool                          `json:"has_dialer_chain"`
+	MemberMeta       map[string]ProxyMemberMetaDTO `json:"member_meta,omitempty"`
 }
 
 type ProxiesResponse struct {

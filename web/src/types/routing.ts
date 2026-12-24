@@ -3,6 +3,8 @@ import type {
   DelayHealth,
   DelayPreset,
   IsolationStatus,
+  ProxyChainHop,
+  ProxyMemberMeta,
   ProxyTier,
   TimelineSeverity,
 } from './core';
@@ -31,6 +33,10 @@ export interface ProxyGroup {
   cache_diverged?: boolean;
   store_selected?: boolean;
   attention_reasons?: string[];
+  resolved_chain?: ProxyChainHop[];
+  is_chained?: boolean;
+  has_dialer_chain?: boolean;
+  member_meta?: Record<string, ProxyMemberMeta>;
 }
 
 export interface ProxiesResponse {

@@ -45,27 +45,27 @@ type ServerOptions struct {
 
 // Deps bundles optional Phase 1 dependencies for NewServerWithDeps.
 type Deps struct {
-	Store         *store.Store
-	Tracker       *collector.ConnTracker
-	Proxies       *collector.ProxyPoller
-	ProbeRunner   *probe.Runner
-	WebDistDir    string
-	WebFS         fs.FS
-	Mihomo        *mihomo.Client
-	MihomoURL     string
-	Kernel        kernel.Manager
-	Logs          *logging.Manager
-	PolicyMeta    *config.PolicyMeta
-	RepoRules     []string
-	RuleMatcher   *rules.Matcher
-	Checker       *cfgcheck.Checker
-	Profile       *config.Profile
-	ProfileLoaded bool
-	SysProxy      *sysproxy.Manager
-	Assets        *assets.Manager
-	Fetcher       *profile.Fetcher
-	DataDir          string
-	ConfigDir        string
+	Store               *store.Store
+	Tracker             *collector.ConnTracker
+	Proxies             *collector.ProxyPoller
+	ProbeRunner         *probe.Runner
+	WebDistDir          string
+	WebFS               fs.FS
+	Mihomo              *mihomo.Client
+	MihomoURL           string
+	Kernel              kernel.Manager
+	Logs                *logging.Manager
+	PolicyMeta          *config.PolicyMeta
+	RepoRules           []string
+	RuleMatcher         *rules.Matcher
+	Checker             *cfgcheck.Checker
+	Profile             *config.Profile
+	ProfileLoaded       bool
+	SysProxy            *sysproxy.Manager
+	Assets              *assets.Manager
+	Fetcher             *profile.Fetcher
+	DataDir             string
+	ConfigDir           string
 	OnSwitchPort        func(ctx context.Context, port int) error
 	ServiceAvailable    *bool
 	KernelUpgrader      KernelUpgrader
@@ -104,29 +104,29 @@ type ProfileScheduler interface {
 }
 
 type Server struct {
-	startedAt     time.Time
-	csrfToken     string
-	authToken     string
-	allowDevCORS  bool
-	store         *store.Store
-	tracker       *collector.ConnTracker
-	proxies       *collector.ProxyPoller
-	probeRun      *probe.Runner
-	mihomo        *mihomo.Client
-	mihomoURL     string
-	kernel        kernel.Manager
-	logs          *logging.Manager
-	policyMeta    *config.PolicyMeta
-	repoRules     []string
-	ruleMatcher   *rules.Matcher
-	checker       *cfgcheck.Checker
-	profile       config.Profile
-	profileLoaded bool
-	sysProxy      *sysproxy.Manager
-	assets        *assets.Manager
-	fetcher       *profile.Fetcher
-	dataDir          string
-	configDir        string
+	startedAt           time.Time
+	csrfToken           string
+	authToken           string
+	allowDevCORS        bool
+	store               *store.Store
+	tracker             *collector.ConnTracker
+	proxies             *collector.ProxyPoller
+	probeRun            *probe.Runner
+	mihomo              *mihomo.Client
+	mihomoURL           string
+	kernel              kernel.Manager
+	logs                *logging.Manager
+	policyMeta          *config.PolicyMeta
+	repoRules           []string
+	ruleMatcher         *rules.Matcher
+	checker             *cfgcheck.Checker
+	profile             config.Profile
+	profileLoaded       bool
+	sysProxy            *sysproxy.Manager
+	assets              *assets.Manager
+	fetcher             *profile.Fetcher
+	dataDir             string
+	configDir           string
 	onSwitchPort        func(ctx context.Context, port int) error
 	serviceAvailMu      sync.RWMutex
 	serviceAvailSet     bool
@@ -184,29 +184,29 @@ func NewServerWithDeps(deps Deps) *Server {
 		authToken = generateAuthToken()
 	}
 	s := &Server{
-		startedAt:     time.Now().UTC(),
-		csrfToken:     generateCSRFToken(),
-		authToken:     authToken,
-		allowDevCORS:  deps.Options.AllowDevCORS,
-		store:         deps.Store,
-		tracker:       deps.Tracker,
-		proxies:       deps.Proxies,
-		probeRun:      deps.ProbeRunner,
-		mihomo:        deps.Mihomo,
-		mihomoURL:     deps.MihomoURL,
-		kernel:        deps.Kernel,
-		logs:          deps.Logs,
-		policyMeta:    deps.PolicyMeta,
-		repoRules:     deps.RepoRules,
-		ruleMatcher:   deps.RuleMatcher,
-		checker:       deps.Checker,
-		profile:       prof,
-		profileLoaded: deps.ProfileLoaded,
-		sysProxy:      deps.SysProxy,
-		assets:        deps.Assets,
-		fetcher:       deps.Fetcher,
-		dataDir:          deps.DataDir,
-		configDir:        deps.ConfigDir,
+		startedAt:           time.Now().UTC(),
+		csrfToken:           generateCSRFToken(),
+		authToken:           authToken,
+		allowDevCORS:        deps.Options.AllowDevCORS,
+		store:               deps.Store,
+		tracker:             deps.Tracker,
+		proxies:             deps.Proxies,
+		probeRun:            deps.ProbeRunner,
+		mihomo:              deps.Mihomo,
+		mihomoURL:           deps.MihomoURL,
+		kernel:              deps.Kernel,
+		logs:                deps.Logs,
+		policyMeta:          deps.PolicyMeta,
+		repoRules:           deps.RepoRules,
+		ruleMatcher:         deps.RuleMatcher,
+		checker:             deps.Checker,
+		profile:             prof,
+		profileLoaded:       deps.ProfileLoaded,
+		sysProxy:            deps.SysProxy,
+		assets:              deps.Assets,
+		fetcher:             deps.Fetcher,
+		dataDir:             deps.DataDir,
+		configDir:           deps.ConfigDir,
 		onSwitchPort:        deps.OnSwitchPort,
 		kernelUpgrader:      deps.KernelUpgrader,
 		uwpExempter:         deps.UWPExempter,
@@ -830,6 +830,200 @@ func (s *Server) handleReliability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ReliabilityResponse{Nodes: out})
 }
 
+const maxProxyChainHops = 16
+
+func latestPositiveHistoryDelay(history []mihomo.DelayHistory) int {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Delay > 0 {
+			return history[i].Delay
+		}
+	}
+	return 0
+}
+
+func isBuiltinProxy(name, proxyType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(proxyType)) {
+	case "direct", "reject", "rejectdrop", "reject-drop", "pass":
+		return true
+	}
+	return false
+}
+
+func builtinTypeFallback(name string) string {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT":
+		return "Direct"
+	case "REJECT":
+		return "Reject"
+	case "REJECT-DROP":
+		return "RejectDrop"
+	case "PASS":
+		return "Pass"
+	default:
+		return ""
+	}
+}
+
+func resolveProxyChainHops(
+	proxyMap map[string]mihomo.ProxyInfo,
+	nodeMeta map[string]config.ProxyNodeMeta,
+	rootName string,
+	rootDelay int,
+) (hops []ProxyChainHopDTO, isChained bool, hasDialerChain bool) {
+	visited := make(map[string]bool, 8)
+	cur := strings.TrimSpace(rootName)
+	for cur != "" && len(hops) < maxProxyChainHops {
+		if visited[cur] {
+			break
+		}
+		visited[cur] = true
+
+		info, ok := proxyMap[cur]
+		nm, hasMeta := nodeMeta[cur]
+
+		nodeType := info.Type
+		if nodeType == "" && hasMeta {
+			nodeType = nm.Type
+		}
+		delay := latestPositiveHistoryDelay(info.History)
+		alive := info.Alive
+
+		if isBuiltinProxy(cur, nodeType) {
+			if nodeType == "" {
+				nodeType = builtinTypeFallback(cur)
+			}
+			if !ok {
+				alive = true
+			}
+			hops = append(hops, ProxyChainHopDTO{
+				Name:       cur,
+				Type:       nodeType,
+				Kind:       "builtin",
+				DelayMS:    delay,
+				Alive:      alive,
+				Switchable: false,
+			})
+			break
+		}
+
+		isGroup := ok && (len(info.All) > 0 || mihomo.IsGroupType(info.Type))
+		if isGroup {
+			if delay == 0 {
+				delay = latestDelayFromProxy(proxyMap, cur)
+			}
+			hops = append(hops, ProxyChainHopDTO{
+				Name:       cur,
+				Type:       nodeType,
+				Kind:       "group",
+				DelayMS:    delay,
+				Alive:      alive,
+				Switchable: true,
+			})
+			cur = strings.TrimSpace(info.Now)
+			continue
+		}
+
+		dp := strings.TrimSpace(info.DialerProxy)
+		if dp == "" && hasMeta {
+			dp = strings.TrimSpace(nm.DialerProxy)
+		}
+		if dp != "" {
+			hops = append(hops, ProxyChainHopDTO{
+				Name:        cur,
+				Type:        nodeType,
+				Kind:        "relay_exit",
+				DelayMS:     delay,
+				Alive:       alive,
+				DialerProxy: dp,
+				Switchable:  false,
+			})
+			cur = dp
+			continue
+		}
+
+		hops = append(hops, ProxyChainHopDTO{
+			Name:       cur,
+			Type:       nodeType,
+			Kind:       "leaf",
+			DelayMS:    delay,
+			Alive:      alive,
+			Switchable: false,
+		})
+		break
+	}
+
+	// Fill empty group hop delays from the next resolved hop (stopping at relay_exit
+	// so upstream pre-proxy latency never bleeds into exit/entry group hops).
+	for i := len(hops) - 2; i >= 0; i-- {
+		if hops[i].Kind == "group" && hops[i].DelayMS == 0 {
+			hops[i].DelayMS = hops[i+1].DelayMS
+		}
+	}
+	if len(hops) > 0 && hops[0].Kind == "group" && hops[0].DelayMS == 0 && rootDelay > 0 {
+		hops[0].DelayMS = rootDelay
+	}
+
+	hasRelayExit := false
+	for _, h := range hops {
+		if h.Kind == "relay_exit" {
+			hasRelayExit = true
+		}
+		if h.DialerProxy != "" {
+			hasDialerChain = true
+		}
+	}
+	isChained = hasRelayExit || len(hops) >= 3
+	return hops, isChained, hasDialerChain
+}
+
+func buildProxyMemberMeta(
+	proxyMap map[string]mihomo.ProxyInfo,
+	nodeMeta map[string]config.ProxyNodeMeta,
+	members []string,
+) map[string]ProxyMemberMetaDTO {
+	if len(members) == 0 {
+		return nil
+	}
+	meta := make(map[string]ProxyMemberMetaDTO, len(members))
+	for _, member := range members {
+		m, ok := proxyMap[member]
+		nm, hasMeta := nodeMeta[member]
+
+		mType := m.Type
+		if mType == "" && hasMeta {
+			mType = nm.Type
+		}
+		if mType == "" {
+			mType = builtinTypeFallback(member)
+		}
+		isGroup := ok && (len(m.All) > 0 || mihomo.IsGroupType(m.Type))
+		dp := strings.TrimSpace(m.DialerProxy)
+		if dp == "" && hasMeta {
+			dp = strings.TrimSpace(nm.DialerProxy)
+		}
+		alive := m.Alive
+		if !ok && isBuiltinProxy(member, mType) {
+			alive = true
+		}
+		delay := latestPositiveHistoryDelay(m.History)
+		if delay == 0 && isGroup {
+			delay = latestDelayFromProxy(proxyMap, member)
+		}
+		meta[member] = ProxyMemberMetaDTO{
+			Type:        mType,
+			DelayMS:     delay,
+			Alive:       alive,
+			IsGroup:     isGroup,
+			DialerProxy: dp,
+		}
+	}
+	return meta
+}
+
 func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	proxyMap := s.proxies.Snapshot()
 	groupMetaMap, nodeMetaMap, storeSelected := s.proxyMetaMap()
@@ -856,6 +1050,8 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		hasProviderUse := len(gm.Use) > 0 || info.ProviderName != ""
 		delayHealth := classifyDelayHealthWithConfig(info.Alive, delay, det)
 		cacheDiverged, attentionReasons := proxyAttention(info, gm, delay, delayHealth)
+		resolvedChain, isChained, hasDialerChain := resolveProxyChainHops(proxyMap, nodeMetaMap, name, delay)
+		memberMeta := buildProxyMemberMeta(proxyMap, nodeMetaMap, all)
 		groups = append(groups, ProxyGroupDTO{
 			Name:             name,
 			Type:             info.Type,
@@ -875,6 +1071,10 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 			CacheDiverged:    cacheDiverged,
 			StoreSelected:    storeSelected,
 			AttentionReasons: attentionReasons,
+			ResolvedChain:    resolvedChain,
+			IsChained:        isChained,
+			HasDialerChain:   hasDialerChain,
+			MemberMeta:       memberMeta,
 		})
 	}
 

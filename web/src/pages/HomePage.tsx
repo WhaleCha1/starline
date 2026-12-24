@@ -49,6 +49,10 @@ import {
   resolveDelayHealth,
 } from '../lib/format';
 import {
+  formatGroupTypeLabel,
+  parseProxyLabel,
+} from '../lib/proxyDisplay';
+import {
   Badge,
   Button,
   EmptyStateGlyph,
@@ -61,6 +65,7 @@ import {
   resolveSysProxyState,
   sysProxyNeedsRecovery,
 } from '../components/ui';
+import { ChainPathStrip } from '../components/ChainPathStrip';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 
 const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
@@ -244,7 +249,12 @@ export function HomePage({
     setSwitchingKey(`${group.name}::${target}`);
     try {
       const res = await api.switchProxy(group.name, { target, close_conns: false });
-      toast.success(t('proxies.switchedTo', { group: res.group, node: res.now }));
+      toast.success(
+        t('proxies.switchedTo', {
+          group: parseProxyLabel(res.group).cleanName,
+          node: parseProxyLabel(res.now).cleanName,
+        }),
+      );
       onRefresh();
     } catch (err) {
       toast.error(
@@ -1004,7 +1014,7 @@ export function HomePage({
                   : 'default'
               : 'default',
             hint: fastest
-              ? `${fastest.name} · ${fastest.now}`
+              ? `${parseProxyLabel(fastest.name).cleanName} · ${parseProxyLabel(fastest.now).cleanName}`
               : mihomoConnected
                 ? l('暂无已测速线路', 'No tested lines yet')
                 : l('内核启动后自动测速', 'Auto-tested after kernel starts'),
@@ -1077,24 +1087,26 @@ export function HomePage({
                     primaryGroup.alive ? 'bg-ok' : 'bg-err',
                   )}
                 />
-                <span className="font-medium text-text-2 cjk-truncate">
-                  {primaryGroup.name}
+                <span className="font-medium text-text-2 cjk-truncate" title={primaryGroup.name}>
+                  {parseProxyLabel(primaryGroup.name).cleanName}
                 </span>
                 {AUTO_GROUP_TYPES.has(primaryGroup.type) && (
-                  <span className="font-mono text-micro text-text-faint">
-                    {primaryGroup.type}
+                  <span className="text-micro text-text-faint shrink-0">
+                    {formatGroupTypeLabel(primaryGroup.type, locale)}
                   </span>
                 )}
               </button>
               <span
                 className={cn(
                   'font-mono tabular-nums shrink-0',
-                  delayHealthTextClass(
-                    resolveDelayHealth(primaryGroup.delay_health, primaryGroup.alive, primaryGroup.delay_ms),
-                  ),
+                  primaryGroup.delay_ms > 0
+                    ? delayHealthTextClass(
+                        resolveDelayHealth(primaryGroup.delay_health, primaryGroup.alive, primaryGroup.delay_ms),
+                      )
+                    : 'text-micro text-text-faint',
                 )}
               >
-                {formatDelay(primaryGroup.delay_ms)}
+                {primaryGroup.delay_ms > 0 ? formatDelay(primaryGroup.delay_ms) : t('proxies.untested')}
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -1102,14 +1114,19 @@ export function HomePage({
                 const active = member === primaryGroup.now;
                 const busy = switchingKey === `${primaryGroup.name}::${member}`;
                 const isPinned = primaryPinnedSet.has(member);
+                const parsedMember = parseProxyLabel(
+                  member,
+                  primaryGroup.member_meta?.[member]?.type,
+                );
                 return (
                   <button
                     key={member}
                     type="button"
                     disabled={active || busy}
+                    title={member}
                     onClick={() => void handleQuickSwitch(primaryGroup, member)}
                     className={cn(
-                      'relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs transition-colors max-w-full',
+                      'relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors max-w-full',
                       active
                         ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight cursor-default'
                         : 'border-transparent bg-hover/20 text-text-2 hover:bg-hover/42 hover:text-text cursor-pointer',
@@ -1135,7 +1152,7 @@ export function HomePage({
                           aria-hidden="true"
                         />
                       )}
-                      <span className="cjk-truncate max-w-[180px]">{member}</span>
+                      <span className="cjk-truncate max-w-[180px]">{parsedMember.cleanName}</span>
                     </span>
                     {busy && (
                       <span className="absolute inset-0 inline-flex items-center justify-center">
@@ -1199,15 +1216,8 @@ export function HomePage({
               const isAuto = AUTO_GROUP_TYPES.has(g.type);
               const pinnedList = pinnedNodes[g.name] ?? [];
               const hasPinned = pinnedList.length > 0;
-              const finalLeaf =
-                g.now && groupByName.has(g.now)
-                  ? resolveFinalHop(g.now, groupByName)
-                  : null;
-              const hopSubtitle = g.now
-                ? finalLeaf && finalLeaf !== g.now
-                  ? `${g.now} › ${finalLeaf}`
-                  : g.now
-                : '—';
+              const groupLabel = parseProxyLabel(g.name);
+              const hasValidDelay = Number.isFinite(g.delay_ms) && g.delay_ms > 0;
               return (
                 <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
                   <button
@@ -1224,8 +1234,8 @@ export function HomePage({
                       />
                       <div className="min-w-0 flex-1 overflow-hidden">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-xs font-medium text-text cjk-truncate">
-                            {g.name}
+                          <span className="text-xs font-medium text-text cjk-truncate" title={g.name}>
+                            {groupLabel.cleanName}
                           </span>
                           {hasPinned && (
                             <Star
@@ -1234,17 +1244,16 @@ export function HomePage({
                             />
                           )}
                         </div>
-                        <div
-                          className="font-mono text-xs text-text-3 cjk-truncate"
-                          title={hopSubtitle !== '—' ? hopSubtitle : undefined}
-                        >
-                          {hopSubtitle}
-                        </div>
+                        <ChainPathStrip
+                          group={g}
+                          groupByName={groupByName}
+                          variant="compact"
+                        />
                       </div>
                     </div>
                     {isAuto ? (
-                      <span className="font-mono text-micro text-text-faint whitespace-nowrap">
-                        {g.type}
+                      <span className="text-micro text-text-faint whitespace-nowrap">
+                        {formatGroupTypeLabel(g.type, locale)}
                       </span>
                     ) : (
                       <span aria-hidden="true" />
@@ -1252,10 +1261,14 @@ export function HomePage({
                     <span
                       className={cn(
                         'font-mono text-xs tabular-nums whitespace-nowrap text-right',
-                        health === 'ok' ? 'text-text-2' : delayHealthTextClass(health),
+                        !hasValidDelay
+                          ? 'text-micro text-text-faint'
+                          : health === 'ok'
+                            ? 'text-text-2'
+                            : delayHealthTextClass(health),
                       )}
                     >
-                      {formatDelay(g.delay_ms)}
+                      {hasValidDelay ? formatDelay(g.delay_ms) : t('proxies.untested')}
                     </span>
                     <ArrowRight className="h-3.5 w-3.5 text-text-faint opacity-40 group-hover:opacity-100 group-hover:text-accent transition-all shrink-0" />
                   </button>

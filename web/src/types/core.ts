@@ -5,6 +5,25 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export type LogSource = 'collector' | 'mihomo' | 'system' | 'probe' | 'agy' | 'audit';
 export type IsolationStatus = 'isolated' | 'mixed' | 'direct' | 'unknown';
 export type ProxyTier = 'business' | 'infra' | 'pool';
+export type ProxyChainHopKind = 'group' | 'relay_exit' | 'leaf' | 'builtin';
+
+export interface ProxyChainHop {
+  name: string;
+  type: string;
+  kind: ProxyChainHopKind;
+  delay_ms: number;
+  alive: boolean;
+  dialer_proxy?: string;
+  switchable: boolean;
+}
+
+export interface ProxyMemberMeta {
+  type: string;
+  delay_ms: number;
+  alive: boolean;
+  is_group: boolean;
+  dialer_proxy?: string;
+}
 export type DelayHealth = 'ok' | 'warn' | 'err' | 'unknown';
 export type DelayPreset = 'gstatic_204' | 'cloudflare_204';
 export type CloseConnectionsScope = 'all' | 'host' | 'group' | 'process';

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Gauge,
+  Link2,
   Loader2,
   Lock,
   RefreshCw,
@@ -17,13 +18,20 @@ import { toast } from 'sonner';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { usePreferences } from '../lib/preferences';
-import type { DelayPreset, ProxyGroup, ProxyTier } from '../types';
+import type { DelayPreset, ProxyChainHop, ProxyGroup, ProxyTier } from '../types';
 import {
   cn,
   delayHealthTextClass,
   formatDelay,
   resolveDelayHealth,
 } from '../lib/format';
+import {
+  formatGroupTypeLabel,
+  getEffectiveChain,
+  isGroupChained,
+  isGroupDialerChained,
+  parseProxyLabel,
+} from '../lib/proxyDisplay';
 import {
   Badge,
   Button,
@@ -34,6 +42,7 @@ import {
   Panel,
   SegmentedSwitch,
 } from '../components/ui';
+import { ChainPathStrip } from '../components/ChainPathStrip';
 import { Sparkline } from '../components/Sparkline';
 
 export interface ProxiesPageProps {
@@ -46,6 +55,7 @@ export interface ProxiesPageProps {
 const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
 type ProxySectionId = ProxyTier | 'reject';
+type ProxyViewFilter = 'all' | 'chain' | 'pinned';
 
 function classifySection(g: ProxyGroup): ProxySectionId {
   if ((g.now ?? '').trim().toUpperCase() === 'REJECT') {
@@ -72,13 +82,18 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   const [searchParams] = useSearchParams();
   const targetGroupParam = searchParams.get('group');
   const [query, setQuery] = useState('');
-  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [viewFilter, setViewFilter] = useState<ProxyViewFilter>('all');
   const [preset, setPreset] = useState<DelayPreset>('gstatic_204');
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [testingNodeKey, setTestingNodeKey] = useState<string | null>(null);
+  const [testingAllProgress, setTestingAllProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [nodeDelays, setNodeDelays] = useState<Record<string, NodeDelaySnapshot>>({});
   const [unpinningGroup, setUnpinningGroup] = useState<string | null>(null);
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
+  const [activeHopByCard, setActiveHopByCard] = useState<Record<string, string>>({});
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const groupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const handledGroupParamRef = useRef<string | null>(null);
@@ -89,6 +104,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   } | null>(null);
   const [switchPending, setSwitchPending] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+
+  const groupByName = useMemo(
+    () => new Map(groups.map((g) => [g.name, g])),
+    [groups],
+  );
 
   const sectionMeta = useMemo<
     Array<{ id: ProxySectionId; title: string; desc: string; collapsible?: boolean }>
@@ -152,6 +172,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
   const visibleGroups = useMemo(() => groups.filter((g) => !g.hidden), [groups]);
 
+  const chainedGroupCount = useMemo(
+    () => visibleGroups.filter((g) => isGroupChained(g, groupByName)).length,
+    [visibleGroups, groupByName],
+  );
+
   const totalPinnedCount = useMemo(() => {
     if (visibleGroups.length === 0) {
       return Object.values(pinnedNodes).reduce((sum, list) => sum + list.length, 0);
@@ -171,20 +196,41 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   const filteredGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
     return visibleGroups.filter((g) => {
-      if (pinnedOnly) {
+      if (viewFilter === 'pinned') {
         const pinnedList = pinnedNodes[g.name] ?? [];
         const memberSet = new Set(g.all ?? []);
-        const hasVisiblePinned = pinnedList.some((m) => memberSet.has(m));
-        if (!hasVisiblePinned) return false;
+        if (!pinnedList.some((m) => memberSet.has(m))) return false;
+      } else if (viewFilter === 'chain') {
+        if (!isGroupChained(g, groupByName)) return false;
       }
       if (!q) return true;
-      return (
+      const nameClean = parseProxyLabel(g.name).cleanName.toLowerCase();
+      const nowClean = g.now ? parseProxyLabel(g.now).cleanName.toLowerCase() : '';
+      if (
         g.name.toLowerCase().includes(q) ||
+        nameClean.includes(q) ||
         g.now.toLowerCase().includes(q) ||
-        (g.all ?? []).some((m) => m.toLowerCase().includes(q))
+        nowClean.includes(q)
+      ) {
+        return true;
+      }
+      if (
+        (g.all ?? []).some(
+          (m) =>
+            m.toLowerCase().includes(q) ||
+            parseProxyLabel(m).cleanName.toLowerCase().includes(q),
+        )
+      ) {
+        return true;
+      }
+      const chain = getEffectiveChain(g, groupByName);
+      return chain.some(
+        (h) =>
+          h.name.toLowerCase().includes(q) ||
+          parseProxyLabel(h.name).cleanName.toLowerCase().includes(q),
       );
     });
-  }, [visibleGroups, query, pinnedOnly, pinnedNodes]);
+  }, [visibleGroups, query, viewFilter, pinnedNodes, groupByName]);
 
   const sections = useMemo(() => {
     const buckets: Record<ProxySectionId, ProxyGroup[]> = {
@@ -210,13 +256,15 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       setSwitchError(null);
       try {
         const res = await api.switchProxy(groupName, { target, close_conns: false });
+        const grpClean = parseProxyLabel(res.group).cleanName;
+        const nodeClean = parseProxyLabel(res.now).cleanName;
         toast.success(
           res.fixed
             ? l(
-                `已切换 ${res.group} → ${res.now}（已手动固定，自动切换暂停）`,
-                `Switched ${res.group} → ${res.now} (pinned manually; auto-switch paused)`,
+                `已切换 ${grpClean} → ${nodeClean}（已手动固定，自动切换暂停）`,
+                `Switched ${grpClean} → ${nodeClean} (pinned manually; auto-switch paused)`,
               )
-            : t('proxies.switchedTo', { group: res.group, node: res.now }),
+            : t('proxies.switchedTo', { group: grpClean, node: nodeClean }),
         );
         setPendingSwitch(null);
         onRefresh();
@@ -232,14 +280,14 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   );
 
   const handleSelectMember = useCallback(
-    (group: ProxyGroup, target: string) => {
-      if (target === group.now) return;
-      if (AUTO_GROUP_TYPES.has(group.type)) {
+    (targetGroup: ProxyGroup, rawTarget: string) => {
+      if (rawTarget === targetGroup.now) return;
+      if (AUTO_GROUP_TYPES.has(targetGroup.type)) {
         setSwitchError(null);
-        setPendingSwitch({ group, target });
+        setPendingSwitch({ group: targetGroup, target: rawTarget });
         return;
       }
-      void executeSwitch(group.name, target);
+      void executeSwitch(targetGroup.name, rawTarget);
     },
     [executeSwitch],
   );
@@ -249,10 +297,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       setUnpinningGroup(groupName);
       try {
         await api.unpinProxy(groupName);
+        const grpClean = parseProxyLabel(groupName).cleanName;
         toast.success(
           l(
-            `已解除 ${groupName} 的手动固定，恢复自动切换`,
-            `Unlocked ${groupName}; automatic switching resumed`,
+            `已解除 ${grpClean} 的手动固定，恢复自动切换`,
+            `Unlocked ${grpClean}; automatic switching resumed`,
           ),
         );
         onRefresh();
@@ -290,10 +339,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           return next;
         });
         const okCount = res.results.filter((r) => r.alive).length;
+        const grpClean = parseProxyLabel(groupName).cleanName;
         toast.success(
           l(
-            `${groupName} 测速完成：${okCount}/${res.results.length} 可用`,
-            `${groupName} tested: ${okCount}/${res.results.length} reachable`,
+            `${grpClean} 测速完成：${okCount}/${res.results.length} 可用`,
+            `${grpClean} tested: ${okCount}/${res.results.length} reachable`,
           ),
         );
         onRefresh();
@@ -308,16 +358,17 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   );
 
   const handleNodeDelayTest = useCallback(
-    async (groupName: string, nodeName: string) => {
-      const key = `${groupName}::${nodeName}`;
+    async (groupName: string, rawNodeName: string) => {
+      const key = `${groupName}::${rawNodeName}`;
       setTestingNodeKey(key);
       try {
         const res = await api.testDelay({
-          name: nodeName,
+          name: rawNodeName,
           preset,
           timeout_ms: 5000,
         });
         const item = res.results[0];
+        const nodeClean = parseProxyLabel(rawNodeName).cleanName;
         if (item) {
           setNodeDelays((prev) => ({
             ...prev,
@@ -328,9 +379,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             },
           }));
           if (item.alive && item.delay_ms > 0) {
-            toast.success(t('proxies.delayOk', { node: nodeName, delay: Math.round(item.delay_ms) }));
+            toast.success(t('proxies.delayOk', { node: nodeClean, delay: Math.round(item.delay_ms) }));
           } else {
-            toast.warning(`${nodeName} · ${item.error || t('proxies.timeout')}`);
+            toast.warning(`${nodeClean} · ${item.error || t('proxies.timeout')}`);
           }
         }
         onRefresh();
@@ -344,59 +395,149 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     [preset, onRefresh, t],
   );
 
+  const handleTestAllVisible = useCallback(async () => {
+    const targets = filteredGroups.filter((g) => classifySection(g) !== 'reject');
+    if (targets.length === 0 || testingAllProgress) return;
+
+    setTestingAllProgress({ done: 0, total: targets.length });
+    let cursor = 0;
+    let done = 0;
+    let okGroups = 0;
+    const concurrency = Math.min(3, targets.length);
+    const updates: Record<string, NodeDelaySnapshot> = {};
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const idx = cursor;
+        cursor += 1;
+        const g = targets[idx];
+        try {
+          const res = await api.testDelay({
+            group: g.name,
+            preset,
+            timeout_ms: 5000,
+          });
+          for (const item of res.results) {
+            updates[`${g.name}::${item.name}`] = {
+              delay_ms: item.delay_ms,
+              alive: item.alive,
+              error: item.error,
+            };
+          }
+          if (res.results.some((r) => r.alive)) {
+            okGroups += 1;
+          }
+        } catch {
+          // continue testing remaining groups
+        } finally {
+          done += 1;
+          setTestingAllProgress({ done, total: targets.length });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (Object.keys(updates).length > 0) {
+      setNodeDelays((prev) => ({ ...prev, ...updates }));
+    }
+    setTestingAllProgress(null);
+    toast.success(t('proxies.testAllDone', { ok: okGroups, total: targets.length }));
+    onRefresh();
+  }, [filteredGroups, testingAllProgress, preset, onRefresh, t]);
+
+  const toggleExpandCard = useCallback((groupName: string) => {
+    setExpandedGroup((prev) => {
+      if (prev === groupName) {
+        return null;
+      }
+      return groupName;
+    });
+  }, []);
+
+  const handleSelectChainHop = useCallback(
+    (cardGroupName: string, hop: ProxyChainHop) => {
+      if (!hop.switchable || !groupByName.has(hop.name)) return;
+      setActiveHopByCard((prev) => ({ ...prev, [cardGroupName]: hop.name }));
+    },
+    [groupByName],
+  );
+
+  const isPinnedView = viewFilter === 'pinned';
+
   return (
-    <div className="space-y-5 min-w-0">
+    <div className="space-y-4 min-w-0">
       {/* Lightweight floating toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 py-0.5">
-        <div className="relative flex-1 min-w-[200px] max-w-[360px]">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t('proxies.searchPlaceholder')}
-            className="h-8 w-full rounded-md starline-glass-trough pl-8 pr-3 text-xs text-text placeholder:text-text-faint"
+      <div className="flex flex-wrap items-center justify-between gap-2.5 py-0.5">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+          <div className="relative flex-1 min-w-[180px] max-w-[300px]">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t('proxies.searchPlaceholder')}
+              className="h-8 w-full rounded-md starline-glass-trough pl-8 pr-3 text-xs text-text placeholder:text-text-faint"
+            />
+          </div>
+
+          <SegmentedSwitch<ProxyViewFilter>
+            value={viewFilter}
+            onChange={setViewFilter}
+            size="sm"
+            ariaLabel={t('common.filter')}
+            options={[
+              { value: 'all', label: t('proxies.filter.all') },
+              {
+                value: 'chain',
+                label: t('proxies.filter.chain'),
+                badge: chainedGroupCount > 0 ? chainedGroupCount : undefined,
+                icon: <Link2 className="h-3 w-3" />,
+              },
+              {
+                value: 'pinned',
+                label: t('proxies.filter.pinned'),
+                badge: totalPinnedCount > 0 ? totalPinnedCount : undefined,
+                icon: <Star className={cn('h-3 w-3', viewFilter === 'pinned' && 'fill-current')} />,
+              },
+            ]}
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            aria-pressed={pinnedOnly}
-            onClick={() => setPinnedOnly((prev) => !prev)}
-            className={cn(
-              'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
-              pinnedOnly
-                ? 'border border-warn-border bg-warn-soft/75 text-warn'
-                : 'starline-glass-trough text-text-2 hover:text-text',
-            )}
-          >
-            <Star
-              className={cn('h-3.5 w-3.5 shrink-0', pinnedOnly && 'fill-current')}
-              aria-hidden="true"
-            />
-            <span>{t('proxies.onlyPinned')}</span>
-            {totalPinnedCount > 0 && (
-              <span className="font-mono text-xs tabular-nums opacity-85">
-                {totalPinnedCount}
-              </span>
-            )}
-          </button>
-
-          <span className="text-xs text-text-3">{l('测速端点', 'Probe URL')}</span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <SegmentedSwitch<DelayPreset>
             value={preset}
             onChange={setPreset}
             size="sm"
             ariaLabel={l('测速预设端点', 'Delay test endpoint preset')}
             options={[
-              { value: 'gstatic_204', label: 'gstatic_204' },
-              { value: 'cloudflare_204', label: 'cloudflare_204' },
+              { value: 'gstatic_204', label: 'gstatic' },
+              { value: 'cloudflare_204', label: 'cloudflare' },
             ]}
           />
-          <Button variant="secondary" size="sm" onClick={onRefresh}>
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={Boolean(testingAllProgress)}
+            disabled={filteredGroups.length === 0}
+            onClick={() => void handleTestAllVisible()}
+          >
+            <Gauge className="h-3.5 w-3.5" />
+            {testingAllProgress
+              ? t('proxies.testingAll', {
+                  done: testingAllProgress.done,
+                  total: testingAllProgress.total,
+                })
+              : t('proxies.testAll')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onRefresh}
+            aria-label={t('common.refresh')}
+            title={t('common.refresh')}
+            className="w-8 px-0"
+          >
             <RefreshCw className="h-3.5 w-3.5" />
-            {t('common.refresh')}
           </Button>
         </div>
       </div>
@@ -408,29 +549,31 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       )}
 
       {loading && groups.length === 0 ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
           {[0, 1, 2, 3].map((i) => (
-            <Panel key={i} className="h-32 animate-pulse" padding="none" />
+            <Panel key={i} className="h-24 animate-pulse" padding="none" />
           ))}
         </div>
       ) : sections.length === 0 ? (
         <Panel className="h-auto py-12 items-center justify-center text-center text-xs text-text-3 gap-2.5" padding="md">
           <EmptyStateGlyph variant="proxies" />
           <p className="max-w-[46ch] leading-relaxed">
-            {pinnedOnly && totalPinnedCount === 0
+            {viewFilter === 'pinned' && totalPinnedCount === 0
               ? t('proxies.pinnedEmpty')
-              : query.trim()
-                ? t('proxies.empty')
-                : l('暂无可展示的策略组', 'No proxy groups available')}
+              : viewFilter === 'chain'
+                ? t('proxies.chainEmpty')
+                : query.trim()
+                  ? t('proxies.empty')
+                  : l('暂无可展示的策略组', 'No proxy groups available')}
           </p>
-          {pinnedOnly && (
+          {viewFilter !== 'all' && (
             <Button
               variant="secondary"
               size="xs"
               className="h-7 px-2.5 text-xs"
-              onClick={() => setPinnedOnly(false)}
+              onClick={() => setViewFilter('all')}
             >
-              {l('显示全部策略组', 'Show all groups')}
+              {t('proxies.showAllGroups')}
             </Button>
           )}
         </Panel>
@@ -440,9 +583,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             Boolean(section.collapsible) &&
             !expandedSections[section.id] &&
             !query.trim() &&
-            !pinnedOnly;
+            viewFilter === 'all';
           return (
-            <section key={section.id} className="space-y-3">
+            <section key={section.id} className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {section.collapsible ? (
@@ -455,7 +598,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                         }))
                       }
                       aria-expanded={!isCollapsed}
-                      className="inline-flex min-h-6 items-center gap-1.5 text-base font-semibold text-text cjk-label hover:text-accent cursor-pointer"
+                      className="inline-flex min-h-6 items-center gap-1.5 text-sm font-semibold text-text cjk-label hover:text-accent cursor-pointer"
                     >
                       {isCollapsed ? (
                         <ChevronRight className="h-4 w-4 text-text-3 shrink-0" />
@@ -465,41 +608,81 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                       {section.title}
                     </button>
                   ) : (
-                    <h2 className="text-base font-semibold text-text cjk-label">
+                    <h2 className="text-sm font-semibold text-text cjk-label">
                       {section.title}
                     </h2>
                   )}
-                  <Badge tone="neutral" mono size="xs">
+                  <span className="font-mono text-micro text-text-faint tabular-nums">
                     {section.items.length}
-                  </Badge>
+                  </span>
                 </div>
-                <p className="text-xs text-text-3">{section.desc}</p>
+                <p className="text-micro text-text-faint">{section.desc}</p>
               </div>
 
               {!isCollapsed && (
                 <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 items-start">
                   {section.items.map((g) => {
+                    const cardLabel = parseProxyLabel(g.name);
                     const kernelLocked = Boolean(g.fixed && g.fixed.trim() !== '');
                     const rawMembers = g.all ?? [];
                     const groupPinnedList = pinnedNodes[g.name] ?? [];
                     const groupPinnedSet = new Set(groupPinnedList);
-                    const pinnedOrder = new Map(groupPinnedList.map((name, idx) => [name, idx]));
-
-                    const sortedMembers = (() => {
-                      if (groupPinnedList.length === 0) return rawMembers;
-                      const favs = rawMembers
-                        .filter((m) => pinnedOrder.has(m))
-                        .sort((a, b) => (pinnedOrder.get(a) ?? 0) - (pinnedOrder.get(b) ?? 0));
-                      const rest = rawMembers.filter((m) => !pinnedOrder.has(m));
-                      return pinnedOnly ? favs : [...favs, ...rest];
-                    })();
-
                     const groupPinnedCount = rawMembers.filter((m) => groupPinnedSet.has(m)).length;
-                    const isExpanded = pinnedOnly || expandedGroup === g.name;
+
+                    const isExpanded = isPinnedView || expandedGroup === g.name;
                     const isAuto = AUTO_GROUP_TYPES.has(g.type);
+                    const hasDialerChain = isGroupDialerChained(g, groupByName);
+                    const effectiveChain = getEffectiveChain(g, groupByName);
                     const delayHealth = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
+                    const hasValidDelay = Number.isFinite(g.delay_ms) && g.delay_ms > 0;
+                    const validHistory = (g.history ?? []).filter((p) => Number.isFinite(p.delay));
+                    const hasHistory = validHistory.length > 0;
+                    const hasFailedHistory =
+                      !g.alive &&
+                      !hasValidDelay &&
+                      validHistory.some((p) => p.delay <= 0);
                     const currentNodeKey = g.now ? `${g.name}::${g.now}` : '';
                     const isTestingCurrent = Boolean(currentNodeKey && testingNodeKey === currentNodeKey);
+
+                    // Resolve which hop group is currently active in the expanded editor
+                    const preferredHopName = activeHopByCard[g.name];
+                    const preferredHopValid = Boolean(
+                      preferredHopName &&
+                        groupByName.has(preferredHopName) &&
+                        effectiveChain.some(
+                          (h) => h.switchable && h.name === preferredHopName,
+                        ),
+                    );
+                    const activeHopGroup = preferredHopValid
+                      ? groupByName.get(preferredHopName)!
+                      : g;
+                    const isEditingSubHop = activeHopGroup.name !== g.name;
+                    const activeHopLocked = Boolean(
+                      activeHopGroup.fixed && activeHopGroup.fixed.trim() !== '',
+                    );
+                    const activeHopIsAuto = AUTO_GROUP_TYPES.has(activeHopGroup.type);
+                    const activeHopMeta = activeHopGroup.member_meta ?? {};
+                    const activeHopPinnedList = pinnedNodes[activeHopGroup.name] ?? [];
+                    const activeHopPinnedSet = new Set(activeHopPinnedList);
+                    const activeHopPinnedOrder = new Map(
+                      activeHopPinnedList.map((name, idx) => [name, idx]),
+                    );
+                    const activeHopRawMembers = activeHopGroup.all ?? [];
+                    const sortedMembers = (() => {
+                      if (activeHopPinnedList.length === 0) return activeHopRawMembers;
+                      const favs = activeHopRawMembers
+                        .filter((m) => activeHopPinnedOrder.has(m))
+                        .sort(
+                          (a, b) =>
+                            (activeHopPinnedOrder.get(a) ?? 0) -
+                            (activeHopPinnedOrder.get(b) ?? 0),
+                        );
+                      const rest = activeHopRawMembers.filter((m) => !activeHopPinnedOrder.has(m));
+                      return isPinnedView && !isEditingSubHop ? favs : [...favs, ...rest];
+                    })();
+                    const switchableHopCount = effectiveChain.filter(
+                      (h) => h.switchable && groupByName.has(h.name),
+                    ).length;
 
                     return (
                       <div
@@ -511,37 +694,68 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                             groupRefs.current.delete(g.name);
                           }
                         }}
-                        className="min-w-0 scroll-mt-20"
+                        className={cn(
+                          'min-w-0 scroll-mt-20',
+                          isExpanded && 'xl:col-span-2',
+                        )}
                       >
                         <Panel
                           padding="sm"
-                          className={cn('gap-3', kernelLocked && 'border-warn-border')}
+                          className={cn(
+                            'gap-2.5 starline-glass-card',
+                            kernelLocked && 'border-warn-border',
+                            isExpanded && !kernelLocked && 'border-accent-border/50',
+                          )}
                         >
-                          {/* Header */}
-                          <div className="flex items-start justify-between gap-3 min-w-0">
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          {/* Compact single-row clickable header (zero duplicate counts / zero heavy button bars) */}
+                          <div className="flex items-center justify-between gap-2 min-w-0">
+                            <button
+                              type="button"
+                              aria-expanded={!isPinnedView ? isExpanded : true}
+                              onClick={() => {
+                                if (!isPinnedView) toggleExpandCard(g.name);
+                              }}
+                              className={cn(
+                                'flex flex-1 flex-col gap-1 min-w-0 text-left rounded-md -m-1 p-1 transition-colors',
+                                !isPinnedView && 'hover:bg-hover/25 cursor-pointer',
+                              )}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                 {g.alive ? (
-                                  <span className="h-2 w-2 rounded-full bg-ok shrink-0" />
+                                  <span className="h-1.5 w-1.5 rounded-full bg-ok shrink-0" />
                                 ) : (
                                   <span className="fail-cross text-err" aria-label={l('异常', 'Error')} />
                                 )}
-                                <h3 className="text-sm font-semibold text-text cjk-truncate" title={g.name}>
-                                  {g.name}
+                                <h3
+                                  className="text-sm font-semibold text-text cjk-truncate min-w-0"
+                                  title={g.name}
+                                >
+                                  {cardLabel.cleanName}
                                 </h3>
-                                {isAuto && (
-                                  <span className="font-mono text-micro text-text-faint whitespace-nowrap">
-                                    {g.type}
+                                {cardLabel.providerTag && (
+                                  <span className="text-micro text-text-faint shrink-0 whitespace-nowrap">
+                                    {cardLabel.providerTag}
                                   </span>
+                                )}
+                                {isAuto && (
+                                  <span className="text-micro text-text-faint shrink-0 whitespace-nowrap">
+                                    {formatGroupTypeLabel(g.type, locale)}
+                                  </span>
+                                )}
+                                {hasDialerChain && (
+                                  <Badge tone="accent" size="xs">
+                                    <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
+                                    {t('proxies.filter.chain')}
+                                  </Badge>
                                 )}
                                 {groupPinnedCount > 0 && (
                                   <span
-                                    className="inline-flex items-center gap-1 font-mono text-xs text-text-3 tabular-nums"
+                                    className="inline-flex items-center gap-0.5 font-mono text-micro text-text-3 tabular-nums shrink-0"
                                     title={t('proxies.pinnedCount', { count: groupPinnedCount })}
                                     aria-label={t('proxies.pinnedCount', { count: groupPinnedCount })}
                                   >
                                     <Star
-                                      className="h-3 w-3 text-warn fill-current shrink-0"
+                                      className="h-2.5 w-2.5 text-warn fill-current shrink-0"
                                       aria-hidden="true"
                                     />
                                     <span>{groupPinnedCount}</span>
@@ -549,226 +763,339 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                 )}
                                 {kernelLocked && (
                                   <Badge tone="warn" size="xs">
-                                    <Lock className="h-2.5 w-2.5" />
-                                    {l('已手动固定（自动切换暂停）', 'Manually locked (auto-switch paused)')}
-                                    <HelpTip
-                                      text={GLOSSARY.fixed_lock.summary}
-                                      label={l('什么是已手动固定？', 'What is a manual lock?')}
-                                    />
+                                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                                    {t('proxies.lockedShort')}
                                   </Badge>
                                 )}
                               </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3">
-                                <span className="tabular-nums">
-                                  {t('proxies.membersCount', { count: rawMembers.length })}
-                                </span>
-                                {g.now && (
-                                  <span
-                                    className="font-mono text-accent cjk-truncate max-w-[260px]"
-                                    title={g.now}
-                                  >
-                                    {t('proxies.current')}: {g.now}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
 
-                            <div className="flex items-center gap-2.5 shrink-0">
+                              <ChainPathStrip
+                                group={g}
+                                groupByName={groupByName}
+                                variant="compact"
+                              />
+                            </button>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {hasHistory && (
+                                <Sparkline
+                                  points={g.history ?? []}
+                                  alive={g.alive}
+                                  width={56}
+                                  height={18}
+                                />
+                              )}
+
                               <span
                                 className={cn(
-                                  'font-mono text-xs font-medium tabular-nums whitespace-nowrap',
-                                  delayHealthTextClass(delayHealth),
+                                  'font-mono text-xs tabular-nums whitespace-nowrap min-w-[44px] text-right',
+                                  hasValidDelay
+                                    ? delayHealthTextClass(delayHealth)
+                                    : hasFailedHistory
+                                      ? 'text-micro text-err'
+                                      : 'text-micro text-text-faint',
                                 )}
                               >
-                                {formatDelay(g.delay_ms)}
+                                {hasValidDelay
+                                  ? formatDelay(g.delay_ms)
+                                  : hasFailedHistory
+                                    ? t('proxies.timeout')
+                                    : t('proxies.untested')}
                               </span>
-                              <Sparkline points={g.history ?? []} alive={g.alive} width={76} height={20} />
+
+                              <span
+                                className="font-mono text-micro text-text-faint tabular-nums min-w-[18px] text-right"
+                                title={t('proxies.memberCountTitle', { count: rawMembers.length })}
+                              >
+                                {rawMembers.length}
+                              </span>
+
+                              {g.now && (
+                                <button
+                                  type="button"
+                                  disabled={isTestingCurrent}
+                                  onClick={() => void handleNodeDelayTest(g.name, g.now)}
+                                  aria-label={`${t('proxies.testActive')}: ${g.now}`}
+                                  title={`${t('proxies.testActive')}: ${g.now}`}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-faint hover:bg-hover/45 hover:text-accent transition-colors cursor-pointer disabled:cursor-wait shrink-0"
+                                >
+                                  {isTestingCurrent ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                                  ) : (
+                                    <Zap className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+
+                              {!isPinnedView && (
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    isExpanded
+                                      ? t('proxies.collapseMembers')
+                                      : t('proxies.expandMembers')
+                                  }
+                                  onClick={() => toggleExpandCard(g.name)}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-faint hover:bg-hover/40 hover:text-text transition-colors cursor-pointer shrink-0"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
                             </div>
                           </div>
 
                           {/* Divergence warning */}
                           {g.cache_diverged && (
-                            <div className="flex items-center gap-1.5 rounded-md starline-glass-trough px-2.5 py-1.5 text-xs text-warn">
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                              <span>
-                                {l('已选缓存偏离配置首选', 'Cached selection differs from config default')}
-                                {g.configured_first ? ` (${g.configured_first})` : ''}
+                            <div className="flex items-center gap-1.5 rounded-md starline-glass-trough px-2.5 py-1.5 text-micro text-warn">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              <span className="cjk-truncate">
+                                {t('proxies.cacheDiverged')}
+                                {g.configured_first
+                                  ? ` (${parseProxyLabel(g.configured_first).cleanName})`
+                                  : ''}
                               </span>
                             </div>
                           )}
 
-                          {/* Action strip */}
-                          <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Button
-                                variant="secondary"
-                                size="xs"
-                                loading={testingGroup === g.name}
-                                onClick={() => void handleDelayTest(g.name)}
-                                className="h-7 px-2.5 text-xs"
-                              >
-                                <Gauge className="h-3 w-3" />
-                                {l('批量测速', 'Test Group')}
-                              </Button>
-                              {g.now && (
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  loading={isTestingCurrent}
-                                  onClick={() => void handleNodeDelayTest(g.name, g.now)}
-                                  title={`${t('proxies.testNode')}: ${g.now}`}
-                                  className="h-7 px-2 text-xs text-text-2 hover:text-text"
-                                >
-                                  <Zap className="h-3 w-3" />
-                                  {l('测当前', 'Test Active')}
-                                </Button>
+                          {/* Expanded area: interactive chain hop strip + focused hop toolbar + structured member grid */}
+                          {isExpanded && (
+                            <div className="space-y-2.5 border-t border-line-subtle pt-2.5">
+                              {effectiveChain.length >= 2 && (
+                                <div className="rounded-lg starline-glass-trough px-2.5 py-2">
+                                  <ChainPathStrip
+                                    group={g}
+                                    groupByName={groupByName}
+                                    variant="interactive"
+                                    activeHopName={activeHopGroup.name}
+                                    onSelectHop={(hop) => handleSelectChainHop(g.name, hop)}
+                                  />
+                                </div>
                               )}
-                              {kernelLocked && (
-                                <Button
-                                  variant="secondary"
-                                  size="xs"
-                                  loading={unpinningGroup === g.name}
-                                  onClick={() => void handleUnpin(g.name)}
-                                  className="h-7 border-warn-border bg-warn-soft px-2.5 text-xs text-warn hover:border-warn hover:bg-hover hover:text-warn"
-                                >
-                                  <Unlock className="h-3 w-3" />
-                                  {l('解除锁定', 'Unlock')}
-                                </Button>
-                              )}
-                            </div>
 
-                            {!pinnedOnly && (
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                onClick={() => setExpandedGroup(isExpanded ? null : g.name)}
-                                className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
-                              >
-                                {isExpanded
-                                  ? l('收起成员', 'Collapse')
-                                  : l(
-                                      `展开成员 (${rawMembers.length})`,
-                                      `Members (${rawMembers.length})`,
-                                    )}
-                              </Button>
-                            )}
-                          </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-micro text-text-3">
+                                  {isEditingSubHop ? (
+                                    <>
+                                      <span className="font-medium text-accent cjk-truncate max-w-[200px]" title={activeHopGroup.name}>
+                                        {t('proxies.chain.editingHop', {
+                                          group: parseProxyLabel(activeHopGroup.name).cleanName,
+                                        })}
+                                      </span>
+                                      <span className="text-text-faint shrink-0">
+                                        {formatGroupTypeLabel(activeHopGroup.type, locale)}
+                                      </span>
+                                    </>
+                                  ) : switchableHopCount > 1 ? (
+                                    <span className="text-text-faint">
+                                      {t('proxies.chain.switchHopHint')}
+                                    </span>
+                                  ) : (
+                                    <span className="text-text-faint tabular-nums">
+                                      {t('proxies.memberCountTitle', {
+                                        count: activeHopRawMembers.length,
+                                      })}
+                                    </span>
+                                  )}
 
-                          {/* Aligned recessed member grid & borderless translucent pills with pin star + quick single-node test */}
-                          {isExpanded && sortedMembers.length > 0 && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2 rounded-lg starline-glass-trough p-3">
-                              {sortedMembers.map((m) => {
-                                const selected = m === g.now;
-                                const isFav = groupPinnedSet.has(m);
-                                const nodeKey = `${g.name}::${m}`;
-                                const isTestingNode = testingNodeKey === nodeKey;
-                                const nodeSnap = nodeDelays[nodeKey];
-                                return (
-                                  <div
-                                    key={m}
-                                    className={cn(
-                                      'group/chip flex items-center justify-between h-7 w-full min-w-0 rounded-md border transition-colors',
-                                      selected
-                                        ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight'
-                                        : isFav
-                                          ? 'border-transparent bg-hover/28 text-text hover:bg-hover/48'
-                                          : 'border-transparent bg-hover/18 text-text-2 hover:bg-hover/40 hover:text-text',
-                                    )}
-                                  >
-                                    <button
-                                      type="button"
-                                      disabled={selected || switchPending}
-                                      onClick={() => handleSelectMember(g, m)}
-                                      title={
-                                        isAuto
-                                          ? l(
-                                              '自动组切换将设为已手动固定（自动切换暂停）',
-                                              'Switching an auto group pins it manually (pauses auto-switch)',
-                                            )
-                                          : m
-                                      }
-                                      className={cn(
-                                        'flex flex-1 items-center gap-1.5 h-full min-w-0 pl-2 pr-1 font-mono text-xs font-normal text-left',
-                                        selected ? 'cursor-default' : 'cursor-pointer',
-                                      )}
-                                    >
-                                      <span
-                                        className={cn(
-                                          'h-1.5 w-1.5 rounded-full shrink-0',
-                                          selected ? 'bg-accent' : 'bg-transparent',
-                                        )}
-                                        aria-hidden="true"
+                                  {activeHopLocked && (
+                                    <Badge tone="warn" size="xs">
+                                      <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                                      {t('proxies.groupLockHint')}
+                                      <HelpTip
+                                        text={GLOSSARY.fixed_lock.summary}
+                                        label={l('什么是已手动固定？', 'What is a manual lock?')}
                                       />
-                                      <span className="cjk-truncate min-w-0 flex-1">{m}</span>
-                                      {nodeSnap && (
-                                        <span
+                                    </Badge>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    loading={testingGroup === activeHopGroup.name}
+                                    onClick={() => void handleDelayTest(activeHopGroup.name)}
+                                    className="h-6 px-2 text-micro"
+                                  >
+                                    <Gauge className="h-3 w-3" />
+                                    {t('proxies.testHop')}
+                                  </Button>
+                                  {activeHopLocked && (
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      loading={unpinningGroup === activeHopGroup.name}
+                                      onClick={() => void handleUnpin(activeHopGroup.name)}
+                                      className="h-6 border-warn-border bg-warn-soft px-2 text-micro text-warn hover:border-warn hover:bg-hover hover:text-warn"
+                                    >
+                                      <Unlock className="h-3 w-3" />
+                                      {t('proxies.hopUnlock')}
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {sortedMembers.length > 0 && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 rounded-lg starline-glass-trough p-2.5">
+                                  {sortedMembers.map((rawMember) => {
+                                    const selected = rawMember === activeHopGroup.now;
+                                    const isFav = activeHopPinnedSet.has(rawMember);
+                                    const meta = activeHopMeta[rawMember];
+                                    const parsed = parseProxyLabel(rawMember, meta?.type);
+                                    const nodeKey = `${activeHopGroup.name}::${rawMember}`;
+                                    const isTestingNode = testingNodeKey === nodeKey;
+                                    const nodeSnap = nodeDelays[nodeKey];
+                                    const displayDelayMs = nodeSnap
+                                      ? nodeSnap.alive && nodeSnap.delay_ms > 0
+                                        ? nodeSnap.delay_ms
+                                        : 0
+                                      : meta && meta.delay_ms > 0
+                                        ? meta.delay_ms
+                                        : 0;
+                                    const showTimeout = Boolean(nodeSnap && !nodeSnap.alive);
+                                    const hasMemberRelay = Boolean(meta?.dialer_proxy?.trim());
+
+                                    const titleParts = [rawMember];
+                                    if (meta?.dialer_proxy) {
+                                      titleParts.push(
+                                        `(${t('proxies.relayBound', { target: meta.dialer_proxy })})`,
+                                      );
+                                    }
+                                    if (activeHopIsAuto) {
+                                      titleParts.push(
+                                        l(
+                                          '· 切换后将手动固定该自动组',
+                                          '· Switching pins this auto group manually',
+                                        ),
+                                      );
+                                    }
+
+                                    return (
+                                      <div
+                                        key={rawMember}
+                                        className={cn(
+                                          'group/chip flex items-center justify-between h-8 w-full min-w-0 rounded-md border transition-colors',
+                                          selected
+                                            ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight'
+                                            : isFav
+                                              ? 'border-transparent bg-hover/28 text-text hover:bg-hover/48'
+                                              : 'border-transparent bg-hover/18 text-text-2 hover:bg-hover/40 hover:text-text',
+                                        )}
+                                      >
+                                        <button
+                                          type="button"
+                                          disabled={selected || switchPending}
+                                          onClick={() => handleSelectMember(activeHopGroup, rawMember)}
+                                          title={titleParts.join(' ')}
                                           className={cn(
-                                            'ml-0.5 text-micro tabular-nums shrink-0',
-                                            nodeSnap.alive
-                                              ? delayHealthTextClass(
-                                                  resolveDelayHealth(undefined, true, nodeSnap.delay_ms),
-                                                )
-                                              : 'text-err',
+                                            'flex flex-1 items-center gap-1.5 h-full min-w-0 pl-2 pr-1 text-xs font-normal text-left',
+                                            selected ? 'cursor-default' : 'cursor-pointer',
                                           )}
                                         >
-                                          {nodeSnap.alive
-                                            ? `${Math.round(nodeSnap.delay_ms)}ms`
-                                            : t('proxies.timeout')}
-                                        </span>
-                                      )}
-                                    </button>
+                                          <span
+                                            className={cn(
+                                              'h-1.5 w-1.5 rounded-full shrink-0',
+                                              selected ? 'bg-accent' : 'bg-transparent',
+                                            )}
+                                            aria-hidden="true"
+                                          />
+                                          {hasMemberRelay && (
+                                            <Link2
+                                              className={cn(
+                                                'h-3 w-3 shrink-0',
+                                                selected ? 'text-accent' : 'text-accent/75',
+                                              )}
+                                              aria-hidden="true"
+                                            />
+                                          )}
+                                          <span className="cjk-truncate min-w-0 flex-1">
+                                            {parsed.cleanName}
+                                          </span>
+                                          {parsed.protocol && (
+                                            <span className="font-mono text-micro text-text-faint shrink-0">
+                                              {parsed.protocol}
+                                            </span>
+                                          )}
+                                          {parsed.multiplier && (
+                                            <span className="font-mono text-micro text-text-faint shrink-0">
+                                              {parsed.multiplier}
+                                            </span>
+                                          )}
+                                          {showTimeout ? (
+                                            <span className="font-mono text-micro text-err tabular-nums shrink-0">
+                                              {t('proxies.timeout')}
+                                            </span>
+                                          ) : displayDelayMs > 0 ? (
+                                            <span
+                                              className={cn(
+                                                'font-mono text-micro tabular-nums shrink-0',
+                                                delayHealthTextClass(
+                                                  resolveDelayHealth(undefined, true, displayDelayMs),
+                                                ),
+                                              )}
+                                            >
+                                              {Math.round(displayDelayMs)}ms
+                                            </span>
+                                          ) : null}
+                                        </button>
 
-                                    <button
-                                      type="button"
-                                      disabled={isTestingNode}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void handleNodeDelayTest(g.name, m);
-                                      }}
-                                      aria-label={`${t('proxies.testNode')}: ${m}`}
-                                      title={`${t('proxies.testNode')}: ${m}`}
-                                      className={cn(
-                                        'inline-flex h-6 w-5 items-center justify-center rounded-sm text-text-faint transition-opacity hover:text-accent cursor-pointer shrink-0',
-                                        isTestingNode
-                                          ? 'opacity-100'
-                                          : 'opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100',
-                                      )}
-                                    >
-                                      {isTestingNode ? (
-                                        <Loader2 className="h-3 w-3 animate-spin text-accent" />
-                                      ) : (
-                                        <Zap className="h-3 w-3" />
-                                      )}
-                                    </button>
+                                        <button
+                                          type="button"
+                                          disabled={isTestingNode}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handleNodeDelayTest(activeHopGroup.name, rawMember);
+                                          }}
+                                          aria-label={`${t('proxies.testNode')}: ${rawMember}`}
+                                          title={`${t('proxies.testNode')}: ${rawMember}`}
+                                          className={cn(
+                                            'inline-flex h-6 w-5 items-center justify-center rounded-sm text-text-faint transition-opacity hover:text-accent cursor-pointer shrink-0',
+                                            isTestingNode
+                                              ? 'opacity-100'
+                                              : 'opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100',
+                                          )}
+                                        >
+                                          {isTestingNode ? (
+                                            <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                                          ) : (
+                                            <Zap className="h-3 w-3" />
+                                          )}
+                                        </button>
 
-                                    <button
-                                      type="button"
-                                      aria-pressed={isFav}
-                                      aria-label={
-                                        isFav
-                                          ? `${t('proxies.unpin')}: ${m}`
-                                          : `${t('proxies.pin')}: ${m}`
-                                      }
-                                      title={isFav ? t('proxies.unpin') : t('proxies.pin')}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        togglePinnedNode(g.name, m);
-                                      }}
-                                      className={cn(
-                                        'inline-flex h-6 w-6 items-center justify-center rounded-r-md transition-opacity cursor-pointer shrink-0',
-                                        isFav
-                                          ? 'text-warn opacity-100 hover:text-warn'
-                                          : 'text-text-faint opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 hover:text-warn',
-                                      )}
-                                    >
-                                      <Star
-                                        className={cn('h-3 w-3', isFav && 'fill-current')}
-                                        aria-hidden="true"
-                                      />
-                                    </button>
-                                  </div>
-                                );
-                              })}
+                                        <button
+                                          type="button"
+                                          aria-pressed={isFav}
+                                          aria-label={
+                                            isFav
+                                              ? `${t('proxies.unpin')}: ${rawMember}`
+                                              : `${t('proxies.pin')}: ${rawMember}`
+                                          }
+                                          title={isFav ? t('proxies.unpin') : t('proxies.pin')}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            togglePinnedNode(activeHopGroup.name, rawMember);
+                                          }}
+                                          className={cn(
+                                            'inline-flex h-6 w-6 items-center justify-center rounded-r-md transition-opacity cursor-pointer shrink-0',
+                                            isFav
+                                              ? 'text-warn opacity-100 hover:text-warn'
+                                              : 'text-text-faint opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 hover:text-warn',
+                                          )}
+                                        >
+                                          <Star
+                                            className={cn('h-3 w-3', isFav && 'fill-current')}
+                                            aria-hidden="true"
+                                          />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           )}
                         </Panel>
@@ -782,7 +1109,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         })
       )}
 
-      {/* ConfirmAction for Fallback / URLTest */}
+      {/* ConfirmAction for Fallback / URLTest / LoadBalance */}
       <ConfirmAction
         open={Boolean(pendingSwitch)}
         onOpenChange={(open) => {
@@ -800,15 +1127,27 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           pendingSwitch &&
           (isEn ? (
             <span>
-              Switch <span className="font-mono font-medium text-text">{pendingSwitch.group.name}</span> (
-              <span className="font-mono">{pendingSwitch.group.type}</span>) to{' '}
-              <span className="font-mono font-medium text-accent">{pendingSwitch.target}</span>.
+              Switch{' '}
+              <span className="font-mono font-medium text-text" title={pendingSwitch.group.name}>
+                {parseProxyLabel(pendingSwitch.group.name).cleanName}
+              </span>{' '}
+              (<span className="font-mono">{formatGroupTypeLabel(pendingSwitch.group.type, locale)}</span>) to{' '}
+              <span className="font-mono font-medium text-accent" title={pendingSwitch.target}>
+                {parseProxyLabel(pendingSwitch.target).cleanName}
+              </span>
+              .
             </span>
           ) : (
             <span>
-              准备将 <span className="font-mono font-medium text-text">{pendingSwitch.group.name}</span>（
-              <span className="font-mono">{pendingSwitch.group.type}</span>）切换至{' '}
-              <span className="font-mono font-medium text-accent">{pendingSwitch.target}</span>。
+              准备将{' '}
+              <span className="font-mono font-medium text-text" title={pendingSwitch.group.name}>
+                {parseProxyLabel(pendingSwitch.group.name).cleanName}
+              </span>
+              （<span className="font-mono">{formatGroupTypeLabel(pendingSwitch.group.type, locale)}</span>）切换至{' '}
+              <span className="font-mono font-medium text-accent" title={pendingSwitch.target}>
+                {parseProxyLabel(pendingSwitch.target).cleanName}
+              </span>
+              。
             </span>
           ))
         }
