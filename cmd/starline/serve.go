@@ -593,12 +593,14 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if cfg.ProfileLoaded {
 		profilePtr = &cfg.Profile
 	}
+	webFS := embeddedWebFS()
 	srv := api.NewServerWithDeps(api.Deps{
 		Store:         st,
 		Tracker:       tracker,
 		Proxies:       proxyPoller,
 		ProbeRunner:   probeRunner,
 		WebDistDir:    cfg.WebDistDir,
+		WebFS:         webFS,
 		Mihomo:        kernelMgr.Client(),
 		MihomoURL:     cfg.MihomoURL,
 		Kernel:        kernelMgr,
@@ -629,6 +631,8 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	webState := "none"
 	if cfg.WebDistDir != "" {
 		webState = cfg.WebDistDir
+	} else if webFS != nil {
+		webState = "embedded"
 	}
 	startMsg := fmt.Sprintf("starline %s listening on %s (kernel=%s, secret=%s, token_file=%s, dev_cors=%v, db=%s, logs=%s, web_dist=%s, blacklist=%d)",
 		config.Version, dashboardURL, kernelMgr.Mode(), secretState, tokenFile, cfg.AllowDevCORS, cfg.DBPath, cfg.LogDir, webState, redact.BlacklistCount())

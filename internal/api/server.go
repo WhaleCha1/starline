@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -46,6 +48,7 @@ type Deps struct {
 	Proxies       *collector.ProxyPoller
 	ProbeRunner   *probe.Runner
 	WebDistDir    string
+	WebFS         fs.FS
 	Mihomo        *mihomo.Client
 	MihomoURL     string
 	Kernel        kernel.Manager
@@ -97,6 +100,7 @@ type Server struct {
 	kernelUpgrader   KernelUpgrader
 	uwpExempter      UWPExempter
 	webDistDir       string
+	webFS            fs.FS
 	mux              *http.ServeMux
 
 	proxyURLMu sync.RWMutex
@@ -166,6 +170,7 @@ func NewServerWithDeps(deps Deps) *Server {
 		kernelUpgrader:   deps.KernelUpgrader,
 		uwpExempter:      deps.UWPExempter,
 		webDistDir:       deps.WebDistDir,
+		webFS:            deps.WebFS,
 		protectFn:     secret.Protect,
 		unprotectFn:   secret.Unprotect,
 		mux:           http.NewServeMux(),
@@ -887,6 +892,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.webDistDir == "" {
+		if s.webFS != nil {
+			s.serveStaticFS(w, r)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"service": "starline",
 			"status":  "running",
@@ -913,12 +922,41 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "frontend index.html not found")
 }
 
+func (s *Server) serveStaticFS(w http.ResponseWriter, r *http.Request) {
+	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if clean != "" {
+		if info, err := fs.Stat(s.webFS, clean); err == nil && !info.IsDir() {
+			if strings.EqualFold(path.Base(clean), "index.html") {
+				data, rerr := fs.ReadFile(s.webFS, clean)
+				if rerr != nil {
+					writeError(w, http.StatusNotFound, "frontend index.html not found")
+					return
+				}
+				s.serveIndexBytes(w, r, data)
+				return
+			}
+			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+			return
+		}
+	}
+	data, err := fs.ReadFile(s.webFS, "index.html")
+	if err != nil {
+		writeError(w, http.StatusNotFound, "frontend index.html not found")
+		return
+	}
+	s.serveIndexBytes(w, r, data)
+}
+
 func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, indexPath string) {
 	data, err := os.ReadFile(indexPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "frontend index.html not found")
 		return
 	}
+	s.serveIndexBytes(w, r, data)
+}
+
+func (s *Server) serveIndexBytes(w http.ResponseWriter, r *http.Request, data []byte) {
 	if isAllowedHost(r.Host) && !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 		s.setSessionCookie(w)
 	}
