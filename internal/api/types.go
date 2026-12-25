@@ -14,14 +14,18 @@ import (
 )
 
 type HealthResponse struct {
-	OK              bool   `json:"ok"`
-	MihomoConnected bool   `json:"mihomo_connected"`
-	DBPath          string `json:"db_path"`
-	UptimeS         int64  `json:"uptime_s"`
-	SampleCount     int64  `json:"sample_count"`
-	Version         string `json:"version"`
-	CurrentUpBps    int64  `json:"current_up_bps"`
-	CurrentDownBps  int64  `json:"current_down_bps"`
+	OK                      bool   `json:"ok"`
+	MihomoConnected         bool   `json:"mihomo_connected"`
+	DBPath                  string `json:"db_path"`
+	UptimeS                 int64  `json:"uptime_s"`
+	SampleCount             int64  `json:"sample_count"`
+	Version                 string `json:"version"`
+	CurrentUpBps            int64  `json:"current_up_bps"`
+	CurrentDownBps          int64  `json:"current_down_bps"`
+	CollectorDroppedBatches int64  `json:"collector_dropped_batches"`
+	CollectorDroppedRows    int64  `json:"collector_dropped_rows"`
+	LogDroppedCount         uint64 `json:"log_dropped_count"`
+	EventBusDropped         uint64 `json:"event_bus_dropped"`
 }
 
 type ChainSummary struct {
@@ -545,13 +549,33 @@ type SetModeResponse struct {
 }
 
 type RuleEntry struct {
-	Index       int    `json:"index"`
-	Type        string `json:"type"`
-	Payload     string `json:"payload"`
-	Proxy       string `json:"proxy"`
-	Size        int    `json:"size,omitempty"`
-	HitCount    int    `json:"hit_count"`
-	SourceLayer string `json:"source_layer,omitempty"` // "global" | "profile_override" | "managed_ruleset" | "managed_patch" | "profile_base"
+	Index           int    `json:"index"`
+	Type            string `json:"type"`
+	Payload         string `json:"payload"`
+	Proxy           string `json:"proxy"`
+	Size            int    `json:"size,omitempty"`
+	HitCount        int    `json:"hit_count"`
+	SourceLayer     string `json:"source_layer,omitempty"` // "global" | "profile_override" | "managed_ruleset" | "managed_patch" | "profile_base"
+	NativeHitCount  *int64 `json:"native_hit_count,omitempty"`
+	NativeMissCount *int64 `json:"native_miss_count,omitempty"`
+	HitAt           string `json:"hit_at,omitempty"`
+	MissAt          string `json:"miss_at,omitempty"`
+}
+
+type RefreshRuleProviderResponse struct {
+	OK   bool   `json:"ok"`
+	Name string `json:"name"`
+}
+
+type FlushCacheRequest struct {
+	Target string `json:"target"` // "dns" | "fakeip" | "all" (default)
+}
+
+type FlushCacheResponse struct {
+	OK      bool     `json:"ok"`
+	Target  string   `json:"target"`
+	Flushed []string `json:"flushed"`
+	Error   string   `json:"error,omitempty"`
 }
 
 type ManagedModuleInfo struct {

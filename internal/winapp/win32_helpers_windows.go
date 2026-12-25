@@ -18,10 +18,12 @@ var (
 	procIsIconic                 = modUser32.NewProc("IsIconic")
 	procGetClientRect            = modUser32.NewProc("GetClientRect")
 	procGetWindowRect            = modUser32.NewProc("GetWindowRect")
+	procGetWindowPlacement       = modUser32.NewProc("GetWindowPlacement")
 	procSetWindowPos             = modUser32.NewProc("SetWindowPos")
 	procReleaseCapture           = modUser32.NewProc("ReleaseCapture")
 	procSendMessageW             = modUser32.NewProc("SendMessageW")
 	procMonitorFromWindow        = modUser32.NewProc("MonitorFromWindow")
+	procMonitorFromRect          = modUser32.NewProc("MonitorFromRect")
 	procGetMonitorInfoW          = modUser32.NewProc("GetMonitorInfoW")
 	procGetDpiForWindow          = modUser32.NewProc("GetDpiForWindow")
 	procLoadCursorW              = modUser32.NewProc("LoadCursorW")
@@ -52,11 +54,12 @@ const (
 	wmNCLButtonDown = 0x00A1
 	wmDPIChanged    = 0x02E0
 
-	wmAppShow     = wmApp + 10
-	wmAppDestroy  = wmApp + 11
-	wmAppNavigate = wmApp + 12
-	wmAppNCAction = wmApp + 13
-	wmAppRecreate = wmApp + 14
+	wmAppShow          = wmApp + 10
+	wmAppDestroy       = wmApp + 11
+	wmAppNavigate      = wmApp + 12
+	wmAppNCAction      = wmApp + 13
+	wmAppRecreate      = wmApp + 14
+	wmAppProcessFailed = wmApp + 15
 
 	sizeMinimized = 1
 

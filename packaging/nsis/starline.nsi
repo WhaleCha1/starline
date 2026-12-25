@@ -127,19 +127,12 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Register and start privileged helper service (best-effort; do not leave broken install)
-  DetailPrint "正在注册 Windows 服务 ${SVC_NAME}..."
-  nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install'
+  ; Register (or upgrade existing) and start privileged helper service (best-effort; do not leave broken install)
+  DetailPrint "正在注册并启动 Windows 服务 ${SVC_NAME}..."
+  nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall'
   Pop $0
   ${If} $0 != 0
-    DetailPrint "提示：${SVC_EXE} install 返回退出码 $0，可在安装后通过管理员命令行重试。"
-  ${Else}
-    DetailPrint "正在启动 Windows 服务 ${SVC_NAME}..."
-    nsExec::ExecToLog 'sc.exe start ${SVC_NAME}'
-    Pop $1
-    ${If} $1 != 0
-      DetailPrint "提示：sc.exe start ${SVC_NAME} 返回退出码 $1（若服务已在运行或未配置内核可忽略）。"
-    ${EndIf}
+    DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
   ${EndIf}
 
   ; Start Menu shortcuts
@@ -168,7 +161,7 @@ Section "桌面快捷方式" SEC_DESKTOP
 SectionEnd
 
 Section /o "开机自动启动（当前用户）" SEC_AUTOSTART
-  WriteRegStr HKCU "${AUTOSTART_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
+  WriteRegStr HKCU "${AUTOSTART_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --silent'
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

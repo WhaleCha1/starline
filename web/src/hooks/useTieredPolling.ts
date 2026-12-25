@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { api } from '../api';
+import { EventStream, api, type DomainEvent } from '../api';
 import type {
   ActiveConnection,
   HealthResponse,
@@ -26,6 +26,22 @@ const POLL_INTERVAL_MS: Record<PollTier, number> = {
   fast: 3_000,
   medium: 8_000,
   slow: 25_000,
+};
+
+const EVENT_DEBOUNCE_MS = 150;
+
+const EVENT_TIER_MAP: Record<DomainEvent['type'], readonly PollTier[]> = {
+  snapshot: ['fast', 'medium', 'slow'],
+  kernel_state: ['fast', 'medium', 'slow'],
+  routing_mode: ['medium', 'slow'],
+  sysproxy_state: ['medium'],
+  service_state: ['slow'],
+  profile_changed: ['medium', 'slow'],
+  config_reloaded: ['medium', 'slow'],
+  proxy_switched: ['fast', 'medium'],
+  recovery: ['fast', 'medium'],
+  probe_finished: ['slow'],
+  health: ['fast'],
 };
 
 const TIER_ORDER: readonly PollTier[] = ['fast', 'medium', 'slow'];
@@ -274,25 +290,75 @@ export function useTieredPolling(): TieredPollingState {
 
     refreshAllRef.current = runAll;
 
+    const eventDebounceTimers: Record<PollTier, number | null> = {
+      fast: null,
+      medium: null,
+      slow: null,
+    };
+
+    const clearEventTimers = () => {
+      for (const tier of TIER_ORDER) {
+        if (eventDebounceTimers[tier] !== null) {
+          window.clearTimeout(eventDebounceTimers[tier]!);
+          eventDebounceTimers[tier] = null;
+        }
+      }
+    };
+
+    const scheduleTierRefresh = (tierList: readonly PollTier[]) => {
+      if (cancelled || isHidden()) return;
+      for (const tier of tierList) {
+        if (eventDebounceTimers[tier] !== null) {
+          window.clearTimeout(eventDebounceTimers[tier]!);
+        }
+        eventDebounceTimers[tier] = window.setTimeout(() => {
+          eventDebounceTimers[tier] = null;
+          if (!cancelled && !isHidden()) {
+            void runTier(tier, false);
+          }
+        }, EVENT_DEBOUNCE_MS);
+      }
+    };
+
+    const eventStream = new EventStream({
+      onEvent: (ev) => {
+        const mapped = EVENT_TIER_MAP[ev.type];
+        if (mapped) {
+          scheduleTierRefresh(mapped);
+        }
+      },
+      onDropped: () => {
+        scheduleTierRefresh(TIER_ORDER);
+      },
+    });
+
     const onVisibilityChange = () => {
       if (cancelled) return;
       if (isHidden()) {
+        clearEventTimers();
+        eventStream.close();
         for (const tier of TIER_ORDER) {
           clearTimer(tier);
         }
       } else {
-        // Single-flight catchup refresh when returning to foreground
+        // Single-flight catchup refresh + resume live SSE stream on return to foreground
+        eventStream.start();
         runAll(false);
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
+    if (!isHidden()) {
+      eventStream.start();
+    }
     runAll(false);
 
     return () => {
       cancelled = true;
       refreshAllRef.current = null;
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      clearEventTimers();
+      eventStream.close();
       for (const tier of TIER_ORDER) {
         const state = tiers[tier];
         state.gen += 1;

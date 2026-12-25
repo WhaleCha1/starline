@@ -16,7 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"starline/internal/apply"
 	"starline/internal/compiler"
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/netguard"
 	"starline/internal/nodes"
@@ -310,54 +312,43 @@ func (s *Server) compileAndApplyProfile(ctx context.Context, rec store.ProfileRe
 		FilteredCount: compiled.FilteredCount,
 	}
 
-	if s.kernel != nil && s.kernel.Capabilities().ReloadConfig {
-		cfgDir := s.resolveConfigDir()
-		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-			return resp, http.StatusInternalServerError, fmt.Errorf("create config dir: %w", err)
-		}
-		tmpFile, err := os.CreateTemp(cfgDir, ".compile-*.yaml")
-		if err != nil {
-			return resp, http.StatusInternalServerError, fmt.Errorf("create temp compiled yaml: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		defer func() { _ = os.Remove(tmpPath) }()
-		if _, err := tmpFile.Write(compiled.YAML); err != nil {
-			_ = tmpFile.Close()
-			return resp, http.StatusInternalServerError, fmt.Errorf("write temp compiled yaml: %w", err)
-		}
-		if err := tmpFile.Chmod(0o600); err != nil {
-			_ = tmpFile.Close()
-			return resp, http.StatusInternalServerError, err
-		}
-		if err := tmpFile.Close(); err != nil {
-			return resp, http.StatusInternalServerError, err
-		}
-
-		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
-			var portErr kernel.ErrPortInUse
-			if errors.As(err, &portErr) {
-				resp.OK = false
-				resp.ReloadError = err.Error()
-				return resp, http.StatusConflict, portErr
+	var commitErr error
+	res, err := s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
+		ProfileID: rec.ID,
+		YAML:      compiled.YAML,
+		ConfigDir: s.resolveConfigDir(),
+		Kernel:    s.kernel,
+		Commit: func(ctx context.Context) error {
+			commitErr = s.store.SetActiveProfile(ctx, rec.ID)
+			return commitErr
+		},
+		OnApplied: func(ctx context.Context, res apply.Result) {
+			if res.Reloaded {
+				s.refreshCollectorsFromKernel(ctx)
 			}
-			resp.OK = false
-			resp.ReloadError = redact.Text(err.Error())
-			return resp, http.StatusUnprocessableEntity, err
+			s.invalidateAllProfileMeta()
+			s.publishEvent(events.TypeProfileChanged, map[string]any{
+				"profile_id": rec.ID,
+				"name":       rec.Name,
+				"action":     "activate",
+				"reloaded":   res.Reloaded,
+			})
+		},
+	})
+	resp.Reloaded = res.Reloaded
+	resp.ActiveConfigPath = res.ActiveConfigPath
+	resp.ReloadError = res.ReloadError
+	if err != nil {
+		resp.OK = false
+		if commitErr != nil {
+			return resp, http.StatusInternalServerError, err
 		}
-		resp.Reloaded = true
-		resp.ActiveConfigPath = s.kernel.ActiveConfigPath()
-		s.refreshCollectorsFromKernel(ctx)
-	} else {
-		resp.Reloaded = false
-		if s.kernel != nil {
-			resp.ReloadError = "current kernel adapter does not support config reload"
+		var portErr kernel.ErrPortInUse
+		if errors.As(err, &portErr) {
+			return resp, http.StatusConflict, portErr
 		}
+		return resp, http.StatusUnprocessableEntity, err
 	}
-
-	if err := s.store.SetActiveProfile(ctx, rec.ID); err != nil {
-		return resp, http.StatusInternalServerError, err
-	}
-	s.invalidateAllProfileMeta()
 	return resp, http.StatusOK, nil
 }
 
@@ -690,6 +681,7 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileMeta(rec.ID)
+	s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "create"})
 	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.create", rec.ID, nil, map[string]any{"name": dto.Name, "kind": dto.Kind, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusCreated, dto)
@@ -760,6 +752,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileMeta(rec.ID)
+	s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "update"})
 	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.update", rec.ID, nil, map[string]any{"name": dto.Name, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusOK, dto)
@@ -779,6 +772,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileMeta(rec.ID)
+	s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "delete"})
 	s.writeAudit(ctx, r, "profile.delete", rec.ID, map[string]any{"name": rec.Name}, map[string]any{"deleted": true}, "ok", started, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": rec.ID})
 }
@@ -786,8 +780,8 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 // POST /api/profiles/{id}/activate
 func (s *Server) handleActivateProfile(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
 	if !ok {
@@ -850,6 +844,18 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to encrypt fetched YAML: "+encErr.Error())
 			return
 		}
+		s.apply.Lock()
+		latest, lerr := s.store.GetProfile(ctx, rec.ID)
+		if lerr != nil {
+			s.apply.Unlock()
+			if errors.Is(lerr, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "profile not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, lerr.Error())
+			return
+		}
+		rec = latest
 		rec.ContentYAMLEnc = encBody
 		rec.ETag = fres.ETag
 		rec.LastUpdatedAt = fres.FetchedAt
@@ -863,6 +869,7 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			rec.ExpireAt = fres.Userinfo.ExpireAt
 		}
 		if err := s.store.UpsertProfile(ctx, rec); err != nil {
+			s.apply.Unlock()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -874,7 +881,10 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			if actErr != nil {
 				resp.ReloadError = redact.Text(actErr.Error())
 			}
+		} else {
+			s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "refresh"})
 		}
+		s.apply.Unlock()
 	}
 	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": resp.NotModified, "reloaded": resp.Reloaded}, "ok", started, "")
@@ -950,7 +960,9 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 		LastUpdatedAt:  time.Now().UTC(),
 	}
 	ctx := r.Context()
+	s.apply.Lock()
 	if err := s.store.UpsertProfile(ctx, rec); err != nil {
+		s.apply.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -972,7 +984,10 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 				resp.Warnings = append(resp.Warnings, actResp.Warnings...)
 			}
 		}
+	} else {
+		s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "import"})
 	}
+	s.apply.Unlock()
 	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.import_clash", rec.ID, nil, map[string]any{
 		"name":                    rec.Name,
@@ -1007,8 +1022,8 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
 	if !ok {

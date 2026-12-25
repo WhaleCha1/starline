@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"starline/internal/apply"
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
 	"starline/internal/store"
@@ -465,6 +467,9 @@ func (s *Server) pushActiveConfigToKernel(ctx context.Context) error {
 	if s.kernel == nil || s.kernel.Mode() == "external" || !s.kernel.Capabilities().ManageLifecycle {
 		return nil
 	}
+	s.apply.Lock()
+	defer s.apply.Unlock()
+
 	rec, found, err := s.findActiveProfile(ctx)
 	if err != nil || !found || len(rec.ContentYAMLEnc) == 0 {
 		return err
@@ -492,6 +497,7 @@ func (s *Server) pushActiveConfigToKernel(ctx context.Context) error {
 			if err := s.kernel.ReloadConfig(ctx, activePath); err != nil {
 				return err
 			}
+			s.publishEvent(events.TypeConfigReloaded, map[string]any{"profile_id": rec.ID, "reloaded": true})
 		} else {
 			if err := s.kernel.Start(ctx); err != nil {
 				return err
@@ -499,29 +505,15 @@ func (s *Server) pushActiveConfigToKernel(ctx context.Context) error {
 		}
 	} else {
 		cfgDir := filepath.Dir(activePath)
-		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-			return err
-		}
-		tmpFile, err := os.CreateTemp(cfgDir, ".autostart-*.yaml")
+		tmpPath, err := apply.WriteTempYAML(cfgDir, ".autostart-*.yaml", compiled.YAML)
 		if err != nil {
 			return err
 		}
-		tmpPath := tmpFile.Name()
 		defer func() { _ = os.Remove(tmpPath) }()
-		if _, err := tmpFile.Write(compiled.YAML); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Chmod(0o600); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Close(); err != nil {
-			return err
-		}
 		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
 			return err
 		}
+		s.publishEvent(events.TypeConfigReloaded, map[string]any{"profile_id": rec.ID, "reloaded": true})
 		if st.State != kernel.StateRunning && st.State != kernel.StateStarting {
 			if err := s.kernel.Start(ctx); err != nil {
 				return err
@@ -644,6 +636,9 @@ func (s *Server) ReloadActiveProfile(ctx context.Context, profileID string) erro
 	if s.store == nil {
 		return errors.New("store not configured")
 	}
+	s.apply.Lock()
+	defer s.apply.Unlock()
+
 	rec, err := s.store.GetProfile(ctx, profileID)
 	if err != nil {
 		return err

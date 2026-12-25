@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   flexRender,
   getCoreRowModel,
@@ -7,8 +7,12 @@ import {
   type ColumnDef,
   type SortingState,
 } from '@tanstack/react-table';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react';
 import { cn } from '../../lib/format';
+
+const VIRTUALIZE_THRESHOLD = 40;
+const DEFAULT_ESTIMATED_ROW_HEIGHT = 36;
 
 export interface DataTableProps<TData> {
   data: TData[];
@@ -50,6 +54,7 @@ export function DataTable<TData>({
   className,
 }: DataTableProps<TData>) {
   const [sorting, setSorting] = useState<SortingState>(initialSorting);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const table = useReactTable({
     data,
@@ -60,6 +65,35 @@ export function DataTable<TData>({
     getSortedRowModel: getSortedRowModel(),
     getRowId,
   });
+
+  const rows = table.getRowModel().rows;
+  const shouldVirtualize = rows.length > VIRTUALIZE_THRESHOLD;
+
+  const estimateRowHeight = useMemo(() => {
+    if (typeof window === 'undefined' || !scrollRef.current) {
+      return DEFAULT_ESTIMATED_ROW_HEIGHT;
+    }
+    const raw = window.getComputedStyle(scrollRef.current).getPropertyValue('--density-row-h').trim();
+    const parsed = Number.parseFloat(raw);
+    return Number.isFinite(parsed) && parsed >= 20 ? parsed : DEFAULT_ESTIMATED_ROW_HEIGHT;
+  }, [shouldVirtualize, rows.length]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? rows.length : 0,
+    getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => rows[index]?.id ?? index,
+    estimateSize: () => estimateRowHeight,
+    overscan: 12,
+  });
+
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
+  const totalSize = shouldVirtualize ? rowVirtualizer.getTotalSize() : 0;
+  const paddingTop =
+    shouldVirtualize && virtualItems.length > 0 ? virtualItems[0].start : 0;
+  const paddingBottom =
+    shouldVirtualize && virtualItems.length > 0
+      ? Math.max(0, totalSize - virtualItems[virtualItems.length - 1].end)
+      : 0;
 
   if (error) {
     return (
@@ -120,8 +154,16 @@ export function DataTable<TData>({
     );
   }
 
+  const visibleColCount = Math.max(1, table.getVisibleLeafColumns().length);
+  const renderRows = shouldVirtualize
+    ? virtualItems.length > 0
+      ? virtualItems.map((vi) => rows[vi.index]).filter(Boolean)
+      : rows.slice(0, 20)
+    : rows;
+
   return (
     <div
+      ref={scrollRef}
       className={cn(
         'overflow-auto overscroll-contain rounded-lg bg-sunken',
         maxHeightClass,
@@ -183,7 +225,12 @@ export function DataTable<TData>({
           ))}
         </thead>
         <tbody className="divide-y divide-line-subtle">
-          {table.getRowModel().rows.map((row) => {
+          {shouldVirtualize && paddingTop > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={visibleColCount} style={{ height: paddingTop, padding: 0, border: 0 }} />
+            </tr>
+          )}
+          {renderRows.map((row) => {
             const isSelected = selectedRowId !== undefined && row.id === selectedRowId;
             return (
               <tr
@@ -221,6 +268,11 @@ export function DataTable<TData>({
               </tr>
             );
           })}
+          {shouldVirtualize && paddingBottom > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={visibleColCount} style={{ height: paddingBottom, padding: 0, border: 0 }} />
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

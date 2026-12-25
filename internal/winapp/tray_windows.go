@@ -323,7 +323,7 @@ func NewTray(tooltip string, cb TrayCallbacks) *Tray {
 // NewTrayWithConfig creates a new Tray controller with full lifecycle callbacks.
 func NewTrayWithConfig(tooltip string, cfg TrayConfig) *Tray {
 	if tooltip == "" {
-		tooltip = "starline — Clash / Mihomo 观测工作台"
+		tooltip = "Starline — 网络路由工作台"
 	}
 	return &Tray{
 		cfg:     cfg,

@@ -987,28 +987,13 @@ func (r *execProcessRunner) Start(ctx context.Context, exePath, runDir, cfgPath,
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(exePath, "-d", runDir, "-f", cfgPath)
-	cmd.Dir = runDir
-	if env := buildKernelEnv(os.Environ(), os.LookupEnv); env != nil {
-		cmd.Env = env
-	}
-	configureHiddenProc(cmd)
-
-	if err := cmd.Start(); err != nil {
+	env := buildKernelEnv(os.Environ(), os.LookupEnv)
+	proc, err := startSuspendedKernelProcess(exePath, runDir, []string{"-d", runDir, "-f", cfgPath}, env, job)
+	if err != nil {
 		_ = job.close()
 		return nil, fmt.Errorf("spawn mihomo: %w", err)
 	}
-	if err := job.attach(cmd.Process.Pid); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = job.close()
-		return nil, fmt.Errorf("attach job object: %w", err)
-	}
-
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
+	waitDone := proc.Wait()
 
 	client := mihomo.NewClient(ctrlURL, secret)
 	readyCtx, cancel := context.WithTimeout(ctx, defaultReadyTimeout)
@@ -1017,7 +1002,7 @@ func (r *execProcessRunner) Start(ctx context.Context, exePath, runDir, cfgPath,
 	ver, err := waitReady(readyCtx, client, waitDone, secret)
 	if err != nil {
 		_ = job.close()
-		_ = cmd.Process.Kill()
+		_ = proc.Kill()
 		select {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
@@ -1026,7 +1011,7 @@ func (r *execProcessRunner) Start(ctx context.Context, exePath, runDir, cfgPath,
 	}
 
 	return &execKernelProcess{
-		cmd:      cmd,
+		proc:     proc,
 		job:      job,
 		client:   client,
 		secret:   secret,
@@ -1062,19 +1047,19 @@ func waitReady(ctx context.Context, client *mihomo.Client, waitDone <-chan error
 }
 
 type execKernelProcess struct {
-	cmd      *exec.Cmd
+	proc     *spawnedProcess
 	job      *svcJobObject
 	client   *mihomo.Client
 	secret   string
-	waitDone chan error
+	waitDone <-chan error
 	version  string
 	meta     bool
 	stopOnce sync.Once
 }
 
 func (p *execKernelProcess) PID() int {
-	if p.cmd != nil && p.cmd.Process != nil {
-		return p.cmd.Process.Pid
+	if p.proc != nil {
+		return p.proc.PID()
 	}
 	return 0
 }
@@ -1096,8 +1081,8 @@ func (p *execKernelProcess) Stop(ctx context.Context) error {
 		if p.job != nil {
 			_ = p.job.close()
 		}
-		if p.cmd != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+		if p.proc != nil {
+			_ = p.proc.Kill()
 		}
 		select {
 		case <-p.waitDone:

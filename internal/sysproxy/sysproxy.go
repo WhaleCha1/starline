@@ -371,13 +371,42 @@ func (m *Manager) readState() (stateSnapshot, bool, error) {
 	var snap stateSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		quarantinePath := fmt.Sprintf("%s.corrupt-%d", path, m.now().UTC().Unix())
-		if renErr := os.Rename(path, quarantinePath); renErr != nil {
+		if renErr := renameWithRetry(path, quarantinePath); renErr != nil {
 			return stateSnapshot{}, false, fmt.Errorf("parse sysproxy state file: %w (quarantine rename to %s failed: %v)", err, quarantinePath, renErr)
 		}
 		log.Printf("sysproxy: quarantined corrupt state file %s to %s: %v", path, quarantinePath, err)
 		return stateSnapshot{}, false, nil
 	}
 	return snap, true, nil
+}
+
+// renameBackoffs sleeps 200ms total across 5 rename attempts to ride out brief Windows AV locks.
+var renameBackoffs = []time.Duration{
+	15 * time.Millisecond,
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	95 * time.Millisecond,
+}
+
+func renameWithRetry(oldPath, newPath string) error {
+	return renameWithRetryImpl(os.Rename, time.Sleep, isTransientRenameErr, oldPath, newPath)
+}
+
+func renameWithRetryImpl(
+	renameFn func(string, string) error,
+	sleepFn func(time.Duration),
+	retryable func(error) bool,
+	oldPath, newPath string,
+) error {
+	var err error
+	for attempt := 0; attempt <= len(renameBackoffs); attempt++ {
+		err = renameFn(oldPath, newPath)
+		if err == nil || attempt == len(renameBackoffs) || !retryable(err) {
+			return err
+		}
+		sleepFn(renameBackoffs[attempt])
+	}
+	return err
 }
 
 func (m *Manager) writeStateAtomic(snap stateSnapshot) error {
@@ -423,7 +452,7 @@ func (m *Manager) writeStateAtomic(snap stateSnapshot) error {
 		return fmt.Errorf("close temp state file: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameWithRetry(tmpPath, path); err != nil {
 		return fmt.Errorf("rename state file: %w", err)
 	}
 	cleanup = false

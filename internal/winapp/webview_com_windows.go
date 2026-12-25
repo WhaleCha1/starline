@@ -209,6 +209,18 @@ func (w *wvWebView2) release() {
 	}
 }
 
+func (w *wvWebView2) addProcessFailed(h *wvProcessFailedHandler, token *wvEventToken) error {
+	hr, _, _ := w.vtbl.addProcessFailed.Call(
+		uintptr(unsafe.Pointer(w)),
+		uintptr(unsafe.Pointer(h)),
+		uintptr(unsafe.Pointer(token)),
+	)
+	if int32(hr) < 0 {
+		return syscall.Errno(hr)
+	}
+	return nil
+}
+
 func (w *wvWebView2) addWebMessageReceived(h *wvMessageHandler, token *wvEventToken) error {
 	hr, _, _ := w.vtbl.addWebMessageReceived.Call(
 		uintptr(unsafe.Pointer(w)),
@@ -320,6 +332,30 @@ func (a *wvNewWindowArgs) putHandled(handled bool) {
 	a.vtbl.putHandled.Call(uintptr(unsafe.Pointer(a)), v)
 }
 
+type wvProcessFailedArgsVtbl struct {
+	comUnknownVtbl
+	getProcessFailedKind edge.ComProc
+}
+
+type wvProcessFailedArgs struct {
+	vtbl *wvProcessFailedArgsVtbl
+}
+
+func (a *wvProcessFailedArgs) getProcessFailedKind() (uint32, error) {
+	kind := ^uint32(0)
+	hr, _, _ := a.vtbl.getProcessFailedKind.Call(
+		uintptr(unsafe.Pointer(a)),
+		uintptr(unsafe.Pointer(&kind)),
+	)
+	if int32(hr) < 0 {
+		return 0, syscall.Errno(hr)
+	}
+	if kind == ^uint32(0) {
+		return 0, fmt.Errorf("unknown process failed kind")
+	}
+	return kind, nil
+}
+
 // --- COM Callback Handlers ---
 
 type wvControllerCompletedVtbl struct {
@@ -353,6 +389,16 @@ type wvNewWindowHandler struct {
 	win  *nativeWindow
 }
 
+type wvProcessFailedHandlerVtbl struct {
+	comUnknownVtbl
+	invoke edge.ComProc
+}
+
+type wvProcessFailedHandler struct {
+	vtbl *wvProcessFailedHandlerVtbl
+	win  *nativeWindow
+}
+
 type wvEnvHandler struct {
 	win *nativeWindow
 	gen uintptr
@@ -377,6 +423,7 @@ var (
 	wvControllerCompletedFn wvControllerCompletedVtbl
 	wvMessageHandlerFn      wvMessageHandlerVtbl
 	wvNewWindowHandlerFn    wvNewWindowHandlerVtbl
+	wvProcessFailedFn       wvProcessFailedHandlerVtbl
 	mainWndProcPtr          uintptr
 )
 
@@ -416,6 +463,15 @@ func initComCallbacks() {
 			invoke: edge.NewComProc(func(this *wvNewWindowHandler, _ *wvWebView2, args *wvNewWindowArgs) uintptr {
 				if this != nil && this.win != nil {
 					this.win.onNewWindowRequested(args)
+				}
+				return 0
+			}),
+		}
+		wvProcessFailedFn = wvProcessFailedHandlerVtbl{
+			comUnknownVtbl: comUnknownVtbl{queryNoInterface, refOne, refOne},
+			invoke: edge.NewComProc(func(this *wvProcessFailedHandler, _ *wvWebView2, args *wvProcessFailedArgs) uintptr {
+				if this != nil && this.win != nil {
+					this.win.onProcessFailed(args)
 				}
 				return 0
 			}),

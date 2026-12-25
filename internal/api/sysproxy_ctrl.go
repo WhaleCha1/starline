@@ -11,6 +11,7 @@ import (
 	"starline/internal/assets"
 	"starline/internal/config"
 	"starline/internal/diagbundle"
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
 	"starline/internal/sysproxy"
@@ -143,6 +144,12 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 		Status:         st,
 		ExpectedServer: s.expectedProxyServer(),
 	}
+	s.publishEvent(events.TypeSysProxyState, map[string]any{
+		"action":  action,
+		"enabled": st.Enabled,
+		"dirty":   st.Dirty,
+		"server":  st.Server,
+	})
 	s.writeAudit(ctx, r, "sysproxy."+action, action, nil, map[string]any{"enabled": st.Enabled, "dirty": st.Dirty}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }

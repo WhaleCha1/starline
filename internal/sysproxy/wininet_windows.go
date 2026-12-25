@@ -5,6 +5,7 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -138,4 +139,13 @@ func (windowsBackend) Notify() error {
 		return fmt.Errorf("InternetSetOptionW(REFRESH) failed: %w", err)
 	}
 	return nil
+}
+
+// isTransientRenameErr reports Windows sharing/access lock errors commonly
+// raised briefly by antivirus or indexer scans during atomic state replacement.
+func isTransientRenameErr(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, os.ErrPermission)
 }

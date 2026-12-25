@@ -28,6 +28,7 @@ type trayWiring struct {
 	sysProxyMgr         *sysproxy.Manager
 	st                  *store.Store
 	logMgr              *logging.Manager
+	coord               *RuntimeCoordinator
 	currentMode         *atomic.Value
 	safeDisableSysProxy func()
 	runExitCleanup      func(time.Duration)
@@ -36,6 +37,28 @@ type trayWiring struct {
 	spawnBG             func(func()) bool
 	stop                context.CancelFunc
 	refreshCh           chan struct{}
+}
+
+func (w trayWiring) routingMode() string {
+	if w.coord != nil {
+		return w.coord.RoutingMode()
+	}
+	if w.currentMode != nil {
+		if v, ok := w.currentMode.Load().(string); ok && v != "" {
+			return v
+		}
+	}
+	return "rule"
+}
+
+func (w trayWiring) setRoutingMode(mode string) {
+	if w.coord != nil {
+		w.coord.SetRoutingMode(mode)
+		return
+	}
+	if w.currentMode != nil {
+		w.currentMode.Store(mode)
+	}
 }
 
 func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
@@ -92,7 +115,7 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 			}
 			mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			prev, _ := w.currentMode.Load().(string)
+			prev := w.routingMode()
 			start := time.Now()
 			err := mc.PatchMode(mctx, mode)
 			result := "ok"
@@ -102,20 +125,23 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 				errMsg = redact.Text(err.Error())
 				w.logMgr.Warn("system", fmt.Sprintf("tray switch mode to %s failed: %s", mode, errMsg))
 			} else {
-				w.currentMode.Store(mode)
+				w.setRoutingMode(mode)
+				notifyTrayRefresh(w.refreshCh)
 				w.logMgr.Info("system", fmt.Sprintf("tray switched mode: %s -> %s", prev, mode))
 			}
-			_, _ = w.st.InsertControlAudit(context.Background(), store.ControlAuditRecord{
-				TS:         time.Now().UTC(),
-				Actor:      "ui",
-				Action:     "tray_set_mode",
-				Target:     mode,
-				BeforeJSON: fmt.Sprintf(`{"mode":%q}`, prev),
-				AfterJSON:  fmt.Sprintf(`{"mode":%q}`, mode),
-				Result:     result,
-				ElapsedMS:  time.Since(start).Milliseconds(),
-				ErrorMsg:   errMsg,
-			})
+			if w.st != nil {
+				_, _ = w.st.InsertControlAudit(context.Background(), store.ControlAuditRecord{
+					TS:         time.Now().UTC(),
+					Actor:      "ui",
+					Action:     "tray_set_mode",
+					Target:     mode,
+					BeforeJSON: fmt.Sprintf(`{"mode":%q}`, prev),
+					AfterJSON:  fmt.Sprintf(`{"mode":%q}`, mode),
+					Result:     result,
+					ElapsedMS:  time.Since(start).Milliseconds(),
+					ErrorMsg:   errMsg,
+				})
+			}
 		},
 		OnHealthCheck: func() {
 			hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -129,11 +155,12 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 				return
 			}
 			// status.Mode is the kernel adapter mode (managed/service/external), not the routing mode.
+			routeMode := w.routingMode()
 			if updateTooltip != nil {
-				updateTooltip(fmt.Sprintf("starline — %s | Mihomo %s", status.Mode, status.Version))
+				updateTooltip(fmt.Sprintf("starline — %s (%s) | Mihomo %s", status.Mode, routeMode, status.Version))
 			}
 			notifyTrayRefresh(w.refreshCh)
-			w.logMgr.Info("system", fmt.Sprintf("tray health check: ok (kernel_mode=%s, version=%s)", status.Mode, status.Version))
+			w.logMgr.Info("system", fmt.Sprintf("tray health check: ok (kernel_mode=%s, routing_mode=%s, version=%s)", status.Mode, routeMode, status.Version))
 		},
 		OnOpenLogs: func() {
 			if err := winapp.OpenFolder(w.logDir); err != nil {
@@ -141,6 +168,10 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 			}
 		},
 		OnToggleSysProxy: func() {
+			if w.sysProxyMgr == nil {
+				w.logMgr.Warn("system", "tray sysproxy toggle ignored: manager not configured")
+				return
+			}
 			stProxy, err := w.sysProxyMgr.Status()
 			if err != nil {
 				w.logMgr.Warn("system", fmt.Sprintf("tray sysproxy status failed: %v", err))
@@ -152,6 +183,11 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 					return
 				}
 				w.logMgr.Info("system", "tray disabled system proxy")
+				if nextSt, stErr := w.sysProxyMgr.Status(); stErr == nil && w.coord != nil {
+					w.coord.PublishSysProxyState(nextSt)
+				} else {
+					notifyTrayRefresh(w.refreshCh)
+				}
 				return
 			}
 			mp := w.kernelMgr.MixedPort()
@@ -164,9 +200,20 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 				return
 			}
 			w.logMgr.Info("system", fmt.Sprintf("tray enabled system proxy (%s)", server))
+			if nextSt, stErr := w.sysProxyMgr.Status(); stErr == nil && w.coord != nil {
+				w.coord.PublishSysProxyState(nextSt)
+			} else {
+				notifyTrayRefresh(w.refreshCh)
+			}
 		},
 		OnResume: func() {
-			w.logMgr.Info("system", "system resumed from sleep; checking kernel status")
+			w.logMgr.Info("system", "system resumed from sleep; triggering recovery")
+			if w.coord != nil {
+				if ok, detail := w.coord.Recover(ctx, "resume"); !ok && detail != "" {
+					w.logMgr.Info("system", fmt.Sprintf("post-resume recovery skipped/failed: %s", detail))
+				}
+				return
+			}
 			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if status, err := w.kernelMgr.Status(rctx); err == nil {
@@ -195,14 +242,14 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 			w.stop()
 		},
 		CurrentMode: func() string {
-			if v, ok := w.currentMode.Load().(string); ok {
-				return v
-			}
-			return "rule"
+			return w.routingMode()
 		},
 		SysProxyEnabled: func() bool {
+			if w.sysProxyMgr == nil {
+				return false
+			}
 			stProxy, err := w.sysProxyMgr.Status()
-			return err == nil && stProxy.Enabled
+			return err == nil && stProxy.Enabled && stProxy.Dirty
 		},
 	}
 }
@@ -253,10 +300,7 @@ func syncTrayStateLoop(ctx context.Context, tray *winapp.Tray, w trayWiring, ref
 			nextTip = "Starline — 状态异常"
 		} else if st.Connected {
 			nextState = winapp.TrayStateOnline
-			mode := st.Mode
-			if mode == "" {
-				mode = "rule"
-			}
+			mode := w.routingMode()
 			nextTip = fmt.Sprintf("Starline — 运行中 (%s)", mode)
 		} else if st.State == kernel.StateDegraded || st.LastError != "" {
 			nextState = winapp.TrayStateWarn

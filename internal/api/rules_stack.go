@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,7 +14,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"starline/internal/apply"
 	"starline/internal/compiler"
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/nodes"
 	"starline/internal/redact"
@@ -242,35 +243,24 @@ func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPa
 
 	if s.kernel != nil && kernelRunning && s.kernel.Capabilities().ReloadConfig {
 		cfgDir := s.resolveConfigDir()
-		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-			return false, http.StatusInternalServerError, fmt.Errorf("create config dir: %w", err)
-		}
-		tmpFile, err := os.CreateTemp(cfgDir, tempPattern)
+		res, err := s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
+			YAML:      yamlBytes,
+			ConfigDir: cfgDir,
+			Kernel:    s.kernel,
+			OnApplied: func(ctx context.Context, res apply.Result) {
+				if res.Reloaded {
+					s.refreshCollectorsFromKernel(ctx)
+				}
+			},
+		})
 		if err != nil {
-			return false, http.StatusInternalServerError, fmt.Errorf("create temp compiled yaml: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		defer func() { _ = os.Remove(tmpPath) }()
-		if _, err := tmpFile.Write(yamlBytes); err != nil {
-			_ = tmpFile.Close()
-			return false, http.StatusInternalServerError, fmt.Errorf("write temp compiled yaml: %w", err)
-		}
-		if err := tmpFile.Chmod(0o600); err != nil {
-			_ = tmpFile.Close()
-			return false, http.StatusInternalServerError, err
-		}
-		if err := tmpFile.Close(); err != nil {
-			return false, http.StatusInternalServerError, err
-		}
-		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
 			var portErr kernel.ErrPortInUse
 			if errors.As(err, &portErr) {
 				return false, http.StatusConflict, portErr
 			}
 			return false, http.StatusUnprocessableEntity, err
 		}
-		s.refreshCollectorsFromKernel(ctx)
-		return true, http.StatusOK, nil
+		return res.Reloaded, http.StatusOK, nil
 	}
 
 	cfgDir := s.resolveConfigDir()
@@ -278,6 +268,7 @@ func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPa
 	if err := atomicWriteFile(activePath, yamlBytes, 0o600); err != nil {
 		return false, http.StatusInternalServerError, fmt.Errorf("failed to write active.yaml: %w", err)
 	}
+	s.publishEvent(events.TypeConfigReloaded, map[string]any{"reloaded": false})
 	return false, http.StatusOK, nil
 }
 
@@ -508,8 +499,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 	}
 
 	ctx := r.Context()
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	active, hasActive, err := s.findActiveProfile(ctx)
 	if err != nil {
@@ -689,8 +680,8 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	prevGlobal, err := s.store.GetGlobalRules(ctx)
 	if err != nil {
@@ -827,8 +818,8 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	var target store.ProfileRecord
 	if strings.TrimSpace(req.ProfileID) != "" {

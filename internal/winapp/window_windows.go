@@ -141,9 +141,12 @@ type nativeWindow struct {
 	inFlightCtrlHandlers map[*wvControllerCompletedHandler]struct{}
 	messageHandler       *wvMessageHandler
 	newWindowHandler     *wvNewWindowHandler
+	processFailedHandler *wvProcessFailedHandler
 
 	mu                sync.Mutex
 	userDataDir       string
+	statePath         string
+	restoreMaximized  bool
 	baseURL           string
 	currentURL        string
 	pendingURL        string
@@ -153,6 +156,7 @@ type nativeWindow struct {
 	recreateScheduled bool
 	lastDestroy       time.Time
 	lastTrimAt        time.Time
+	crashHistory      []time.Time
 	destroying        bool
 	initDone          bool
 	lastMaximized     bool
@@ -236,6 +240,7 @@ func OpenNativeWindow(targetURL, dataDir string) error {
 
 	win := &nativeWindow{
 		userDataDir:          userDataDir,
+		statePath:            windowStatePath(dataDir),
 		baseURL:              targetURL,
 		currentURL:           targetURL,
 		inFlightEnvHandlers:  map[*wvEnvHandler]struct{}{},
@@ -245,6 +250,7 @@ func OpenNativeWindow(targetURL, dataDir string) error {
 	}
 	win.messageHandler = &wvMessageHandler{vtbl: &wvMessageHandlerFn, win: win}
 	win.newWindowHandler = &wvNewWindowHandler{vtbl: &wvNewWindowHandlerFn, win: win}
+	win.processFailedHandler = &wvProcessFailedHandler{vtbl: &wvProcessFailedFn, win: win}
 
 	nativeWinMu.Lock()
 	if w := activeWin; w != nil && w.hwnd != 0 {
@@ -319,15 +325,7 @@ func ensureWebView2BrowserArgsEnv() {
 }
 
 func resolveWebView2DataDir(dataDir string) string {
-	base := strings.TrimSpace(dataDir)
-	if base == "" {
-		if lad := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); lad != "" {
-			base = filepath.Join(lad, "starline")
-		} else {
-			base = filepath.Join(os.TempDir(), "starline")
-		}
-	}
-	return filepath.Join(base, "webview2")
+	return filepath.Join(resolveAppDataDir(dataDir), "webview2")
 }
 
 func (w *nativeWindow) failInit(err error) {
@@ -434,7 +432,13 @@ func (w *nativeWindow) runLoop(userDataDir, initialURL string) {
 	}
 
 	applyDWMFrame(hwnd)
-	centerAndSizeWindow(hwnd)
+	if restored, maximized := restoreWindowState(hwnd, w.statePath); restored {
+		w.mu.Lock()
+		w.restoreMaximized = maximized
+		w.mu.Unlock()
+	} else {
+		centerAndSizeWindow(hwnd)
+	}
 
 	w.mu.Lock()
 	w.userDataDir = userDataDir
@@ -602,6 +606,9 @@ func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvContro
 	var token wvEventToken
 	_ = wv.addWebMessageReceived(w.messageHandler, &token)
 	_ = wv.addNewWindowRequested(w.newWindowHandler, &token)
+	if err := wv.addProcessFailed(w.processFailedHandler, &token); err != nil {
+		log.Printf("starline: failed to register WebView2 ProcessFailed handler: %v", err)
+	}
 	_ = edgeWV.AddScriptToExecuteOnDocumentCreated(nativeInitScript, nil)
 
 	w.syncBounds()
@@ -617,11 +624,19 @@ func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvContro
 	alreadyInit = w.initDone
 	w.initDone = true
 	aborted := w.destroying || w.wvHidden
+	showCmd := uintptr(swShow)
+	if !aborted && w.restoreMaximized {
+		showCmd = swMaximize
+		w.restoreMaximized = false
+	}
 	w.mu.Unlock()
 
 	if !aborted {
-		procShowWindow.Call(hwnd, swShow)
-		procSetForegroundWindow.Call(hwnd)
+		procShowWindow.Call(hwnd, showCmd)
+		if !alreadyInit {
+			procSetForegroundWindow.Call(hwnd)
+		}
+		notifyWindowVisibility(true)
 		w.pushWindowState(true)
 	}
 
@@ -736,6 +751,94 @@ func (w *nativeWindow) onNewWindowRequested(args *wvNewWindowArgs) {
 	}()
 }
 
+func (w *nativeWindow) onProcessFailed(args *wvProcessFailedArgs) {
+	kind := processFailedUnknownProcessExited
+	if args != nil {
+		if k, err := args.getProcessFailedKind(); err == nil {
+			kind = k
+		} else {
+			log.Printf("starline: WebView2 ProcessFailed kind query failed: %v", err)
+		}
+	}
+	log.Printf("starline: WebView2 process failed (kind=%d %s)", kind, ProcessFailedKindName(kind))
+
+	w.mu.Lock()
+	if w.destroying || w.wvHidden || w.hwnd == 0 {
+		w.mu.Unlock()
+		return
+	}
+	hwnd := w.hwnd
+	gen := w.wvGen
+	w.mu.Unlock()
+
+	// Defer teardown and rebuild outside the COM callback to avoid re-entrancy.
+	procPostMessageW.Call(hwnd, wmAppProcessFailed, uintptr(kind), gen)
+}
+
+func (w *nativeWindow) handleProcessFailed(kind uint32, gen uintptr) {
+	if DecideProcessFailedRecovery(kind) != ProcessFailedRebuild {
+		return
+	}
+	now := time.Now()
+	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 || w.wvHidden || gen != w.wvGen || w.wvState == wvStateSuspended || w.wvState == wvStateCreating {
+		w.mu.Unlock()
+		return
+	}
+	allow, updated, delay := RecordProcessFailedAttempt(w.crashHistory, now)
+	w.crashHistory = updated
+	w.wvGen++
+	nextGen := w.wvGen
+	w.wvState = wvStateSuspended
+	ctrl := w.controller
+	wv := w.webview
+	env := w.env
+	w.controller = nil
+	w.webview = nil
+	w.env = nil
+	w.envHandler = nil
+	w.controllerHandler = nil
+	w.hasSentState = false
+	w.recreateScheduled = allow
+	w.lastDestroy = now
+	hwnd := w.hwnd
+	baseURL := w.baseURL
+	w.mu.Unlock()
+
+	if wv != nil {
+		if src, err := wv.asEdge().GetSource(); err == nil && isAllowedBridgeOrigin(src, baseURL) {
+			w.mu.Lock()
+			if w.baseURL == baseURL {
+				w.currentURL = src
+			}
+			w.mu.Unlock()
+		}
+	}
+
+	releaseWebViewCOM(wv, ctrl, env)
+	if wv != nil || ctrl != nil || env != nil {
+		w.mu.Lock()
+		w.lastDestroy = time.Now()
+		w.mu.Unlock()
+	}
+
+	if !allow {
+		log.Printf("starline: WebView2 auto-recovery limit reached (%d failures in %s); waiting for manual reopen", WebView2ProcessFailedMaxRetries, WebView2ProcessFailedWindow)
+		return
+	}
+
+	log.Printf("starline: scheduling WebView2 rebuild in %s (attempt %d/%d)", delay, len(updated), WebView2ProcessFailedMaxRetries)
+	w.scheduleRecreate(hwnd, nextGen, delay)
+}
+
+func (w *nativeWindow) saveWindowState() {
+	w.mu.Lock()
+	hwnd := w.hwnd
+	statePath := w.statePath
+	w.mu.Unlock()
+	persistWindowState(hwnd, statePath)
+}
+
 func (w *nativeWindow) syncBounds() {
 	w.mu.Lock()
 	hwnd := w.hwnd
@@ -844,6 +947,7 @@ func (w *nativeWindow) suspendWebView() {
 	}
 
 	w.trimProcessWorkingSet()
+	notifyWindowVisibility(false)
 
 	if needInitialReady {
 		select {
@@ -999,6 +1103,9 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmClose:
+		if w != nil {
+			w.saveWindowState()
+		}
 		procShowWindow.Call(hwnd, swHide)
 		if w != nil {
 			w.suspendWebView()
@@ -1012,6 +1119,7 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			procShowWindow.Call(hwnd, swShow)
 		}
 		procSetForegroundWindow.Call(hwnd)
+		notifyWindowVisibility(true)
 		if w != nil {
 			w.ensureWebViewActive()
 		}
@@ -1020,6 +1128,12 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	case wmAppRecreate:
 		if w != nil {
 			w.handleRecreateMessage(wParam)
+		}
+		return 0
+
+	case wmAppProcessFailed:
+		if w != nil {
+			w.handleProcessFailed(uint32(wParam), lParam)
 		}
 		return 0
 
@@ -1044,8 +1158,13 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	case wmAppDestroy:
 		if w != nil {
 			w.mu.Lock()
+			hidden := w.wvHidden
 			w.destroying = true
 			w.mu.Unlock()
+			// Hidden windows already persisted their pre-hide placement in WM_CLOSE.
+			if !hidden {
+				w.saveWindowState()
+			}
 			w.cleanupWebView()
 		}
 		procDestroyWindow.Call(hwnd)
@@ -1062,6 +1181,7 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			procDeleteObject.Call(w.bgBrush)
 			w.bgBrush = 0
 		}
+		notifyWindowVisibility(false)
 		procPostQuitMessage.Call(0)
 		return 0
 	}

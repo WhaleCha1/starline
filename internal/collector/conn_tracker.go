@@ -252,6 +252,14 @@ func (t *ConnTracker) drainSessions(first []store.ConnSession, ch <-chan []store
 	}
 }
 
+// DroppedStats returns cumulative closed-session batches and rows dropped due to backpressure.
+func (t *ConnTracker) DroppedStats() (batches, rows int64) {
+	if t == nil {
+		return 0, 0
+	}
+	return t.droppedBatches.Load(), t.droppedRows.Load()
+}
+
 func (t *ConnTracker) persistClosedSessions(ctx context.Context, closed []store.ConnSession) {
 	if len(closed) == 0 || t.store == nil {
 		return

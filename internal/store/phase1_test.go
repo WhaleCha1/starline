@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,5 +154,186 @@ func TestPhase1TablesMigrationsAndRetention(t *testing.T) {
 	}
 	if rep.SystemLogs != 1 {
 		t.Fatalf("expected 1 old system_log deleted, got %+v", rep)
+	}
+}
+
+func TestCleanupRetentionIncrementalVacuum(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Minute)
+
+	// 1. Fresh DB uses auto_vacuum=INCREMENTAL and reclaims pages on delete.
+	incPath := filepath.Join(t.TempDir(), "inc.db")
+	st, err := Open(incPath)
+	if err != nil {
+		t.Fatalf("Open inc db: %v", err)
+	}
+	defer st.Close()
+
+	// Insert enough expired system_logs payload to allocate multiple pages.
+	bigMsg := strings.Repeat("x", 3000)
+	oldTS := now.AddDate(0, 0, -10)
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO system_logs (ts, source, level, message) VALUES (?, 'system', 'info', ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	oldStr := FormatTime(oldTS)
+	for i := 0; i < 80; i++ {
+		if _, err := stmt.ExecContext(ctx, oldStr, bigMsg); err != nil {
+			stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	var pagesBefore, freelistBefore int
+	if err := st.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pagesBefore); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelistBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := st.CleanupRetention(ctx, now)
+	if err != nil {
+		t.Fatalf("CleanupRetention inc: %v", err)
+	}
+	if rep.SystemLogs != 80 {
+		t.Fatalf("deleted system_logs=%d, want 80", rep.SystemLogs)
+	}
+
+	var pagesAfter, freelistAfter int
+	if err := st.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pagesAfter); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelistAfter); err != nil {
+		t.Fatal(err)
+	}
+	if pagesAfter >= pagesBefore {
+		t.Fatalf("expected incremental_vacuum to shrink page_count: before=%d after=%d freelist=%d", pagesBefore, pagesAfter, freelistAfter)
+	}
+	if freelistAfter != 0 {
+		t.Fatalf("expected freelist_count=0 after bounded incremental_vacuum, got %d (pagesBefore=%d pagesAfter=%d freelistBefore=%d)", freelistAfter, pagesBefore, pagesAfter, freelistBefore)
+	}
+
+	// Second call with 0 rows deleted succeeds cleanly.
+	rep2, err := st.CleanupRetention(ctx, now)
+	if err != nil {
+		t.Fatalf("CleanupRetention no-op: %v", err)
+	}
+	if rep2.SystemLogs != 0 {
+		t.Fatalf("expected 0 deleted on second cleanup, got %+v", rep2)
+	}
+
+	// 2. Older DB with auto_vacuum=NONE must still succeed cleanly.
+	legacyPath := filepath.Join(t.TempDir(), "legacy_none.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec("PRAGMA auto_vacuum = NONE; CREATE TABLE t (id INTEGER PRIMARY KEY);"); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyStore, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open legacy none db: %v", err)
+	}
+	defer legacyStore.Close()
+
+	var autoVac int
+	if err := legacyStore.db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVac); err != nil {
+		t.Fatal(err)
+	}
+	if autoVac != 0 {
+		t.Fatalf("expected legacy auto_vacuum=0 (NONE), got %d", autoVac)
+	}
+	if _, err := legacyStore.InsertSystemLog(ctx, SystemLogRecord{
+		TS:      oldTS,
+		Source:  "system",
+		Level:   "info",
+		Message: bigMsg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lRep, err := legacyStore.CleanupRetention(ctx, now)
+	if err != nil {
+		t.Fatalf("CleanupRetention legacy NONE should not fail: %v", err)
+	}
+	if lRep.SystemLogs != 1 {
+		t.Fatalf("expected 1 deleted on legacy NONE db, got %+v", lRep)
+	}
+}
+
+func TestMarkInterruptedIdleProbes(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	run1, err := st.CreateIdleProbe(ctx, IdleProbe{StartedAt: now.Add(-2 * time.Minute), WaitSeconds: 60, TargetHost: "a.example", Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2, err := st.CreateIdleProbe(ctx, IdleProbe{StartedAt: now.Add(-time.Minute), WaitSeconds: 90, TargetHost: "b.example", Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	okID, err := st.CreateIdleProbe(ctx, IdleProbe{StartedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-4 * time.Minute), WaitSeconds: 60, TargetHost: "c.example", Status: "ok", Detail: "survived"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errID, err := st.CreateIdleProbe(ctx, IdleProbe{StartedAt: now.Add(-6 * time.Minute), FinishedAt: now.Add(-5 * time.Minute), WaitSeconds: 60, TargetHost: "d.example", Status: "error", Detail: "previous failure"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := st.MarkInterruptedIdleProbes(ctx)
+	if err != nil {
+		t.Fatalf("MarkInterruptedIdleProbes: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("updated=%d, want 2", n)
+	}
+
+	probes, err := st.ListIdleProbes(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListIdleProbes: %v", err)
+	}
+	byID := make(map[int64]IdleProbe, len(probes))
+	for _, p := range probes {
+		byID[p.ID] = p
+	}
+	for _, id := range []int64{run1, run2} {
+		p := byID[id]
+		if p.Status != "error" || p.Detail != "interrupted by restart" || p.FinishedAt.IsZero() {
+			t.Fatalf("probe %d not marked interrupted properly: %+v", id, p)
+		}
+	}
+	if byID[okID].Status != "ok" || byID[okID].Detail != "survived" {
+		t.Fatalf("ok probe was mutated: %+v", byID[okID])
+	}
+	if byID[errID].Status != "error" || byID[errID].Detail != "previous failure" {
+		t.Fatalf("existing error probe was mutated: %+v", byID[errID])
+	}
+
+	n2, err := st.MarkInterruptedIdleProbes(ctx)
+	if err != nil || n2 != 0 {
+		t.Fatalf("second MarkInterruptedIdleProbes got n=%d err=%v, want 0/nil", n2, err)
 	}
 }

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  EyeOff,
   Gauge,
   Link2,
   Loader2,
@@ -57,6 +58,23 @@ const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
 type ProxySectionId = ProxyTier | 'reject';
 type ProxyViewFilter = 'all' | 'chain' | 'pinned';
+type ProxySortMode = 'original' | 'delay' | 'name';
+
+const BUILTIN_SKIP_DELAY = new Set(['REJECT', 'REJECT-DROP', 'DIRECT', 'PASS', 'COMPATIBLE']);
+
+function isBuiltinDelayTarget(name: string): boolean {
+  return BUILTIN_SKIP_DELAY.has(name.trim().toUpperCase());
+}
+
+function shouldSkipGroupBatchDelay(g: ProxyGroup): boolean {
+  if (classifySection(g) === 'reject') return true;
+  if (isBuiltinDelayTarget(g.name)) return true;
+  const nowUpper = (g.now ?? '').trim().toUpperCase();
+  if (nowUpper && isBuiltinDelayTarget(nowUpper)) return true;
+  const members = g.all ?? [];
+  if (members.length > 0 && members.every((m) => isBuiltinDelayTarget(m))) return true;
+  return false;
+}
 
 function classifySection(g: ProxyGroup): ProxySectionId {
   if ((g.now ?? '').trim().toUpperCase() === 'REJECT') {
@@ -84,6 +102,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   const targetGroupParam = searchParams.get('group');
   const [query, setQuery] = useState('');
   const [viewFilter, setViewFilter] = useState<ProxyViewFilter>('all');
+  const [sortMode, setSortMode] = useState<ProxySortMode>('original');
+  const [hideUnavailable, setHideUnavailable] = useState(false);
   const [preset, setPreset] = useState<DelayPreset>('gstatic_204');
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [testingNodeKey, setTestingNodeKey] = useState<string | null>(null);
@@ -93,7 +113,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   } | null>(null);
   const [nodeDelays, setNodeDelays] = useState<Record<string, NodeDelaySnapshot>>({});
   const [unpinningGroup, setUnpinningGroup] = useState<string | null>(null);
-  const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [activeHopByCard, setActiveHopByCard] = useState<Record<string, string>>({});
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const groupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -153,7 +173,12 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
     handledGroupParamRef.current = targetGroupParam;
     const sectionId = classifySection(matched);
-    setExpandedGroup(matched.name);
+    setExpandedGroups((prev) => {
+      if (prev.has(matched.name)) return prev;
+      const next = new Set(prev);
+      next.add(matched.name);
+      return next;
+    });
     if (sectionId === 'reject' || sectionId === 'pool') {
       setExpandedSections((prev) => ({ ...prev, [sectionId]: true }));
     }
@@ -184,11 +209,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   useEffect(() => {
     if (targetGroupParam) return;
     if (userToggledExpandRef.current) return;
-    if (expandedGroup !== null) return;
+    if (expandedGroups.size > 0) return;
     if (businessGroups.length > 0 && businessGroups.length <= 4) {
-      setExpandedGroup(businessGroups[0].name);
+      setExpandedGroups(new Set([businessGroups[0].name]));
     }
-  }, [businessGroups, expandedGroup, targetGroupParam]);
+  }, [businessGroups, expandedGroups.size, targetGroupParam]);
 
   const chainedGroupCount = useMemo(
     () => visibleGroups.filter((g) => isGroupChained(g, groupByName)).length,
@@ -414,7 +439,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   );
 
   const handleTestAllVisible = useCallback(async () => {
-    const targets = filteredGroups.filter((g) => classifySection(g) !== 'reject');
+    const targets = filteredGroups.filter((g) => !shouldSkipGroupBatchDelay(g));
     if (targets.length === 0 || testingAllProgress) return;
 
     setTestingAllProgress({ done: 0, total: targets.length });
@@ -465,11 +490,14 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
   const toggleExpandCard = useCallback((groupName: string) => {
     userToggledExpandRef.current = true;
-    setExpandedGroup((prev) => {
-      if (prev === groupName) {
-        return null;
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupName)) {
+        next.delete(groupName);
+      } else {
+        next.add(groupName);
       }
-      return groupName;
+      return next;
     });
   }, []);
 
@@ -520,6 +548,29 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
               },
             ]}
           />
+
+          <SegmentedSwitch<ProxySortMode>
+            value={sortMode}
+            onChange={setSortMode}
+            size="sm"
+            ariaLabel={l('节点排序方式', 'Node sort order')}
+            options={[
+              { value: 'original', label: l('原序', 'Default') },
+              { value: 'delay', label: l('延迟', 'Delay') },
+              { value: 'name', label: l('名称', 'Name') },
+            ]}
+          />
+
+          <Button
+            variant={hideUnavailable ? 'primary' : 'secondary'}
+            size="sm"
+            aria-pressed={hideUnavailable}
+            onClick={() => setHideUnavailable((v) => !v)}
+            className="h-8"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+            {l('隐藏不可用', 'Hide unavailable')}
+          </Button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -537,7 +588,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             variant="secondary"
             size="sm"
             loading={Boolean(testingAllProgress)}
-            disabled={filteredGroups.length === 0}
+            disabled={!filteredGroups.some((g) => !shouldSkipGroupBatchDelay(g))}
             onClick={() => void handleTestAllVisible()}
           >
             <Gauge className="h-3.5 w-3.5" />
@@ -648,7 +699,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                     const groupPinnedSet = new Set(groupPinnedList);
                     const groupPinnedCount = rawMembers.filter((m) => groupPinnedSet.has(m)).length;
 
-                    const isExpanded = isPinnedView || expandedGroup === g.name;
+                    const isExpanded = isPinnedView || expandedGroups.has(g.name);
                     const isAuto = AUTO_GROUP_TYPES.has(g.type);
                     const hasDialerChain = isGroupDialerChained(g, groupByName);
                     const effectiveChain = getEffectiveChain(g, groupByName);
@@ -687,16 +738,58 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                       activeHopPinnedList.map((name, idx) => [name, idx]),
                     );
                     const activeHopRawMembers = activeHopGroup.all ?? [];
+                    const getMemberDelayMs = (rawMember: string): number => {
+                      const snap = nodeDelays[`${activeHopGroup.name}::${rawMember}`];
+                      if (snap) {
+                        return snap.alive && snap.delay_ms > 0 ? snap.delay_ms : 0;
+                      }
+                      const meta = activeHopMeta[rawMember];
+                      return meta && meta.delay_ms > 0 ? meta.delay_ms : 0;
+                    };
+                    const isMemberUnavailable = (rawMember: string): boolean => {
+                      if (rawMember === activeHopGroup.now) return false;
+                      if (isBuiltinDelayTarget(rawMember)) return false;
+                      const snap = nodeDelays[`${activeHopGroup.name}::${rawMember}`];
+                      if (snap) return !snap.alive;
+                      const meta = activeHopMeta[rawMember];
+                      if (!meta) return false;
+                      return meta.alive === false && !meta.is_group;
+                    };
+                    const compareMembers = (a: string, b: string): number => {
+                      if (sortMode === 'delay') {
+                        const da = getMemberDelayMs(a);
+                        const db = getMemberDelayMs(b);
+                        const aValid = da > 0;
+                        const bValid = db > 0;
+                        if (aValid && bValid && da !== db) return da - db;
+                        if (aValid !== bValid) return aValid ? -1 : 1;
+                      } else if (sortMode === 'name') {
+                        const na = parseProxyLabelWithMeta(a, activeHopMeta[a]).cleanName;
+                        const nb = parseProxyLabelWithMeta(b, activeHopMeta[b]).cleanName;
+                        return na.localeCompare(nb, undefined, { numeric: true, sensitivity: 'base' });
+                      }
+                      return 0;
+                    };
                     const sortedMembers = (() => {
-                      if (activeHopPinnedList.length === 0) return activeHopRawMembers;
-                      const favs = activeHopRawMembers
+                      const visiblePool = hideUnavailable
+                        ? activeHopRawMembers.filter((m) => !isMemberUnavailable(m))
+                        : activeHopRawMembers;
+                      const favs = visiblePool
                         .filter((m) => activeHopPinnedOrder.has(m))
-                        .sort(
-                          (a, b) =>
+                        .sort((a, b) => {
+                          if (sortMode !== 'original') {
+                            const cmp = compareMembers(a, b);
+                            if (cmp !== 0) return cmp;
+                          }
+                          return (
                             (activeHopPinnedOrder.get(a) ?? 0) -
-                            (activeHopPinnedOrder.get(b) ?? 0),
-                        );
-                      const rest = activeHopRawMembers.filter((m) => !activeHopPinnedOrder.has(m));
+                            (activeHopPinnedOrder.get(b) ?? 0)
+                          );
+                        });
+                      const rest = visiblePool.filter((m) => !activeHopPinnedOrder.has(m));
+                      if (sortMode !== 'original') {
+                        rest.sort(compareMembers);
+                      }
                       return isPinnedView && !isEditingSubHop ? favs : [...favs, ...rest];
                     })();
                     const switchableHopCount = effectiveChain.filter(

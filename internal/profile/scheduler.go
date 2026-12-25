@@ -39,6 +39,13 @@ type SubscriptionFetcher interface {
 	Fetch(ctx context.Context, rawURL, etag, userAgent string) (FetchResult, error)
 }
 
+// ConditionalFetcher is an optional extension of SubscriptionFetcher that
+// sends both If-None-Match (ETag) and If-Modified-Since (Last-Modified).
+// *Fetcher satisfies this interface directly.
+type ConditionalFetcher interface {
+	FetchConditional(ctx context.Context, rawURL, etag, lastModified, userAgent string) (FetchResult, error)
+}
+
 // SchedulerOptions configures automatic background subscription refresh.
 type SchedulerOptions struct {
 	Store     ProfileStore
@@ -81,12 +88,13 @@ type Scheduler struct {
 	opts            SchedulerOptions
 	backoffJitterFn func(time.Duration) time.Duration
 
-	mu      sync.Mutex
-	enabled bool
-	running bool
-	cancel  context.CancelFunc
-	doneCh  chan struct{}
-	backoff map[string]profileBackoff
+	mu           sync.Mutex
+	enabled      bool
+	running      bool
+	cancel       context.CancelFunc
+	doneCh       chan struct{}
+	backoff      map[string]profileBackoff
+	lastModified map[string]string
 
 	profileLocksMu sync.Mutex
 	profileLocks   map[string]*profileLockEntry
@@ -114,6 +122,7 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		backoffJitterFn: jitterBackoffTenPercent,
 		enabled:         enabled,
 		backoff:         make(map[string]profileBackoff),
+		lastModified:    make(map[string]string),
 		profileLocks:    make(map[string]*profileLockEntry),
 	}
 }
@@ -228,6 +237,28 @@ func (s *Scheduler) pruneBackoff(activeIDs map[string]struct{}) {
 		if _, ok := activeIDs[id]; !ok {
 			delete(s.backoff, id)
 		}
+	}
+	for id := range s.lastModified {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.lastModified, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) getLastModified(id string) string {
+	s.mu.Lock()
+	lm := s.lastModified[id]
+	s.mu.Unlock()
+	return lm
+}
+
+func (s *Scheduler) setLastModified(id, lm string) {
+	s.mu.Lock()
+	if lm == "" {
+		delete(s.lastModified, id)
+	} else {
+		s.lastModified[id] = lm
 	}
 	s.mu.Unlock()
 }
@@ -401,7 +432,13 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
-	fres, ferr := s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
+	var fres FetchResult
+	var ferr error
+	if cf, ok := s.opts.Fetcher.(ConditionalFetcher); ok {
+		fres, ferr = cf.FetchConditional(ctx, string(rawURL), rec.ETag, s.getLastModified(rec.ID), rec.UserAgent)
+	} else {
+		fres, ferr = s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
+	}
 	if ferr != nil {
 		msg := sanitizeFetchErr(string(rawURL), ferr)
 		return s.recordRefreshFailure(ctx, prev, now, msg)
@@ -417,6 +454,9 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 	if fres.NotModified {
 		if fres.ETag != "" {
 			rec.ETag = fres.ETag
+		}
+		if fres.LastModified != "" {
+			s.setLastModified(rec.ID, fres.LastModified)
 		}
 		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
@@ -462,6 +502,7 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			s.logf("warn", "profile %s save failed after reload: %s", rec.ID, redact.Text(err.Error()))
 			return err
 		}
+		s.setLastModified(rec.ID, fres.LastModified)
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
@@ -494,11 +535,13 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
 			return errors.New(msg)
 		}
+		s.setLastModified(rec.ID, fres.LastModified)
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
 	}
 
+	s.setLastModified(rec.ID, fres.LastModified)
 	s.clearBackoff(rec.ID)
 	s.logf("info", "profile %s refreshed", rec.ID)
 	return nil

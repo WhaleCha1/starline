@@ -235,8 +235,21 @@ export class LogStream {
       }
     };
 
+    const handleDropped = (ev: MessageEvent<string>) => {
+      if (!ev.data) return;
+      try {
+        const parsed = JSON.parse(ev.data) as { dropped_count?: number };
+        if (typeof parsed.dropped_count === 'number' && parsed.dropped_count > 0) {
+          this.opts.onDropped?.(parsed.dropped_count);
+        }
+      } catch {
+        // ignore malformed dropped frame
+      }
+    };
+
     es.onmessage = handleMessage;
     es.addEventListener('log', handleMessage as EventListener);
+    es.addEventListener('dropped', handleDropped as EventListener);
 
     es.onerror = (ev) => {
       this.opts.onError?.(ev);
@@ -249,6 +262,243 @@ export class LogStream {
 
   private scheduleReconnect(): void {
     if (this.closed) return;
+    this.opts.onStatus?.('reconnecting');
+    const base = Math.min(15_000, 1000 * Math.pow(1.8, this.attempt));
+    const jitter = Math.random() * 400;
+    this.attempt += 1;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.connect(true);
+    }, base + jitter);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   SSE EventStream Client (GET /api/events with since_id replay & backoff)
+   -------------------------------------------------------------------------- */
+
+export const DOMAIN_EVENT_TYPES = [
+  'kernel_state',
+  'routing_mode',
+  'sysproxy_state',
+  'service_state',
+  'profile_changed',
+  'config_reloaded',
+  'proxy_switched',
+  'recovery',
+  'probe_finished',
+  'health',
+] as const;
+
+export type DomainEventType = (typeof DOMAIN_EVENT_TYPES)[number];
+
+export interface DomainEvent<T = unknown> {
+  id?: number;
+  type: DomainEventType | 'snapshot';
+  ts?: string;
+  data?: T;
+}
+
+export type EventStreamStatus =
+  | 'connecting'
+  | 'open'
+  | 'reconnecting'
+  | 'unsupported'
+  | 'closed';
+
+export interface EventStreamOptions {
+  since_id?: number;
+  onEvent: (event: DomainEvent) => void;
+  onSnapshot?: (event: DomainEvent) => void;
+  onDropped?: (droppedCount: number) => void;
+  onStatus?: (status: EventStreamStatus) => void;
+  onError?: (err: Event) => void;
+}
+
+export class EventStream {
+  private opts: EventStreamOptions;
+  private es: EventSource | null = null;
+  private probeCtrl: AbortController | null = null;
+  private closed = false;
+  private openedOnce = false;
+  private unsupported = false;
+  private probing = false;
+  private attempt = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private lastId: number | undefined;
+
+  constructor(opts: EventStreamOptions) {
+    this.opts = opts;
+    this.lastId = opts.since_id;
+  }
+
+  start(): void {
+    if (this.unsupported) {
+      this.opts.onStatus?.('unsupported');
+      return;
+    }
+    this.closed = false;
+    this.connect(false);
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.probeCtrl) {
+      this.probeCtrl.abort();
+      this.probeCtrl = null;
+    }
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    this.opts.onStatus?.(this.unsupported ? 'unsupported' : 'closed');
+  }
+
+  private recordId(rawLastEventId: string | undefined, payloadId: unknown): void {
+    if (typeof payloadId === 'number' && Number.isFinite(payloadId) && payloadId >= 0) {
+      this.lastId = this.lastId !== undefined ? Math.max(this.lastId, payloadId) : payloadId;
+      return;
+    }
+    if (rawLastEventId) {
+      const parsed = Number(rawLastEventId);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        this.lastId = this.lastId !== undefined ? Math.max(this.lastId, parsed) : parsed;
+      }
+    }
+  }
+
+  private connect(isRetry: boolean): void {
+    if (this.closed || this.unsupported) return;
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    this.opts.onStatus?.(isRetry ? 'reconnecting' : 'connecting');
+
+    const query = buildQuery({
+      since_id: this.lastId,
+    });
+
+    const es = new EventSource(`/api/events${query}`, { withCredentials: true });
+    this.es = es;
+
+    es.onopen = () => {
+      this.openedOnce = true;
+      this.attempt = 0;
+      this.opts.onStatus?.('open');
+    };
+
+    const handleSnapshot = (ev: MessageEvent<string>) => {
+      let parsed: Record<string, unknown> | undefined;
+      if (ev.data) {
+        try {
+          parsed = JSON.parse(ev.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+      }
+      this.recordId(ev.lastEventId, parsed?.id);
+      const event: DomainEvent = {
+        id: typeof parsed?.id === 'number' ? parsed.id : undefined,
+        type: 'snapshot',
+        ts: typeof parsed?.ts === 'string' ? parsed.ts : undefined,
+        data: parsed?.data !== undefined ? parsed.data : parsed,
+      };
+      this.opts.onSnapshot?.(event);
+      this.opts.onEvent(event);
+    };
+
+    const handleDropped = (ev: MessageEvent<string>) => {
+      if (!ev.data) return;
+      try {
+        const parsed = JSON.parse(ev.data) as {
+          dropped_count?: number;
+          dropped?: number;
+          count?: number;
+        };
+        const count = parsed.dropped_count ?? parsed.dropped ?? parsed.count ?? 0;
+        if (typeof count === 'number' && count > 0) {
+          this.opts.onDropped?.(count);
+        }
+      } catch {
+        // ignore malformed dropped frame
+      }
+    };
+
+    const createDomainHandler = (fallbackType: DomainEventType) => (ev: MessageEvent<string>) => {
+      let parsed: Partial<DomainEvent> | undefined;
+      if (ev.data) {
+        try {
+          parsed = JSON.parse(ev.data) as Partial<DomainEvent>;
+        } catch {
+          return;
+        }
+      }
+      this.recordId(ev.lastEventId, parsed?.id);
+      this.opts.onEvent({
+        id: typeof parsed?.id === 'number' ? parsed.id : undefined,
+        type: parsed?.type ?? fallbackType,
+        ts: parsed?.ts,
+        data: parsed?.data !== undefined ? parsed.data : parsed,
+      });
+    };
+
+    es.addEventListener('snapshot', handleSnapshot as EventListener);
+    es.addEventListener('dropped', handleDropped as EventListener);
+    for (const type of DOMAIN_EVENT_TYPES) {
+      es.addEventListener(type, createDomainHandler(type) as EventListener);
+    }
+
+    es.onerror = (ev) => {
+      this.opts.onError?.(ev);
+      if (this.closed) return;
+      es.close();
+      this.es = null;
+      if (!this.openedOnce && !this.probing) {
+        void this.probeSupportAndReconnect();
+        return;
+      }
+      this.scheduleReconnect();
+    };
+  }
+
+  private async probeSupportAndReconnect(): Promise<void> {
+    if (this.closed || this.unsupported) return;
+    this.probing = true;
+    const ctrl = new AbortController();
+    this.probeCtrl = ctrl;
+    try {
+      const res = await fetch('/api/events', {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        this.unsupported = true;
+        this.opts.onStatus?.('unsupported');
+        return;
+      }
+      ctrl.abort();
+    } catch {
+      // network error or aborted probe; fall back to backoff reconnect
+    } finally {
+      this.probing = false;
+      if (this.probeCtrl === ctrl) {
+        this.probeCtrl = null;
+      }
+    }
+    if (!this.closed && !this.unsupported) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.unsupported) return;
     this.opts.onStatus?.('reconnecting');
     const base = Math.min(15_000, 1000 * Math.pow(1.8, this.attempt));
     const jitter = Math.random() * 400;

@@ -157,18 +157,31 @@ func (m *Manager) CoreDir() string {
 
 // Status returns the current status snapshot for every managed asset.
 func (m *Manager) Status() []AssetStatus {
-	out := make([]AssetStatus, 0, len(m.specs))
+	type snapshot struct {
+		spec  AssetSpec
+		state AssetStatus
+		path  string
+	}
+	snaps := make([]snapshot, 0, len(m.specs))
+
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	for _, sp := range m.specs {
-		path := filepath.Join(m.coreDir, sp.FileName)
-		st := m.states[sp.FileName]
-		st.Name = sp.Name
-		st.FileName = sp.FileName
-		st.Path = path
+		snaps = append(snaps, snapshot{
+			spec:  sp,
+			state: m.states[sp.FileName],
+			path:  filepath.Join(m.coreDir, sp.FileName),
+		})
+	}
+	m.mu.RUnlock()
 
-		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+	out := make([]AssetStatus, 0, len(snaps))
+	for _, sn := range snaps {
+		st := sn.state
+		st.Name = sn.spec.Name
+		st.FileName = sn.spec.FileName
+		st.Path = sn.path
+
+		if fi, err := os.Stat(sn.path); err == nil && !fi.IsDir() {
 			st.Exists = true
 			st.SizeBytes = fi.Size()
 			st.UpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
@@ -336,6 +349,10 @@ func (m *Manager) downloadAndVerify(
 		}
 	}
 
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", 0, fmt.Errorf("sync temp asset: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return "", 0, err
 	}

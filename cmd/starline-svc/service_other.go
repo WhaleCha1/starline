@@ -38,6 +38,49 @@ func newSvcJobObject() (*svcJobObject, error) { return &svcJobObject{}, nil }
 func (*svcJobObject) attach(int) error       { return nil }
 func (*svcJobObject) close() error           { return nil }
 
+type spawnedProcess struct {
+	cmd      *exec.Cmd
+	waitDone chan error
+}
+
+func (p *spawnedProcess) PID() int {
+	if p != nil && p.cmd != nil && p.cmd.Process != nil {
+		return p.cmd.Process.Pid
+	}
+	return 0
+}
+
+func (p *spawnedProcess) Wait() <-chan error {
+	if p == nil {
+		return nil
+	}
+	return p.waitDone
+}
+
+func (p *spawnedProcess) Kill() error {
+	if p != nil && p.cmd != nil && p.cmd.Process != nil {
+		return p.cmd.Process.Kill()
+	}
+	return nil
+}
+
+func startSuspendedKernelProcess(exePath, runDir string, args, env []string, _ *svcJobObject) (*spawnedProcess, error) {
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = runDir
+	if env != nil {
+		cmd.Env = env
+	}
+	configureHiddenProc(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	return &spawnedProcess{cmd: cmd, waitDone: waitDone}, nil
+}
+
 func configureHiddenProc(*exec.Cmd) {}
 
 type defaultUWPExempter struct{}

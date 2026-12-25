@@ -208,6 +208,19 @@ WHERE status = 'running'`, FormatTime(time.Now()))
 	return err
 }
 
+// MarkInterruptedIdleProbes marks leftover running idle_probes rows as error
+// with detail "interrupted by restart" and returns the number of rows updated.
+func (s *Store) MarkInterruptedIdleProbes(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE idle_probes
+SET status = 'error', finished_at = ?, detail = 'interrupted by restart'
+WHERE status = 'running'`, FormatTime(time.Now().UTC()))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) ListIdleProbes(ctx context.Context, limit int) ([]IdleProbe, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

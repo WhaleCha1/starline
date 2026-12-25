@@ -203,3 +203,56 @@ rules:
 		t.Fatalf("Compile must preserve dangling global rule verbatim, got rules=%v", rules)
 	}
 }
+
+func TestCompileWarnsOnDanglingL1bPrependRulesAndDedupes(t *testing.T) {
+	rawYAML := `proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "US-01"
+rules:
+  - MATCH,Proxy
+`
+	sharedRule := "DOMAIN-SUFFIX,shared.example,GoneShared"
+	profileOnlyRule := "DOMAIN-SUFFIX,profile-only.example,GoneProfile"
+	res, err := Compile([]byte(rawYAML), Options{
+		GlobalPrependRules: []string{sharedRule},
+		Patch: TypedPatch{
+			PrependRules: []string{sharedRule, profileOnlyRule},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed unexpectedly: %v", err)
+	}
+
+	sharedCount := 0
+	profileOnlyWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "GoneShared") {
+			sharedCount++
+		}
+		if strings.Contains(w, "profile prepend rule #2") && strings.Contains(w, "GoneProfile") && strings.Contains(w, "Proxy") {
+			profileOnlyWarn = true
+		}
+	}
+	if sharedCount != 1 {
+		t.Fatalf("expected deduplicated warning count=1 for shared dangling rule, got %d in %v", sharedCount, res.Warnings)
+	}
+	if !profileOnlyWarn {
+		t.Fatalf("expected L1b warning for GoneProfile (#2, suggested Proxy), got %v", res.Warnings)
+	}
+
+	var doc map[string]any
+	if err := yaml.Unmarshal(res.YAML, &doc); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+	rules := asStringSlice(doc["rules"])
+	if len(rules) < 3 || rules[0] != sharedRule || rules[1] != sharedRule || rules[2] != profileOnlyRule {
+		t.Fatalf("Compile must preserve L1 and L1b rules verbatim, got %v", rules)
+	}
+}

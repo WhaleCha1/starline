@@ -161,3 +161,73 @@ func TestDiffRulesCompoundORAndNOT(t *testing.T) {
 		t.Fatalf("expected OR/NOT compound rules in sync, got %+v", diff)
 	}
 }
+
+func TestLoadProvidersBinaryMRSAndMissingDistinction(t *testing.T) {
+	base := t.TempDir()
+	rulesetDir := filepath.Join(base, "ruleset")
+	if err := os.MkdirAll(rulesetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing .mrs file (zstd magic header)
+	mrsPath := filepath.Join(rulesetDir, "ai.mrs")
+	if err := os.WriteFile(mrsPath, []byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Existing binary file without .mrs extension (MRS\x01 magic)
+	magicPath := filepath.Join(rulesetDir, "dev.bin")
+	if err := os.WriteFile(magicPath, []byte("MRS\x01binary-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Existing non-YAML arbitrary binary file (contains NUL byte)
+	rawBinPath := filepath.Join(rulesetDir, "blob.dat")
+	if err := os.WriteFile(rawBinPath, []byte{0xff, 0xfe, 0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewMatcher(base)
+	err := m.LoadProviders(map[string]config.RuleProviderMeta{
+		"sl-ai":      {Name: "sl-ai", Behavior: "domain", Path: "ruleset/ai.mrs"},
+		"sl-dev":     {Name: "sl-dev", Behavior: "domain", Path: "ruleset/dev.bin"},
+		"sl-blob":    {Name: "sl-blob", Behavior: "domain", Path: "ruleset/blob.dat"},
+		"sl-missing": {Name: "sl-missing", Behavior: "domain", Path: "ruleset/absent.mrs"},
+	})
+	if err != nil {
+		t.Fatalf("LoadProviders unexpected err: %v", err)
+	}
+
+	liveRules := []string{
+		"RULE-SET,sl-ai,AI-Group",
+		"RULE-SET,sl-dev,Dev-Group",
+		"RULE-SET,sl-blob,Other-Group",
+		"RULE-SET,sl-missing,Missing-Group",
+		"MATCH,Fallback",
+	}
+	res := m.Match("example.com", 443, "tcp", liveRules, liveRules)
+	if !res.Matched || res.Proxy != "Fallback" {
+		t.Fatalf("expected MATCH fallback, got %+v", res)
+	}
+	if res.Exact || res.Confidence != "ambiguous" {
+		t.Fatalf("expected ambiguous downgrade, got exact=%v confidence=%q", res.Exact, res.Confidence)
+	}
+	if len(res.PriorSkippedRules) != 4 {
+		t.Fatalf("expected 4 prior skipped rules, got %d: %+v", len(res.PriorSkippedRules), res.PriorSkippedRules)
+	}
+
+	s0 := res.PriorSkippedRules[0]
+	if !s0.UnsupportedBinary || s0.Format != "mrs" || s0.Reason != "binary .mrs ruleset requires live kernel inspection" {
+		t.Errorf("sl-ai skipped rule = %+v, want unsupported_binary=true format=mrs live kernel reason", s0)
+	}
+	s1 := res.PriorSkippedRules[1]
+	if !s1.UnsupportedBinary || s1.Format != "mrs" || s1.Reason != "binary .mrs ruleset requires live kernel inspection" {
+		t.Errorf("sl-dev skipped rule = %+v, want unsupported_binary=true format=mrs live kernel reason", s1)
+	}
+	s2 := res.PriorSkippedRules[2]
+	if !s2.UnsupportedBinary || s2.Format != "binary" {
+		t.Errorf("sl-blob skipped rule = %+v, want unsupported_binary=true format=binary", s2)
+	}
+	s3 := res.PriorSkippedRules[3]
+	if s3.UnsupportedBinary || s3.Reason != "missing rule-set file" {
+		t.Errorf("sl-missing skipped rule = %+v, want unsupported_binary=false missing reason", s3)
+	}
+}

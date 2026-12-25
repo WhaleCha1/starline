@@ -394,7 +394,16 @@ func (s *Store) Close() error {
 	if s.readDB != nil && s.readDB != s.db {
 		readErr = s.readDB.Close()
 	}
-	writeErr := s.db.Close()
+	if s.db != nil {
+		// Best-effort planner statistics refresh with a short bounded timeout.
+		optCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = s.db.ExecContext(optCtx, "PRAGMA optimize")
+		cancel()
+	}
+	var writeErr error
+	if s.db != nil {
+		writeErr = s.db.Close()
+	}
 	return errors.Join(readErr, writeErr)
 }
 
@@ -458,6 +467,21 @@ func (s *Store) backupBeforeMigration(ctx context.Context, oldVersion int) (stri
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	return s.runMigrations(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.migrateBaseSchema(ctx, tx); err != nil {
+			return err
+		}
+		if err := s.migratePhase1(ctx, tx); err != nil {
+			return err
+		}
+		if err := s.migrateV2(ctx, tx); err != nil {
+			return err
+		}
+		return s.migrateV3(ctx, tx)
+	})
+}
+
+func (s *Store) runMigrations(ctx context.Context, applyFn func(ctx context.Context, tx *sql.Tx) error) error {
 	curVersion, err := s.schemaVersion(ctx)
 	if err != nil {
 		return err
@@ -481,6 +505,25 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := applyFn(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", CurrentSchemaVersion)); err != nil {
+		return fmt.Errorf("update PRAGMA user_version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) migrateBaseSchema(ctx context.Context, tx *sql.Tx) error {
 	schema := `
 CREATE TABLE IF NOT EXISTS conn_sessions (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -556,32 +599,20 @@ CREATE TABLE IF NOT EXISTS idle_probes (
 );
 CREATE INDEX IF NOT EXISTS idx_idle_probes_started ON idle_probes(started_at DESC);
 `
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
-	}
-	if err := s.migratePhase1(ctx); err != nil {
-		return err
-	}
-	if err := s.migrateV2(ctx); err != nil {
-		return err
-	}
-	if err := s.migrateV3(ctx); err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", CurrentSchemaVersion)); err != nil {
-		return fmt.Errorf("update PRAGMA user_version: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) migrateV3(ctx context.Context) error {
+func (s *Store) migrateV3(ctx context.Context, tx *sql.Tx) error {
 	stmts := []string{
 		`DROP INDEX IF EXISTS idx_conn_sessions_cliff`,
 		`CREATE INDEX IF NOT EXISTS idx_conn_sessions_conn_id ON conn_sessions(conn_id, close_ts DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_conn_sessions_close_id ON conn_sessions(close_ts DESC, id DESC)`,
 	}
 	for _, stmt := range stmts {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate v3 index: %w", err)
 		}
 	}

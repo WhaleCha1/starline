@@ -78,6 +78,15 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filter := parseLogFilter(r)
+	if filter.SinceID <= 0 {
+		if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+			if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+				filter.SinceID = id
+			}
+		}
+	}
+
+	// Subscribe BEFORE querying the ring buffer so concurrent logs cannot fall into a gap.
 	ch, unsub, droppedFn := s.logs.Subscribe(filter)
 	defer unsub()
 
@@ -96,6 +105,28 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	var lastSentID int64
+	if filter.SinceID > 0 {
+		lastSentID = filter.SinceID
+		replayFilter := filter
+		replayFilter.Limit = logging.RingBufferCapacity
+		for _, entry := range s.logs.Query(replayFilter) {
+			if entry.ID <= lastSentID {
+				continue
+			}
+			b, err := json.Marshal(toLogDTO(entry))
+			if err != nil {
+				continue
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.ID, b); err != nil {
+				return
+			}
+			flusher.Flush()
+			lastSentID = entry.ID
+		}
+	}
+
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
 	var lastDropped uint64
@@ -107,6 +138,9 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		case entry, open := <-ch:
 			if !open {
 				return
+			}
+			if lastSentID > 0 && entry.ID <= lastSentID {
+				continue
 			}
 			b, err := json.Marshal(toLogDTO(entry))
 			if err != nil {
@@ -124,6 +158,9 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+			if entry.ID > lastSentID {
+				lastSentID = entry.ID
+			}
 		case <-keepalive.C:
 			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
@@ -165,6 +202,9 @@ func (s *Server) handleSetLogLevel(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, redact.Text(err.Error()))
 				return
 			}
+		}
+		if s.setLogStreamLevelFn != nil {
+			s.setLogStreamLevelFn(lvl)
 		}
 	}
 

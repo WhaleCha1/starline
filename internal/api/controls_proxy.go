@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"starline/internal/events"
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 	"starline/internal/store"
@@ -510,6 +511,13 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 		ClosedConns:   closedConns,
 		ElapsedMS:     time.Since(started).Milliseconds(),
 	}
+	s.publishEvent(events.TypeProxySwitched, map[string]any{
+		"group":        group,
+		"now":          afterInfo.Now,
+		"previous":     previous,
+		"fixed":        afterInfo.Fixed,
+		"closed_conns": closedConns,
+	})
 	s.writeAudit(ctx, r, "proxy.switch", group, map[string]string{"now": previous}, resp, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -562,6 +570,12 @@ func (s *Server) handleUnpinProxy(w http.ResponseWriter, r *http.Request) {
 		Fixed:     afterInfo.Fixed,
 		ElapsedMS: time.Since(started).Milliseconds(),
 	}
+	s.publishEvent(events.TypeProxySwitched, map[string]any{
+		"group":    group,
+		"now":      afterInfo.Now,
+		"fixed":    afterInfo.Fixed,
+		"unpinned": true,
+	})
 	s.writeAudit(ctx, r, "proxy.unpin", group, map[string]string{"fixed": beforeFixed}, resp, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }

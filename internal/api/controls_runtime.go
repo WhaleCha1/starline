@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/mihomo"
 	"starline/internal/redact"
@@ -40,8 +41,14 @@ func (s *Server) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 		dbSizeBytes = s.store.DBSizeBytes()
 	}
 
+	initialMode := "rule"
+	if s.routingModeFn != nil {
+		if m := strings.TrimSpace(s.routingModeFn()); m != "" {
+			initialMode = m
+		}
+	}
 	resp := RuntimeConfigResponse{
-		Mode:           "rule",
+		Mode:           initialMode,
 		ControllerAddr: redact.Text(s.mihomoURL),
 		StoreSelected:  storeSelected,
 		DBSizeBytes:    dbSizeBytes,
@@ -209,6 +216,14 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	if rc, err := mc.GetConfigs(ctx); err == nil && rc.Mode != "" {
 		afterMode = rc.Mode
 	}
+	if s.setRoutingModeFn != nil {
+		s.setRoutingModeFn(afterMode)
+	} else {
+		s.publishEvent(events.TypeRoutingMode, map[string]any{
+			"mode":     afterMode,
+			"previous": prev,
+		})
+	}
 	resp := SetModeResponse{Mode: afterMode, Previous: prev}
 	s.writeAudit(ctx, r, "mode.set", afterMode, map[string]string{"mode": prev}, resp, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
@@ -264,7 +279,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			ruleType: normalizeRuleHitType(rl.Type),
 			payload:  strings.ToLower(strings.TrimSpace(rl.Payload)),
 		}
-		entries = append(entries, RuleEntry{
+		entry := RuleEntry{
 			Index:       i,
 			Type:        rl.Type,
 			Payload:     redact.Text(rl.Payload),
@@ -272,7 +287,16 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			Size:        rl.Size,
 			HitCount:    hitCounts[hk],
 			SourceLayer: classifyRuleSourceLayer(rl.Type, rl.Payload, rl.Proxy, globalSet, profileOverrideSet, ruleTemplate),
-		})
+		}
+		if rl.Extra != nil {
+			hc := rl.Extra.HitCount
+			mc := rl.Extra.MissCount
+			entry.NativeHitCount = &hc
+			entry.NativeMissCount = &mc
+			entry.HitAt = rl.Extra.HitAt
+			entry.MissAt = rl.Extra.MissAt
+		}
+		entries = append(entries, entry)
 	}
 
 	providers := make([]RuleProviderInfo, 0)
@@ -400,4 +424,95 @@ func (s *Server) handleRulesMatch(w http.ResponseWriter, r *http.Request) {
 		Source:              mr.Source,
 		Explanation:         explanation,
 	})
+}
+
+func isValidProviderName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// POST /api/providers/rules/{name}/refresh
+func (s *Server) handleRefreshRuleProvider(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	name := strings.TrimSpace(r.PathValue("name"))
+	if !isValidProviderName(name) {
+		writeError(w, http.StatusBadRequest, "invalid or empty rule provider name")
+		return
+	}
+	mc := s.mihomoClient()
+	if mc == nil {
+		writeError(w, http.StatusServiceUnavailable, "mihomo controller client not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := mc.UpdateRuleProvider(ctx, name); err != nil {
+		s.writeAudit(ctx, r, "provider.rule.refresh", name, nil, nil, "err", started, err.Error())
+		writeError(w, http.StatusBadGateway, redact.Text(err.Error()))
+		return
+	}
+	resp := RefreshRuleProviderResponse{OK: true, Name: name}
+	s.writeAudit(ctx, r, "provider.rule.refresh", name, nil, resp, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/cache/flush
+func (s *Server) handleFlushCache(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	var req FlushCacheRequest
+	if err := decodeJSONBody(w, r, 1024, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if target == "" {
+		target = "all"
+	}
+	switch target {
+	case "dns", "fakeip", "all":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid target; must be dns, fakeip, or all")
+		return
+	}
+	mc := s.mihomoClient()
+	if mc == nil {
+		writeError(w, http.StatusServiceUnavailable, "mihomo controller client not configured")
+		return
+	}
+	ctx := r.Context()
+	flushed := make([]string, 0, 2)
+	var errs []string
+	if target == "dns" || target == "all" {
+		if err := mc.FlushDNSCache(ctx); err != nil {
+			errs = append(errs, "dns: "+redact.Text(err.Error()))
+		} else {
+			flushed = append(flushed, "dns")
+		}
+	}
+	if target == "fakeip" || target == "all" {
+		if err := mc.FlushFakeIPCache(ctx); err != nil {
+			errs = append(errs, "fakeip: "+redact.Text(err.Error()))
+		} else {
+			flushed = append(flushed, "fakeip")
+		}
+	}
+	if len(errs) > 0 {
+		errMsg := strings.Join(errs, "; ")
+		resp := FlushCacheResponse{OK: false, Target: target, Flushed: flushed, Error: errMsg}
+		s.writeAudit(ctx, r, "cache.flush", target, nil, resp, "err", started, errMsg)
+		writeJSON(w, http.StatusBadGateway, resp)
+		return
+	}
+	resp := FlushCacheResponse{OK: true, Target: target, Flushed: flushed}
+	s.writeAudit(ctx, r, "cache.flush", target, nil, resp, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
 }

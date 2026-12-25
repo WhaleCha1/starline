@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,12 +20,27 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+	"gopkg.in/natefinch/lumberjack.v2"
 
 	"starline/internal/svcpipc"
 	"starline/internal/svcproto"
 )
 
-const createNoWindow = 0x08000000
+const (
+	createNoWindow = windows.CREATE_NO_WINDOW
+
+	// Service log rotation parameters for Session 0 background runs.
+	serviceLogFileName    = "starline-svc.log"
+	serviceLogMaxSizeMB   = 5
+	serviceLogMaxBackups  = 2
+
+	// Standard Win32 power broadcast event types (winuser.h).
+	pbtAPMSuspend           = 0x0004
+	pbtAPMResumeSuspend     = 0x0007
+	pbtAPMPowerStatusChange = 0x000A
+	pbtAPMResumeAutomatic   = 0x0012
+	pbtPowerSettingChange   = 0x8013
+)
 
 func defaultProgramDataBaseDir() string {
 	pd := strings.TrimSpace(os.Getenv("ProgramData"))
@@ -148,23 +164,32 @@ func newSvcJobObject() (*svcJobObject, error) {
 	return &svcJobObject{handle: h}, nil
 }
 
-func (j *svcJobObject) attach(pid int) error {
+func (j *svcJobObject) attachHandle(proc windows.Handle) error {
 	if j == nil {
 		return nil
 	}
 	j.mu.Lock()
-	h := j.handle
-	j.mu.Unlock()
-	if h == 0 {
+	defer j.mu.Unlock()
+	if j.handle == 0 {
 		return errors.New("job object is closed")
+	}
+	if err := windows.AssignProcessToJobObject(j.handle, proc); err != nil {
+		return fmt.Errorf("AssignProcessToJobObject: %w", err)
+	}
+	return nil
+}
+
+func (j *svcJobObject) attach(pid int) error {
+	if j == nil {
+		return nil
 	}
 	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		return fmt.Errorf("OpenProcess(%d): %w", pid, err)
 	}
 	defer func() { _ = windows.CloseHandle(proc) }()
-	if err := windows.AssignProcessToJobObject(h, proc); err != nil {
-		return fmt.Errorf("AssignProcessToJobObject(%d): %w", pid, err)
+	if err := j.attachHandle(proc); err != nil {
+		return fmt.Errorf("attach pid %d: %w", pid, err)
 	}
 	return nil
 }
@@ -181,6 +206,167 @@ func (j *svcJobObject) close() error {
 		return nil
 	}
 	return windows.CloseHandle(h)
+}
+
+type spawnedProcess struct {
+	pid      int
+	mu       sync.Mutex
+	handle   windows.Handle
+	closed   bool
+	waitDone chan error
+}
+
+func (p *spawnedProcess) PID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+func (p *spawnedProcess) Wait() <-chan error {
+	if p == nil {
+		return nil
+	}
+	return p.waitDone
+}
+
+func (p *spawnedProcess) Kill() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.handle == 0 {
+		return nil
+	}
+	err := windows.TerminateProcess(p.handle, 1)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return nil
+	}
+	return err
+}
+
+func utf16EnvBlock(env []string) (*uint16, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	var block []uint16
+	for _, entry := range env {
+		u, err := windows.UTF16FromString(entry)
+		if err != nil {
+			return nil, fmt.Errorf("encode environment entry: %w", err)
+		}
+		block = append(block, u...)
+	}
+	block = append(block, 0)
+	return &block[0], nil
+}
+
+// startSuspendedKernelProcess spawns exePath with CREATE_SUSPENDED|CREATE_NO_WINDOW,
+// assigns the process handle to job atomically while suspended, resumes the primary
+// thread, and immediately closes the thread handle.
+func startSuspendedKernelProcess(exePath, runDir string, args, env []string, job *svcJobObject) (*spawnedProcess, error) {
+	appPtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return nil, fmt.Errorf("encode kernel path: %w", err)
+	}
+	fullArgs := make([]string, 0, len(args)+1)
+	fullArgs = append(fullArgs, exePath)
+	fullArgs = append(fullArgs, args...)
+	cmdLinePtr, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(fullArgs))
+	if err != nil {
+		return nil, fmt.Errorf("encode kernel command line: %w", err)
+	}
+	var dirPtr *uint16
+	if strings.TrimSpace(runDir) != "" {
+		dirPtr, err = windows.UTF16PtrFromString(runDir)
+		if err != nil {
+			return nil, fmt.Errorf("encode kernel working dir: %w", err)
+		}
+	}
+
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED)
+	var envPtr *uint16
+	if env != nil {
+		envPtr, err = utf16EnvBlock(env)
+		if err != nil {
+			return nil, err
+		}
+		if envPtr != nil {
+			flags |= windows.CREATE_UNICODE_ENVIRONMENT
+		}
+	}
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Flags = windows.STARTF_USESHOWWINDOW
+	si.ShowWindow = windows.SW_HIDE
+
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcess(appPtr, cmdLinePtr, nil, nil, false, flags, envPtr, dirPtr, &si, &pi); err != nil {
+		return nil, fmt.Errorf("CreateProcess: %w", err)
+	}
+
+	threadClosed := false
+	closeThread := func() {
+		if !threadClosed && pi.Thread != 0 {
+			threadClosed = true
+			_ = windows.CloseHandle(pi.Thread)
+		}
+	}
+	abortProcess := func() {
+		closeThread()
+		if pi.Process != 0 {
+			_ = windows.TerminateProcess(pi.Process, 1)
+			_, _ = windows.WaitForSingleObject(pi.Process, 2000)
+			_ = windows.CloseHandle(pi.Process)
+		}
+	}
+
+	if err := job.attachHandle(pi.Process); err != nil {
+		abortProcess()
+		return nil, fmt.Errorf("attach job object: %w", err)
+	}
+
+	ret, err := windows.ResumeThread(pi.Thread)
+	if ret == 0xFFFFFFFF {
+		abortProcess()
+		return nil, fmt.Errorf("ResumeThread: %w", err)
+	}
+	closeThread()
+
+	p := &spawnedProcess{
+		pid:      int(pi.ProcessId),
+		handle:   pi.Process,
+		waitDone: make(chan error, 1),
+	}
+	go func() {
+		event, waitErr := windows.WaitForSingleObject(p.handle, windows.INFINITE)
+		var exitErr error
+		if waitErr != nil {
+			exitErr = fmt.Errorf("WaitForSingleObject: %w", waitErr)
+		} else if event != windows.WAIT_OBJECT_0 {
+			exitErr = fmt.Errorf("WaitForSingleObject unexpected event %d", event)
+		} else {
+			var code uint32
+			if gcErr := windows.GetExitCodeProcess(p.handle, &code); gcErr != nil {
+				exitErr = fmt.Errorf("GetExitCodeProcess: %w", gcErr)
+			} else if code != 0 {
+				exitErr = fmt.Errorf("exit status %d", code)
+			}
+		}
+		p.mu.Lock()
+		h := p.handle
+		p.handle = 0
+		p.closed = true
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		p.mu.Unlock()
+		p.waitDone <- exitErr
+	}()
+
+	return p, nil
 }
 
 func configureHiddenProc(cmd *exec.Cmd) {
@@ -241,8 +427,104 @@ type winServiceHandler struct {
 	srv     *svcpipc.Server
 }
 
+func serviceLogDir(runDir string) string {
+	if rd := strings.TrimSpace(runDir); rd != "" {
+		if abs, err := filepath.Abs(rd); err == nil && strings.EqualFold(filepath.Base(abs), "run") {
+			return filepath.Join(filepath.Dir(abs), "logs")
+		}
+	}
+	return filepath.Join(defaultProgramDataBaseDir(), "logs")
+}
+
+func openServiceLogWriter(runDir string) (io.Writer, func() error) {
+	logDir := serviceLogDir(runDir)
+	reparse, err := isReparsePoint(logDir)
+	if err != nil || reparse {
+		return io.Discard, func() error { return nil }
+	}
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return io.Discard, func() error { return nil }
+	}
+	reparse, err = isReparsePoint(logDir)
+	if err != nil || reparse {
+		return io.Discard, func() error { return nil }
+	}
+	rotator := &lumberjack.Logger{
+		Filename:   filepath.Join(logDir, serviceLogFileName),
+		MaxSize:    serviceLogMaxSizeMB,
+		MaxBackups: serviceLogMaxBackups,
+		Compress:   false,
+	}
+	return rotator, rotator.Close
+}
+
+func newServiceLogger(runDir string, isSvc bool) (func(level, msg string), func() error) {
+	fileWriter, closeFn := openServiceLogWriter(runDir)
+	var out io.Writer = fileWriter
+	if !isSvc {
+		if fileWriter == io.Discard {
+			out = os.Stderr
+		} else {
+			out = io.MultiWriter(os.Stderr, fileWriter)
+		}
+	}
+	var mu sync.Mutex
+	logger := func(level, msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = fmt.Fprintf(out, "[starline-svc] %s %s: %s\n", time.Now().UTC().Format(time.RFC3339), level, msg)
+	}
+	return logger, closeFn
+}
+
+func formatPowerEvent(eventType uint32) string {
+	switch eventType {
+	case pbtAPMSuspend:
+		return "suspend"
+	case pbtAPMResumeSuspend:
+		return "resume_suspend"
+	case pbtAPMResumeAutomatic:
+		return "resume_automatic"
+	case pbtAPMPowerStatusChange:
+		return "power_status_change"
+	case pbtPowerSettingChange:
+		return "power_setting_change"
+	default:
+		return fmt.Sprintf("event(%d)", eventType)
+	}
+}
+
+func formatSessionChange(eventType uint32) string {
+	switch eventType {
+	case windows.WTS_CONSOLE_CONNECT:
+		return "console_connect"
+	case windows.WTS_CONSOLE_DISCONNECT:
+		return "console_disconnect"
+	case windows.WTS_REMOTE_CONNECT:
+		return "remote_connect"
+	case windows.WTS_REMOTE_DISCONNECT:
+		return "remote_disconnect"
+	case windows.WTS_SESSION_LOGON:
+		return "session_logon"
+	case windows.WTS_SESSION_LOGOFF:
+		return "session_logoff"
+	case windows.WTS_SESSION_LOCK:
+		return "session_lock"
+	case windows.WTS_SESSION_UNLOCK:
+		return "session_unlock"
+	case windows.WTS_SESSION_REMOTE_CONTROL:
+		return "session_remote_control"
+	case windows.WTS_SESSION_CREATE:
+		return "session_create"
+	case windows.WTS_SESSION_TERMINATE:
+		return "session_terminate"
+	default:
+		return fmt.Sprintf("event(%d)", eventType)
+	}
+}
+
 func (w *winServiceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -270,6 +552,10 @@ func (w *winServiceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, ch
 			switch c.Cmd {
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
+			case svc.PowerEvent:
+				w.logger("info", fmt.Sprintf("power event: %s", formatPowerEvent(c.EventType)))
+			case svc.SessionChange:
+				w.logger("info", fmt.Sprintf("session change: %s", formatSessionChange(c.EventType)))
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
 				cancel()
@@ -284,9 +570,11 @@ func (w *winServiceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, ch
 }
 
 func runService(cfg runConfig) error {
-	logger := func(level, msg string) {
-		fmt.Fprintf(os.Stderr, "[starline-svc] %s %s: %s\n", time.Now().UTC().Format(time.RFC3339), level, msg)
-	}
+	isSvc, svcErr := svc.IsWindowsService()
+	runningAsSvc := svcErr == nil && isSvc
+	logger, closeLog := newServiceLogger(cfg.RunDir, runningAsSvc)
+	defer func() { _ = closeLog() }()
+
 	h := NewHandler(HandlerConfig{
 		RunDir:         cfg.RunDir,
 		KernelExe:      cfg.KernelExe,
@@ -302,11 +590,11 @@ func runService(cfg runConfig) error {
 		Handler:          h.Handle,
 	})
 	if err != nil {
+		logger("error", fmt.Sprintf("failed to initialize ipc server: %v", err))
 		return err
 	}
 
-	isSvc, err := svc.IsWindowsService()
-	if err == nil && isSvc {
+	if runningAsSvc {
 		return svc.Run(ServiceName, &winServiceHandler{
 			cfg:     cfg,
 			logger:  logger,

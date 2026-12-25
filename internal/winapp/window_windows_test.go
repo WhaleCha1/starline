@@ -4,6 +4,7 @@ package winapp
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -24,6 +25,9 @@ func TestNativeWindowStructSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(dwmMargins{}); got != 16 {
 		t.Errorf("MARGINS size = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(windowPlacement{}); got != 44 {
+		t.Errorf("WINDOWPLACEMENT size = %d, want 44", got)
 	}
 }
 
@@ -212,5 +216,101 @@ func TestSuspendIdempotentAndStaleRecreate(t *testing.T) {
 	}
 	if w.wvState != wvStateSuspended {
 		t.Errorf("expected wvStateSuspended, got %d", w.wvState)
+	}
+}
+
+func TestWindowVisibilityHandler(t *testing.T) {
+	var events []bool
+	SetWindowVisibilityHandler(func(visible bool) {
+		events = append(events, visible)
+	})
+	defer SetWindowVisibilityHandler(nil)
+
+	w := &nativeWindow{
+		hwnd:    0x1234,
+		baseURL: "http://127.0.0.1:9099",
+		wvState: wvStateReady,
+		wvGen:   1,
+		readyCh: make(chan error, 1),
+	}
+
+	w.suspendWebView()
+	if len(events) != 1 || events[0] != false {
+		t.Fatalf("events after suspend = %v, want [false]", events)
+	}
+	// Idempotent second suspend must not fire duplicate callback.
+	w.suspendWebView()
+	if len(events) != 1 {
+		t.Fatalf("events after duplicate suspend = %v, want [false]", events)
+	}
+
+	// Clearing the handler must stop future notifications.
+	SetWindowVisibilityHandler(nil)
+	w.wvHidden = false
+	w.wvState = wvStateReady
+	w.suspendWebView()
+	if len(events) != 1 {
+		t.Fatalf("events after clearing handler = %v, want [false]", events)
+	}
+}
+
+func TestHandleProcessFailedGuardsAndLimit(t *testing.T) {
+	now := time.Now()
+	w := &nativeWindow{
+		hwnd:    0x1234,
+		baseURL: "http://127.0.0.1:9099",
+		wvState: wvStateReady,
+		wvGen:   5,
+		readyCh: make(chan error, 1),
+	}
+
+	// Non-rebuild kind must leave state untouched.
+	w.handleProcessFailed(processFailedRenderProcessUnresponsive, 5)
+	if w.wvState != wvStateReady || w.wvGen != 5 {
+		t.Fatalf("unresponsive kind mutated state: state=%d gen=%d", w.wvState, w.wvGen)
+	}
+
+	// Stale generation must leave state untouched.
+	w.handleProcessFailed(processFailedRenderProcessExited, 4)
+	if w.wvState != wvStateReady || w.wvGen != 5 {
+		t.Fatalf("stale generation mutated state: state=%d gen=%d", w.wvState, w.wvGen)
+	}
+
+	// Hidden window must leave state untouched.
+	w.wvHidden = true
+	w.handleProcessFailed(processFailedRenderProcessExited, 5)
+	if w.wvState != wvStateReady || w.wvGen != 5 {
+		t.Fatalf("hidden window mutated state: state=%d gen=%d", w.wvState, w.wvGen)
+	}
+	w.wvHidden = false
+
+	// Reaching max retries inside rolling window must suspend without scheduling rebuild.
+	w.crashHistory = []time.Time{
+		now.Add(-20 * time.Second),
+		now.Add(-10 * time.Second),
+		now.Add(-2 * time.Second),
+	}
+	w.handleProcessFailed(processFailedGPUProcessExited, 5)
+	if w.wvState != wvStateSuspended {
+		t.Fatalf("expected wvStateSuspended after crash limit, got %d", w.wvState)
+	}
+	if w.recreateScheduled {
+		t.Fatalf("expected recreateScheduled=false after crash limit")
+	}
+	if w.wvGen != 6 {
+		t.Fatalf("wvGen = %d, want 6", w.wvGen)
+	}
+}
+
+func TestDefaultTrayTooltip(t *testing.T) {
+	tray := NewTrayWithConfig("", TrayConfig{})
+	if tray.tooltip == "" {
+		t.Fatalf("expected non-empty default tooltip")
+	}
+	if strings.Contains(tray.tooltip, "Clash") || strings.Contains(tray.tooltip, "Mihomo") {
+		t.Fatalf("default tooltip still contains stale branding: %q", tray.tooltip)
+	}
+	if !strings.Contains(tray.tooltip, "Starline") {
+		t.Fatalf("default tooltip missing Starline branding: %q", tray.tooltip)
 	}
 }

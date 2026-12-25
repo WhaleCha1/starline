@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -22,11 +24,13 @@ var ErrPathTraversal = errors.New("rule-provider path traversal rejected")
 
 // SkippedRule records a prior rule that could not be evaluated offline without DNS or runtime context.
 type SkippedRule struct {
-	Index   int    `json:"index"`
-	Type    string `json:"type"`
-	Payload string `json:"payload"`
-	Proxy   string `json:"proxy"`
-	Reason  string `json:"reason"`
+	Index             int    `json:"index"`
+	Type              string `json:"type"`
+	Payload           string `json:"payload"`
+	Proxy             string `json:"proxy"`
+	Reason            string `json:"reason"`
+	Format            string `json:"format,omitempty"`
+	UnsupportedBinary bool   `json:"unsupported_binary,omitempty"`
 }
 
 // RuleDiff summarizes structural drift between live Mihomo /rules and local YAML rules.
@@ -57,17 +61,19 @@ type MatchResult struct {
 }
 
 type ruleSetData struct {
-	behavior       string
-	exactDomains   map[string]struct{}
-	suffixDomains  []string
-	subDomains     []string // leading-dot ".example.com" (subdomains only)
-	keywords       []string
-	hasUnEvaluable bool
-	missing        bool
+	behavior          string
+	format            string
+	exactDomains      map[string]struct{}
+	suffixDomains     []string
+	subDomains        []string // leading-dot ".example.com" (subdomains only)
+	keywords          []string
+	hasUnEvaluable    bool
+	unsupportedBinary bool
+	missing           bool
 }
 
 func (rs *ruleSetData) matchDomain(host string) (string, bool) {
-	if rs == nil || rs.missing {
+	if rs == nil || rs.missing || rs.unsupportedBinary {
 		return "", false
 	}
 	if _, ok := rs.exactDomains[host]; ok {
@@ -196,18 +202,47 @@ func (m *Matcher) SetProviderPayload(name, behavior string, payload []string) {
 	m.mu.Unlock()
 }
 
+func isMRSData(fullPath string, data []byte) bool {
+	if strings.EqualFold(filepath.Ext(fullPath), ".mrs") {
+		return true
+	}
+	if len(data) >= 4 && (bytes.HasPrefix(data, []byte{0x28, 0xB5, 0x2F, 0xFD}) || bytes.HasPrefix(data, []byte("MRS\x01"))) {
+		return true
+	}
+	return false
+}
+
 func loadRuleSetFile(fullPath, behavior string) (*ruleSetData, error) {
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		return nil, err
 	}
+	beh := strings.ToLower(strings.TrimSpace(behavior))
+	if isMRSData(fullPath, data) {
+		return &ruleSetData{
+			behavior:          beh,
+			format:            "mrs",
+			hasUnEvaluable:    true,
+			unsupportedBinary: true,
+		}, nil
+	}
 	var doc struct {
 		Payload []string `yaml:"payload"`
 	}
 	if err := yaml.Unmarshal(data, &doc); err != nil {
+		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+			return &ruleSetData{
+				behavior:          beh,
+				format:            "binary",
+				hasUnEvaluable:    true,
+				unsupportedBinary: true,
+			}, nil
+		}
 		return nil, err
 	}
-	return parseRuleSetPayload(behavior, doc.Payload), nil
+	rs := parseRuleSetPayload(behavior, doc.Payload)
+	rs.format = "yaml"
+	return rs, nil
 }
 
 func parseRuleSetPayload(behavior string, payload []string) *ruleSetData {
@@ -677,6 +712,26 @@ func (m *Matcher) Match(target string, port int, network string, liveRules, repo
 			if !ok || rs == nil || rs.missing {
 				res.PriorSkippedRules = append(res.PriorSkippedRules, SkippedRule{
 					Index: i, Type: pr.ruleType, Payload: redact.Text(pr.payload), Proxy: pr.proxy, Reason: "missing rule-set file",
+				})
+				continue
+			}
+			if rs.unsupportedBinary {
+				format := rs.format
+				if format == "" {
+					format = "mrs"
+				}
+				reason := "binary .mrs ruleset requires live kernel inspection"
+				if format != "mrs" {
+					reason = fmt.Sprintf("binary %s ruleset requires live kernel inspection", format)
+				}
+				res.PriorSkippedRules = append(res.PriorSkippedRules, SkippedRule{
+					Index:             i,
+					Type:              pr.ruleType,
+					Payload:           redact.Text(pr.payload),
+					Proxy:             pr.proxy,
+					Reason:            reason,
+					Format:            format,
+					UnsupportedBinary: true,
 				})
 				continue
 			}

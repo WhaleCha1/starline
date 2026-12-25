@@ -203,7 +203,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	}
 	warnings = append(warnings, patchWarns...)
 
-	// Layer 4: CustomYAML (deep merge by name for proxies/proxy-groups)
+	// Layer 4: CustomYAML (deep merge by name for proxies/proxy-groups, explicit prepend-rules/append-rules)
 	if len(strings.TrimSpace(string(opts.CustomYAML))) > 0 {
 		var overlay map[string]any
 		if err := yaml.Unmarshal(opts.CustomYAML, &overlay); err != nil {
@@ -211,7 +211,9 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 		}
 		if overlay != nil {
 			warnings = append(warnings, stripUnsupportedScriptFields(overlay, "custom_yaml")...)
-			doc = deepMergeTopLevel(doc, overlay)
+			var overlayWarns []string
+			doc, overlayWarns = applyCustomYAMLOverlay(doc, overlay)
+			warnings = append(warnings, overlayWarns...)
 		}
 	}
 
@@ -220,9 +222,23 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	warnings = append(warnings, guardWarns...)
 	warnings = append(warnings, warnNonIntegerGRPCPingIntervals(doc)...)
 
-	// Audit global prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
+	// Audit L1 (global) and L1b (profile patch) prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
+	warnedRules := make(map[string]struct{})
 	for _, d := range AuditDanglingRules(doc, opts.GlobalPrependRules) {
+		key := strings.TrimSpace(d.Rule)
+		if _, dup := warnedRules[key]; dup {
+			continue
+		}
+		warnedRules[key] = struct{}{}
 		warnings = append(warnings, fmt.Sprintf("global rule #%d references missing target %q (suggested: %s): %s", d.Index+1, d.MissingTarget, d.SuggestedGroup, d.Rule))
+	}
+	for _, d := range AuditDanglingRules(doc, opts.Patch.PrependRules) {
+		key := strings.TrimSpace(d.Rule)
+		if _, dup := warnedRules[key]; dup {
+			continue
+		}
+		warnedRules[key] = struct{}{}
+		warnings = append(warnings, fmt.Sprintf("profile prepend rule #%d references missing target %q (suggested: %s): %s", d.Index+1, d.MissingTarget, d.SuggestedGroup, d.Rule))
 	}
 
 	// Encode final YAML
@@ -589,6 +605,84 @@ func ensureLoopbackController(raw string) (string, bool) {
 		}
 	}
 	return net.JoinHostPort("127.0.0.1", port), true
+}
+
+func extractCustomRuleList(overlay map[string]any, key string) ([]string, []string) {
+	raw, exists := overlay[key]
+	if !exists {
+		return nil, nil
+	}
+	delete(overlay, key)
+	if raw == nil {
+		return nil, nil
+	}
+	var out []string
+	var warns []string
+	switch v := raw.(type) {
+	case []string:
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+	case []any:
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				warns = append(warns, fmt.Sprintf("custom_yaml %q entry #%d is not a string; ignored", key, i+1))
+				continue
+			}
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	default:
+		warns = append(warns, fmt.Sprintf("custom_yaml %q must be a list of strings; ignored", key))
+	}
+	return out, warns
+}
+
+func applyCustomYAMLOverlay(base, overlay map[string]any) (map[string]any, []string) {
+	var warns []string
+	cleanOverlay := cloneMap(overlay)
+	prepend, prependWarns := extractCustomRuleList(cleanOverlay, "prepend-rules")
+	warns = append(warns, prependWarns...)
+	appendRules, appendWarns := extractCustomRuleList(cleanOverlay, "append-rules")
+	warns = append(warns, appendWarns...)
+
+	if _, hasBareRules := cleanOverlay["rules"]; hasBareRules {
+		prevCount := len(asStringSlice(base["rules"]))
+		if prevCount > 0 {
+			warns = append(warns, fmt.Sprintf("custom_yaml contains top-level \"rules:\" which replaces the entire compiled rule stack (%d existing rules overwritten); prefer \"prepend-rules\" or \"append-rules\" instead", prevCount))
+		} else {
+			warns = append(warns, "custom_yaml contains top-level \"rules:\" which replaces the entire compiled rule stack; prefer \"prepend-rules\" or \"append-rules\" instead")
+		}
+	}
+
+	out := deepMergeTopLevel(base, cleanOverlay)
+	if len(prepend) > 0 || len(appendRules) > 0 {
+		existing := asStringSlice(out["rules"])
+		if len(appendRules) > 0 {
+			for _, r := range existing {
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(r)), "MATCH,") {
+					warns = append(warns, "custom_yaml \"append-rules\" contains rules placed after an existing MATCH rule; they may not be reached")
+					break
+				}
+			}
+		}
+		merged := make([]any, 0, len(prepend)+len(existing)+len(appendRules))
+		for _, r := range prepend {
+			merged = append(merged, r)
+		}
+		for _, r := range existing {
+			merged = append(merged, r)
+		}
+		for _, r := range appendRules {
+			merged = append(merged, r)
+		}
+		out["rules"] = merged
+	}
+	return out, warns
 }
 
 func deepMergeTopLevel(base, overlay map[string]any) map[string]any {

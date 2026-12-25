@@ -58,7 +58,7 @@ type ProfileOverrideRecord struct {
 	UpdatedAt  time.Time
 }
 
-func (s *Store) migrateV2(ctx context.Context) error {
+func (s *Store) migrateV2(ctx context.Context, tx *sql.Tx) error {
 	schema := `
 CREATE TABLE IF NOT EXISTS profiles (
 	id TEXT PRIMARY KEY,
@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS app_state (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate v2 tables: %w", err)
 	}
 	return nil

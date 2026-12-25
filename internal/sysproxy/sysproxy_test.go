@@ -601,3 +601,75 @@ func TestAutoConfigURLSnapshotRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("expected auto_config_url omitted when empty, got: %s", string(raw))
 	}
 }
+
+func TestRenameWithRetry(t *testing.T) {
+	transientErr := errors.New("sharing violation")
+	permanentErr := errors.New("not exist")
+	isTransient := func(err error) bool { return errors.Is(err, transientErr) }
+
+	t.Run("SucceedsAfterTransientFailures", func(t *testing.T) {
+		var attempts int
+		var slept []time.Duration
+		err := renameWithRetryImpl(
+			func(_, _ string) error {
+				attempts++
+				if attempts < 3 {
+					return transientErr
+				}
+				return nil
+			},
+			func(d time.Duration) { slept = append(slept, d) },
+			isTransient,
+			"a", "b",
+		)
+		if err != nil {
+			t.Fatalf("expected success, got %v", err)
+		}
+		if attempts != 3 || len(slept) != 2 {
+			t.Fatalf("got attempts=%d slept=%v, want 3 attempts and 2 sleeps", attempts, slept)
+		}
+	})
+
+	t.Run("NoRetryOnPermanentError", func(t *testing.T) {
+		var attempts int
+		var slept []time.Duration
+		err := renameWithRetryImpl(
+			func(_, _ string) error {
+				attempts++
+				return permanentErr
+			},
+			func(d time.Duration) { slept = append(slept, d) },
+			isTransient,
+			"a", "b",
+		)
+		if !errors.Is(err, permanentErr) {
+			t.Fatalf("got %v, want %v", err, permanentErr)
+		}
+		if attempts != 1 || len(slept) != 0 {
+			t.Fatalf("got attempts=%d slept=%v, want 1 attempt and 0 sleeps", attempts, slept)
+		}
+	})
+
+	t.Run("ExhaustsBoundedBackoff", func(t *testing.T) {
+		var attempts int
+		var totalSleep time.Duration
+		err := renameWithRetryImpl(
+			func(_, _ string) error {
+				attempts++
+				return transientErr
+			},
+			func(d time.Duration) { totalSleep += d },
+			isTransient,
+			"a", "b",
+		)
+		if !errors.Is(err, transientErr) {
+			t.Fatalf("got %v, want %v", err, transientErr)
+		}
+		if attempts != 5 {
+			t.Fatalf("got attempts=%d, want 5", attempts)
+		}
+		if totalSleep != 200*time.Millisecond {
+			t.Fatalf("got totalSleep=%v, want 200ms", totalSleep)
+		}
+	})
+}

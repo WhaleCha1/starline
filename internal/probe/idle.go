@@ -275,7 +275,9 @@ func (r *Runner) Start(ctx context.Context, waitSeconds int, targetHost string) 
 		p.FinishedAt = time.Now().UTC()
 		p.Status = "error"
 		p.Detail = "probe cancelled by daemon shutdown"
-		_ = r.store.UpdateIdleProbe(context.Background(), p)
+		if err := r.store.UpdateIdleProbe(context.Background(), p); err != nil {
+			r.emitLog("warn", fmt.Sprintf("idle probe #%d shutdown update failed: %s", p.ID, redact.Text(err.Error())))
+		}
 		return store.IdleProbe{}, ErrRunnerStopped
 	}
 	pctx, pcancel := context.WithCancel(r.runCtx)
@@ -418,7 +420,9 @@ func (r *Runner) execute(pctx context.Context, p store.IdleProbe, phases Phases)
 	}
 
 	p.Detail = fmt.Sprintf("connected (HTTP %d, rtt=%dms), waiting silently %ds", res1.status, rtt1, p.WaitSeconds)
-	_ = r.store.UpdateIdleProbe(pctx, p)
+	if err := r.store.UpdateIdleProbe(pctx, p); err != nil && pctx.Err() == nil {
+		r.emitLog("warn", fmt.Sprintf("idle probe #%d progress update failed: %s", p.ID, redact.Text(err.Error())))
+	}
 
 	// Step 2: Silent idle wait.
 	waitStart := time.Now()
@@ -468,7 +472,9 @@ func (r *Runner) finish(p store.IdleProbe, status, chain, detail string, phases 
 	p.ElapsedS = float64(int(now.Sub(p.StartedAt).Seconds()*10)) / 10
 	p.Detail = redact.Text(detail)
 	p.PhasesJSON = phases.marshal()
-	_ = r.store.UpdateIdleProbe(context.Background(), p)
+	if err := r.store.UpdateIdleProbe(context.Background(), p); err != nil {
+		r.emitLog("warn", fmt.Sprintf("idle probe #%d final update failed: %s", p.ID, redact.Text(err.Error())))
+	}
 
 	lvl := "info"
 	if status == "dropped" || status == "error" {

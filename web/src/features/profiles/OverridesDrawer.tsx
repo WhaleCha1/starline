@@ -762,8 +762,8 @@ export function OverridesDrawer({
                         value={customYaml}
                         onChange={(e) => setCustomYaml(e.target.value)}
                         placeholder={tr(
-                          '# 仅编写需要追加或覆写的 YAML 片段\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT',
-                          '# Only write YAML snippets to append or override\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT',
+                          '# 使用 prepend-rules / append-rules 增补规则（勿直接用 rules: 覆盖整表）\nprepend-rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,internal.local,DIRECT',
+                          '# Use prepend-rules / append-rules (avoid rules:, which replaces the entire stack)\nprepend-rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,internal.local,DIRECT',
                         )}
                         className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
                       />

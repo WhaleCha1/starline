@@ -549,3 +549,46 @@ func TestFetcherDefaultUserAgentConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFetcherHTTP429AndRetryAfter(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("after-429"))
+	}))
+	defer srv.Close()
+
+	// Unit checks for parseRetryAfter bounds.
+	resp := &http.Response{Header: make(http.Header)}
+	resp.Header.Set("Retry-After", "120")
+	if d, ok := parseRetryAfter(resp, maxRetryAfter); !ok || d != maxRetryAfter {
+		t.Fatalf("expected capped Retry-After=%v, got d=%v ok=%v", maxRetryAfter, d, ok)
+	}
+	resp.Header.Set("Retry-After", "5")
+	if d, ok := parseRetryAfter(resp, maxRetryAfter); !ok || d != 5*time.Second {
+		t.Fatalf("expected Retry-After=5s, got d=%v ok=%v", d, ok)
+	}
+	resp.Header.Set("Retry-After", "invalid")
+	if _, ok := parseRetryAfter(resp, maxRetryAfter); ok {
+		t.Fatal("expected invalid Retry-After to return ok=false")
+	}
+
+	f := NewFetcher(netguard.Options{AllowLoopbackForTest: true, Timeout: 5 * time.Second}, 1024)
+	f.retryBaseDelay = 2 * time.Millisecond
+
+	start := time.Now()
+	res, err := f.Fetch(context.Background(), srv.URL, "", "")
+	if err != nil || string(res.Body) != "after-429" {
+		t.Fatalf("expected 429 retry success, got body=%q err=%v", string(res.Body), err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts on 429->200, got %d", attempts.Load())
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("expected Retry-After: 1 to be honored, elapsed=%v", elapsed)
+	}
+}

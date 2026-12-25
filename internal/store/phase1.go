@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	MaxSystemLogRows         = 50000
-	retentionDeleteBatchSize = 2000
+	MaxSystemLogRows                = 50000
+	retentionDeleteBatchSize        = 2000
+	retentionIncrementalVacuumPages = 200
 )
 
 // ControlAuditRecord logs every mutating control action (including dry_run).
@@ -79,7 +80,7 @@ type RetentionReport struct {
 	IdleProbes      int64
 }
 
-func (s *Store) migratePhase1(ctx context.Context) error {
+func (s *Store) migratePhase1(ctx context.Context, tx *sql.Tx) error {
 	schema := `
 CREATE TABLE IF NOT EXISTS control_audit (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,25 +131,25 @@ CREATE TABLE IF NOT EXISTS app_settings (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate phase1 tables: %w", err)
 	}
-	if err := s.ensureColumn(ctx, "proxy_switches", "source", "TEXT NOT NULL DEFAULT 'poller'"); err != nil {
+	if err := s.ensureColumn(ctx, tx, "proxy_switches", "source", "TEXT NOT NULL DEFAULT 'poller'"); err != nil {
 		return err
 	}
-	if err := s.ensureColumn(ctx, "idle_probes", "phases_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+	if err := s.ensureColumn(ctx, tx, "idle_probes", "phases_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+func (s *Store) ensureColumn(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return fmt.Errorf("inspect table %s: %w", table, err)
 	}
-	defer rows.Close()
 
+	found := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -156,16 +157,23 @@ func (s *Store) ensureColumn(ctx context.Context, table, column, definition stri
 		var dflt any
 		var pk int
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		if strings.EqualFold(name, column) {
-			return nil
+			found = true
+			break
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if rowErr != nil {
+		return rowErr
 	}
-	_, err = s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+	if found {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
 	if err != nil {
 		return fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
@@ -532,5 +540,26 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 	if rep.IdleProbes, err = s.deleteBatched(ctx, "idle_probes", "started_at < ?", d90); err != nil {
 		return rep, err
 	}
+	totalDeleted := rep.ConnSessions + rep.ActivityBuckets + rep.AgyEvents +
+		rep.ProxyHealth + rep.SystemLogs + rep.ControlAudit + rep.IdleProbes
+	if totalDeleted > 0 {
+		s.incrementalVacuumBestEffort(ctx, retentionIncrementalVacuumPages)
+	}
 	return rep, nil
+}
+
+func (s *Store) incrementalVacuumBestEffort(ctx context.Context, maxPages int) {
+	if maxPages <= 0 || ctx.Err() != nil {
+		return
+	}
+	// Drain result rows because SQLite/modernc steps OP_IncrVacuum once per row;
+	// ExecContext would stop after reclaiming only a single page.
+	// Older DBs without auto_vacuum=INCREMENTAL return no rows or an ignored error.
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+	}
+	_ = rows.Close()
 }

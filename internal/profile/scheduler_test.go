@@ -532,3 +532,96 @@ func TestSchedulerProfileLocksAndRefcountCleanup(t *testing.T) {
 		t.Fatalf("expected 0 leaked profile lock entries, got %d", remaining)
 	}
 }
+
+type fakeConditionalFetcher struct {
+	mu           sync.Mutex
+	calls        int
+	lastModified []string
+	handler      func(rawURL, etag, lastModified, ua string) (FetchResult, error)
+}
+
+func (f *fakeConditionalFetcher) Fetch(_ context.Context, rawURL, etag, ua string) (FetchResult, error) {
+	return FetchResult{}, errors.New("Fetch should not be called when ConditionalFetcher is implemented")
+}
+
+func (f *fakeConditionalFetcher) FetchConditional(_ context.Context, rawURL, etag, lastModified, ua string) (FetchResult, error) {
+	f.mu.Lock()
+	f.calls++
+	f.lastModified = append(f.lastModified, lastModified)
+	fn := f.handler
+	f.mu.Unlock()
+	return fn(rawURL, etag, lastModified, ua)
+}
+
+func TestSchedulerUsesConditionalFetcherWhenAvailable(t *testing.T) {
+	const lm1 = "Wed, 24 Dec 2026 12:00:00 GMT"
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	fs := newFakeProfileStore(store.ProfileRecord{
+		ID:                "p-cond",
+		Kind:              store.ProfileKindRemote,
+		URLEnc:            []byte("https://example.com/sub"),
+		UpdateIntervalMin: 30,
+		ContentYAMLEnc:    []byte("old"),
+	})
+
+	step := 0
+	cf := &fakeConditionalFetcher{
+		handler: func(rawURL, etag, lm, ua string) (FetchResult, error) {
+			step++
+			switch step {
+			case 1:
+				return FetchResult{
+					Body:         []byte("v1"),
+					ETag:         `"e1"`,
+					LastModified: lm1,
+					StatusCode:   200,
+					FetchedAt:    now,
+				}, nil
+			case 2:
+				return FetchResult{
+					NotModified:  true,
+					ETag:         etag,
+					LastModified: lm,
+					StatusCode:   304,
+					FetchedAt:    now,
+				}, nil
+			default:
+				// 200 without Last-Modified clears stored validator.
+				return FetchResult{
+					Body:       []byte("v2"),
+					StatusCode: 200,
+					FetchedAt:  now,
+				}, nil
+			}
+		},
+	}
+
+	sched := NewScheduler(SchedulerOptions{
+		Store:        fs,
+		Fetcher:      cf,
+		DecryptFn:    passthroughEnc,
+		EncryptFn:    passthroughEnc,
+		StartupDelay: -1,
+		NowFn:        func() time.Time { return now },
+	})
+
+	for i := 0; i < 4; i++ {
+		if err := sched.TriggerNow(context.Background()); err != nil {
+			t.Fatalf("TriggerNow #%d: %v", i+1, err)
+		}
+		now = now.Add(31 * time.Minute)
+	}
+
+	cf.mu.Lock()
+	gotLM := append([]string(nil), cf.lastModified...)
+	cf.mu.Unlock()
+	wantLM := []string{"", lm1, lm1, ""}
+	if len(gotLM) != len(wantLM) {
+		t.Fatalf("got Last-Modified sequence %v, want %v", gotLM, wantLM)
+	}
+	for i := range wantLM {
+		if gotLM[i] != wantLM[i] {
+			t.Fatalf("call %d Last-Modified = %q, want %q (all=%v)", i+1, gotLM[i], wantLM[i], gotLM)
+		}
+	}
+}

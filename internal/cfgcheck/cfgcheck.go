@@ -23,7 +23,10 @@ import (
 	"starline/internal/rules"
 )
 
-const DefaultCooldown = 5 * time.Second
+const (
+	DefaultCooldown          = 5 * time.Second
+	maxMihomoSyntaxSnippet   = 400
+)
 
 var (
 	// ErrCheckFailed indicates publish was rejected because configuration checks did not pass.
@@ -212,7 +215,7 @@ func (c *Checker) runCheck(ctx context.Context) CheckResult {
 			args = append(args, "-d", dataDir)
 		}
 		args = append(args, "-f", c.cfg.RepoConfigPath)
-		_, _, err := c.runCmd(mihomoCtx, c.cfg.MihomoExePath, args...)
+		stdout, stderr, err := c.runCmd(mihomoCtx, c.cfg.MihomoExePath, args...)
 		cancel()
 		if err == nil {
 			res.MihomoSyntaxOK = true
@@ -222,7 +225,11 @@ func (c *Checker) runCheck(ctx context.Context) CheckResult {
 			res.MihomoSyntaxOK = false
 			res.MihomoSyntaxStatus = "fail"
 			res.FailCount++
-			errParts = append(errParts, "mihomo syntax test failed")
+			if snippet := extractMihomoDiagnostic(stderr, stdout, err); snippet != "" {
+				errParts = append(errParts, "mihomo syntax test failed: "+snippet)
+			} else {
+				errParts = append(errParts, "mihomo syntax test failed")
+			}
 		}
 	} else {
 		res.MihomoSyntaxStatus = "skipped"
@@ -751,6 +758,43 @@ func isBuiltinTarget(name string) bool {
 	default:
 		return false
 	}
+}
+
+func extractMihomoDiagnostic(stderr, stdout string, err error) string {
+	raw := strings.TrimSpace(stderr)
+	if raw == "" {
+		raw = strings.TrimSpace(stdout)
+	}
+	if raw == "" && err != nil {
+		raw = strings.TrimSpace(err.Error())
+	}
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	sanitized := redact.Text(strings.Join(parts, " | "))
+	if len(sanitized) <= maxMihomoSyntaxSnippet {
+		return sanitized
+	}
+	return truncateUTF8(sanitized, maxMihomoSyntaxSnippet-3) + "..."
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
 }
 
 func passFail(ok bool) string {

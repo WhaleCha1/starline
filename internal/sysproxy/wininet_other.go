@@ -13,3 +13,5 @@ func (unsupportedBackend) Supported() bool               { return false }
 func (unsupportedBackend) Read() (ProxySettings, error)  { return ProxySettings{}, ErrUnsupported }
 func (unsupportedBackend) Write(_ ProxySettings) error   { return ErrUnsupported }
 func (unsupportedBackend) Notify() error                 { return ErrUnsupported }
+
+func isTransientRenameErr(error) bool { return false }

@@ -1,34 +1,31 @@
 package kernel
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
+	randv2 "math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 )
 
 const (
-	DefaultMixedPort      = 7897
-	DefaultControllerPort = 9097
-	DefaultMaxRestarts    = 5
-	DefaultReadyTimeout   = 5 * time.Second
-	maxStderrCaptureBytes = 4096
+	DefaultMixedPort        = 7897
+	DefaultControllerPort   = 9097
+	DefaultMaxRestarts      = 5
+	DefaultReadyTimeout     = 5 * time.Second
+	DefaultPreflightTimeout = 10 * time.Second
+	maxStderrCaptureBytes   = 4096
 )
 
 // DefaultBackoff defines the progressive delay before automatic kernel restarts.
@@ -41,6 +38,35 @@ var DefaultBackoff = []time.Duration{
 
 // ErrKernelNotFound is returned when no Mihomo binary is found at configured or local core paths.
 var ErrKernelNotFound = errors.New("mihomo kernel binary not found")
+
+// ErrKernelStarting is returned when ReloadConfig or SwitchMixedPort is invoked
+// while the kernel is transitioning through StateStarting.
+var ErrKernelStarting = errors.New("kernel is starting or restarting; retry shortly")
+
+type preflightError struct {
+	msg string
+	err error
+}
+
+func (e *preflightError) Error() string { return e.msg }
+func (e *preflightError) Unwrap() error { return e.err }
+
+func isPermanentLaunchError(err error) bool {
+	if errors.Is(err, ErrKernelNotFound) {
+		return true
+	}
+	var pfErr *preflightError
+	return errors.As(err, &pfErr)
+}
+
+func jitterBackoffTwentyPercent(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	// Apply ±20% jitter.
+	factor := 0.8 + randv2.Float64()*0.4
+	return time.Duration(float64(base) * factor)
+}
 
 // randRead is replaceable in unit tests to verify fail-closed CSPRNG secret generation.
 var randRead = rand.Read
@@ -98,16 +124,13 @@ func ResolveExePath(explicit, dataDir string) string {
 	return ""
 }
 
-func isRegularFile(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && !st.IsDir()
-}
-
 // ManagedMihomoAdapter supervises a local Mihomo kernel process with Job Object cleanup,
 // dynamic controller port + CSPRNG secret, mixed-port conflict detection, syntax preflight,
 // backoff restart with circuit breaker, and atomic config reload with automatic rollback.
 type ManagedMihomoAdapter struct {
-	opts ManagedOptions
+	opts             ManagedOptions
+	preflightTimeout time.Duration
+	backoffJitterFn  func(time.Duration) time.Duration
 
 	opMu sync.Mutex // serializes Start/Stop/Reload/Rollback/SwitchMixedPort
 
@@ -186,6 +209,8 @@ func NewManagedMihomoAdapter(opts ManagedOptions) *ManagedMihomoAdapter {
 
 	return &ManagedMihomoAdapter{
 		opts:             opts,
+		preflightTimeout: DefaultPreflightTimeout,
+		backoffJitterFn:  jitterBackoffTwentyPercent,
 		state:            StateStopped,
 		mixedPort:        opts.MixedPort,
 		preferredPort:    opts.PreferredPort,
@@ -456,7 +481,8 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	}
 
 	a.mu.RLock()
-	running := a.state == StateRunning
+	state := a.state
+	running := state == StateRunning
 	client := a.client
 	secret := a.secret
 	ctrlPort := a.controllerPort
@@ -464,6 +490,10 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	activePath := a.activeConfigPath
 	lastGoodPath := a.lastGoodPath
 	a.mu.RUnlock()
+
+	if state == StateStarting {
+		return ErrKernelStarting
+	}
 
 	if activePath == "" {
 		return errors.New("managed adapter has no ConfigDir/DataDir configured")
@@ -607,14 +637,19 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	defer a.opMu.Unlock()
 
 	a.mu.RLock()
+	state := a.state
 	oldPort := a.mixedPort
-	running := a.state == StateRunning
+	running := state == StateRunning
 	client := a.client
 	secret := a.secret
 	ctrlPort := a.controllerPort
 	activePath := a.activeConfigPath
 	lastGoodPath := a.lastGoodPath
 	a.mu.RUnlock()
+
+	if state == StateStarting {
+		return ErrKernelStarting
+	}
 
 	if port == oldPort {
 		return nil
@@ -720,7 +755,7 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	}
 	patched, err := prepareActiveConfigYAML(raw, ctrlPort, mixedPort, secret)
 	if err != nil {
-		return fmt.Errorf("prepare active.yaml: %w", err)
+		return &preflightError{msg: fmt.Sprintf("prepare active.yaml: %s", err.Error()), err: err}
 	}
 	if a.isGenCancelled(ctx, gen) {
 		return errors.New("start cancelled")
@@ -965,6 +1000,9 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 				idx = len(backoffList) - 1
 			}
 			delay := backoffList[idx]
+			if a.backoffJitterFn != nil {
+				delay = a.backoffJitterFn(delay)
+			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-stopCh:
@@ -987,10 +1025,17 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 				a.mu.Unlock()
 				return
 			}
+			permanent := isPermanentLaunchError(err)
 			a.restartCount++
 			count = a.restartCount
 			a.lastError = sanitizeKernelText(err.Error(), a.secret)
 			a.mu.Unlock()
+
+			if permanent {
+				a.logf("error", "permanent launch failure, entering degraded state without retrying: %s", err.Error())
+				a.setStateIfGen(gen, StateDegraded)
+				return
+			}
 
 			a.logf("warn", "restart attempt failed: %s (restart_count=%d/%d)", err.Error(), count, maxRestarts)
 			if count >= maxRestarts {
@@ -1002,17 +1047,36 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 }
 
 func (a *ManagedMihomoAdapter) preflight(ctx context.Context, exePath, cfgPath, secret string) error {
+	timeout := a.preflightTimeout
+	if timeout <= 0 {
+		timeout = DefaultPreflightTimeout
+	}
+	preflightCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	args := []string{"-t", "-d", a.opts.WorkDir, "-f", cfgPath}
-	cmd := exec.CommandContext(ctx, exePath, args...)
+	cmd := exec.CommandContext(preflightCtx, exePath, args...)
 	cmd.Dir = a.opts.WorkDir
 	configureHiddenProc(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(preflightCtx.Err(), context.DeadlineExceeded) {
+			return &preflightError{
+				msg: fmt.Sprintf("mihomo config preflight timed out after %s", timeout),
+				err: preflightCtx.Err(),
+			}
+		}
 		msg := sanitizeKernelText(strings.TrimSpace(string(out)), secret)
 		if msg == "" {
 			msg = sanitizeKernelText(err.Error(), secret)
 		}
-		return fmt.Errorf("mihomo config preflight failed: %s", msg)
+		return &preflightError{
+			msg: fmt.Sprintf("mihomo config preflight failed: %s", msg),
+			err: err,
+		}
 	}
 	return nil
 }
@@ -1184,183 +1248,6 @@ func generateControllerSecret() (string, error) {
 		return "", fmt.Errorf("CSPRNG failure: %w", err)
 	}
 	return hex.EncodeToString(buf[:]), nil
-}
-
-func checkTCPPortAvailable(port int) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		return err
-	}
-	return ln.Close()
-}
-
-// selectMixedPort chooses a free loopback port starting at basePort.
-// Under PortStrategyStrict it returns ErrPortInUse{Port: basePort} if busy.
-// Under PortStrategyAutoFallback it probes up to MaxPortFallbackAttempts consecutive
-// ports above basePort before returning ErrPortInUse{Port: basePort}.
-func selectMixedPort(basePort, preferredPort int, strategy string, probe func(int) error) (port int, autoShifted bool, err error) {
-	if basePort <= 0 || basePort > 65535 {
-		basePort = DefaultMixedPort
-	}
-	if probe == nil {
-		probe = checkTCPPortAvailable
-	}
-	if probe(basePort) == nil {
-		return basePort, preferredPort > 0 && basePort != preferredPort, nil
-	}
-	if NormalizePortStrategy(strategy) == PortStrategyStrict {
-		return 0, false, ErrPortInUse{Port: basePort}
-	}
-	for i := 1; i <= MaxPortFallbackAttempts; i++ {
-		cand := basePort + i
-		if cand > 65535 {
-			break
-		}
-		if probe(cand) == nil {
-			return cand, true, nil
-		}
-	}
-	return 0, false, ErrPortInUse{Port: basePort}
-}
-
-func allocateControllerPort(preferred int) (int, error) {
-	if preferred > 0 && preferred <= 65535 {
-		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred)); err == nil {
-			_ = ln.Close()
-			return preferred, nil
-		}
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	addr := ln.Addr().(*net.TCPAddr)
-	port := addr.Port
-	_ = ln.Close()
-	return port, nil
-}
-
-func prepareActiveConfigYAML(raw []byte, ctrlPort, mixedPort int, secret string) ([]byte, error) {
-	var doc yaml.Node
-	if len(bytes.TrimSpace(raw)) == 0 {
-		doc = yaml.Node{
-			Kind: yaml.DocumentNode,
-			Content: []*yaml.Node{
-				{Kind: yaml.MappingNode},
-			},
-		}
-	} else {
-		if err := yaml.Unmarshal(raw, &doc); err != nil {
-			return nil, fmt.Errorf("parse YAML: %w", err)
-		}
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		doc = yaml.Node{
-			Kind: yaml.DocumentNode,
-			Content: []*yaml.Node{
-				{Kind: yaml.MappingNode},
-			},
-		}
-	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return nil, errors.New("config root must be a YAML mapping")
-	}
-
-	if ctrlPort > 0 {
-		setMappingScalar(root, "external-controller", "!!str", fmt.Sprintf("127.0.0.1:%d", ctrlPort))
-	}
-	if secret != "" {
-		setMappingScalar(root, "secret", "!!str", secret)
-	}
-	if mixedPort > 0 {
-		setMappingScalar(root, "mixed-port", "!!int", strconv.Itoa(mixedPort))
-	}
-	// Safety guardrail for P2-A (ManageTUN is false): clamp any enabled tun block to false.
-	if tunNode := findMappingValue(root, "tun"); tunNode != nil && tunNode.Kind == yaml.MappingNode {
-		if en := findMappingValue(tunNode, "enable"); en != nil && strings.EqualFold(en.Value, "true") {
-			en.Tag = "!!bool"
-			en.Value = "false"
-		}
-	}
-
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(&doc); err != nil {
-		return nil, fmt.Errorf("encode YAML: %w", err)
-	}
-	_ = enc.Close()
-	return buf.Bytes(), nil
-}
-
-func findMappingValue(m *yaml.Node, key string) *yaml.Node {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}
-
-func setMappingScalar(m *yaml.Node, key, tag, value string) {
-	if existing := findMappingValue(m, key); existing != nil {
-		existing.Kind = yaml.ScalarNode
-		existing.Tag = tag
-		existing.Value = value
-		existing.Style = 0
-		return
-	}
-	m.Content = append(m.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value},
-	)
-}
-
-func writeTempFile(dir, pattern string, data []byte) (string, error) {
-	f, err := os.CreateTemp(dir, pattern)
-	if err != nil {
-		return "", err
-	}
-	tmpPath := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		// On Windows Chmod may be limited, ignore non-fatal errors after write.
-		_ = err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	return tmpPath, nil
-}
-
-func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := writeTempFile(dir, ".tmp-*", data)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, perm); err != nil {
-		_ = err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
 func sanitizeKernelText(s, secret string) string {

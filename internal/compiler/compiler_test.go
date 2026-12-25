@@ -545,3 +545,133 @@ func TestNonIntegerGRPCPingIntervalWarningPreservesValue(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomYAMLPrependAppendRulesAndBareRulesWarning(t *testing.T) {
+	baseYAML := `proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "US-01"
+rules:
+  - DOMAIN-SUFFIX,base.example,Proxy
+  - MATCH,Proxy
+`
+
+	// 1. prepend-rules / append-rules preserve L1/L1b/base rules and strip synthetic keys.
+	res, err := Compile([]byte(baseYAML), Options{
+		GlobalPrependRules: []string{"DOMAIN,global.example,DIRECT"},
+		Patch: TypedPatch{
+			PrependRules: []string{"DOMAIN,profile.example,DIRECT"},
+		},
+		CustomYAML: []byte(`prepend-rules:
+  - DOMAIN,custom-pre.example,DIRECT
+  - "  "
+append-rules:
+  - DOMAIN,custom-post.example,REJECT
+`),
+	})
+	if err != nil {
+		t.Fatalf("Compile prepend/append: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(res.YAML, &doc); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+	if _, leaked := doc["prepend-rules"]; leaked {
+		t.Fatalf("synthetic key prepend-rules leaked into compiled YAML")
+	}
+	if _, leaked := doc["append-rules"]; leaked {
+		t.Fatalf("synthetic key append-rules leaked into compiled YAML")
+	}
+	wantRules := []string{
+		"DOMAIN,custom-pre.example,DIRECT",
+		"DOMAIN,global.example,DIRECT",
+		"DOMAIN,profile.example,DIRECT",
+		"DOMAIN-SUFFIX,base.example,Proxy",
+		"MATCH,Proxy",
+		"DOMAIN,custom-post.example,REJECT",
+	}
+	gotRules := asStringSlice(doc["rules"])
+	if len(gotRules) != len(wantRules) {
+		t.Fatalf("rules len=%d (%v), want %d (%v)", len(gotRules), gotRules, len(wantRules), wantRules)
+	}
+	for i := range wantRules {
+		if gotRules[i] != wantRules[i] {
+			t.Errorf("rules[%d]=%q, want %q", i, gotRules[i], wantRules[i])
+		}
+	}
+	foundAfterMatchWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "append-rules") && strings.Contains(w, "MATCH") {
+			foundAfterMatchWarn = true
+			break
+		}
+	}
+	if !foundAfterMatchWarn {
+		t.Errorf("expected warning for append-rules after MATCH, got %v", res.Warnings)
+	}
+
+	// 2. Bare rules: preserves replacement AND emits unmistakable warning.
+	resBare, err := Compile([]byte(baseYAML), Options{
+		GlobalPrependRules: []string{"DOMAIN,global.example,DIRECT"},
+		Patch: TypedPatch{
+			PrependRules: []string{"DOMAIN,profile.example,DIRECT"},
+		},
+		CustomYAML: []byte(`rules:
+  - MATCH,DIRECT
+`),
+	})
+	if err != nil {
+		t.Fatalf("Compile bare rules: %v", err)
+	}
+	var docBare map[string]any
+	if err := yaml.Unmarshal(resBare.YAML, &docBare); err != nil {
+		t.Fatalf("unmarshal bare YAML: %v", err)
+	}
+	bareRules := asStringSlice(docBare["rules"])
+	if len(bareRules) != 1 || bareRules[0] != "MATCH,DIRECT" {
+		t.Fatalf("expected bare rules replacement [MATCH,DIRECT], got %v", bareRules)
+	}
+	foundBareWarn := false
+	for _, w := range resBare.Warnings {
+		if strings.Contains(w, `rules:`) && strings.Contains(w, "4 existing rules") && strings.Contains(w, "prepend-rules") && strings.Contains(w, "append-rules") {
+			foundBareWarn = true
+			break
+		}
+	}
+	if !foundBareWarn {
+		t.Fatalf("expected warning explaining bare rules: replaced 4 existing rules, got %v", resBare.Warnings)
+	}
+
+	// 3. Bare empty rules: [] still warns and non-list prepend-rules is stripped with warning.
+	resEmpty, err := Compile([]byte(baseYAML), Options{
+		CustomYAML: []byte("prepend-rules: oops\nrules: []\n"),
+	})
+	if err != nil {
+		t.Fatalf("Compile empty rules: %v", err)
+	}
+	var docEmpty map[string]any
+	if err := yaml.Unmarshal(resEmpty.YAML, &docEmpty); err != nil {
+		t.Fatalf("unmarshal empty YAML: %v", err)
+	}
+	if _, leaked := docEmpty["prepend-rules"]; leaked {
+		t.Fatalf("bad-typed prepend-rules leaked into compiled YAML")
+	}
+	foundBadTypeWarn, foundEmptyWarn := false, false
+	for _, w := range resEmpty.Warnings {
+		if strings.Contains(w, "prepend-rules") && strings.Contains(w, "list of strings") {
+			foundBadTypeWarn = true
+		}
+		if strings.Contains(w, `rules:`) && strings.Contains(w, "2 existing rules") {
+			foundEmptyWarn = true
+		}
+	}
+	if !foundBadTypeWarn || !foundEmptyWarn {
+		t.Fatalf("missing warnings (badType=%v empty=%v): %v", foundBadTypeWarn, foundEmptyWarn, resEmpty.Warnings)
+	}
+}

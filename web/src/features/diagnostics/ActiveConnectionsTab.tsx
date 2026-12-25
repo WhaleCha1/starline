@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ColumnDef } from '@tanstack/react-table';
-import { XCircle } from 'lucide-react';
+import { Pause, Play, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
@@ -56,6 +56,39 @@ export function ActiveConnectionsTab({
   const [bulkLoadingPreview, setBulkLoadingPreview] = useState(false);
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [frozenSnapshot, setFrozenSnapshot] = useState<{
+    connections: ActiveConnection[];
+    elapsedMs: number;
+    capturedCount: number;
+  } | null>(null);
+
+  const isPaused = frozenSnapshot !== null;
+  const displayedConnections = isPaused ? frozenSnapshot.connections : connections;
+  const displayedElapsedMs = isPaused ? frozenSnapshot.elapsedMs : elapsedMs;
+  const pendingDiffCount = useMemo(() => {
+    if (!frozenSnapshot) return 0;
+    const prevIds = new Set(frozenSnapshot.connections.map((c) => c.id));
+    const liveIds = new Set(connections.map((c) => c.id));
+    let changed = 0;
+    for (const c of connections) {
+      if (!prevIds.has(c.id)) changed += 1;
+    }
+    for (const c of frozenSnapshot.connections) {
+      if (!liveIds.has(c.id)) changed += 1;
+    }
+    return changed;
+  }, [frozenSnapshot, connections]);
+
+  const togglePause = useCallback(() => {
+    setFrozenSnapshot((prev) => {
+      if (prev) return null;
+      return {
+        connections,
+        elapsedMs,
+        capturedCount: connections.length,
+      };
+    });
+  }, [connections, elapsedMs]);
 
   // Run dry_run preview whenever the bulk close dialog opens
   useEffect(() => {
@@ -93,6 +126,14 @@ export function ActiveConnectionsTab({
       setClosingId(id);
       try {
         await api.closeConnection(id);
+        setFrozenSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                connections: prev.connections.filter((c) => c.id !== id),
+              }
+            : null,
+        );
         toast.success(pick('已中断该连接', 'Connection closed'));
         onRefresh();
       } catch (err) {
@@ -160,7 +201,7 @@ export function ActiveConnectionsTab({
         meta: { align: 'right' },
         cell: ({ row }) => (
           <span className="font-mono tabular-nums text-text whitespace-nowrap">
-            {formatDuration(row.original.duration_ms + elapsedMs)}
+            {formatDuration(row.original.duration_ms + displayedElapsedMs)}
           </span>
         ),
       },
@@ -169,7 +210,7 @@ export function ActiveConnectionsTab({
         header: pick('静默', 'Idle'),
         meta: { align: 'right' },
         cell: ({ row }) => {
-          const liveIdle = row.original.idle_ms + elapsedMs;
+          const liveIdle = row.original.idle_ms + displayedElapsedMs;
           const danger = liveIdle >= 55_000 && liveIdle <= 66_000;
           const warn = liveIdle >= 45_000;
           return (
@@ -268,13 +309,54 @@ export function ActiveConnectionsTab({
         },
       },
     ],
-    [elapsedMs, closingId, resolveLayer, handleCloseOne, onAddQuickRule, pick, proxyTarget, quickRulePendingRow, t],
+    [displayedElapsedMs, closingId, resolveLayer, handleCloseOne, onAddQuickRule, pick, proxyTarget, quickRulePendingRow, t],
   );
 
   return (
-    <>
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-text-3">
+          <Button
+            variant={isPaused ? 'primary' : 'secondary'}
+            size="xs"
+            aria-pressed={isPaused}
+            onClick={togglePause}
+            className="h-7 px-2.5"
+          >
+            {isPaused ? (
+              <>
+                <Play className="h-3 w-3" />
+                {pick('恢复刷新', 'Resume')}
+              </>
+            ) : (
+              <>
+                <Pause className="h-3 w-3" />
+                {pick('暂停快照', 'Pause')}
+              </>
+            )}
+          </Button>
+          {isPaused ? (
+            <Badge tone="warn" size="xs" mono>
+              {pendingDiffCount > 0
+                ? pick(
+                    `已冻结 ${displayedConnections.length} 条 · ${pendingDiffCount} 项待更新`,
+                    `Frozen ${displayedConnections.length} · ${pendingDiffCount} pending`,
+                  )
+                : pick(
+                    `已冻结 ${displayedConnections.length} 条 · 等待新变化`,
+                    `Frozen ${displayedConnections.length} · No changes yet`,
+                  )}
+            </Badge>
+          ) : (
+            <span className="text-micro text-text-faint tabular-nums">
+              {pick('实时事件与 3s 轮询自动更新', 'Live events & 3s polling')}
+            </span>
+          )}
+        </div>
+      </div>
+
       <DataTable<ActiveConnection>
-        data={connections}
+        data={displayedConnections}
         columns={columns}
         getRowId={(r) => r.id}
         initialSorting={[{ id: 'duration_ms', desc: true }]}
@@ -284,8 +366,8 @@ export function ActiveConnectionsTab({
         onRetry={onRefresh}
         emptyTitle={t('connections.empty')}
         emptyHint={pick(
-          '流量建立后将按 1s 轮询更新持续与静默时长。',
-          'Duration and idle counters refresh as new connections appear.',
+          '流量建立后将随实时事件与 3s 轮询自动更新持续与静默时长。',
+          'Duration and idle counters refresh via live events and 3s polling as connections appear.',
         )}
         maxHeightClass="max-h-[640px]"
       />
@@ -344,6 +426,6 @@ export function ActiveConnectionsTab({
         }
         onConfirm={executeBulkClose}
       />
-    </>
+    </div>
   );
 }

@@ -17,11 +17,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"starline/internal/apply"
 	"starline/internal/assets"
 	"starline/internal/autostart"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/config"
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
@@ -80,6 +82,12 @@ type Deps struct {
 	Autostart           AutostartManager
 	ProfileScheduler    ProfileScheduler
 	ExePath             string
+	EventBus            *events.Bus
+	Apply               *apply.Coordinator
+	RoutingMode         func() string
+	SetRoutingMode      func(string)
+	SetLogStreamLevel   func(string)
+	RefreshCollectors   func(ctx context.Context)
 	Options             ServerOptions
 }
 
@@ -143,11 +151,15 @@ type Server struct {
 	autostart           AutostartManager
 	profileScheduler    ProfileScheduler
 	exePath             string
+	events              *events.Bus
+	apply               *apply.Coordinator
+	routingModeFn       func() string
+	setRoutingModeFn    func(string)
+	setLogStreamLevelFn func(string)
+	refreshCollectorsFn func(ctx context.Context)
 	webDistDir          string
 	webFS               fs.FS
 	mux                 *http.ServeMux
-
-	configMu sync.Mutex
 
 	proxyURLMu sync.RWMutex
 	proxyURL   string
@@ -191,6 +203,10 @@ func NewServerWithDeps(deps Deps) *Server {
 	if authToken == "" {
 		authToken = generateAuthToken()
 	}
+	applyCoord := deps.Apply
+	if applyCoord == nil {
+		applyCoord = apply.NewCoordinator(deps.EventBus)
+	}
 	s := &Server{
 		startedAt:           time.Now().UTC(),
 		csrfToken:           generateCSRFToken(),
@@ -226,6 +242,12 @@ func NewServerWithDeps(deps Deps) *Server {
 		autostart:           deps.Autostart,
 		profileScheduler:    deps.ProfileScheduler,
 		exePath:             deps.ExePath,
+		events:              deps.EventBus,
+		apply:               applyCoord,
+		routingModeFn:       deps.RoutingMode,
+		setRoutingModeFn:    deps.SetRoutingMode,
+		setLogStreamLevelFn: deps.SetLogStreamLevel,
+		refreshCollectorsFn: deps.RefreshCollectors,
 		webDistDir:          deps.WebDistDir,
 		webFS:               deps.WebFS,
 		protectFn:           secret.Protect,
@@ -258,9 +280,18 @@ func (s *Server) Handler() http.Handler {
 	return s.withSecurity(s.mux)
 }
 
+func (s *Server) publishEvent(eventType string, data any) {
+	if s.events != nil {
+		s.events.Publish(eventType, data)
+	}
+}
+
 func (s *Server) routes() {
 	// Session / CSRF
 	s.mux.HandleFunc("GET /api/session", s.handleSession)
+
+	// Domain events SSE stream
+	s.mux.HandleFunc("GET /api/events", s.handleEventsStream)
 
 	// Existing 10 read/probe endpoints (backward compatible)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -293,6 +324,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rules/global/repair", s.handleRepairGlobalRules)
 	s.mux.HandleFunc("PUT /api/rules/template", s.handlePutRuleTemplate)
 	s.mux.HandleFunc("GET /api/rules/match", s.handleRulesMatch)
+	s.mux.HandleFunc("POST /api/providers/rules/{name}/refresh", s.handleRefreshRuleProvider)
+	s.mux.HandleFunc("POST /api/cache/flush", s.handleFlushCache)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
 	s.mux.HandleFunc("GET /api/logs/stream", s.handleLogsStream)
 	s.mux.HandleFunc("PUT /api/system/log-level", s.handleSetLogLevel)
@@ -371,6 +404,10 @@ func (s *Server) isMihomoConnected(ctx context.Context) bool {
 	return false
 }
 
+type trackerDropReporter interface {
+	DroppedStats() (batches, rows int64)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if authKindFromRequest(r) == authNone {
 		w.Header().Set("Cache-Control", "no-store")
@@ -379,18 +416,34 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	count, _ := s.store.SampleCount(r.Context())
 	var upBps, downBps int64
+	var droppedBatches, droppedRows int64
 	if s.tracker != nil {
 		upBps, downBps = s.tracker.CurrentRate(time.Now().UTC())
+		if rep, ok := any(s.tracker).(trackerDropReporter); ok {
+			droppedBatches, droppedRows = rep.DroppedStats()
+		}
+	}
+	var logDropped uint64
+	if s.logs != nil {
+		logDropped = s.logs.DroppedCount()
+	}
+	var eventBusDropped uint64
+	if s.events != nil {
+		eventBusDropped = s.events.TotalDropped()
 	}
 	resp := HealthResponse{
-		OK:              true,
-		MihomoConnected: s.isMihomoConnected(r.Context()),
-		DBPath:          s.store.Path(),
-		UptimeS:         int64(time.Since(s.startedAt).Seconds()),
-		SampleCount:     count,
-		Version:         config.Version,
-		CurrentUpBps:    upBps,
-		CurrentDownBps:  downBps,
+		OK:                      true,
+		MihomoConnected:         s.isMihomoConnected(r.Context()),
+		DBPath:                  s.store.Path(),
+		UptimeS:                 int64(time.Since(s.startedAt).Seconds()),
+		SampleCount:             count,
+		Version:                 config.Version,
+		CurrentUpBps:            upBps,
+		CurrentDownBps:          downBps,
+		CollectorDroppedBatches: droppedBatches,
+		CollectorDroppedRows:    droppedRows,
+		LogDroppedCount:         logDropped,
+		EventBusDropped:         eventBusDropped,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

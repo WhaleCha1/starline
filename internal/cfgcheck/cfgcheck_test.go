@@ -332,3 +332,40 @@ rules:
 		t.Errorf("expected cold_start_lazy fail for FallbackLB, got %+v", lazyRes)
 	}
 }
+
+func TestCheckMihomoDiagnosticSnippetBoundedAndRedacted(t *testing.T) {
+	cfgPath := writeValidConfigFile(t)
+	chk := NewChecker(config.Config{
+		RepoConfigPath: cfgPath,
+		MihomoExePath:  "mock-mihomo.exe",
+	}, nil)
+	chk.SetCooldown(0)
+
+	longDetail := "time=\"2026-12-25\" level=error msg=\"proxy-groups[2].proxies[0] unknown node\" token=supersecret123 " + strings.Repeat("x", 600)
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		return "", longDetail, errors.New("exit status 1")
+	})
+
+	res, err := chk.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if res.MihomoSyntaxOK || res.MihomoSyntaxStatus != "fail" {
+		t.Fatalf("expected mihomo syntax fail, got %+v", res)
+	}
+	if !strings.Contains(res.ErrorSummary, "proxy-groups[2].proxies[0] unknown node") {
+		t.Fatalf("expected diagnostic line/field preserved, got %q", res.ErrorSummary)
+	}
+	if strings.Contains(res.ErrorSummary, "supersecret123") {
+		t.Fatalf("expected secret redacted in diagnostic snippet, got %q", res.ErrorSummary)
+	}
+	prefix := "mihomo syntax test failed: "
+	idx := strings.Index(res.ErrorSummary, prefix)
+	if idx < 0 {
+		t.Fatalf("missing mihomo syntax prefix in %q", res.ErrorSummary)
+	}
+	snippet := res.ErrorSummary[idx+len(prefix):]
+	if len(snippet) > maxMihomoSyntaxSnippet {
+		t.Fatalf("snippet exceeds %d bytes: len=%d", maxMihomoSyntaxSnippet, len(snippet))
+	}
+}

@@ -1,4 +1,15 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Component,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
 import {
   BrowserRouter,
   Navigate,
@@ -898,14 +909,97 @@ function WorkspaceShell() {
   );
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[Starline] Uncaught UI error:', error, info.componentStack);
+  }
+
+  private handleRetry = (): void => {
+    this.setState({ hasError: false, error: null });
+  };
+
+  render(): ReactNode {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+
+    const safeThemeHref = (() => {
+      if (typeof window === 'undefined') return '?safe-theme=1';
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('safe-theme', '1');
+        return url.toString();
+      } catch {
+        return '?safe-theme=1';
+      }
+    })();
+
+    const message = this.state.error?.message?.trim() || '未知渲染错误 / Unknown render error';
+
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-canvas px-4 py-10 text-text">
+        <div
+          role="alert"
+          className="w-full max-w-[460px] rounded-xl border border-err-border bg-raised p-6 shadow-overlay space-y-4"
+        >
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-err-soft text-err">
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <h1 className="text-base font-semibold text-text">界面遇到意外错误</h1>
+              <p className="text-xs text-text-3 leading-relaxed">
+                你可以尝试重新渲染当前视图；若由自定义样式或主题引起，请点击安全主题链接进入恢复模式。
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-md border border-line-subtle bg-sunken px-3 py-2 font-mono text-xs text-text-2 break-words">
+            {message}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={this.handleRetry}
+              className="inline-flex h-8 items-center justify-center rounded-md bg-accent px-3.5 text-xs font-medium text-on-accent hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              重试
+            </button>
+            <a
+              href={safeThemeHref}
+              className="inline-flex h-8 items-center justify-center rounded-md border border-line bg-sunken px-3.5 text-xs font-medium text-text hover:bg-hover transition-colors"
+            >
+              使用安全主题打开 (?safe-theme=1)
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
 export default function App() {
   return (
-    <I18nProvider>
-      <Tooltip.Provider delayDuration={180}>
-        <BrowserRouter>
-          <WorkspaceShell />
-        </BrowserRouter>
-      </Tooltip.Provider>
-    </I18nProvider>
+    <AppErrorBoundary>
+      <I18nProvider>
+        <Tooltip.Provider delayDuration={180}>
+          <BrowserRouter>
+            <WorkspaceShell />
+          </BrowserRouter>
+        </Tooltip.Provider>
+      </I18nProvider>
+    </AppErrorBoundary>
   );
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
 )
@@ -104,6 +105,10 @@ func (s *Server) handleKernelStart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) refreshCollectorsFromKernel(ctx context.Context) {
 	s.invalidateLiveTargets()
+	if s.refreshCollectorsFn != nil {
+		s.refreshCollectorsFn(ctx)
+		return
+	}
 	if s.kernel == nil {
 		return
 	}
@@ -206,6 +211,10 @@ func (s *Server) handleKernelReload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid or forbidden config path")
 		return
 	}
+	ctx := r.Context()
+	s.apply.Lock()
+	defer s.apply.Unlock()
+
 	if targetPath == "" {
 		targetPath = s.kernel.ActiveConfigPath()
 	}
@@ -213,14 +222,15 @@ func (s *Server) handleKernelReload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no active configuration available to reload")
 		return
 	}
-	ctx := r.Context()
 	if err := s.kernel.ReloadConfig(ctx, targetPath); err != nil {
+		s.publishEvent(events.TypeConfigReloaded, map[string]any{"reloaded": false, "error": redact.Text(err.Error())})
 		s.writeAudit(ctx, r, "kernel.reload", "active", nil, nil, "err", started, err.Error())
 		s.writeKernelErr(w, err)
 		return
 	}
 	resp := s.buildKernelStatusResponse(r)
 	s.refreshCollectorsFromKernel(ctx)
+	s.publishEvent(events.TypeConfigReloaded, map[string]any{"reloaded": true})
 	s.writeAudit(ctx, r, "kernel.reload", "active", nil, map[string]any{"state": resp.State}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -283,8 +293,8 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 
 	if err := s.kernel.Rollback(ctx); err != nil {
 		s.writeAudit(ctx, r, "config.rollback", "last_good", nil, nil, "err", started, err.Error())

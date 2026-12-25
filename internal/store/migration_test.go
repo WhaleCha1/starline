@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,5 +190,89 @@ func TestMigrationRejectsNewerSchemaVersion(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "99") {
 		t.Fatalf("expected version number in error, got: %v", err)
+	}
+}
+
+func TestMigrationFailureRollsBackSchemaAndUserVersion(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rollback.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE legacy_keep (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+INSERT INTO legacy_keep (id, val) VALUES (1, 'ok');
+PRAGMA user_version = 0;
+`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	st := &Store{db: db, readDB: db, path: dbPath}
+	defer st.Close()
+
+	ctx := context.Background()
+	boom := errors.New("injected migration failure")
+	err = st.runMigrations(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := st.migrateBaseSchema(ctx, tx); err != nil {
+			return err
+		}
+		if err := st.migratePhase1(ctx, tx); err != nil {
+			return err
+		}
+		if err := st.migrateV2(ctx, tx); err != nil {
+			return err
+		}
+		// Simulate updating user_version before a later failure inside the tx.
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected injected error %v, got %v", boom, err)
+	}
+
+	ver, err := st.schemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("schemaVersion after rollback: %v", err)
+	}
+	if ver != 0 {
+		t.Fatalf("expected user_version rolled back to 0, got %d", ver)
+	}
+
+	for _, tbl := range []string{"conn_sessions", "control_audit", "profiles"} {
+		var count int
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&count); err != nil {
+			t.Fatalf("inspect table %s: %v", tbl, err)
+		}
+		if count != 0 {
+			t.Fatalf("expected table %s rolled back, still exists", tbl)
+		}
+	}
+
+	var kept string
+	if err := st.db.QueryRowContext(ctx, `SELECT val FROM legacy_keep WHERE id = 1`).Scan(&kept); err != nil || kept != "ok" {
+		t.Fatalf("expected legacy_keep row intact, got %q err=%v", kept, err)
+	}
+
+	// Subsequent normal migration succeeds cleanly and reaches CurrentSchemaVersion.
+	if err := st.migrate(ctx); err != nil {
+		t.Fatalf("follow-up migrate failed: %v", err)
+	}
+	ver, err = st.schemaVersion(ctx)
+	if err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("got user_version=%d err=%v, want %d", ver, err, CurrentSchemaVersion)
 	}
 }

@@ -28,6 +28,7 @@ const (
 
 	defaultMaxRetries     = 2
 	defaultRetryBaseDelay = 250 * time.Millisecond
+	maxRetryAfter         = 30 * time.Second
 )
 
 // FetchResult holds the result of a remote subscription HTTP fetch.
@@ -243,9 +244,38 @@ func sanitizeFetchErr(rawURL string, err error) string {
 }
 
 func isRetryableStatus(code int) bool {
-	return code == http.StatusBadGateway ||
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
 		code == http.StatusServiceUnavailable ||
 		code == http.StatusGatewayTimeout
+}
+
+func parseRetryAfter(resp *http.Response, maxDelay time.Duration) (time.Duration, bool) {
+	if resp == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if raw == "" {
+		return 0, false
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = time.Until(t)
+		if d < 0 {
+			d = 0
+		}
+	} else {
+		return 0, false
+	}
+	if maxDelay > 0 && d > maxDelay {
+		d = maxDelay
+	}
+	return d, true
 }
 
 func isRetryableErr(ctx context.Context, err error) bool {
@@ -360,9 +390,10 @@ func (f *Fetcher) FetchConditional(ctx context.Context, rawURL, etag, lastModifi
 	lastModified = strings.TrimSpace(lastModified)
 
 	var lastErr error
+	var retryDelay time.Duration
 	for attempt := 0; attempt <= f.maxRetries; attempt++ {
 		if attempt > 0 {
-			if err := waitRetry(ctx, jitteredRetryDelay(f.retryBaseDelay, attempt)); err != nil {
+			if err := waitRetry(ctx, retryDelay); err != nil {
 				return FetchResult{}, fmt.Errorf("fetch subscription from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, err))
 			}
 		}
@@ -376,12 +407,18 @@ func (f *Fetcher) FetchConditional(ctx context.Context, rawURL, etag, lastModifi
 		if err != nil {
 			lastErr = err
 			if isRetryableErr(ctx, err) && attempt < f.maxRetries {
+				retryDelay = jitteredRetryDelay(f.retryBaseDelay, attempt+1)
 				continue
 			}
 			break
 		}
 
 		if isRetryableStatus(resp.StatusCode) && attempt < f.maxRetries {
+			if d, ok := parseRetryAfter(resp, maxRetryAfter); ok {
+				retryDelay = d
+			} else {
+				retryDelay = jitteredRetryDelay(f.retryBaseDelay, attempt+1)
+			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			_ = resp.Body.Close()
 			continue

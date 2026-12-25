@@ -1,9 +1,15 @@
 export * from '../types';
 export {
   ApiError,
+  DOMAIN_EVENT_TYPES,
+  EventStream,
   LogStream,
   extractPortInUse,
   resetCsrfToken,
+  type DomainEvent,
+  type DomainEventType,
+  type EventStreamOptions,
+  type EventStreamStatus,
   type LogStreamOptions,
   type LogStreamStatus,
 } from './client';
