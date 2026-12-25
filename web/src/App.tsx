@@ -973,13 +973,13 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
             <button
               type="button"
               onClick={this.handleRetry}
-              className="inline-flex h-8 items-center justify-center rounded-md bg-accent px-3.5 text-xs font-medium text-on-accent hover:opacity-90 transition-opacity cursor-pointer"
+              className="inline-flex h-8 shrink-0 whitespace-nowrap items-center justify-center rounded-md bg-accent px-3.5 text-xs font-medium text-on-accent hover:opacity-90 transition-opacity cursor-pointer"
             >
               重试
             </button>
             <a
               href={safeThemeHref}
-              className="inline-flex h-8 items-center justify-center rounded-md border border-line bg-sunken px-3.5 text-xs font-medium text-text hover:bg-hover transition-colors"
+              className="inline-flex h-8 shrink-0 whitespace-nowrap items-center justify-center rounded-md border border-line bg-sunken px-3.5 text-xs font-medium text-text hover:bg-hover transition-colors"
             >
               使用安全主题打开 (?safe-theme=1)
             </a>
