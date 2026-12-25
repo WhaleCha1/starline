@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
@@ -19,6 +20,23 @@ import { AssetsCard } from './AssetsCard';
 import { AppearanceCard } from './AppearanceCard';
 
 type SettingsSectionId = 'appearance' | 'kernel-ports' | 'service-tun' | 'detection' | 'assets';
+
+function resolveTabFromHash(hash: string): SettingsSectionId {
+  switch (hash) {
+    case '#kernel-ports':
+      return 'kernel-ports';
+    case '#service-tun':
+      return 'service-tun';
+    case '#detection':
+      return 'detection';
+    case '#assets':
+      return 'assets';
+    case '#guide':
+    case '#appearance':
+    default:
+      return 'appearance';
+  }
+}
 
 export interface SettingsPageProps {
   theme: ThemeMode;
@@ -56,13 +74,16 @@ export function SettingsPage({
   onPortConflict,
 }: SettingsPageProps) {
   const { t, locale } = useI18n();
+  const location = useLocation();
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
   const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
   const [automation, setAutomation] = useState<AutomationSettingsResponse | null>(null);
   const [automationBusy, setAutomationBusy] = useState(false);
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
+  const [activeTab, setActiveTab] = useState<SettingsSectionId>(() =>
+    resolveTabFromHash(typeof window !== 'undefined' ? window.location.hash : ''),
+  );
 
   const sections: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
     { id: 'appearance', label: t('settings.anchor.appearance') },
@@ -72,9 +93,14 @@ export function SettingsPage({
     { id: 'assets', label: t('settings.anchor.assets') },
   ];
 
-  const scrollToSection = useCallback((id: SettingsSectionId) => {
-    setActiveSection(id);
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const selectTab = useCallback((id: SettingsSectionId) => {
+    setActiveTab(id);
+    if (typeof window !== 'undefined') {
+      const nextHash = `#${id}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+      }
+    }
   }, []);
 
   const loadRuntime = useCallback(async () => {
@@ -126,38 +152,47 @@ export function SettingsPage({
   }, [loadRuntime, loadAutomation]);
 
   useEffect(() => {
-    if (window.location.hash === '#service-tun') {
-      setActiveSection('service-tun');
-      window.setTimeout(() => {
-        document.getElementById('service-tun')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 60);
-    } else if (window.location.hash === '#guide') {
-      setActiveSection('appearance');
-    } else if (window.location.hash === '#kernel-ports') {
-      setActiveSection('kernel-ports');
-    } else if (window.location.hash === '#detection') {
-      setActiveSection('detection');
-    } else if (window.location.hash === '#assets') {
-      setActiveSection('assets');
+    if (location.hash) {
+      setActiveTab(resolveTabFromHash(location.hash));
     }
-  }, []);
+  }, [location.hash]);
 
   return (
     <div className="space-y-4 max-w-[820px] min-w-0">
-      <nav
+      <div
+        role="tablist"
         aria-label={tr('设置分区', 'Settings sections')}
-        className="flex flex-wrap items-center gap-1 rounded-lg bg-sunken p-1"
+        className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-sunken p-1"
       >
-        {sections.map((sec) => {
-          const active = activeSection === sec.id;
+        {sections.map((sec, idx) => {
+          const active = activeTab === sec.id;
           return (
             <button
               key={sec.id}
+              id={`settings-tab-${sec.id}`}
               type="button"
-              aria-current={active ? 'location' : undefined}
-              onClick={() => scrollToSection(sec.id)}
+              role="tab"
+              aria-selected={active}
+              aria-controls={`settings-panel-${sec.id}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => selectTab(sec.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  selectTab(sections[(idx + 1) % sections.length].id);
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  selectTab(sections[(idx - 1 + sections.length) % sections.length].id);
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  selectTab(sections[0].id);
+                } else if (e.key === 'End') {
+                  e.preventDefault();
+                  selectTab(sections[sections.length - 1].id);
+                }
+              }}
               className={cn(
-                'h-7 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                'h-7 shrink-0 rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
                 active
                   ? 'bg-raised text-text shadow-card'
                   : 'text-text-2 hover:bg-hover/60 hover:text-text',
@@ -167,44 +202,59 @@ export function SettingsPage({
             </button>
           );
         })}
-      </nav>
+      </div>
 
-      <AppearanceCard
-        theme={theme}
-        density={density}
-        onThemeChange={onThemeChange}
-        onDensityChange={onDensityChange}
-        proMode={proMode}
-        onProModeChange={onProModeChange}
-        automation={automation}
-        automationBusy={automationBusy}
-        onUpdateAutomation={handleUpdateAutomation}
-        zashboardUrl={zashboardUrl}
-        runtime={runtime}
-        onOpenWizard={onOpenWizard}
-      />
+      <div
+        id={`settings-panel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`settings-tab-${activeTab}`}
+        className="min-w-0"
+      >
+        {activeTab === 'appearance' && (
+          <AppearanceCard
+            theme={theme}
+            density={density}
+            onThemeChange={onThemeChange}
+            onDensityChange={onDensityChange}
+            proMode={proMode}
+            onProModeChange={onProModeChange}
+            automation={automation}
+            automationBusy={automationBusy}
+            onUpdateAutomation={handleUpdateAutomation}
+            zashboardUrl={zashboardUrl}
+            runtime={runtime}
+            onOpenWizard={onOpenWizard}
+          />
+        )}
 
-      <KernelSettingsCard
-        kernelStatus={kernelStatus}
-        sysProxy={sysProxy}
-        runtime={runtime}
-        automation={automation}
-        automationBusy={automationBusy}
-        onUpdateAutomation={handleUpdateAutomation}
-        onRefreshGlobal={onRefreshGlobal}
-        onPortConflict={onPortConflict}
-      />
+        {activeTab === 'kernel-ports' && (
+          <KernelSettingsCard
+            kernelStatus={kernelStatus}
+            sysProxy={sysProxy}
+            runtime={runtime}
+            automation={automation}
+            automationBusy={automationBusy}
+            onUpdateAutomation={handleUpdateAutomation}
+            onRefreshGlobal={onRefreshGlobal}
+            onPortConflict={onPortConflict}
+          />
+        )}
 
-      <ServiceTunCard
-        serviceStatus={serviceStatus}
-        tunPending={tunPending}
-        onToggleTun={onToggleTun}
-        onRefreshGlobal={onRefreshGlobal}
-      />
+        {activeTab === 'service-tun' && (
+          <ServiceTunCard
+            serviceStatus={serviceStatus}
+            tunPending={tunPending}
+            onToggleTun={onToggleTun}
+            onRefreshGlobal={onRefreshGlobal}
+          />
+        )}
 
-      <DetectionCard />
+        {activeTab === 'detection' && <DetectionCard />}
 
-      <AssetsCard runtime={runtime} onRuntimeChanged={() => void loadRuntime()} />
+        {activeTab === 'assets' && (
+          <AssetsCard runtime={runtime} onRuntimeChanged={() => void loadRuntime()} />
+        )}
+      </div>
     </div>
   );
 }
