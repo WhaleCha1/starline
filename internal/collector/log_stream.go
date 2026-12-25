@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"starline/internal/logging"
@@ -20,16 +21,35 @@ const (
 type LogStream struct {
 	client *mihomo.Client
 	logs   *logging.Manager
-	level  string
+	level  atomic.Value // string
 }
 
 func NewLogStream(client *mihomo.Client, logs *logging.Manager, level string) *LogStream {
-	lvl := normalizeMihomoLogLevel(level)
-	return &LogStream{
+	ls := &LogStream{
 		client: client,
 		logs:   logs,
-		level:  lvl,
 	}
+	ls.level.Store(normalizeMihomoLogLevel(level))
+	return ls
+}
+
+// SetLevel updates the mihomo /logs subscription level used on subsequent reconnects.
+func (l *LogStream) SetLevel(level string) {
+	if l == nil {
+		return
+	}
+	l.level.Store(normalizeMihomoLogLevel(level))
+}
+
+// Level returns the currently configured mihomo /logs subscription level.
+func (l *LogStream) Level() string {
+	if l == nil {
+		return "info"
+	}
+	if v, ok := l.level.Load().(string); ok && v != "" {
+		return v
+	}
+	return "info"
 }
 
 func (l *LogStream) Run(ctx context.Context) {
@@ -42,7 +62,7 @@ func (l *LogStream) Run(ctx context.Context) {
 			return
 		}
 		startedAt := time.Now()
-		err := l.client.StreamLogs(ctx, l.level, func(line mihomo.LogLine) {
+		err := l.client.StreamLogs(ctx, l.Level(), func(line mihomo.LogLine) {
 			l.logs.Emit("mihomo", mapMihomoLogLevel(line.Type), line.Payload)
 		})
 		if ctx.Err() != nil {

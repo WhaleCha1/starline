@@ -101,6 +101,8 @@ type Connection struct {
 type Metadata struct {
 	Network         string `json:"network"`
 	Type            string `json:"type"`
+	SourceIP        string `json:"sourceIP,omitempty"`
+	SourcePort      string `json:"sourcePort,omitempty"`
 	DestinationIP   string `json:"destinationIP"`
 	DestinationPort string `json:"destinationPort"`
 	Host            string `json:"host"`
@@ -137,11 +139,20 @@ type DelayHistory struct {
 	Delay int    `json:"delay"`
 }
 
+type RuleExtra struct {
+	Disabled  bool   `json:"disabled,omitempty"`
+	HitCount  int64  `json:"hitCount,omitempty"`
+	HitAt     string `json:"hitAt,omitempty"`
+	MissCount int64  `json:"missCount,omitempty"`
+	MissAt    string `json:"missAt,omitempty"`
+}
+
 type Rule struct {
-	Type    string `json:"type"`
-	Payload string `json:"payload"`
-	Proxy   string `json:"proxy"`
-	Size    int    `json:"size,omitempty"`
+	Type    string     `json:"type"`
+	Payload string     `json:"payload"`
+	Proxy   string     `json:"proxy"`
+	Size    int        `json:"size,omitempty"`
+	Extra   *RuleExtra `json:"extra,omitempty"`
 }
 
 type RulesResponse struct {
@@ -156,6 +167,19 @@ type RuleProvider struct {
 	RuleCount   int    `json:"ruleCount"`
 	UpdatedAt   string `json:"updatedAt"`
 	Format      string `json:"format,omitempty"`
+}
+
+type ProxyProvider struct {
+	Name        string      `json:"name"`
+	Type        string      `json:"type"`
+	VehicleType string      `json:"vehicleType"`
+	Proxies     []ProxyInfo `json:"proxies,omitempty"`
+	UpdatedAt   string      `json:"updatedAt,omitempty"`
+	TestURL     string      `json:"testUrl,omitempty"`
+}
+
+type ProxyProvidersResponse struct {
+	Providers map[string]ProxyProvider `json:"providers"`
 }
 
 type RuleProvidersResponse struct {
@@ -310,6 +334,55 @@ func (c *Client) GetProxyDelay(ctx context.Context, name, testURL string, timeou
 func (c *Client) CloseConnection(ctx context.Context, id string) error {
 	path := "/connections/" + url.PathEscape(id)
 	return c.doRequest(ctx, c.http, http.MethodDelete, path, nil, nil)
+}
+
+// CloseAllConnections terminates all active Mihomo connections via DELETE /connections.
+func (c *Client) CloseAllConnections(ctx context.Context) error {
+	return c.doRequest(ctx, c.http, http.MethodDelete, "/connections", nil, nil)
+}
+
+// FlushFakeIPCache clears Mihomo's fake-ip pool via POST /cache/fakeip/flush.
+func (c *Client) FlushFakeIPCache(ctx context.Context) error {
+	return c.doRequest(ctx, c.http, http.MethodPost, "/cache/fakeip/flush", nil, nil)
+}
+
+// FlushDNSCache clears Mihomo's DNS cache via POST /cache/dns/flush.
+func (c *Client) FlushDNSCache(ctx context.Context) error {
+	return c.doRequest(ctx, c.http, http.MethodPost, "/cache/dns/flush", nil, nil)
+}
+
+// UpdateRuleProvider triggers a remote refresh of a single rule-provider via PUT /providers/rules/{name}.
+func (c *Client) UpdateRuleProvider(ctx context.Context, name string) error {
+	path := "/providers/rules/" + url.PathEscape(name)
+	return c.doRequest(ctx, c.stream, http.MethodPut, path, nil, nil)
+}
+
+// GetProxyProviders retrieves proxy-provider metadata from GET /providers/proxies.
+func (c *Client) GetProxyProviders(ctx context.Context) (map[string]ProxyProvider, error) {
+	var resp ProxyProvidersResponse
+	if err := c.getJSON(ctx, "/providers/proxies", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Providers == nil {
+		return map[string]ProxyProvider{}, nil
+	}
+	return resp.Providers, nil
+}
+
+// UpdateProxyProvider triggers a remote refresh of a single proxy-provider via PUT /providers/proxies/{name}.
+func (c *Client) UpdateProxyProvider(ctx context.Context, name string) error {
+	path := "/providers/proxies/" + url.PathEscape(name)
+	return c.doRequest(ctx, c.stream, http.MethodPut, path, nil, nil)
+}
+
+// UpgradeGeo asks Mihomo to refresh its GeoIP/GeoSite databases via POST /upgrade/geo.
+func (c *Client) UpgradeGeo(ctx context.Context) error {
+	return c.doRequest(ctx, c.stream, http.MethodPost, "/upgrade/geo", nil, nil)
+}
+
+// Restart asks Mihomo to perform a self-restart via POST /restart.
+func (c *Client) Restart(ctx context.Context) error {
+	return c.doRequest(ctx, c.http, http.MethodPost, "/restart", nil, nil)
 }
 
 // GetRules retrieves the live rule list from GET /rules.
