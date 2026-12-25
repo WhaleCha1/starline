@@ -158,7 +158,7 @@ export function SettingsPage({
   }, [location.hash]);
 
   return (
-    <div className="space-y-4 max-w-[820px] min-w-0">
+    <div className="space-y-4 w-full min-w-0">
       <div
         role="tablist"
         aria-label={tr('设置分区', 'Settings sections')}

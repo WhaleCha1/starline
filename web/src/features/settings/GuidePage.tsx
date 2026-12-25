@@ -33,7 +33,7 @@ export function GuidePage({ runtimeConfig, onReopenOnboarding }: GuidePageProps)
   };
 
   return (
-    <div className="space-y-4 max-w-[920px] min-w-0">
+    <div className="space-y-4 w-full min-w-0">
       {/* Onboarding Reopen Slab */}
       <Panel padding="md" className="h-auto">
         <PanelHeader

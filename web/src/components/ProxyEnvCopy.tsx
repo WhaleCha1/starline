@@ -104,11 +104,11 @@ export function ProxyEnvCopy({
 
       <div
         className={cn(
-          'flex items-start justify-between gap-2.5 rounded-lg bg-sunken px-3 py-2.5 min-w-0',
+          'flex items-center justify-between gap-2.5 rounded-lg bg-sunken px-3 py-2 min-w-0',
           !compact && 'border border-line-subtle',
         )}
       >
-        <pre className="m-0 flex-1 min-w-0 whitespace-pre-wrap break-all font-mono text-micro leading-relaxed text-text select-all">
+        <pre className="m-0 flex-1 min-w-0 overflow-x-auto whitespace-pre font-mono text-micro leading-relaxed text-text select-all">
           {snippet}
         </pre>
         <Button
