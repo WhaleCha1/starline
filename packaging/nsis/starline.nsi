@@ -58,7 +58,8 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
 !define MUI_ICON "..\..\assets\starline.ico"
 !define MUI_UNICON "..\..\assets\starline.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchStarlineUnelevated
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 
@@ -78,6 +79,11 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
 ; ---------------------------------------------------------------------------
 ; Initialization
 ; ---------------------------------------------------------------------------
+Function LaunchStarlineUnelevated
+  ; Launch through Explorer so the UI starts in the interactive user's shell context.
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
+FunctionEnd
+
 Function .onInit
   SetRegView 64
   SetShellVarContext all

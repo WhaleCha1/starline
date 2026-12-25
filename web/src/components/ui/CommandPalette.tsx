@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import type { ProxyMode } from '../../types';
 import { useI18n, type TranslationKey } from '../../i18n';
-import { cn } from '../../lib/format';
+import { cn, DEFAULT_ZASHBOARD_URL, safeHttpUrl } from '../../lib/format';
 import { copyProxySnippet } from '../ProxyEnvCopy';
 
 export interface CommandExtraAction {
@@ -66,11 +66,12 @@ export function CommandPalette({
   onToggleSidebar,
   onToggleTheme,
   proxyUrl = 'http://127.0.0.1:7897',
-  zashboardUrl = 'https://board.zash.run.place/',
+  zashboardUrl = DEFAULT_ZASHBOARD_URL,
   extraActions = [],
 }: CommandPaletteProps) {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
+  const safeZashboardUrl = safeHttpUrl(zashboardUrl);
 
   useEffect(() => {
     if (!open) setSearch('');
@@ -242,11 +243,11 @@ export function CommandPalette({
                     <span className="flex-1">{t('cmd.tool.theme')}</span>
                   </Command.Item>
                 )}
-                {zashboardUrl && (
+                {safeZashboardUrl && (
                   <Command.Item
                     value={`${t('cmd.tool.zashboard')} zashboard`}
                     onSelect={() =>
-                      run(() => window.open(zashboardUrl, '_blank', 'noopener,noreferrer'))
+                      run(() => window.open(safeZashboardUrl, '_blank', 'noopener,noreferrer'))
                     }
                     className={itemClass}
                   >

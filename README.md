@@ -108,8 +108,17 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # Full release build including NSIS installer
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 1.0.0 -OutDir dist/release
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release
 ```
+
+## External Endpoints & Defaults
+
+Starline is local-first with no built-in telemetry. Optional features contact public third-party endpoints only when invoked:
+
+- **Geo databases & rule sets**: Downloaded on demand from MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) (GitHub Releases / jsDelivr mirrors; `@latest`/`@release` assets are not pinned to a static SHA-256). `GeoLite2-ASN.mmdb` is subject to the MaxMind GeoLite2 EULA.
+- **Connectivity probes**: Restricted to an allowlist (`www.gstatic.com`, `cp.cloudflare.com`, `github.com`).
+- **Default DNS fallbacks**: When a profile/TUN request omits DNS settings, compiled templates fall back to public DNS (`223.5.5.5`, `119.29.29.29`).
+- **External web console**: Optional link defaults to the community-hosted Zashboard instance (`https://board.zash.run.place/`), configurable or disableable via runtime config.
 
 ## Documentation
 

@@ -206,6 +206,34 @@ Starline 主仓采用 MIT License，运行时调用的 mihomo 内核遵循 GPL-3
 建议在放入前核对官方发布的 SHA256 校验值。
 "@
 
+$ThirdPartyNotices = @"
+Starline Third-Party Notices & External Kernel Attribution
+==========================================================
+
+Starline itself is licensed under the MIT License (see LICENSE).
+
+External mihomo kernel (NOT statically linked or embedded):
+- Project:  mihomo (MetaCubeX)
+- License:  GNU General Public License v3.0 (GPL-3.0)
+- Source:   https://github.com/MetaCubeX/mihomo
+- Boundary: Starline executes mihomo exclusively as a separate external
+            subprocess communicating over local loopback HTTP and YAML
+            configuration files. No mihomo Go source code is imported
+            or linked into Starline binaries.
+
+Optional runtime-downloaded Geo databases and rule sets (NOT bundled):
+- MetaCubeX meta-rules-dat (geoip.metadb, geosite.dat, rule sets):
+  https://github.com/MetaCubeX/meta-rules-dat
+- GeoLite2-ASN.mmdb (MaxMind GeoLite2 data redistributed via MetaCubeX):
+  Subject to the MaxMind GeoLite2 End User License Agreement.
+"@
+
+[System.IO.File]::WriteAllText(
+  (Join-Path $AbsOutDir "THIRD_PARTY_NOTICES.txt"),
+  ($ThirdPartyNotices.Trim() + "`n"),
+  (New-Object System.Text.UTF8Encoding($false))
+)
+
 $Artifacts = New-Object System.Collections.Generic.List[string]
 $Artifacts.Add($ExeGui)
 $Artifacts.Add($ExeCtl)
@@ -219,6 +247,7 @@ function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
     Copy-Item -LiteralPath $ExeSvc -Destination (Join-Path $StageDir "starline-svc.exe")
   }
   Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $StageDir "LICENSE")
+  Copy-Item -LiteralPath (Join-Path $AbsOutDir "THIRD_PARTY_NOTICES.txt") -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
 
   $stageWeb = Join-Path $StageDir "web\dist"
   New-Item -ItemType Directory -Force -Path $stageWeb | Out-Null
@@ -236,6 +265,7 @@ function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
     if (-not (Test-Path -LiteralPath $MihomoPath -PathType Leaf)) {
       throw "Specified -MihomoPath does not exist: $MihomoPath"
     }
+    Write-Warning "Bundling external GPL-3.0 mihomo.exe: ensure you redistribute its corresponding GPL-3.0 license text, version, and source offer alongside this package."
     Copy-Item -LiteralPath $MihomoPath -Destination (Join-Path $stageCore "mihomo.exe")
   }
 }

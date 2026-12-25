@@ -108,8 +108,17 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # 包含 NSIS 安装包的完整发布构建
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 1.0.0 -OutDir dist/release
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release
 ```
+
+## 默认外部端点与数据源
+
+Starline 采用本地优先架构，**不包含任何遥测上报**。仅在用户主动启用相关功能时访问以下公共第三方地址：
+
+- **Geo 数据库与托管规则集**：按需从 MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) 下载（GitHub Releases / jsDelivr 镜像；`@latest`/`@release` 资源未固定静态 SHA-256）。`GeoLite2-ASN.mmdb` 受 MaxMind GeoLite2 EULA 约束。
+- **连通性探测**：仅允许白名单目标（`www.gstatic.com`、`cp.cloudflare.com`、`github.com`）。
+- **默认 DNS 回退**：当配置/TUN 请求未指定 DNS 时，编译模板默认回退至公共 DNS（`223.5.5.5`、`119.29.29.29`）。
+- **外部 Web 控制台**：可选外链默认指向社区托管的 Zashboard（`https://board.zash.run.place/`），可通过运行时配置修改或置空关闭。
 
 ## 文档导航
 

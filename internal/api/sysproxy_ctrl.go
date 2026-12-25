@@ -218,7 +218,13 @@ func (s *Server) handleDiagExport(w http.ResponseWriter, r *http.Request) {
 
 	var assetsStatus any
 	if s.assets != nil {
-		assetsStatus = s.assets.Status()
+		raw := s.assets.Status()
+		sanitized := make([]assets.AssetStatus, len(raw))
+		copy(sanitized, raw)
+		for i := range sanitized {
+			sanitized[i].Path = sanitized[i].FileName
+		}
+		assetsStatus = sanitized
 	}
 	logDir := ""
 	if s.logs != nil {

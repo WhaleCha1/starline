@@ -407,3 +407,32 @@ func TestUpdaterBlocksLoopbackByDefault(t *testing.T) {
 		t.Fatal("expected netguard to block loopback manifest URL by default")
 	}
 }
+
+func TestUpdaterRejectsRemotePlaintextHTTP(t *testing.T) {
+	pub, _ := testKeyPair(t)
+	target := filepath.Join(t.TempDir(), "mihomo.exe")
+	if _, err := New(Options{
+		ManifestURL: "http://downloads.example.invalid/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  target,
+	}); err == nil {
+		t.Fatal("expected New to reject remote plaintext http ManifestURL")
+	}
+
+	err := ValidateManifest(Manifest{
+		Version: "v1.0.0",
+		Assets: []ManifestAsset{
+			{
+				OS:        runtime.GOOS,
+				Arch:      runtime.GOARCH,
+				FileName:  "mihomo.exe",
+				URL:       "http://downloads.example.invalid/mihomo.exe",
+				SHA256:    strings.Repeat("a", 64),
+				SizeBytes: 123,
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected ValidateManifest to reject remote plaintext http asset URL")
+	}
+}

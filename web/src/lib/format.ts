@@ -499,6 +499,22 @@ export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
 }
 
+export const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
+
+/**
+ * Returns the trimmed URL when it uses http: or https:, or empty string otherwise.
+ */
+export function safeHttpUrl(raw: string | undefined | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Client-side defense-in-depth redaction for freeform diagnostic hints.
  */

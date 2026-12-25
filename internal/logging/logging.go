@@ -117,7 +117,7 @@ func NewManager(logDir, level string) (*Manager, error) {
 	var rotator *lumberjack.Logger
 	writer := io.Discard
 	if strings.TrimSpace(logDir) != "" {
-		if err := os.MkdirAll(logDir, 0o755); err != nil {
+		if err := os.MkdirAll(logDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create log dir %s: %w", logDir, err)
 		}
 		rotator = &lumberjack.Logger{

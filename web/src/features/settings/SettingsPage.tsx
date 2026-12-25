@@ -11,7 +11,7 @@ import type {
   UpdateAutomationSettingsRequest,
 } from '../../types';
 import type { DensityMode, ThemeMode } from '../../lib/preferences';
-import { cn } from '../../lib/format';
+import { cn, DEFAULT_ZASHBOARD_URL } from '../../lib/format';
 import { KernelSettingsCard } from './KernelSettingsCard';
 import { ServiceTunCard } from './ServiceTunCard';
 import { DetectionCard } from './DetectionCard';
@@ -50,7 +50,7 @@ export function SettingsPage({
   serviceStatus,
   tunPending = false,
   onToggleTun,
-  zashboardUrl = 'https://board.zash.run.place/',
+  zashboardUrl = DEFAULT_ZASHBOARD_URL,
   onRefreshGlobal,
   onOpenWizard,
   onPortConflict,

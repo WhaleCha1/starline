@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,9 +91,8 @@ type Updater struct {
 // New constructs an Updater bound strictly to opts.ManifestURL and opts.PublicKey.
 func New(opts Options) (*Updater, error) {
 	manifestURL := strings.TrimSpace(opts.ManifestURL)
-	u, err := url.Parse(manifestURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
-		return nil, errors.New("updater requires a valid http/https ManifestURL")
+	if err := validateUpdateURL(manifestURL); err != nil {
+		return nil, fmt.Errorf("updater requires a valid https ManifestURL (or loopback http): %w", err)
 	}
 	if len(opts.PublicKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("updater requires a %d-byte ed25519 public key", ed25519.PublicKeySize)

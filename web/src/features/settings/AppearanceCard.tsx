@@ -38,7 +38,7 @@ import {
   type ThemeMode,
   type ThemePreset,
 } from '../../lib/preferences';
-import { cn, formatBytes } from '../../lib/format';
+import { cn, DEFAULT_ZASHBOARD_URL, formatBytes, safeHttpUrl } from '../../lib/format';
 import { Badge, Button, Panel, PanelHeader, SegmentedSwitch } from '../../components/ui';
 import { GuidePage } from './GuidePage';
 
@@ -95,13 +95,14 @@ export function AppearanceCard({
   automation = null,
   automationBusy = false,
   onUpdateAutomation,
-  zashboardUrl = 'https://board.zash.run.place/',
+  zashboardUrl = DEFAULT_ZASHBOARD_URL,
   runtime,
   onOpenWizard,
 }: AppearanceCardProps) {
   const { t, locale, setLocale } = useI18n();
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
+  const safeZashboardUrl = safeHttpUrl(zashboardUrl);
 
   const {
     effectiveTheme,
@@ -930,26 +931,28 @@ export function AppearanceCard({
         </div>
       </Panel>
 
-      <Panel padding="md" className="h-auto space-y-3">
-        <PanelHeader
-          icon={<ExternalLink className="h-4 w-4" />}
-          title={tr('高级工具与外链', 'External tools')}
-        />
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3 text-xs">
-          <div className="font-medium text-text">
-            {tr('Zashboard 外部控制台', 'Zashboard external console')}
+      {safeZashboardUrl && (
+        <Panel padding="md" className="h-auto space-y-3">
+          <PanelHeader
+            icon={<ExternalLink className="h-4 w-4" />}
+            title={tr('高级工具与外链', 'External tools')}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3 text-xs">
+            <div className="font-medium text-text">
+              {tr('Zashboard 外部控制台', 'Zashboard external console')}
+            </div>
+            <a
+              href={safeZashboardUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 h-8 rounded-md starline-glass-trough px-3 text-xs font-medium text-text-2 hover:text-text transition-colors"
+            >
+              <span>{tr('打开 Zashboard', 'Open Zashboard')}</span>
+              <ExternalLink className="h-3.5 w-3.5 text-text-3" />
+            </a>
           </div>
-          <a
-            href={zashboardUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 h-8 rounded-md starline-glass-trough px-3 text-xs font-medium text-text-2 hover:text-text transition-colors"
-          >
-            <span>{tr('打开 Zashboard', 'Open Zashboard')}</span>
-            <ExternalLink className="h-3.5 w-3.5 text-text-3" />
-          </a>
-        </div>
-      </Panel>
+        </Panel>
+      )}
 
       <Panel id="guide" padding="md" className="h-auto space-y-3">
         <button

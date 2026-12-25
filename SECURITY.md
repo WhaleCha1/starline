@@ -6,7 +6,7 @@ Starline is a local-first proxy desktop client and telemetry workbench designed 
 
 Please **do not** open public GitHub issues for security vulnerabilities.
 
-Instead, report vulnerabilities privately through **GitHub Security Advisories** ("Report a vulnerability" on the repository's **Security** tab), or contact the maintainers directly with:
+Instead, report vulnerabilities privately through **GitHub Security Advisories** ("Report a vulnerability" on the repository's **Security** tab) with:
 
 - Affected version / commit and Windows version
 - Clear reproduction steps or proof-of-concept (redact all real tokens, URLs, and credentials)
@@ -39,9 +39,9 @@ We aim to acknowledge reports within **72 hours** and coordinate disclosure once
 ### 4. Privileged Service, Named Pipe & `%ProgramData%` Hardening
 - Only the optional `starline-svc.exe` Windows Service runs elevated (for TUN toggling and signed kernel upgrades). The UI daemon (`starline.exe`) never stays elevated.
 - **Named Pipe IPC (`internal/svcpipc`)**:
-  - Protected SDDL DACL: `D:P(A;;GA;;;SY)(A;;GA;;;BA)` plus `(A;;GRGW;;;<allowedUserSID>)` for the recorded install user.
+  - Protected SDDL DACL: `D:P(A;;GA;;;SY)(A;;GA;;;BA)` plus `(A;;GRGW;;;<allowedUserSID>)` for the recorded install user. (Note: `GRGW` includes `FILE_CREATE_PIPE_INSTANCE` for non-elevated listener/test compatibility; see the pre-signing boundary below.)
   - Uses `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent pipe squatting.
-  - Verifies client process identity via `GetNamedPipeClientProcessId` (and records the honest pre-Authenticode boundary until code signing is enabled).
+  - Verifies client process identity via `GetNamedPipeClientProcessId` and caller directory checks (without OS-verified Authenticode signature checks until code signing is enabled).
 - **`%ProgramData%\starline\run` exclusive directory**:
   - Takes ownership (`BUILTIN\Administrators`) and enforces protected DACL `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` to defeat pre-created directory LPE.
 - **YAML byte-stream sanitization (`internal/svcproto`)**:
@@ -77,5 +77,5 @@ During unsigned release phases (before OV/EV Authenticode or SignPath signing is
 
 | Version | Security Fixes |
 | --- | --- |
-| `0.2.x` / `1.0.x` (current) | Supported |
+| `0.2.x` (current) | Supported |
 | Older pre-releases | Not supported |

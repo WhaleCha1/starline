@@ -593,7 +593,7 @@ func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvContro
 	if settings, sErr := edgeWV.GetSettings(); sErr == nil && settings != nil {
 		_ = settings.PutIsStatusBarEnabled(false)
 		_ = settings.PutAreHostObjectsAllowed(false)
-		_ = settings.PutAreDevToolsEnabled(true)
+		_ = settings.PutAreDevToolsEnabled(os.Getenv("STARLINE_DEVTOOLS") == "1")
 		_ = settings.PutIsWebMessageEnabled(true)
 		_ = settings.PutAreDefaultContextMenusEnabled(false)
 		settings.Release()

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -78,9 +79,8 @@ func ValidateManifest(m Manifest) error {
 		if err := validateAssetFileName(a.FileName); err != nil {
 			return fmt.Errorf("%w: asset[%d] file_name: %v", ErrInvalidManifest, i, err)
 		}
-		u, err := url.Parse(strings.TrimSpace(a.URL))
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
-			return fmt.Errorf("%w: asset[%d] invalid URL scheme or host", ErrInvalidManifest, i)
+		if err := validateUpdateURL(a.URL); err != nil {
+			return fmt.Errorf("%w: asset[%d] %v", ErrInvalidManifest, i, err)
 		}
 		digest := strings.TrimSpace(a.SHA256)
 		if len(digest) != 64 {
@@ -94,6 +94,28 @@ func ValidateManifest(m Manifest) error {
 		}
 	}
 	return nil
+}
+
+func validateUpdateURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return errors.New("invalid URL or missing host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return errors.New("plaintext http URL is only allowed for loopback hosts; use https")
+	default:
+		return errors.New("invalid URL scheme; use https")
+	}
 }
 
 func validateAssetFileName(name string) error {

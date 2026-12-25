@@ -16,7 +16,7 @@ import { I18nProvider, useI18n, type TranslationKey } from './i18n';
 import { useCustomCss } from './hooks/useCustomCss';
 import { useTieredPolling } from './hooks/useTieredPolling';
 import { usePreferences } from './lib/preferences';
-import { formatTimeShort, formatUptime } from './lib/format';
+import { DEFAULT_ZASHBOARD_URL, formatTimeShort, formatUptime } from './lib/format';
 import {
   handleDragDoubleClick,
   handleDragMouseDown,
@@ -73,7 +73,6 @@ function RouteFallback() {
   );
 }
 
-const DEFAULT_ZASHBOARD_URL = 'https://board.zash.run.place/';
 const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
 const PRO_MODE_KEY = 'starline:pro-mode';
 

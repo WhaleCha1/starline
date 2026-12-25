@@ -26,10 +26,13 @@ jobs:
 
       - name: Resolve release version
         shell: pwsh
+        env:
+          RAW_INPUT_VERSION: ${{ github.event.inputs.version }}
+          RAW_REF_NAME: ${{ github.ref_name }}
         run: |
-          $raw = "${{ github.event.inputs.version }}"
+          $raw = $env:RAW_INPUT_VERSION
           if ([string]::IsNullOrWhiteSpace($raw)) {
-            $raw = "${{ github.ref_name }}"
+            $raw = $env:RAW_REF_NAME
           }
           $ver = $raw.Trim() -replace '^v', ''
           if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+.][0-9A-Za-z.\-]+)?$') {
@@ -80,36 +83,23 @@ jobs:
             -OutDir "dist/release" `
             -GoArch "amd64"
 
-      - name: Write third-party GPL-3.0 external mihomo notice
-        shell: pwsh
-        run: |
-          $notice = @"
-          Starline Third-Party Notices & External Kernel Attribution
-          ==========================================================
-
-          Starline itself is licensed under the MIT License (see LICENSE).
-
-          External mihomo kernel (NOT statically linked or embedded):
-          - Project:  mihomo (MetaCubeX)
-          - License:  GNU General Public License v3.0 (GPL-3.0)
-          - Source:   https://github.com/MetaCubeX/mihomo
-          - Boundary: Starline executes mihomo exclusively as a separate external
-                      subprocess communicating over local loopback HTTP and YAML
-                      configuration files. No mihomo Go source code is imported
-                      or linked into Starline binaries.
-          "@
-          [System.IO.File]::WriteAllText(
-            "dist/release/THIRD_PARTY_NOTICES.txt",
-            ($notice.Trim() + "`n"),
-            (New-Object System.Text.UTF8Encoding($false))
-          )
-
-      - name: Generate optional Ed25519 signed manifest.json
-        if: env.HAS_SIGNING_KEY == 'true' && env.HAS_MANIFEST_ASSETS == 'true'
+      - name: Check signing configuration
+        id: sign-config
         shell: pwsh
         env:
           HAS_SIGNING_KEY: ${{ secrets.STARLINE_SIGNING_KEY_BASE64 != '' }}
           HAS_MANIFEST_ASSETS: ${{ vars.STARLINE_MANIFEST_ASSETS_JSON != '' }}
+        run: |
+          if ($env:HAS_SIGNING_KEY -eq 'true' -and $env:HAS_MANIFEST_ASSETS -eq 'true') {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Generate optional Ed25519 signed manifest.json
+        if: steps.sign-config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
           STARLINE_SIGNING_KEY_BASE64: ${{ secrets.STARLINE_SIGNING_KEY_BASE64 }}
           STARLINE_MANIFEST_ASSETS_JSON: ${{ vars.STARLINE_MANIFEST_ASSETS_JSON }}
         run: |
