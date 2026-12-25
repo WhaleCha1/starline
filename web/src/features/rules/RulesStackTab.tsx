@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import { toast } from 'sonner';
 import {
   AlertTriangle,
@@ -35,6 +34,7 @@ import {
   SegmentedSwitch,
   Select,
   StatusBanner,
+  Switch,
 } from '../../components/ui';
 import {
   DEFAULT_TEMPLATE_CONFIG,
@@ -735,7 +735,7 @@ export function RulesStackTab({
                         </div>
                       </div>
 
-                      <Switch.Root
+                      <Switch
                         checked={enabled}
                         disabled={templateSaving}
                         onCheckedChange={(checked) =>
@@ -744,21 +744,9 @@ export function RulesStackTab({
                             [mod.configKey]: checked,
                           }))
                         }
-                        aria-label={t(mod.titleKey)}
-                        className={cn(
-                          'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-                          enabled
-                            ? 'bg-accent border-accent-border'
-                            : 'bg-hover/35 border-line-strong',
-                        )}
-                      >
-                        <Switch.Thumb
-                          className={cn(
-                            'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                            enabled ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                          )}
-                        />
-                      </Switch.Root>
+                        ariaLabel={t(mod.titleKey)}
+                        size="md"
+                      />
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-line-subtle/60 pt-2 text-micro text-text-3">

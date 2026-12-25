@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
-import * as Switch from '@radix-ui/react-switch';
 import {
   Activity,
   ArrowLeftRight,
@@ -63,6 +62,7 @@ import {
   Panel,
   PanelHeader,
   resolveSysProxyState,
+  Switch,
   sysProxyNeedsRecovery,
 } from '../components/ui';
 import { ChainPathStrip } from '../components/ChainPathStrip';
@@ -802,28 +802,17 @@ export function HomePage({
                   {t('home.tun.title')}
                 </label>
                 <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
-                  <Switch.Root
+                  <Switch
                     id="home-tun-switch"
                     checked={tunEnabled}
                     disabled={tunPending || !onToggleTun}
                     onCheckedChange={(checked) => {
                       if (onToggleTun) void onToggleTun(checked);
                     }}
-                    aria-label={t('home.tun.title')}
-                    className={cn(
-                      'relative inline-flex h-4 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-[\'\'] disabled:opacity-50 disabled:cursor-not-allowed',
-                      tunEnabled
-                        ? 'bg-accent border-accent-border'
-                        : 'bg-hover/35 border-line-strong',
-                    )}
-                  >
-                    <Switch.Thumb
-                      className={cn(
-                        'block h-3 w-3 rounded-full shadow-card transition-transform',
-                        tunEnabled ? 'translate-x-[15px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                      )}
-                    />
-                  </Switch.Root>
+                    ariaLabel={t('home.tun.title')}
+                    size="sm"
+                    className="after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-['']"
+                  />
                 </span>
                 <span className="font-mono text-xs text-text-faint">
                   {tunPending
@@ -963,7 +952,7 @@ export function HomePage({
         {(probeError || probeResult) && (
           <div className="relative z-base border-t border-line-subtle pt-3 space-y-2">
             {probeError && (
-              <div className="rounded-lg starline-glass-trough px-3.5 py-2 text-xs text-err">
+              <div className="rounded-lg bg-err-soft/55 px-3 py-2 text-xs text-err">
                 {l(`检测失败：${probeError}`, `Probe failed: ${probeError}`)}
               </div>
             )}
@@ -1072,7 +1061,12 @@ export function HomePage({
 
         {/* Quick pills for primary measured business group (pinned nodes first) */}
         {showPrimaryQuickCard && primaryGroup && (
-          <div className="space-y-2.5 rounded-lg starline-glass-trough p-3">
+          <div
+            className={cn(
+              'space-y-2.5',
+              remainingGroups.length > 0 && 'border-b border-line-subtle pb-3',
+            )}
+          >
             <div className="flex items-center justify-between gap-2 text-xs text-text-3">
               <button
                 type="button"
@@ -1167,7 +1161,7 @@ export function HomePage({
         )}
 
         {businessGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-lg starline-glass-trough px-4 py-8 text-center text-xs text-text-3 gap-2.5">
+          <div className="flex flex-col items-center justify-center px-4 py-8 text-center text-xs text-text-3 gap-2.5">
             {profiles.length === 0 ? (
               <>
                 <EmptyStateGlyph variant="profiles" />

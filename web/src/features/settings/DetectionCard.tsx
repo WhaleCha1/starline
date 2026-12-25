@@ -127,7 +127,7 @@ function WindowTagInput({
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-1.5">
         {values.length === 0 ? (
-          <span className="text-micro text-text-faint">{tr('未设置窗口', 'No windows set')}</span>
+          <span className="text-xs text-text-faint">{tr('未设置窗口', 'No windows set')}</span>
         ) : (
           values.map((v) => (
             <Badge key={v} tone="neutral" mono size="sm" className="gap-1 pr-1">
@@ -177,7 +177,7 @@ function WindowTagInput({
           {tr('添加', 'Add')}
         </Button>
       </div>
-      {err && <p className="text-micro text-err">{err}</p>}
+      {err && <p className="text-xs text-err">{err}</p>}
     </div>
   );
 }
@@ -398,7 +398,7 @@ export function DetectionCard() {
           </button>
 
           {detectionExpanded && detectionDraft && (
-            <div className="space-y-3 rounded-lg bg-sunken/70 p-3.5">
+            <div className="space-y-3 border-t border-line-subtle pt-3">
               <div className="space-y-1.5 pb-3 border-b border-line-subtle">
                 <label htmlFor="det-anomaly-input" className="text-xs font-medium text-text">
                   {tr('异常断连窗 (s)', 'Anomaly drop windows (s)')}

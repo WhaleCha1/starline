@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -14,7 +13,7 @@ import { api } from '../../api';
 import { useI18n } from '../../i18n';
 import type { ServiceStatusResponse } from '../../types';
 import { cn } from '../../lib/format';
-import { Badge, Button, ConfirmAction, Panel, PanelHeader } from '../../components/ui';
+import { Badge, Button, ConfirmAction, Panel, PanelHeader, Switch } from '../../components/ui';
 
 export interface ServiceTunCardProps {
   serviceStatus?: ServiceStatusResponse | null;
@@ -293,30 +292,14 @@ export function ServiceTunCard({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <Switch.Root
+            <Switch
               checked={serviceAvailable ? serviceTunEnabled : false}
               disabled={!serviceAvailable || tunPending || !onToggleTun}
               onCheckedChange={(checked) => {
                 if (onToggleTun) void onToggleTun(checked);
               }}
-              aria-label={t('settings.service.tunToggle')}
-              className={cn(
-                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-                serviceAvailable && !tunPending ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
-                serviceAvailable && serviceTunEnabled
-                  ? 'bg-accent border-accent-border'
-                  : 'bg-sunken border-line-strong',
-              )}
-            >
-              <Switch.Thumb
-                className={cn(
-                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                  serviceAvailable && serviceTunEnabled
-                    ? 'translate-x-[18px] bg-on-accent'
-                    : 'translate-x-[2px] bg-text-3',
-                )}
-              />
-            </Switch.Root>
+              ariaLabel={t('settings.service.tunToggle')}
+            />
             <span className="font-mono text-xs text-text-3 w-12 text-right">
               {!serviceAvailable
                 ? tr('未安装', 'N/A')
@@ -330,7 +313,7 @@ export function ServiceTunCard({
         </div>
 
         {/* One-click Install / Reconnect / Uninstall Control Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3.5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
           <div className="space-y-0.5 min-w-0 flex-1">
             <div className="text-xs font-medium text-text">
               {serviceAvailable
@@ -424,7 +407,7 @@ export function ServiceTunCard({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
                 <div className="min-w-0">
-                  <div className="text-micro text-text-3">{tr('安装服务', 'Install service')}</div>
+                  <div className="text-xs text-text-3">{tr('安装服务', 'Install service')}</div>
                   <code className="block font-mono text-xs text-text cjk-truncate">{installCmd}</code>
                 </div>
                 <Button
@@ -439,7 +422,7 @@ export function ServiceTunCard({
               </div>
               <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
                 <div className="min-w-0">
-                  <div className="text-micro text-text-3">{tr('卸载服务', 'Uninstall service')}</div>
+                  <div className="text-xs text-text-3">{tr('卸载服务', 'Uninstall service')}</div>
                   <code className="block font-mono text-xs text-text cjk-truncate">{uninstallCmd}</code>
                 </div>
                 <Button

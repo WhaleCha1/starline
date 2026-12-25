@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import {
   BookOpen,
   Check,
@@ -39,7 +38,7 @@ import {
   type ThemePreset,
 } from '../../lib/preferences';
 import { cn, DEFAULT_ZASHBOARD_URL, formatBytes, safeHttpUrl } from '../../lib/format';
-import { Badge, Button, Panel, PanelHeader, SegmentedSwitch } from '../../components/ui';
+import { Badge, Button, Panel, PanelHeader, SegmentedSwitch, SettingRow, Switch } from '../../components/ui';
 import { GuidePage } from './GuidePage';
 
 export interface AppearanceCardProps {
@@ -301,24 +300,21 @@ export function AppearanceCard({
       label: t('appearance.preset.obsidian'),
       sub:
         effectiveTheme === 'light'
-          ? tr('冰川白琉璃 · 方案 B', 'Frost Crystal · Light B')
-          : tr('暗夜光学棱镜 · 方案 C', 'Smoked Prism · Dark C'),
+          ? tr('冷调微透 · 银蓝棱镜', 'Cool Frost · Prism')
+          : tr('烟熏曜石 · 银蓝棱镜', 'Smoked Dark · Prism'),
     },
     {
       id: 'arctic',
-      label:
-        effectiveTheme === 'light'
-          ? t('appearance.preset.arctic')
-          : tr('极光深海', 'Aurora Deep'),
+      label: t('appearance.preset.arctic'),
       sub:
         effectiveTheme === 'light'
-          ? tr('极地清透 · 冰晶蓝', 'Polar Frost · Glacial')
-          : tr('深海极光 · 方案 A', 'Liquid Aurora · Dark A'),
+          ? tr('冰川青雾 · 清透玻璃', 'Glacial Mist · Clear')
+          : tr('深海极光 · 青蓝光晕', 'Ocean Aurora · Glow'),
     },
     {
       id: 'graphite',
       label: t('appearance.preset.graphite'),
-      sub: tr('极简中性石墨', 'Neutral Graphite'),
+      sub: tr('纯粹中性 · 零光效', 'Pure Neutral · Matte'),
     },
   ];
 
@@ -339,11 +335,10 @@ export function AppearanceCard({
           actions={
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
               onClick={onOpenWizard}
-              className="h-7 px-2.5 text-xs"
             >
-              <Sparkles className="h-3 w-3 text-accent" />
+              <Sparkles className="h-3.5 w-3.5 text-accent" />
               {tr('重开首次向导', 'Reopen wizard')}
             </Button>
           }
@@ -449,35 +444,92 @@ export function AppearanceCard({
                     data-theme={effectiveTheme}
                     data-preset={item.id}
                     data-accent={accent}
-                    style={{
-                      backgroundImage:
-                        item.id === 'obsidian'
-                          ? 'linear-gradient(128deg, transparent 26%, var(--prism-beam-halo) 44%, var(--prism-beam-core) 56%, var(--prism-beam-halo) 66%, transparent 80%)'
-                          : item.id === 'arctic'
-                            ? 'radial-gradient(110% 100% at 88% 8%, var(--ambient-glow-1), transparent 62%), radial-gradient(95% 95% at 14% 96%, var(--ambient-glow-2), transparent 65%), linear-gradient(135deg, var(--prism-beam-halo), var(--prism-beam-accent))'
-                            : 'none',
-                    }}
-                    className="relative h-14 w-full rounded-md border border-line bg-canvas p-1.5 flex items-stretch gap-1.5 overflow-hidden"
-                  >
-                    {item.id !== 'graphite' && (
-                      <div
-                        aria-hidden="true"
-                        style={{
-                          background:
-                            'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 36%, var(--glass-glint-peak) 64%, transparent 100%)',
-                        }}
-                        className="pointer-events-none absolute top-0 left-2 right-2 h-px"
-                      />
+                    className={cn(
+                      'relative h-14 w-full rounded-md border bg-canvas p-1.5 flex items-stretch gap-1.5 overflow-hidden',
+                      item.id === 'arctic' ? 'border-info-border' : 'border-line',
                     )}
-                    <div className="w-4 rounded-sm bg-glass border border-line-subtle shrink-0" />
+                  >
+                    {/* Distinct lighting signature per preset */}
+                    {item.id === 'obsidian' && (
+                      <>
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            backgroundImage:
+                              'linear-gradient(128deg, transparent 22%, var(--glass-glint-soft) 44%, var(--glass-glint-peak) 50%, var(--glass-glint-soft) 56%, transparent 74%)',
+                          }}
+                          className="pointer-events-none absolute inset-0 opacity-60"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            background:
+                              'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 32%, var(--glass-glint-peak) 58%, transparent 100%)',
+                          }}
+                          className="pointer-events-none absolute top-0 left-1 right-1 h-px"
+                        />
+                      </>
+                    )}
+                    {item.id === 'arctic' && (
+                      <>
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            background:
+                              'radial-gradient(circle at 86% 14%, var(--status-info-fg) 0%, transparent 62%)',
+                          }}
+                          className="pointer-events-none absolute inset-0 opacity-45"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            background:
+                              'radial-gradient(circle at 18% 92%, var(--accent-primary) 0%, transparent 60%)',
+                          }}
+                          className="pointer-events-none absolute inset-0 opacity-30"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            background:
+                              'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 28%, var(--glass-glint-peak) 55%, transparent 100%)',
+                          }}
+                          className="pointer-events-none absolute top-0 left-1 right-1 h-px opacity-80"
+                        />
+                      </>
+                    )}
                     <div
                       className={cn(
-                        'flex-1 rounded-sm border border-line-subtle p-1.5 flex flex-col justify-between',
-                        item.id === 'graphite' ? 'bg-raised' : 'bg-glass-strong',
+                        'relative w-4 rounded-sm border shrink-0',
+                        item.id === 'graphite'
+                          ? 'bg-sidebar border-line'
+                          : item.id === 'arctic'
+                            ? 'bg-sidebar border-info-border'
+                            : 'bg-glass border-line-subtle',
+                      )}
+                    />
+                    <div
+                      className={cn(
+                        'relative flex-1 rounded-sm border p-1.5 flex flex-col justify-between',
+                        item.id === 'graphite'
+                          ? 'bg-raised border-line'
+                          : item.id === 'arctic'
+                            ? 'bg-glass-strong border-info-border'
+                            : 'bg-glass-strong border-line-subtle',
                       )}
                     >
                       <div className="h-1.5 w-8 rounded-full bg-accent" />
-                      <div className="flex gap-1">
+                      <div className="flex items-center gap-1">
+                        <div
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            item.id === 'graphite'
+                              ? 'bg-text-faint'
+                              : item.id === 'arctic'
+                                ? 'bg-info'
+                                : 'bg-text-3',
+                          )}
+                        />
                         <div className="h-1 w-5 rounded-full bg-text-faint" />
                         <div className="h-1 w-3 rounded-full bg-line-strong" />
                       </div>
@@ -488,7 +540,7 @@ export function AppearanceCard({
                       <div className="text-xs font-semibold text-text cjk-truncate">
                         {item.label}
                       </div>
-                      <div className="text-micro font-mono text-text-3">{item.sub}</div>
+                      <div className="text-xs text-text-3">{item.sub}</div>
                     </div>
                     {selected && (
                       <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
@@ -549,74 +601,43 @@ export function AppearanceCard({
         </div>
 
         {/* Launch at Login */}
-        <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="text-sm font-medium text-text">
-              {tr('开机静默自启', 'Launch at login')}
-            </div>
-            <p className="text-xs text-text-3 max-w-[68ch]">
-              {launchAtLoginSupported
-                ? tr(
-                    '登录系统后静默启动至托盘，无需管理员权限。',
-                    'Starts minimized to the system tray on login without elevation.',
-                  )
-                : tr(
-                    '当前平台不支持开机自启设置。',
-                    'Launch at login is not supported on this platform.',
-                  )}
-            </p>
-          </div>
-          <Switch.Root
-            checked={launchAtLogin}
-            disabled={!launchAtLoginSupported || !onUpdateAutomation || automationBusy}
-            onCheckedChange={(checked) => {
-              if (onUpdateAutomation) void onUpdateAutomation({ launch_at_login: checked });
-            }}
-            aria-label={tr('开机静默自启', 'Launch at login')}
-            className={cn(
-              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-              launchAtLoginSupported && onUpdateAutomation && !automationBusy
-                ? 'cursor-pointer'
-                : 'cursor-not-allowed opacity-50',
-              launchAtLogin
-                ? 'bg-accent border-accent-border'
-                : 'bg-hover/35 border-line-strong',
-            )}
-          >
-            <Switch.Thumb
-              className={cn(
-                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                launchAtLogin ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-              )}
+        <SettingRow
+          title={tr('开机静默自启', 'Launch at login')}
+          description={
+            launchAtLoginSupported
+              ? tr(
+                  '登录系统后静默启动至托盘，无需管理员权限。',
+                  'Starts minimized to the system tray on login without elevation.',
+                )
+              : tr(
+                  '当前平台不支持开机自启设置。',
+                  'Launch at login is not supported on this platform.',
+                )
+          }
+          control={
+            <Switch
+              checked={launchAtLogin}
+              disabled={!launchAtLoginSupported || !onUpdateAutomation || automationBusy}
+              onCheckedChange={(checked) => {
+                if (onUpdateAutomation) void onUpdateAutomation({ launch_at_login: checked });
+              }}
+              ariaLabel={tr('开机静默自启', 'Launch at login')}
             />
-          </Switch.Root>
-        </div>
+          }
+        />
 
         {/* Pro Mode */}
-        <div className="flex items-center justify-between gap-3 py-2 border-t border-line-subtle">
-          <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="text-sm font-medium text-text">{t('settings.proMode.label')}</div>
-            <p className="text-xs text-text-3 max-w-[68ch]">{t('settings.proMode.desc')}</p>
-          </div>
-          <Switch.Root
-            checked={proMode}
-            onCheckedChange={(checked) => onProModeChange?.(checked)}
-            aria-label={t('settings.proMode.label')}
-            className={cn(
-              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-              proMode
-                ? 'bg-accent border-accent-border'
-                : 'bg-hover/35 border-line-strong',
-            )}
-          >
-            <Switch.Thumb
-              className={cn(
-                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                proMode ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-              )}
+        <SettingRow
+          title={t('settings.proMode.label')}
+          description={t('settings.proMode.desc')}
+          control={
+            <Switch
+              checked={proMode}
+              onCheckedChange={(checked) => onProModeChange?.(checked)}
+              ariaLabel={t('settings.proMode.label')}
             />
-          </Switch.Root>
-        </div>
+          }
+        />
 
         {/* Collapsible Advanced Custom CSS & Assets */}
         <div className="border-t border-line-subtle pt-3 space-y-3">
@@ -643,11 +664,11 @@ export function AppearanceCard({
 
             <Button
               variant="ghost"
-              size="xs"
+              size="sm"
               onClick={handleResetAppearance}
-              className="h-7 px-2.5 text-xs text-text-2 hover:text-warn"
+              className="text-text-2 hover:text-warn"
             >
-              <RotateCcw className="h-3 w-3" />
+              <RotateCcw className="h-3.5 w-3.5" />
               {t('appearance.advanced.resetDefault')}
             </Button>
           </div>
@@ -659,38 +680,21 @@ export function AppearanceCard({
           )}
 
           {advancedOpen && (
-            <div className="space-y-4 rounded-lg starline-glass-trough p-4">
+            <div className="space-y-4 border-t border-line-subtle pt-3">
               {/* Custom CSS Toggle */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-0.5 min-w-0 flex-1">
-                  <div className="text-xs font-semibold text-text">
-                    {t('appearance.advanced.toggle')}
-                  </div>
-                  <p className="text-xs text-text-3 max-w-[68ch]">
-                    {t('appearance.advanced.cssHint')}
-                  </p>
-                </div>
-                <Switch.Root
-                  checked={customCssEnabled}
-                  onCheckedChange={setCustomCssEnabled}
-                  aria-label={t('appearance.advanced.toggle')}
-                  className={cn(
-                    'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-                    customCssEnabled
-                      ? 'bg-accent border-accent-border'
-                      : 'bg-hover/35 border-line-strong',
-                  )}
-                >
-                  <Switch.Thumb
-                    className={cn(
-                      'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                      customCssEnabled
-                        ? 'translate-x-[18px] bg-on-accent'
-                        : 'translate-x-[2px] bg-text-3',
-                    )}
+              <SettingRow
+                divider={false}
+                className="py-1"
+                title={t('appearance.advanced.toggle')}
+                description={t('appearance.advanced.cssHint')}
+                control={
+                  <Switch
+                    checked={customCssEnabled}
+                    onCheckedChange={setCustomCssEnabled}
+                    ariaLabel={t('appearance.advanced.toggle')}
                   />
-                </Switch.Root>
-              </div>
+                }
+              />
 
               {/* custom.css Editor */}
               <div className="space-y-2 border-t border-line-subtle pt-3">
@@ -703,10 +707,9 @@ export function AppearanceCard({
                   </label>
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size="sm"
                     disabled={cssLoading || cssSaving}
                     onClick={handleInsertTemplate}
-                    className="h-7 px-2.5 text-xs"
                   >
                     {t('appearance.advanced.insertTemplate')}
                   </Button>
@@ -728,7 +731,7 @@ export function AppearanceCard({
                     }}
                     placeholder={t('appearance.advanced.cssPlaceholder')}
                     spellCheck={false}
-                    className="w-full rounded-lg starline-glass-trough p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
+                    className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
                   />
                 )}
 
@@ -847,10 +850,10 @@ export function AppearanceCard({
                         <div
                           key={asset.name}
                           className={cn(
-                            'rounded-lg overflow-hidden flex flex-col',
+                            'rounded-lg overflow-hidden flex flex-col border',
                             isCurrent
-                              ? 'border border-accent-border bg-selected/35 shadow-card'
-                              : 'starline-glass-trough',
+                              ? 'border-accent-border bg-selected/35 shadow-card'
+                              : 'border-line-subtle bg-raised',
                           )}
                         >
                           <div className="relative h-24 w-full bg-hover/20 overflow-hidden">
@@ -876,7 +879,7 @@ export function AppearanceCard({
                               >
                                 {asset.name}
                               </div>
-                              <div className="text-micro font-mono text-text-3 tabular-nums">
+                              <div className="text-xs font-mono text-text-3 tabular-nums">
                                 {formatBytes(asset.size)}
                               </div>
                             </div>

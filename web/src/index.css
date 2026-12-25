@@ -165,7 +165,7 @@ body {
   background-color: var(--surface-canvas);
 }
 
-/* Primary optical light layer: crisp upper-right diagonal silver-white prism shaft spanning Topbar -> Hero -> KPI (方案 C) */
+/* Primary optical light layer: crisp upper-right diagonal prism shaft spanning Topbar -> Hero */
 .starline-ambient-mesh::before {
   content: "";
   position: fixed;
@@ -194,20 +194,19 @@ body {
   -webkit-mask-image: radial-gradient(128% 118% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 42%, transparent 90%);
 }
 
-/* Secondary volumetric refraction / multi-layer glacial silk ribbon layer (方案 B Light / 方案 A Aurora) */
+/* Secondary volumetric refraction / calm glacial mist layer (softened via radial falloff, zero full-screen blur) */
 .starline-ambient-mesh::after {
   content: "";
   position: fixed;
-  inset: -48px;
+  inset: 0;
   z-index: -1;
   pointer-events: none;
   background-image:
-    radial-gradient(66% 24% at 82% 52%, var(--glass-ribbon-1), transparent 68%),
-    radial-gradient(62% 20% at 14% 64%, var(--glass-ribbon-2), transparent 66%),
-    radial-gradient(54% 26% at 54% 72%, var(--glass-ribbon-3), transparent 70%),
-    radial-gradient(46% 30% at 84% 12%, var(--ambient-glow-1), transparent 72%),
-    radial-gradient(44% 28% at 18% 80%, var(--ambient-glow-2), transparent 74%);
-  filter: blur(34px);
+    radial-gradient(66% 32% at 82% 52%, var(--glass-ribbon-1), transparent 72%),
+    radial-gradient(62% 28% at 14% 64%, var(--glass-ribbon-2), transparent 72%),
+    radial-gradient(54% 34% at 54% 72%, var(--glass-ribbon-3), transparent 76%),
+    radial-gradient(48% 36% at 84% 12%, var(--ambient-glow-1), transparent 76%),
+    radial-gradient(46% 34% at 18% 80%, var(--ambient-glow-2), transparent 78%);
 }
 
 /* Light mode: elevate flowing diagonal blue-aqua-violet silk ribbons with luminous pearl crests */
@@ -231,38 +230,36 @@ body {
   background-image:
     linear-gradient(
       154deg,
-      transparent 18%,
+      transparent 16%,
       var(--glass-ribbon-2) 30%,
       var(--glass-ribbon-pearl) 36%,
-      transparent 44%,
+      transparent 48%,
       var(--glass-ribbon-1) 56%,
       var(--glass-ribbon-pearl) 62%,
-      var(--glass-ribbon-3) 70%,
-      transparent 82%
+      var(--glass-ribbon-3) 72%,
+      transparent 86%
     ),
-    radial-gradient(62% 18% at 8% 58%, var(--glass-ribbon-1), transparent 66%),
-    radial-gradient(66% 18% at 86% 42%, var(--glass-ribbon-2), transparent 64%),
-    radial-gradient(50% 14% at 72% 48%, var(--glass-ribbon-pearl), transparent 64%),
-    radial-gradient(56% 24% at 62% 72%, var(--glass-ribbon-3), transparent 68%),
-    radial-gradient(48% 18% at 94% 68%, var(--glass-ribbon-3), transparent 66%);
-  filter: blur(26px);
+    radial-gradient(66% 26% at 8% 58%, var(--glass-ribbon-1), transparent 74%),
+    radial-gradient(70% 26% at 86% 42%, var(--glass-ribbon-2), transparent 72%),
+    radial-gradient(54% 22% at 72% 48%, var(--glass-ribbon-pearl), transparent 72%),
+    radial-gradient(60% 30% at 62% 72%, var(--glass-ribbon-3), transparent 76%),
+    radial-gradient(52% 24% at 94% 68%, var(--glass-ribbon-3), transparent 74%);
 }
 
-/* Dark Arctic (方案 A): richer deep-ocean teal / sapphire sweep, toned down near bottom-left footer */
+/* Dark Arctic: subtle deep-ocean teal / sapphire sweep */
 [data-theme="dark"][data-preset="arctic"] .starline-ambient-mesh::after {
   background-image:
     linear-gradient(
       146deg,
-      transparent 16%,
+      transparent 14%,
       var(--glass-ribbon-1) 34%,
       var(--glass-ribbon-2) 45%,
       var(--glass-ribbon-pearl) 50%,
-      var(--glass-ribbon-3) 62%,
-      transparent 76%
+      var(--glass-ribbon-3) 64%,
+      transparent 80%
     ),
-    radial-gradient(52% 34% at 82% 14%, var(--ambient-glow-1), transparent 68%),
-    radial-gradient(42% 28% at 58% 66%, var(--ambient-glow-2), transparent 72%);
-  filter: blur(42px);
+    radial-gradient(58% 40% at 82% 14%, var(--ambient-glow-1), transparent 76%),
+    radial-gradient(48% 34% at 58% 66%, var(--ambient-glow-2), transparent 78%);
 }
 
 html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
@@ -286,56 +283,37 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 
 .starline-glass-sidebar {
   background-color: var(--surface-glass-sidebar);
-  -webkit-backdrop-filter: blur(26px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(26px) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(14px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
 }
 
 .starline-glass-topbar {
   background-color: var(--surface-glass-topbar);
-  -webkit-backdrop-filter: blur(24px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(14px) saturate(var(--glass-saturate));
   border-bottom-color: var(--border-subtle);
 }
 
 .starline-glass-panel {
   position: relative;
   background-color: var(--surface-glass);
-  -webkit-backdrop-filter: blur(28px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(28px) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(16px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(16px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
 
-/* Focused directional 1px optical glint (default: strong peak at 62% along the top edge) */
+/* Focused directional 1px optical glint strictly reserved for Hero / optical panels */
 .starline-glass-panel::after,
-.starline-glass-card::after,
-.kpi-slab::after,
-.starline-glint-strong::after,
-.starline-glint-mid::after,
-.starline-glint-soft::after {
+.starline-glint-strong::after {
   content: "";
   position: absolute;
   top: 0;
-  left: 4%;
-  right: 4%;
-  height: 1px;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--glass-glint-soft) 36%,
-    var(--glass-glint-peak) 62%,
-    var(--glass-glint-soft) 79%,
-    transparent 100%
-  );
-}
-
-/* Staggered 3-tier optical depth glints so stacked cards catch light organically */
-.starline-glint-strong::after {
   left: 3%;
   right: 3%;
-  opacity: 1;
+  height: 1px;
+  pointer-events: none;
   background: linear-gradient(
     90deg,
     transparent 0%,
@@ -346,41 +324,10 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   );
 }
 
-.kpi-slab::after,
-.starline-glint-mid::after {
-  left: 8%;
-  right: 8%;
-  opacity: 0.68;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--glass-glint-soft) 26%,
-    var(--glass-glint-peak) 52%,
-    var(--glass-glint-soft) 74%,
-    transparent 100%
-  );
-}
-
-.starline-glint-soft::after {
-  left: 12%;
-  right: 12%;
-  opacity: 0.44;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--glass-glint-soft) 18%,
-    var(--glass-glint-peak) 42%,
-    var(--glass-glint-soft) 66%,
-    transparent 100%
-  );
-}
-
 .starline-glass-card {
   position: relative;
-  background-color: var(--surface-glass);
-  -webkit-backdrop-filter: blur(22px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(22px) saturate(var(--glass-saturate));
-  border-color: var(--glass-rim-border);
+  background-color: var(--surface-raised);
+  border-color: var(--border-default);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
 
@@ -392,8 +339,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 
 .starline-glass-overlay {
   background-color: var(--surface-glass-overlay);
-  -webkit-backdrop-filter: blur(30px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(30px) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(16px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(16px) saturate(var(--glass-saturate));
   border-color: var(--glass-rim-border);
   box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--glass-rim-top);
 }
@@ -437,8 +384,6 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   .starline-glass-control {
     background-color: var(--surface-glass-control);
     border: 1px solid var(--border-default);
-    -webkit-backdrop-filter: blur(12px) saturate(var(--glass-saturate));
-    backdrop-filter: blur(12px) saturate(var(--glass-saturate));
   }
 
   .starline-glass-control-hover:hover:not(:disabled) {
@@ -464,10 +409,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 
 .starline-specular-edge {
   position: relative;
-  background-color: var(--surface-glass);
-  -webkit-backdrop-filter: blur(20px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(20px) saturate(var(--glass-saturate));
-  border-color: var(--glass-rim-border);
+  background-color: var(--surface-raised);
+  border-color: var(--border-default);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
 
@@ -480,11 +423,7 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 }
 
 [data-surface="solid"] .starline-glass-panel::after,
-[data-surface="solid"] .starline-glass-card::after,
-[data-surface="solid"] .kpi-slab::after,
 [data-surface="solid"] .starline-glint-strong::after,
-[data-surface="solid"] .starline-glint-mid::after,
-[data-surface="solid"] .starline-glint-soft::after,
 [data-surface="solid"] .starline-glass-nav-active::after {
   display: none;
 }
@@ -519,6 +458,12 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   background-color: var(--surface-overlay);
 }
 
+[data-surface="solid"] .starline-glass-nav-active {
+  background-color: var(--surface-selected);
+  border-color: var(--border-default);
+  box-shadow: none;
+}
+
 [data-surface="solid"] .starline-glass-trough {
   background-color: var(--surface-sunken);
   box-shadow: none;
@@ -544,11 +489,7 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   }
 
   .starline-glass-panel::after,
-  .starline-glass-card::after,
-  .kpi-slab::after,
   .starline-glint-strong::after,
-  .starline-glint-mid::after,
-  .starline-glint-soft::after,
   .starline-glass-nav-active::after {
     display: none;
   }
@@ -581,6 +522,12 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 
   .starline-glass-overlay {
     background-color: var(--surface-overlay);
+  }
+
+  .starline-glass-nav-active {
+    background-color: var(--surface-selected);
+    border-color: var(--border-default);
+    box-shadow: none;
   }
 
   .starline-glass-trough {
@@ -636,17 +583,15 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   box-shadow: 0 0 0 3px var(--accent-glow);
 }
 
-/* Single-slab Smoked / Frosted Glass KPI grid with focused top optical glint */
+/* Single-slab KPI grid on crisp solid surface (60fps, zero nested blur) */
 .kpi-slab {
   position: relative;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   overflow: hidden;
   border-radius: var(--p-radius-lg);
-  background-color: var(--surface-glass);
-  -webkit-backdrop-filter: blur(24px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(24px) saturate(var(--glass-saturate));
-  border: 1px solid var(--glass-rim-border);
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border-default);
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
 }
 
@@ -776,8 +721,8 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
   overflow: hidden;
   border-radius: var(--p-radius-lg);
   padding-right: 34px;
-  -webkit-backdrop-filter: blur(22px) saturate(var(--glass-saturate));
-  backdrop-filter: blur(22px) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
+  backdrop-filter: blur(14px) saturate(var(--glass-saturate));
   box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-rim-top);
 }
 
@@ -881,11 +826,39 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .starline-glass-panel,
+  .starline-glass-card,
+  .starline-glass-overlay,
+  .kpi-cell,
+  .seg-thumb,
+  [role="switch"] {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .starline-glass-panel,
+  .starline-glass-card,
+  .starline-glass-overlay {
+    border-color: CanvasText;
+  }
+
+  .starline-glass-nav-active {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
   }
 }

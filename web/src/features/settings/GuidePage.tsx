@@ -65,12 +65,12 @@ export function GuidePage({ runtimeConfig, onReopenOnboarding }: GuidePageProps)
           icon={<BookOpen className="h-4 w-4" />}
           title="常见术语解释"
         />
-        <dl className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5 pt-1">
+        <dl className="divide-y divide-line-subtle border-t border-line-subtle">
           {Object.values(GLOSSARY).map((item) => (
-            <div key={item.id} className="rounded-lg bg-sunken/70 px-3 py-2.5 space-y-0.5">
+            <div key={item.id} className="py-2.5 space-y-0.5">
               <dt className="text-xs font-semibold text-text">{item.term}</dt>
-              <dd className="text-micro text-text-2 leading-relaxed">{item.summary}</dd>
-              <dd className="text-micro text-text-faint leading-relaxed">{item.detail}</dd>
+              <dd className="text-xs text-text-2 leading-relaxed">{item.summary}</dd>
+              <dd className="text-xs text-text-faint leading-relaxed">{item.detail}</dd>
             </div>
           ))}
         </dl>

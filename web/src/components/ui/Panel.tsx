@@ -98,7 +98,7 @@ export function PanelHeader({
             {meta && <span className="shrink-0">{meta}</span>}
           </div>
           {subtitle && (
-            <p className="mt-0.5 text-micro text-text-3 cjk-truncate">{subtitle}</p>
+            <p className="mt-0.5 text-xs text-text-3 cjk-truncate">{subtitle}</p>
           )}
         </div>
       </div>

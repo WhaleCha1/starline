@@ -1,6 +1,6 @@
 # Starline Web 设计系统基线（DESIGN.md — 1.0）
 
-克制的天文星图 / 星轨遥测美学（Orbital Telemetry）独立 VPN 桌面工作台。主锚定 **`Linear / Raycast` 精密键盘工作台**（深靛/冷白阶梯、`1px` 细线、`tabular-nums`、`<=180ms`、`Ctrl+K`），借用 Atlassian 语义表面分层与 Windows **Fluent 2** 字体生态（`Segoe UI Variable Text` + `Cascadia Mono`），并在 **1.0** 中升级为克制优雅的**三层光学玻璃材质体系**、**3 套主题预设 + 4 套 AA 安全强调色**、**安全沙箱自定义外观**与**强类型中英双语 i18n**。
+克制的天文星图 / 星轨遥测美学（Orbital Telemetry）独立 VPN 桌面工作台。主锚定 **`Linear / Raycast` 精密键盘工作台**（深烟曜石/冷白阶梯、`1px` 细线、`tabular-nums`、`<=180ms`、`Ctrl+K`），借用 Atlassian 语义表面分层与 Windows **Fluent 2** 字体生态（`Segoe UI Variable Text` + `Cascadia Mono`），并在 **1.0** 中升级为克制优雅的**三层光学玻璃材质体系**、**3 套主题预设 + 4 套 AA 安全强调色**、**安全沙箱自定义外观**与**强类型中英双语 i18n**。
 
 **明确禁止混搭**：
 - 不混用 Material Design 3 的大面积 `rounded-full` 吨位胶囊 / FAB（全圆角仅保留给状态圆点、强调色预览点与 Switch 滑轨；主控件 `6–8px`、面板 `10–12px`）。
@@ -23,15 +23,20 @@
 
 ## 2. 1.0 三层光学玻璃材质体系（Three-Layer Optical Glass）
 
-通过 `[data-surface="glass" | "solid"]` 控制，默认开启剔透玻璃材质；当用户切换为「经典实色」或系统启用 `@media (prefers-reduced-transparency: reduce)` 时，自动关闭透明与模糊并无缝退化为高对比实色表面。
+通过 `[data-surface="glass" | "solid"]` 控制，默认开启克制光学玻璃材质；当用户切换为「经典实色」或系统启用 `@media (prefers-reduced-transparency: reduce)` 时，通过与 `[data-theme][data-preset]` 匹配的选择器优先级自动归零所有环境光/光束并无缝退化为高对比实色表面（含 `.starline-glass-nav-active` 退化至 `--surface-selected`）。所有 `backdrop-filter` 严格限制在 **`blur <= 16px`**，且仅作用于 chrome、Hero 焦点卡与浮层，禁止全屏 `filter: blur(...)` 与实色数据卡的 `::after` 眩光线。
 
 | 材质层 | 工具类 | 视觉规格 | 适用范围 |
 | --- | --- | --- | --- |
-| **Layer 1 · Ambient Mesh**（环境微光底场） | `.starline-ambient-mesh` | 极淡 4–6% 冷星光径向微光（`--ambient-glow-1` / `--ambient-glow-2`），支持可选 `--starline-custom-bg` 本地背景图并自动叠加暗/亮可读性遮罩 | 应用主画布背景 |
-| **Layer 2 · Glass Overlays**（光学玻璃浮层） | `.starline-glass-topbar`<br>`.starline-glass-panel`<br>`.starline-glass-overlay` | • Topbar：`blur(14px) saturate(145%)` + `--surface-glass-topbar`<br>• Focal Panel：`blur(12px) saturate(135%)` + `--surface-glass` + 顶部 `1px` 内高光（`--glass-rim-top`）<br>• Overlay：`blur(18px) saturate(150%)` + `--surface-glass-strong` + 镜面高光 | 顶栏、首页 Hero 焦点卡、开箱向导、弹窗、抽屉、`Select` 下拉、`CommandPalette` |
-| **Layer 3 · Solid Virtual Data**（实色虚拟数据层） | `.starline-specular-edge` | 保持实色表面确保 **60fps** 流畅滚动与锐利可读性，仅附细腻顶部 `1px` 镜面高光棱边 | 常规 `Panel`、`KpiSlab`、`LogStream`、`RulesPage`、`DataTable`、代理列表 |
+| **Layer 1 · Ambient Mesh**（环境微光底场） | `.starline-ambient-mesh` | 柔和冷星光径向衰减（无全屏 `filter: blur(...)`；`graphite` 预设归零为 `transparent`），支持可选 `--starline-custom-bg` 本地背景图并自动叠加暗/亮可读性遮罩 | 应用主画布背景 |
+| **Layer 2 · Glass Overlays**（光学玻璃浮层，`blur <= 16px`） | `.starline-glass-sidebar`<br>`.starline-glass-topbar`<br>`.starline-glass-panel`<br>`.starline-glass-overlay`<br>`.starline-toast` | • Sidebar / Topbar / Toast：`blur(14px) saturate(var(--glass-saturate))`<br>• Hero Panel：`blur(16px) saturate(var(--glass-saturate))` + `--surface-glass` + 顶部 `1px` 光学高光（`.starline-glass-panel::after` / `.starline-glint-strong`）<br>• Overlay：`blur(16px) saturate(var(--glass-saturate))` + `--surface-glass-overlay` + 顶部内高光（`inset 0 1px 0 var(--glass-rim-top)`） | 侧栏、顶栏、首页 Hero 焦点卡、开箱向导、弹窗、抽屉、`Select` 下拉、`CommandPalette`、Toast |
+| **Layer 3 · Solid Virtual Data**（实色虚拟数据层） | `.starline-specular-edge`<br>`.starline-glass-card`<br>`.kpi-slab` | 保持实色 `--surface-raised` 确保 **60fps** 流畅滚动与锐利可读性；**不施加** `backdrop-filter` 与 `::after` 眩光线 | 常规 `Panel`、`KpiSlab`、`LogStream`、`RulesPage`、`DataTable`、代理列表 |
 
-配套语义玻璃 Token（暗/亮成对定义于 `tokens.css`）：`--surface-glass`、`--surface-glass-strong`、`--surface-glass-topbar`、`--glass-rim-top`、`--glass-rim-border`、`--ambient-glow-1`、`--ambient-glow-2`。
+配套语义玻璃 Token（暗/亮成对定义于 `tokens.css`）：`--surface-glass`、`--surface-glass-strong`、`--surface-glass-topbar`、`--surface-glass-sidebar`、`--surface-glass-overlay`、`--glass-rim-top`、`--glass-rim-border`、`--prism-beam-*`、`--ambient-glow-1`、`--ambient-glow-2`。
+
+无障碍与系统偏好护栏：
+- `@media (prefers-reduced-transparency: reduce)`：与 `[data-theme][data-preset]` 相同优先级覆盖所有玻璃与光束变量，并禁用 `backdrop-filter` 与光束层。
+- `@media (prefers-reduced-motion: reduce)`：压缩动画/过渡至 `0.01ms` 并强制 `scroll-behavior: auto`。
+- `@media (forced-colors: active)`：为 `.starline-glass-panel`、`.starline-glass-card`、`.starline-glass-overlay`、`.kpi-cell`、`.seg-thumb`、`[role="switch"]` 恢复 `1px solid ButtonBorder` / `CanvasText` 清晰轮廓。
 
 ---
 
@@ -39,45 +44,47 @@
 
 ### 基础暗/亮海拔阶梯
 
-| 语义层 | 暗色（深邃夜空靛黑） | 亮色（晨光纸感微冷白） | 用途 |
+| 语义层 | 暗色（烟熏曜石碳灰） | 亮色（冷雾磨砂纸白） | 用途 |
 | --- | --- | --- | --- |
-| `--surface-sidebar` | `#0a0d14` | `#e9eef5` | 最深侧栏导航轨道 |
-| `--surface-sunken` | `#0e121c` | `#e5ebf3` | 凹陷槽、内嵌列表井、分段轨道 |
-| `--surface-canvas` | `#121724` | `#f1f5fa` | 主工作画布 |
-| `--surface-raised` | `#171d2c` | `#f9fbfe` | 卡片、横幅、面板 |
-| `--surface-overlay` | `#1d2538` | `#ffffff` | 弹窗、抽屉、下拉菜单、命令面板 |
-| `--surface-selected` | `#1f3357` | `#e1ecff` | 当前选中行 / 导航高亮 |
+| `--surface-sidebar` | `#0a0b0d` | `#e9eef5` | 最深侧栏导航轨道 |
+| `--surface-sunken` | `#0c0e11` | `#e4ebf4` | 凹陷槽、内嵌列表井、分段轨道 |
+| `--surface-canvas` | `#0e1013` | `#f0f4f9` | 主工作画布 |
+| `--surface-raised` | `#16181d` | `#fbfdff` | 卡片、横幅、面板 |
+| `--surface-overlay` | `#1d2026` | `#ffffff` | 弹窗、抽屉、下拉菜单、命令面板 |
+| `--surface-selected` | `#202835` | `#dcebff` | 当前选中行 / 导航高亮 |
+| `--status-ok-fg` | `#6ee7b7`（薄荷绿） | `#065f46`（深祖母绿） | 在线 / 健康状态（亮色全背景 >= `5.94:1`） |
 | `--status-info-fg` | `#7dd3fc`（天青蓝） | `#0369a1`（深天蓝） | 信息状态（与主强调色明确区隔） |
 
 ### 3 套主题预设（`[data-preset]`）
 
 | 预设键值 | 名称 | 调性 |
 | --- | --- | --- |
-| `obsidian`（默认） | 星轨曜石 Obsidian | 深邃夜空靛黑 / 清爽微冷纸白 |
-| `arctic` | 冰川浅透 Arctic | 通透冷青冰川雾感，高亮度清透玻璃表现 |
-| `graphite` | 极简石墨 Graphite | 低饱和中性石墨灰阶，极致克制专业感 |
+| `obsidian`（默认） | 星轨曜石 Obsidian | 无彩度烟熏曜石（`#0a0b0d` / `#0e1013` / `#16181d`），Hero 平衡透明（暗 `0.70`、chrome `0.78–0.88`）+ 克制斜向棱镜光束（`--prism-beam-core: 0.16`） |
+| `arctic` | 冰川浅透 Arctic | 通透冷青冰川雾感，更高饱和度与冷青微光玻璃表现 |
+| `graphite` | 极简石墨 Graphite | 纯净中性石墨灰阶：所有 `--prism-beam-*` / `--ambient-glow-*` / `--glass-ribbon-*` 归零为 `transparent`，高不透明度实感表面（暗 `0.90–0.94` / 亮 `0.92–0.96`），中性外框对齐 `obsidian` |
 
 ### 4 套 AA 安全强调色（`[data-accent]`）
 
 | 强调色键值 | 名称 | 说明 |
 | --- | --- | --- |
-| `starlight`（默认） | 星光蓝 | 暗色冷银蓝 / 亮色高对比钴蓝 |
-| `teal` | 冰川青 | 清晰青蓝，兼顾长连接遥测辨识度 |
-| `violet` | 星云紫 | 克制柔紫，适合深色夜间沉浸视图 |
-| `amber` | 暖琥珀 | 温暖高对比琥珀色 |
+| `starlight`（默认） | 星光蓝 | 暗色冷银蓝（`#9ec5ff`）/ 亮色高对比钴蓝（`#1d4ed8`），亮色 CTA 渐变 `#2563eb` → `#1d4ed8` → `#1e40af` |
+| `teal` | 冰川青 | 清晰青蓝，亮色主强调色 `--p-teal-700`（`#115e59`，hover `--p-teal-800` `#134e4a`），亮色 CTA 渐变 `#0f766e` → `#115e59` |
+| `violet` | 星云紫 | 克制柔紫，亮色 CTA 渐变 `#6d28d9` → `#5b21b6` |
+| `amber` | 暖琥珀 | 温暖高对比琥珀色，亮色 CTA 渐变 `#b45309` → `#9a3e06` → `#7c3105` |
 
-所有 `theme × preset × accent` 组合均以 **WCAG 2.2 AA（>= 4.5:1）** 为底线：
-- 暗色 `--text-faint`（`#90a4c2`）在 `--surface-selected`（`#1f3357`）上为 `4.96:1`，且 `primary > secondary > tertiary > faint` 单调递减。
-- 亮色 `--status-warn-fg`（`#9a3e06`）在 `--surface-sunken`（`#e5ebf3`）上为 `5.71:1`。
-- 实心主 CTA（`--accent-primary` / `--text-on-accent`）：暗色 `10.58:1`、亮色 `6.70:1`。
+所有 24 组 `theme × preset × accent` 组合均通过脚本验证 **WCAG 2.2 AA（>= 4.5:1）**：
+- 暗色 `--text-faint`（`#98a4b6`）在 `obsidian` `--surface-selected`（`#202835`）上为 `5.87:1`，在最深饱和的 `arctic` `--surface-selected`（`#1a3b62`）上仍为 `4.51:1`，且 `primary > secondary > tertiary > faint` 单调递减。
+- 亮色 `--status-ok-fg`（`#065f46`）在所有背景上最低为 `5.94:1`；`--status-warn-fg`（`#9a3e06`）在 `obsidian` `--surface-sunken`（`#e4ebf4`）上为 `5.70:1`。
+- 亮色 4 套 `--cta-surface` 渐变**每一个色标**对 `#ffffff` 均 >= `4.5:1`（`starlight` `5.17:1` / `teal` `5.47:1` / `violet` `7.10:1` / `amber` `5.02:1`）。
+- 实心主 CTA 基准色（`--accent-primary` / `--text-on-accent`）：暗色 `10.76:1`、亮色 `6.70:1`。
 - 主题模式支持 `dark` / `light` / `system`（监听 `prefers-color-scheme`）。
 - 最小交互热区：`>= 24×24px`。
 
 ### 排版、圆角与动效
-- **字阶**：`text-micro`（`11px`，仅限 `<kbd>` / 徽章）、`text-xs`（`12px`）、`text-sm`（`13px`）、`text-base`（`14px`）、`text-title`（`15px`）、`text-heading`（`18px`）、`text-kpi`（`24px`, `tabular-nums`）。
-- **CJK 原则**：`.cjk-label` 不加正字距（`letter-spacing: 0`）；说明段落限宽 `max-w-[68ch]`（`--measure-read`）。
+- **字阶**：`text-micro`（`11px`，**仅限** `<kbd>` / 紧凑英文徽章）、`text-xs`（`12px`，**Windows ClearType 下 CJK 副标题与辅助文字最低字号**）、`text-sm`（`13px`）、`text-base`（`14px`）、`text-title`（`15px`）、`text-heading`（`18px`）、`text-kpi`（`26px`, `--fs-kpi`, `tabular-nums`）。
+- **CJK 原则**：`.cjk-label` 不加正字距（`letter-spacing: 0`）；CJK 副标题（如 `PanelHeader`）与正文辅助信息严禁低于 `12px`（`text-xs`）；说明段落限宽 `max-w-[68ch]`（`--measure-read`）。
 - **圆角**：控件 `6–8px`（`rounded-sm` / `rounded-md`），面板/卡片 `12px`（`rounded-lg` / `rounded-xl`）。
-- **动效**：瞬时 `80ms` / 快速 `140ms` / 常规 `180ms`，尊重 `prefers-reduced-motion: reduce`。
+- **动效**：瞬时 `80ms` / 快速 `140ms` / 常规 `180ms`，尊重 `prefers-reduced-motion: reduce`（含 `scroll-behavior: auto`）。
 
 ---
 
@@ -141,15 +148,20 @@
 
 - **`Button`**：`variant="solid"` 仅限每屏唯一 `Decide` 主 CTA；扁平中性灰禁用态；Zero-CLS `loading`（原内容 `invisible` + 居中 `Loader2`）。
 - **`Select`**：统一基于 `@radix-ui/react-select`（空值哨兵映射、`z-toast` Portal），零原生 `<select>`。
+- **`Switch`**：统一基于 `@radix-ui/react-switch` 的精密拨动开关原语（全圆角仅用于滑轨与圆点；`forced-colors: active` 下保留轮廓）。
+- **`SettingRow`**：统一的设置项行原语，规范标题、说明（`>= 12px`）、控制区对齐与分隔线密度。
+- **`PanelHeader`**：`subtitle` 固定使用 `text-xs`（`12px`）以保障 Windows ClearType 下 CJK 锐度。
 - **`Toaster`**：全局启用 `closeButton`，持久错误附关闭与重试 `action`。
 - **保存模型**：即时生效开关（外观/语言/系统代理/模式/TUN）与局部脏态表单（`DetectionCard`、`OverridesDrawer`、自定义 CSS 编辑器）明确区分，无全局悬浮保存条。
 - **单一 `Tooltip.Provider`**：仅挂载于 `App.tsx` 根节点。
+- **导出收敛**：无引用的 `BentoGrid` 与 `ConfigDiffDrawer` 已从 `src/components/ui/index.ts` 移除重导出。
 
 | 模块 / 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | 三层 Token + 暗/亮 1:1 对称门禁 | 已采纳 | `tokens.css` + `lint:tokens` |
-| 光学三层玻璃材质 + 降低透明度退化 | 1.0 落地 | `.starline-ambient-mesh` / `.starline-glass-*` / `.starline-specular-edge` |
-| 3 预设主题 + 4 AA 强调色 + 跟随系统 | 1.0 落地 | `obsidian`/`arctic`/`graphite` × `starlight`/`teal`/`violet`/`amber` |
+| 光学三层玻璃材质 + 降低透明度/高对比退化 | 1.0 落地 | `blur <= 16px`、零全屏 blur、`prefers-reduced-transparency` / `forced-colors` 兜底 |
+| 3 预设主题 + 4 AA 强调色 + 跟随系统 | 1.0 落地 | 24 组 `theme × preset × accent` 校验全通过（CTA/OK/Accent/Faint 均 >= `4.5:1`） |
+| `Switch` / `SettingRow` 原语 & `12px` CJK 底线 | 1.0 落地 | `Switch.tsx` / `SettingRow.tsx` / `PanelHeader` `text-xs` |
 | 自定义 CSS & 本地素材沙箱 + `?safe-theme=1` | 1.0 落地 | 256 KiB CSS 拦截 / 4 MiB 素材 / SVG CSP sandbox |
 | 强类型中英双语 i18n | 1.0 落地 | `satisfies` 零漏翻键 + `<html lang>` 同步 |
 | 全链路品牌与三态 HiDPI 托盘图标 | 1.0 落地 | `build-icons.py` + `.ico` + `StarlineArtwork.tsx` |

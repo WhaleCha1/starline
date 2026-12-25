@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
-import * as Switch from '@radix-ui/react-switch';
 import {
   ArrowRight,
   ChevronDown,
@@ -19,7 +18,7 @@ import { api, extractPortInUse } from '../../api';
 import { useI18n } from '../../i18n';
 import type { LogLevel, OverridePreset, ProfileItem, ProfileTypedPatch } from '../../types';
 import { cn } from '../../lib/format';
-import { Badge, Button, Select } from '../../components/ui';
+import { Badge, Button, Select, Switch } from '../../components/ui';
 
 export interface OverridesDrawerProps {
   profile: ProfileItem | null;
@@ -915,28 +914,14 @@ export function OverridesDrawer({
                               )}
                             </div>
                           </div>
-                          <Switch.Root
+                          <Switch
                             checked={Boolean(patch.disable_default_info_exclude)}
                             onCheckedChange={(v) =>
                               setPatch((p) => ({ ...p, disable_default_info_exclude: v }))
                             }
-                            aria-label={tr('保留默认信息节点', 'Keep default info nodes')}
-                            className={cn(
-                              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-                              patch.disable_default_info_exclude
-                                ? 'bg-accent border-accent-border'
-                                : 'bg-raised border-line-strong',
-                            )}
-                          >
-                            <Switch.Thumb
-                              className={cn(
-                                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                                patch.disable_default_info_exclude
-                                  ? 'translate-x-[18px] bg-on-accent'
-                                  : 'translate-x-[2px] bg-text-3',
-                              )}
-                            />
-                          </Switch.Root>
+                            ariaLabel={tr('保留默认信息节点', 'Keep default info nodes')}
+                            size="md"
+                          />
                         </div>
                       </div>
                     )}
@@ -1000,26 +985,12 @@ export function OverridesDrawer({
                         )}
                       </div>
                     </div>
-                    <Switch.Root
+                    <Switch
                       checked={Boolean(patch.allow_lan)}
                       onCheckedChange={(v) => setPatch((p) => ({ ...p, allow_lan: v }))}
-                      aria-label={tr('允许局域网连接', 'Allow LAN connections')}
-                      className={cn(
-                        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-                        patch.allow_lan
-                          ? 'bg-accent border-accent-border'
-                          : 'bg-raised border-line-strong',
-                      )}
-                    >
-                      <Switch.Thumb
-                        className={cn(
-                          'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                          patch.allow_lan
-                            ? 'translate-x-[18px] bg-on-accent'
-                            : 'translate-x-[2px] bg-text-3',
-                        )}
-                      />
-                    </Switch.Root>
+                      ariaLabel={tr('允许局域网连接', 'Allow LAN connections')}
+                      size="md"
+                    />
                   </div>
 
                   <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
@@ -1034,26 +1005,12 @@ export function OverridesDrawer({
                         )}
                       </div>
                     </div>
-                    <Switch.Root
+                    <Switch
                       checked={Boolean(patch.ipv6)}
                       onCheckedChange={(v) => setPatch((p) => ({ ...p, ipv6: v }))}
-                      aria-label={tr('启用 IPv6 路由', 'Enable IPv6 routing')}
-                      className={cn(
-                        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
-                        patch.ipv6
-                          ? 'bg-accent border-accent-border'
-                          : 'bg-raised border-line-strong',
-                      )}
-                    >
-                      <Switch.Thumb
-                        className={cn(
-                          'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                          patch.ipv6
-                            ? 'translate-x-[18px] bg-on-accent'
-                            : 'translate-x-[2px] bg-text-3',
-                        )}
-                      />
-                    </Switch.Root>
+                      ariaLabel={tr('启用 IPv6 路由', 'Enable IPv6 routing')}
+                      size="md"
+                    />
                   </div>
                 </section>
 

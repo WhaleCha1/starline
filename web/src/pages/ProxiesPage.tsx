@@ -686,7 +686,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                     {section.items.length}
                   </span>
                 </div>
-                <p className="text-micro text-text-faint">{section.desc}</p>
+                <p className="text-xs text-text-faint">{section.desc}</p>
               </div>
 
               {!isCollapsed && (
@@ -962,7 +962,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
                           {/* Divergence warning */}
                           {g.cache_diverged && (
-                            <div className="flex items-center gap-1.5 rounded-md starline-glass-trough px-2.5 py-1.5 text-micro text-warn">
+                            <div className="flex items-center gap-1.5 rounded-md bg-warn-soft/50 px-2.5 py-1.5 text-xs text-warn">
                               <AlertTriangle className="h-3 w-3 shrink-0" />
                               <span className="cjk-truncate">
                                 {t('proxies.cacheDiverged')}
@@ -989,7 +989,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               )}
 
                               <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-micro text-text-3">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-xs text-text-3">
                                   {isEditingSubHop ? (
                                     <>
                                       <span className="font-medium text-accent cjk-truncate max-w-[200px]" title={activeHopGroup.name}>
@@ -1031,7 +1031,6 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                     size="xs"
                                     loading={testingGroup === activeHopGroup.name}
                                     onClick={() => void handleDelayTest(activeHopGroup.name)}
-                                    className="h-6 px-2 text-micro"
                                   >
                                     <Gauge className="h-3 w-3" />
                                     {t('proxies.testHop')}
@@ -1042,7 +1041,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                       size="xs"
                                       loading={unpinningGroup === activeHopGroup.name}
                                       onClick={() => void handleUnpin(activeHopGroup.name)}
-                                      className="h-6 border-warn-border bg-warn-soft px-2 text-micro text-warn hover:border-warn hover:bg-hover hover:text-warn"
+                                      className="border-warn-border bg-warn-soft text-warn hover:border-warn hover:bg-hover hover:text-warn"
                                     >
                                       <Unlock className="h-3 w-3" />
                                       {t('proxies.hopUnlock')}
@@ -1052,7 +1051,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                               </div>
 
                               {sortedMembers.length > 0 && (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 rounded-lg starline-glass-trough p-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                                   {sortedMembers.map((rawMember) => {
                                     const selected = rawMember === activeHopGroup.now;
                                     const isFav = activeHopPinnedSet.has(rawMember);

@@ -36,6 +36,7 @@
   --p-teal-300: #5eead4;
   --p-teal-600: #0f766e;
   --p-teal-700: #115e59;
+  --p-teal-800: #134e4a;
 
   /* Violet (nebula accent) */
   --p-violet-200: #ddd6fe;
@@ -46,6 +47,7 @@
   /* Green (online / healthy) */
   --p-green-300: #6ee7b7;
   --p-green-700: #047857;
+  --p-green-800: #065f46;
 
   /* Amber (warning / attention / amber accent) */
   --p-amber-200: #f8d48c;
@@ -129,23 +131,20 @@
 }
 
 /* --------------------------------------------------------------------------
-   Layer 2 & 3: Dark Theme — Smoked Obsidian & Optical Prism (方案 C)
-   Achromatic smoked charcoal surfaces so the cool diagonal silver-blue
-   optical prism shaft and single crystalline primary CTA command focus.
+   Layer 2 & 3: Dark Theme — Smoked Obsidian & Optical Prism
+   Achromatic smoked charcoal surfaces with balanced frosted-glass opacity
+   (Hero 0.70, chrome/overlays 0.78–0.88) so cool diagonal prism lighting stays
+   refined and text contrast never washes out.
    Luminance ladder:
      sidebar (#0a0b0d) < sunken (#0c0e11) < canvas (#0e1013)
      < raised (#16181d) < overlay (#1d2026)
-   WCAG AA verified (even over brightest prism hotspot through 50% glass):
-     --text-primary (#f4f6fa) ~11.5:1
-     --text-secondary (#cbd2de) ~8.1:1
-     --text-tertiary (#a6b0bf) ~5.7:1
-     --text-faint (#98a4b6) ~4.95:1 hotspot / >7.0:1 canvas / >5.9:1 selected
+   WCAG AA verified across surfaces and prism hotspot.
    -------------------------------------------------------------------------- */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Surfaces (achromatic smoked-obsidian charcoal ramp — zero cheap blue cast) */
+  /* Surfaces (achromatic smoked-obsidian charcoal ramp) */
   --surface-sidebar: #0a0b0d;
   --surface-sunken: #0c0e11;
   --surface-canvas: #0e1013;
@@ -154,31 +153,31 @@
   --surface-hover: #242830;
   --surface-selected: #202835;
   --surface-backdrop: rgba(4, 5, 8, 0.78);
-  --surface-glass: rgba(20, 22, 26, 0.50);
-  --surface-glass-strong: rgba(24, 27, 32, 0.68);
-  --surface-glass-topbar: rgba(13, 15, 18, 0.56);
-  --surface-glass-overlay: rgba(20, 22, 28, 0.78);
-  --surface-glass-sidebar: rgba(12, 13, 16, 0.58);
-  --surface-glass-trough: rgba(6, 7, 10, 0.46);
-  --surface-glass-nav-active: rgba(224, 234, 248, 0.088);
+  --surface-glass: rgba(20, 22, 27, 0.70);
+  --surface-glass-strong: rgba(24, 27, 33, 0.86);
+  --surface-glass-topbar: rgba(13, 15, 19, 0.78);
+  --surface-glass-overlay: rgba(21, 24, 30, 0.88);
+  --surface-glass-sidebar: rgba(11, 13, 16, 0.80);
+  --surface-glass-trough: rgba(7, 9, 12, 0.56);
+  --surface-glass-nav-active: rgba(224, 234, 248, 0.095);
   --surface-glass-chip: rgba(255, 255, 255, 0.045);
   --surface-glass-chip-hover: rgba(255, 255, 255, 0.09);
-  --surface-glass-control: rgba(18, 20, 25, 0.56);
-  --surface-glass-control-hover: rgba(34, 38, 46, 0.68);
+  --surface-glass-control: rgba(22, 24, 29, 0.92);
+  --surface-glass-control-hover: rgba(34, 38, 46, 0.94);
   --surface-glass-control-active: rgba(232, 238, 248, 0.14);
 
   /* Optical Prism Light Shaft & Directional Specular Glint */
-  --glass-saturate: 145%;
-  --glass-rim-top: rgba(240, 246, 255, 0.17);
-  --glass-rim-border: rgba(232, 240, 252, 0.125);
-  --glass-glint-peak: rgba(240, 248, 255, 0.84);
-  --glass-glint-soft: rgba(190, 214, 248, 0.24);
-  --glass-bg-scrim: rgba(10, 11, 14, 0.74);
-  --prism-beam-core: rgba(232, 238, 248, 0.22);
-  --prism-beam-halo: rgba(196, 208, 228, 0.075);
-  --prism-beam-accent: rgba(182, 198, 222, 0.038);
-  --ambient-glow-1: rgba(226, 234, 246, 0.115);
-  --ambient-glow-2: rgba(176, 190, 214, 0.03);
+  --glass-saturate: 135%;
+  --glass-rim-top: rgba(240, 246, 255, 0.14);
+  --glass-rim-border: rgba(255, 255, 255, 0.11);
+  --glass-glint-peak: rgba(240, 248, 255, 0.64);
+  --glass-glint-soft: rgba(190, 214, 248, 0.18);
+  --glass-bg-scrim: rgba(10, 11, 14, 0.78);
+  --prism-beam-core: rgba(226, 234, 246, 0.16);
+  --prism-beam-halo: rgba(196, 208, 228, 0.05);
+  --prism-beam-accent: rgba(182, 198, 222, 0.025);
+  --ambient-glow-1: rgba(214, 226, 244, 0.085);
+  --ambient-glow-2: rgba(164, 180, 206, 0.025);
   --glass-ribbon-1: transparent;
   --glass-ribbon-2: transparent;
   --glass-ribbon-3: transparent;
@@ -275,65 +274,62 @@
 }
 
 /* --------------------------------------------------------------------------
-   Layer 2 & 3: Light Theme — Apple Frost Crystal Glass (方案 B)
-   Pure translucent frosted-white glass floating over soft diagonal glacial
-   blue, aqua, and lavender silk ribbons.
+   Layer 2 & 3: Light Theme — Refined Frost Glass (Tinted & Restrained)
+   Crisp frosted-white surfaces over calm cool-slate ambient light with subtle
+   outer neutral hairline borders for WCAG 2.2 SC 1.4.11 boundary clarity.
    Luminance ladder:
-     overlay (#ffffff) > raised (#fbfdff) > canvas (#eef4fb)
-     > sidebar (#eaf1f9) > sunken (#e4edf7)
-   WCAG AA verified:
-     --status-warn-fg (#9a3e06) on --surface-sunken (#e4edf7) = 5.7:1
-     --text-faint (#546277) on --surface-sunken (#e4edf7) = 5.1:1
+     overlay (#ffffff) > raised (#fbfdff) > canvas (#f0f4f9)
+     > sidebar (#e9eef5) > sunken (#e4ebf4)
    -------------------------------------------------------------------------- */
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Surfaces (Apple Frost Crystal Light — 方案 B) */
-  --surface-sidebar: #eaf1f9;
-  --surface-sunken: #e4edf7;
-  --surface-canvas: #eef4fb;
+  /* Surfaces (Refined Frost Light) */
+  --surface-sidebar: #e9eef5;
+  --surface-sunken: #e4ebf4;
+  --surface-canvas: #f0f4f9;
   --surface-raised: #fbfdff;
   --surface-overlay: #ffffff;
-  --surface-hover: #dde8f5;
+  --surface-hover: #dde7f2;
   --surface-selected: #dcebff;
   --surface-backdrop: rgba(15, 23, 42, 0.30);
-  --surface-glass: rgba(255, 255, 255, 0.74);
-  --surface-glass-strong: rgba(255, 255, 255, 0.86);
-  --surface-glass-topbar: rgba(249, 252, 255, 0.72);
-  --surface-glass-overlay: rgba(255, 255, 255, 0.90);
-  --surface-glass-sidebar: rgba(255, 255, 255, 0.70);
-  --surface-glass-trough: rgba(218, 233, 252, 0.44);
-  --surface-glass-nav-active: rgba(219, 234, 254, 0.74);
-  --surface-glass-chip: rgba(255, 255, 255, 0.58);
-  --surface-glass-chip-hover: rgba(255, 255, 255, 0.88);
-  --surface-glass-control: rgba(255, 255, 255, 0.64);
-  --surface-glass-control-hover: rgba(255, 255, 255, 0.88);
-  --surface-glass-control-active: rgba(15, 23, 42, 0.08);
+  --surface-glass: rgba(255, 255, 255, 0.82);
+  --surface-glass-strong: rgba(255, 255, 255, 0.90);
+  --surface-glass-topbar: rgba(246, 249, 253, 0.80);
+  --surface-glass-overlay: rgba(255, 255, 255, 0.92);
+  --surface-glass-sidebar: rgba(235, 240, 247, 0.82);
+  --surface-glass-trough: rgba(226, 234, 244, 0.62);
+  --surface-glass-nav-active: rgba(219, 234, 254, 0.78);
+  --surface-glass-chip: rgba(255, 255, 255, 0.72);
+  --surface-glass-chip-hover: rgba(255, 255, 255, 0.94);
+  --surface-glass-control: rgba(255, 255, 255, 0.92);
+  --surface-glass-control-hover: rgba(255, 255, 255, 1);
+  --surface-glass-control-active: rgba(15, 23, 42, 0.075);
 
-  /* Optical Glass Rim & Glacial Prismatic Silk Ribbons */
-  --glass-saturate: 185%;
-  --glass-rim-top: rgba(255, 255, 255, 1);
-  --glass-rim-border: rgba(255, 255, 255, 0.92);
-  --glass-glint-peak: rgba(255, 255, 255, 1);
-  --glass-glint-soft: rgba(255, 255, 255, 0.66);
-  --glass-bg-scrim: rgba(238, 244, 251, 0.78);
-  --prism-beam-core: rgba(96, 165, 250, 0.085);
-  --prism-beam-halo: rgba(147, 197, 253, 0.04);
-  --prism-beam-accent: rgba(167, 139, 250, 0.05);
-  --ambient-glow-1: rgba(56, 189, 248, 0.24);
-  --ambient-glow-2: rgba(139, 92, 246, 0.16);
-  --glass-ribbon-1: rgba(96, 165, 250, 0.34);
-  --glass-ribbon-2: rgba(56, 189, 248, 0.30);
-  --glass-ribbon-3: rgba(167, 139, 250, 0.28);
-  --glass-ribbon-pearl: rgba(255, 255, 255, 0.72);
-  --cta-surface: linear-gradient(180deg, #3b82f6 0%, #2563eb 52%, #1d4ed8 100%);
-  --cta-border: rgba(29, 78, 216, 0.56);
+  /* Optical Glass Rim (white inner specular + outer neutral hairline) & Restrained Cool Mist */
+  --glass-saturate: 138%;
+  --glass-rim-top: rgba(255, 255, 255, 0.98);
+  --glass-rim-border: rgba(15, 23, 42, 0.088);
+  --glass-glint-peak: rgba(255, 255, 255, 0.96);
+  --glass-glint-soft: rgba(255, 255, 255, 0.56);
+  --glass-bg-scrim: rgba(240, 244, 249, 0.82);
+  --prism-beam-core: rgba(96, 146, 214, 0.06);
+  --prism-beam-halo: rgba(148, 178, 218, 0.032);
+  --prism-beam-accent: rgba(148, 163, 184, 0.025);
+  --ambient-glow-1: rgba(56, 152, 224, 0.12);
+  --ambient-glow-2: rgba(100, 116, 139, 0.065);
+  --glass-ribbon-1: rgba(96, 165, 250, 0.11);
+  --glass-ribbon-2: rgba(56, 189, 248, 0.085);
+  --glass-ribbon-3: rgba(148, 163, 184, 0.075);
+  --glass-ribbon-pearl: rgba(255, 255, 255, 0.48);
+  --cta-surface: linear-gradient(180deg, #2563eb 0%, #1d4ed8 52%, #1e40af 100%);
+  --cta-border: rgba(30, 64, 175, 0.56);
   --cta-specular-top: rgba(255, 255, 255, 0.48);
   --cta-shadow: 0 4px 14px rgba(29, 78, 216, 0.22), 0 1px 2px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.48), inset 0 -1px 0 rgba(15, 42, 118, 0.24);
 
   /* Accent preview swatches (for appearance selector) */
   --accent-swatch-starlight: var(--p-cobalt-600);
-  --accent-swatch-teal: var(--p-teal-600);
+  --accent-swatch-teal: var(--p-teal-700);
   --accent-swatch-violet: var(--p-violet-700);
   --accent-swatch-amber: var(--p-amber-800);
 
@@ -362,9 +358,9 @@
   --accent-hero-sheen: rgba(29, 78, 216, 0.045);
 
   /* Paired Semantic Status */
-  --status-ok-fg: var(--p-green-700);
+  --status-ok-fg: var(--p-green-800);
   --status-ok-bg: #e6f7f0;
-  --status-ok-border: rgba(4, 120, 87, 0.24);
+  --status-ok-border: rgba(6, 95, 70, 0.24);
 
   --status-warn-fg: var(--p-amber-800);
   --status-warn-bg: #fef3dc;
@@ -422,7 +418,7 @@
    Each preset refines surface temperature & ambient starlight mood while
    preserving WCAG AA contrast across both dark and light modes.
    -------------------------------------------------------------------------- */
-/* Deep Liquid Aurora preset (方案 A in Dark, Glacial Frost in Light) */
+/* Glacial Frost / Deep Aurora preset */
 [data-theme="dark"][data-preset="arctic"] {
   --surface-sidebar: #070e19;
   --surface-sunken: #0a1423;
@@ -431,64 +427,64 @@
   --surface-overlay: #162b46;
   --surface-hover: #1d3657;
   --surface-selected: #1a3b62;
-  --surface-glass: rgba(14, 29, 52, 0.46);
-  --surface-glass-strong: rgba(18, 37, 64, 0.66);
-  --surface-glass-topbar: rgba(10, 22, 40, 0.54);
-  --surface-glass-overlay: rgba(16, 33, 58, 0.78);
-  --surface-glass-sidebar: rgba(9, 19, 34, 0.56);
-  --surface-glass-trough: rgba(6, 13, 25, 0.46);
+  --surface-glass: rgba(14, 29, 52, 0.74);
+  --surface-glass-strong: rgba(18, 37, 64, 0.84);
+  --surface-glass-topbar: rgba(10, 22, 40, 0.76);
+  --surface-glass-overlay: rgba(16, 33, 58, 0.88);
+  --surface-glass-sidebar: rgba(9, 19, 34, 0.78);
+  --surface-glass-trough: rgba(6, 13, 25, 0.56);
   --surface-glass-nav-active: rgba(132, 206, 255, 0.14);
   --surface-glass-chip: rgba(148, 210, 255, 0.06);
   --surface-glass-chip-hover: rgba(148, 210, 255, 0.12);
-  --glass-saturate: 175%;
-  --glass-rim-top: rgba(212, 240, 255, 0.22);
-  --glass-rim-border: rgba(158, 214, 255, 0.20);
-  --glass-glint-peak: rgba(216, 246, 255, 0.88);
-  --glass-glint-soft: rgba(125, 211, 252, 0.30);
-  --glass-bg-scrim: rgba(7, 14, 25, 0.66);
-  --prism-beam-core: rgba(96, 196, 255, 0.28);
-  --prism-beam-halo: rgba(99, 102, 241, 0.14);
-  --prism-beam-accent: rgba(56, 189, 248, 0.18);
-  --ambient-glow-1: rgba(56, 189, 248, 0.24);
-  --ambient-glow-2: rgba(139, 92, 246, 0.11);
-  --glass-ribbon-1: rgba(14, 165, 233, 0.21);
-  --glass-ribbon-2: rgba(45, 212, 191, 0.13);
-  --glass-ribbon-3: rgba(124, 58, 237, 0.13);
-  --glass-ribbon-pearl: rgba(165, 224, 255, 0.09);
+  --glass-saturate: 150%;
+  --glass-rim-top: rgba(212, 240, 255, 0.18);
+  --glass-rim-border: rgba(148, 206, 255, 0.16);
+  --glass-glint-peak: rgba(216, 246, 255, 0.72);
+  --glass-glint-soft: rgba(125, 211, 252, 0.22);
+  --glass-bg-scrim: rgba(7, 14, 25, 0.74);
+  --prism-beam-core: rgba(96, 196, 255, 0.18);
+  --prism-beam-halo: rgba(99, 102, 241, 0.09);
+  --prism-beam-accent: rgba(56, 189, 248, 0.11);
+  --ambient-glow-1: rgba(56, 189, 248, 0.18);
+  --ambient-glow-2: rgba(99, 102, 241, 0.075);
+  --glass-ribbon-1: rgba(14, 165, 233, 0.16);
+  --glass-ribbon-2: rgba(45, 212, 191, 0.10);
+  --glass-ribbon-3: rgba(99, 102, 241, 0.09);
+  --glass-ribbon-pearl: rgba(165, 224, 255, 0.07);
 }
 
 [data-theme="light"][data-preset="arctic"] {
-  --surface-sidebar: #e3eef9;
-  --surface-sunken: #dce9f6;
-  --surface-canvas: #e9f3fc;
+  --surface-sidebar: #e2edf8;
+  --surface-sunken: #dce8f5;
+  --surface-canvas: #e9f2fb;
   --surface-raised: #f8fcff;
   --surface-overlay: #fcfeff;
-  --surface-hover: #d6e7f7;
+  --surface-hover: #d5e6f6;
   --surface-selected: #d5ebfe;
-  --surface-glass: rgba(252, 254, 255, 0.68);
-  --surface-glass-strong: rgba(254, 255, 255, 0.84);
-  --surface-glass-topbar: rgba(244, 250, 255, 0.68);
-  --surface-glass-overlay: rgba(252, 254, 255, 0.90);
-  --surface-glass-sidebar: rgba(252, 254, 255, 0.64);
-  --surface-glass-trough: rgba(212, 233, 252, 0.48);
+  --surface-glass: rgba(250, 253, 255, 0.80);
+  --surface-glass-strong: rgba(253, 255, 255, 0.89);
+  --surface-glass-topbar: rgba(239, 247, 254, 0.80);
+  --surface-glass-overlay: rgba(252, 254, 255, 0.92);
+  --surface-glass-sidebar: rgba(226, 237, 248, 0.82);
+  --surface-glass-trough: rgba(212, 231, 250, 0.56);
   --surface-glass-nav-active: rgba(204, 233, 255, 0.72);
-  --surface-glass-chip: rgba(255, 255, 255, 0.62);
-  --surface-glass-chip-hover: rgba(255, 255, 255, 0.90);
-  --glass-saturate: 190%;
-  --glass-rim-top: rgba(255, 255, 255, 1);
-  --glass-rim-border: rgba(255, 255, 255, 0.86);
-  --glass-glint-peak: rgba(255, 255, 255, 1);
-  --glass-glint-soft: rgba(255, 255, 255, 0.66);
-  --glass-bg-scrim: rgba(233, 243, 252, 0.76);
-  --prism-beam-core: rgba(56, 189, 248, 0.10);
-  --prism-beam-halo: rgba(125, 211, 252, 0.05);
-  --prism-beam-accent: rgba(165, 180, 252, 0.06);
-  --ambient-glow-1: rgba(14, 165, 233, 0.24);
-  --ambient-glow-2: rgba(129, 140, 248, 0.18);
-  --glass-ribbon-1: rgba(56, 189, 248, 0.36);
-  --glass-ribbon-2: rgba(45, 212, 191, 0.26);
-  --glass-ribbon-3: rgba(129, 140, 248, 0.28);
-  --glass-ribbon-pearl: rgba(255, 255, 255, 0.74);
+  --surface-glass-chip: rgba(255, 255, 255, 0.70);
+  --surface-glass-chip-hover: rgba(255, 255, 255, 0.94);
+  --glass-saturate: 150%;
+  --glass-rim-top: rgba(255, 255, 255, 0.98);
+  --glass-rim-border: rgba(14, 116, 144, 0.12);
+  --glass-glint-peak: rgba(255, 255, 255, 0.96);
+  --glass-glint-soft: rgba(255, 255, 255, 0.56);
+  --glass-bg-scrim: rgba(233, 242, 251, 0.80);
+  --prism-beam-core: rgba(56, 189, 248, 0.085);
+  --prism-beam-halo: rgba(125, 211, 252, 0.042);
+  --prism-beam-accent: rgba(45, 212, 191, 0.045);
+  --ambient-glow-1: rgba(14, 165, 233, 0.17);
+  --ambient-glow-2: rgba(45, 212, 191, 0.11);
+  --glass-ribbon-1: rgba(56, 189, 248, 0.18);
+  --glass-ribbon-2: rgba(45, 212, 191, 0.13);
+  --glass-ribbon-3: rgba(125, 211, 252, 0.12);
+  --glass-ribbon-pearl: rgba(255, 255, 255, 0.56);
 }
 
 [data-theme="dark"][data-preset="graphite"] {
@@ -499,26 +495,26 @@
   --surface-overlay: #22252c;
   --surface-hover: #292d35;
   --surface-selected: #262e3c;
-  --surface-glass: rgba(24, 26, 31, 0.56);
-  --surface-glass-strong: rgba(30, 33, 39, 0.74);
-  --surface-glass-topbar: rgba(18, 20, 24, 0.64);
-  --surface-glass-overlay: rgba(26, 28, 34, 0.84);
-  --surface-glass-sidebar: rgba(16, 18, 21, 0.68);
-  --surface-glass-trough: rgba(10, 11, 14, 0.50);
+  --surface-glass: rgba(24, 26, 31, 0.90);
+  --surface-glass-strong: rgba(30, 33, 39, 0.94);
+  --surface-glass-topbar: rgba(18, 20, 24, 0.92);
+  --surface-glass-overlay: rgba(26, 28, 34, 0.94);
+  --surface-glass-sidebar: rgba(16, 18, 21, 0.92);
+  --surface-glass-trough: rgba(10, 11, 14, 0.90);
   --surface-glass-nav-active: rgba(235, 240, 248, 0.08);
   --surface-glass-chip: rgba(255, 255, 255, 0.04);
   --surface-glass-chip-hover: rgba(255, 255, 255, 0.08);
-  --glass-saturate: 130%;
-  --glass-rim-top: rgba(245, 247, 250, 0.14);
-  --glass-rim-border: rgba(226, 230, 238, 0.11);
-  --glass-glint-peak: rgba(244, 247, 252, 0.58);
-  --glass-glint-soft: rgba(212, 220, 232, 0.18);
-  --glass-bg-scrim: rgba(13, 14, 16, 0.76);
-  --prism-beam-core: rgba(228, 232, 240, 0.15);
-  --prism-beam-halo: rgba(184, 192, 206, 0.06);
-  --prism-beam-accent: rgba(148, 160, 178, 0.045);
-  --ambient-glow-1: rgba(212, 218, 228, 0.085);
-  --ambient-glow-2: rgba(166, 175, 190, 0.035);
+  --glass-saturate: 100%;
+  --glass-rim-top: rgba(245, 247, 250, 0.11);
+  --glass-rim-border: rgba(255, 255, 255, 0.11);
+  --glass-glint-peak: rgba(244, 247, 252, 0.42);
+  --glass-glint-soft: rgba(212, 220, 232, 0.12);
+  --glass-bg-scrim: rgba(13, 14, 16, 0.90);
+  --prism-beam-core: transparent;
+  --prism-beam-halo: transparent;
+  --prism-beam-accent: transparent;
+  --ambient-glow-1: transparent;
+  --ambient-glow-2: transparent;
   --glass-ribbon-1: transparent;
   --glass-ribbon-2: transparent;
   --glass-ribbon-3: transparent;
@@ -533,30 +529,30 @@
   --surface-overlay: #ffffff;
   --surface-hover: #e1e2e7;
   --surface-selected: #e1e5ed;
-  --surface-glass: rgba(252, 252, 254, 0.74);
-  --surface-glass-strong: rgba(255, 255, 255, 0.88);
-  --surface-glass-topbar: rgba(244, 245, 248, 0.76);
-  --surface-glass-overlay: rgba(255, 255, 255, 0.92);
-  --surface-glass-sidebar: rgba(250, 250, 252, 0.72);
-  --surface-glass-trough: rgba(226, 229, 236, 0.52);
+  --surface-glass: rgba(252, 252, 254, 0.92);
+  --surface-glass-strong: rgba(255, 255, 255, 0.96);
+  --surface-glass-topbar: rgba(244, 245, 248, 0.94);
+  --surface-glass-overlay: rgba(255, 255, 255, 0.96);
+  --surface-glass-sidebar: rgba(250, 250, 252, 0.94);
+  --surface-glass-trough: rgba(226, 229, 236, 0.92);
   --surface-glass-nav-active: rgba(15, 23, 42, 0.075);
-  --surface-glass-chip: rgba(255, 255, 255, 0.62);
-  --surface-glass-chip-hover: rgba(255, 255, 255, 0.90);
-  --glass-saturate: 130%;
-  --glass-rim-top: rgba(255, 255, 255, 0.98);
-  --glass-rim-border: rgba(120, 124, 134, 0.20);
-  --glass-glint-peak: rgba(255, 255, 255, 0.98);
-  --glass-glint-soft: rgba(255, 255, 255, 0.52);
-  --glass-bg-scrim: rgba(242, 243, 246, 0.82);
-  --prism-beam-core: rgba(148, 163, 184, 0.09);
-  --prism-beam-halo: rgba(148, 163, 184, 0.04);
-  --prism-beam-accent: rgba(100, 116, 139, 0.05);
-  --ambient-glow-1: rgba(100, 116, 139, 0.12);
-  --ambient-glow-2: rgba(148, 163, 184, 0.08);
-  --glass-ribbon-1: rgba(148, 163, 184, 0.16);
-  --glass-ribbon-2: rgba(203, 213, 225, 0.14);
-  --glass-ribbon-3: rgba(148, 163, 184, 0.10);
-  --glass-ribbon-pearl: rgba(255, 255, 255, 0.50);
+  --surface-glass-chip: rgba(255, 255, 255, 0.72);
+  --surface-glass-chip-hover: rgba(255, 255, 255, 0.94);
+  --glass-saturate: 100%;
+  --glass-rim-top: rgba(255, 255, 255, 0.92);
+  --glass-rim-border: rgba(15, 23, 42, 0.088);
+  --glass-glint-peak: rgba(255, 255, 255, 0.72);
+  --glass-glint-soft: rgba(255, 255, 255, 0.36);
+  --glass-bg-scrim: rgba(242, 243, 246, 0.92);
+  --prism-beam-core: transparent;
+  --prism-beam-halo: transparent;
+  --prism-beam-accent: transparent;
+  --ambient-glow-1: transparent;
+  --ambient-glow-2: transparent;
+  --glass-ribbon-1: transparent;
+  --glass-ribbon-2: transparent;
+  --glass-ribbon-3: transparent;
+  --glass-ribbon-pearl: transparent;
 }
 
 /* --------------------------------------------------------------------------
@@ -580,19 +576,19 @@
 }
 
 [data-theme="light"][data-accent="teal"] {
-  --accent-primary: var(--p-teal-600);
-  --accent-hover: var(--p-teal-700);
+  --accent-primary: var(--p-teal-700);
+  --accent-hover: var(--p-teal-800);
   --accent-soft: #e0f5f2;
-  --accent-border: rgba(15, 118, 110, 0.28);
-  --accent-glow: rgba(15, 118, 110, 0.11);
-  --accent-orbit-line: rgba(15, 118, 110, 0.15);
-  --accent-orbit-faint: rgba(15, 118, 110, 0.06);
-  --accent-hero-sheen: rgba(15, 118, 110, 0.055);
-  --border-focus: var(--p-teal-600);
-  --flow-connector-active: var(--p-teal-600);
-  --flow-node-active-border: rgba(15, 118, 110, 0.44);
-  --cta-surface: linear-gradient(180deg, #14b8a6 0%, #0f766e 100%);
-  --cta-border: rgba(15, 118, 110, 0.48);
+  --accent-border: rgba(17, 94, 89, 0.28);
+  --accent-glow: rgba(17, 94, 89, 0.11);
+  --accent-orbit-line: rgba(17, 94, 89, 0.15);
+  --accent-orbit-faint: rgba(17, 94, 89, 0.06);
+  --accent-hero-sheen: rgba(17, 94, 89, 0.055);
+  --border-focus: var(--p-teal-700);
+  --flow-connector-active: var(--p-teal-700);
+  --flow-node-active-border: rgba(17, 94, 89, 0.44);
+  --cta-surface: linear-gradient(180deg, #0f766e 0%, #115e59 100%);
+  --cta-border: rgba(17, 94, 89, 0.52);
   --cta-shadow: 0 6px 20px rgba(15, 118, 110, 0.24), 0 1px 2px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.42);
 }
 
@@ -625,8 +621,8 @@
   --border-focus: var(--p-violet-700);
   --flow-connector-active: var(--p-violet-700);
   --flow-node-active-border: rgba(109, 40, 217, 0.44);
-  --cta-surface: linear-gradient(180deg, #8b5cf6 0%, #6d28d9 100%);
-  --cta-border: rgba(109, 40, 217, 0.48);
+  --cta-surface: linear-gradient(180deg, #6d28d9 0%, #5b21b6 100%);
+  --cta-border: rgba(91, 33, 182, 0.52);
   --cta-shadow: 0 6px 20px rgba(109, 40, 217, 0.24), 0 1px 2px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.42);
 }
 
@@ -659,15 +655,19 @@
   --border-focus: var(--p-amber-800);
   --flow-connector-active: var(--p-amber-800);
   --flow-node-active-border: rgba(154, 62, 6, 0.44);
-  --cta-surface: linear-gradient(180deg, #d97706 0%, #9a3e06 100%);
-  --cta-border: rgba(154, 62, 6, 0.48);
+  --cta-surface: linear-gradient(180deg, #b45309 0%, #9a3e06 54%, #7c3105 100%);
+  --cta-border: rgba(124, 49, 5, 0.52);
   --cta-shadow: 0 6px 20px rgba(154, 62, 6, 0.24), 0 1px 2px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.40);
 }
 
 /* --------------------------------------------------------------------------
    Solid Surface Override & Reduced Transparency Accessibility
+   Match or exceed [data-theme][data-preset] specificity (0,2,0) so every
+   preset (obsidian / arctic / graphite) degrades deterministically.
    -------------------------------------------------------------------------- */
-[data-surface="solid"] {
+[data-surface="solid"],
+[data-theme][data-surface="solid"],
+[data-theme][data-preset][data-surface="solid"] {
   --surface-glass: var(--surface-raised);
   --surface-glass-strong: var(--surface-overlay);
   --surface-glass-topbar: var(--surface-canvas);
@@ -681,12 +681,22 @@
   --surface-glass-control-hover: var(--surface-hover);
   --surface-glass-control-active: var(--surface-selected);
   --glass-rim-border: var(--border-default);
+  --prism-beam-core: transparent;
+  --prism-beam-halo: transparent;
+  --prism-beam-accent: transparent;
+  --ambient-glow-1: transparent;
+  --ambient-glow-2: transparent;
+  --glass-ribbon-1: transparent;
+  --glass-ribbon-2: transparent;
+  --glass-ribbon-3: transparent;
+  --glass-ribbon-pearl: transparent;
 }
 
 @media (prefers-reduced-transparency: reduce) {
   :root,
   [data-theme="dark"],
-  [data-theme="light"] {
+  [data-theme="light"],
+  [data-theme][data-preset] {
     --surface-glass: var(--surface-raised);
     --surface-glass-strong: var(--surface-overlay);
     --surface-glass-topbar: var(--surface-canvas);
@@ -700,5 +710,14 @@
     --surface-glass-control-hover: var(--surface-hover);
     --surface-glass-control-active: var(--surface-selected);
     --glass-rim-border: var(--border-default);
+    --prism-beam-core: transparent;
+    --prism-beam-halo: transparent;
+    --prism-beam-accent: transparent;
+    --ambient-glow-1: transparent;
+    --ambient-glow-2: transparent;
+    --glass-ribbon-1: transparent;
+    --glass-ribbon-2: transparent;
+    --glass-ribbon-3: transparent;
+    --glass-ribbon-pearl: transparent;
   }
 }

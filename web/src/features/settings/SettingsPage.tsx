@@ -159,49 +159,51 @@ export function SettingsPage({
 
   return (
     <div className="space-y-4 w-full min-w-0">
-      <div
-        role="tablist"
-        aria-label={tr('设置分区', 'Settings sections')}
-        className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-sunken p-1"
-      >
-        {sections.map((sec, idx) => {
-          const active = activeTab === sec.id;
-          return (
-            <button
-              key={sec.id}
-              id={`settings-tab-${sec.id}`}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              aria-controls={`settings-panel-${sec.id}`}
-              tabIndex={active ? 0 : -1}
-              onClick={() => selectTab(sec.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  selectTab(sections[(idx + 1) % sections.length].id);
-                } else if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  selectTab(sections[(idx - 1 + sections.length) % sections.length].id);
-                } else if (e.key === 'Home') {
-                  e.preventDefault();
-                  selectTab(sections[0].id);
-                } else if (e.key === 'End') {
-                  e.preventDefault();
-                  selectTab(sections[sections.length - 1].id);
-                }
-              }}
-              className={cn(
-                'h-7 shrink-0 rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
-                active
-                  ? 'bg-raised text-text shadow-card'
-                  : 'text-text-2 hover:bg-hover/60 hover:text-text',
-              )}
-            >
-              {sec.label}
-            </button>
-          );
-        })}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle pb-2.5">
+        <div
+          role="tablist"
+          aria-label={tr('设置分区', 'Settings sections')}
+          className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg seg-track p-1"
+        >
+          {sections.map((sec, idx) => {
+            const active = activeTab === sec.id;
+            return (
+              <button
+                key={sec.id}
+                id={`settings-tab-${sec.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`settings-panel-${sec.id}`}
+                tabIndex={active ? 0 : -1}
+                onClick={() => selectTab(sec.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    selectTab(sections[(idx + 1) % sections.length].id);
+                  } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    selectTab(sections[(idx - 1 + sections.length) % sections.length].id);
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    selectTab(sections[0].id);
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    selectTab(sections[sections.length - 1].id);
+                  }
+                }}
+                className={cn(
+                  'h-7 shrink-0 rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                  active
+                    ? 'seg-thumb text-text'
+                    : 'text-text-3 hover:text-text-2',
+                )}
+              >
+                {sec.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div

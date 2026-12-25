@@ -179,12 +179,11 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
             actions={
               <Button
                 variant="secondary"
-                size="xs"
+                size="sm"
                 loading={assetsSyncing}
                 onClick={() => void handleSyncAssets()}
-                className="h-7 px-2.5 text-xs"
               >
-                <RefreshCw className="h-3 w-3" />
+                <RefreshCw className="h-3.5 w-3.5" />
                 {t('settings.assets.sync')}
               </Button>
             }
@@ -255,14 +254,14 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
           actions={
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
               onClick={() => {
                 setCleanupError(null);
                 setCleanupOpen(true);
               }}
-              className="h-7 px-2.5 text-xs border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
+              className="border-warn-border bg-warn-soft/70 text-warn hover:border-warn hover:bg-warn-soft hover:text-warn"
             >
-              <Trash2 className="h-3 w-3" />
+              <Trash2 className="h-3.5 w-3.5" />
               {t('settings.assets.cleanup')}
             </Button>
           }
@@ -308,7 +307,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
 
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-line-subtle pt-3 text-xs">
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">{tr('本地历史数据占用', 'Local history size')}</dt>
+            <dt className="text-xs text-text-3">{tr('本地历史数据占用', 'Local history size')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {typeof runtime?.db_size_bytes === 'number'
                 ? formatBytes(runtime.db_size_bytes)
@@ -316,7 +315,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
             </dd>
           </div>
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">{tr('保留策略（天）', 'Retention (days)')}</dt>
+            <dt className="text-xs text-text-3">{tr('保留策略（天）', 'Retention (days)')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {runtime?.retention
                 ? isEn

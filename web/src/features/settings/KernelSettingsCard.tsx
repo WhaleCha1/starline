@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import { Cpu, Play, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
@@ -12,7 +11,6 @@ import type {
   SysProxyStatusResponse,
   UpdateAutomationSettingsRequest,
 } from '../../types';
-import { cn } from '../../lib/format';
 import {
   Badge,
   Button,
@@ -20,6 +18,8 @@ import {
   Panel,
   PanelHeader,
   SegmentedSwitch,
+  SettingRow,
+  Switch,
 } from '../../components/ui';
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
 
@@ -206,60 +206,55 @@ export function KernelSettingsCard({
                 <>
                   <Button
                     variant="primary"
-                    size="xs"
+                    size="sm"
                     loading={kernelBusy === 'start'}
                     disabled={kernelBusy !== null || kernelStatus?.state === 'running'}
                     onClick={() => void handleKernelAction('start')}
-                    className="h-7 px-2.5 text-xs"
                   >
-                    <Play className="h-3 w-3" />
+                    <Play className="h-3.5 w-3.5" />
                     {t('settings.kernel.start')}
                   </Button>
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size="sm"
                     loading={kernelBusy === 'stop'}
                     disabled={kernelBusy !== null || kernelStatus?.state === 'stopped'}
                     onClick={() => void handleKernelAction('stop')}
-                    className="h-7 px-2.5 text-xs"
                   >
-                    <Square className="h-3 w-3" />
+                    <Square className="h-3.5 w-3.5" />
                     {t('settings.kernel.stop')}
                   </Button>
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size="sm"
                     loading={kernelBusy === 'restart'}
                     disabled={kernelBusy !== null}
                     onClick={() => void handleKernelAction('restart')}
-                    className="h-7 px-2.5 text-xs"
                   >
-                    <RefreshCw className="h-3 w-3" />
+                    <RefreshCw className="h-3.5 w-3.5" />
                     {t('settings.kernel.restart')}
                   </Button>
                 </>
               )}
               <Button
                 variant="secondary"
-                size="xs"
+                size="sm"
                 loading={kernelBusy === 'reload'}
                 disabled={kernelBusy !== null}
                 onClick={() => void handleKernelAction('reload')}
-                className="h-7 px-2.5 text-xs"
               >
                 {t('settings.kernel.reload')}
               </Button>
               <Button
                 variant="secondary"
-                size="xs"
+                size="sm"
                 disabled={kernelBusy !== null}
                 onClick={() => {
                   setRollbackError(null);
                   setRollbackOpen(true);
                 }}
-                className="h-7 px-2.5 text-xs"
               >
-                <RotateCcw className="h-3 w-3" />
+                <RotateCcw className="h-3.5 w-3.5" />
                 {t('settings.kernel.rollback')}
               </Button>
             </div>
@@ -268,19 +263,19 @@ export function KernelSettingsCard({
 
         <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-line-subtle pt-3 text-xs">
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">{tr('内核版本', 'Kernel version')}</dt>
+            <dt className="text-xs text-text-3">{tr('内核版本', 'Kernel version')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {kernelStatus?.version || '—'}
             </dd>
           </div>
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">{tr('本地代理地址', 'Local proxy URL')}</dt>
+            <dt className="text-xs text-text-3">{tr('本地代理地址', 'Local proxy URL')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums cjk-truncate">
               {proxyUrl}
             </dd>
           </div>
           <div className="rounded-lg bg-sunken px-3 py-2.5">
-            <dt className="text-micro text-text-3">{tr('异常重启计数', 'Restart count')}</dt>
+            <dt className="text-xs text-text-3">{tr('异常重启计数', 'Restart count')}</dt>
             <dd className="mt-0.5 font-mono text-text tabular-nums">
               {kernelStatus?.restart_count ?? 0}
             </dd>
@@ -321,10 +316,10 @@ export function KernelSettingsCard({
         </div>
 
         {/* Automation Policy Block */}
-        <div className="space-y-3 border-t border-line-subtle pt-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="border-t border-line-subtle pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
             <div>
-              <div className="text-xs font-semibold text-text">
+              <div className="text-sm font-medium text-text">
                 {tr('启动与自动更新', 'Startup & auto-update')}
               </div>
               <p className="text-xs text-text-3 max-w-[68ch]">
@@ -337,180 +332,112 @@ export function KernelSettingsCard({
             {automationBusy && <span className="text-xs text-text-3">{t('common.saving')}</span>}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-xs font-medium text-text">
-                {tr('端口冲突策略', 'Port conflict strategy')}
-              </div>
-              <p className="text-xs text-text-3 max-w-[68ch]">
-                {tr(
-                  '智能避让会在端口被占时自动选用空闲端口并行启动，不干扰现有代理。',
-                  'Auto fallback picks a free port when busy so Starline runs cleanly alongside existing proxies.',
-                )}
-              </p>
-            </div>
-            <SegmentedSwitch<PortStrategy>
-              value={portStrategy}
-              disabled={!onUpdateAutomation || automationBusy}
-              onChange={(next) => {
-                if (onUpdateAutomation) void onUpdateAutomation({ port_strategy: next });
-              }}
-              ariaLabel={tr('端口冲突策略', 'Port conflict strategy')}
-              options={[
-                { value: 'auto_fallback', label: tr('智能避让', 'Auto fallback') },
-                { value: 'strict', label: tr('严格固定', 'Strict') },
-              ]}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-xs font-medium text-text">
-                {tr('启动时自动拉起内核', 'Auto-start kernel on launch')}
-              </div>
-              <p className="text-xs text-text-3 max-w-[68ch]">
-                {tr(
-                  '打开应用且已有激活订阅时，自动编译并启动本地内核。',
-                  'Automatically compiles and starts the managed kernel when an active profile exists.',
-                )}
-              </p>
-            </div>
-            <Switch.Root
-              checked={autoStartKernel}
-              disabled={!onUpdateAutomation || automationBusy}
-              onCheckedChange={(checked) => {
-                if (onUpdateAutomation) void onUpdateAutomation({ auto_start_kernel: checked });
-              }}
-              aria-label={tr('启动时自动拉起内核', 'Auto-start kernel on launch')}
-              className={cn(
-                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
-                autoStartKernel ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
-              )}
-            >
-              <Switch.Thumb
-                className={cn(
-                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                  autoStartKernel ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                )}
-              />
-            </Switch.Root>
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-xs font-medium text-text">
-                {t('settings.kernel.autoSysProxyTitle')}
-              </div>
-              <p className="text-xs text-text-3 max-w-[68ch]">
-                {t('settings.kernel.autoSysProxyDesc')}
-              </p>
-            </div>
-            <Switch.Root
-              checked={autoEnableSysProxy}
-              disabled={!onUpdateAutomation || automationBusy}
-              onCheckedChange={(checked) => {
-                if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_sysproxy: checked });
-              }}
-              aria-label={t('settings.kernel.autoSysProxyTitle')}
-              className={cn(
-                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
-                autoEnableSysProxy ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
-              )}
-            >
-              <Switch.Thumb
-                className={cn(
-                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                  autoEnableSysProxy ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                )}
-              />
-            </Switch.Root>
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-xs font-medium text-text">
-                {t('settings.kernel.autoTunTitle')}
-              </div>
-              <p className="text-xs text-text-3 max-w-[68ch]">
-                {t('settings.kernel.autoTunDesc')}
-              </p>
-            </div>
-            <Switch.Root
-              checked={autoEnableTun}
-              disabled={!onUpdateAutomation || automationBusy}
-              onCheckedChange={(checked) => {
-                if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
-              }}
-              aria-label={t('settings.kernel.autoTunTitle')}
-              className={cn(
-                'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-                onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
-                autoEnableTun ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
-              )}
-            >
-              <Switch.Thumb
-                className={cn(
-                  'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                  autoEnableTun ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                )}
-              />
-            </Switch.Root>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-sunken/70 px-3 py-2.5">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="text-xs font-medium text-text">
-                {tr('订阅定时自动更新', 'Scheduled profile updates')}
-              </div>
-              <p className="text-xs text-text-3 max-w-[68ch]">
-                {tr(
-                  '后台定期自动检查更新；失败时保留当前可用配置，不中断网络。',
-                  'Periodically checks for updates in the background and keeps the active config on failure.',
-                )}
-              </p>
-            </div>
-            <div className="flex items-center gap-3 shrink-0">
-              <SegmentedSwitch<string>
-                value={String(defaultIntervalMin)}
-                size="sm"
-                disabled={!onUpdateAutomation || automationBusy || !autoUpdateProfiles}
-                onChange={(val) => {
-                  const v = Math.trunc(Number(val));
-                  if (onUpdateAutomation && v > 0) {
-                    void onUpdateAutomation({ default_update_interval_min: v });
-                  }
+          <SettingRow
+            title={tr('端口冲突策略', 'Port conflict strategy')}
+            description={tr(
+              '智能避让会在端口被占时自动选用空闲端口并行启动，不干扰现有代理。',
+              'Auto fallback picks a free port when busy so Starline runs cleanly alongside existing proxies.',
+            )}
+            control={
+              <SegmentedSwitch<PortStrategy>
+                value={portStrategy}
+                disabled={!onUpdateAutomation || automationBusy}
+                onChange={(next) => {
+                  if (onUpdateAutomation) void onUpdateAutomation({ port_strategy: next });
                 }}
-                ariaLabel={tr('默认更新间隔', 'Default update interval')}
+                ariaLabel={tr('端口冲突策略', 'Port conflict strategy')}
                 options={[
-                  { value: '360', label: '6h' },
-                  { value: '720', label: '12h' },
-                  { value: '1440', label: '24h' },
+                  { value: 'auto_fallback', label: tr('智能避让', 'Auto fallback') },
+                  { value: 'strict', label: tr('严格固定', 'Strict') },
                 ]}
               />
-              <Switch.Root
-                checked={autoUpdateProfiles}
+            }
+          />
+
+          <SettingRow
+            title={tr('启动时自动拉起内核', 'Auto-start kernel on launch')}
+            description={tr(
+              '打开应用且已有激活订阅时，自动编译并启动本地内核。',
+              'Automatically compiles and starts the managed kernel when an active profile exists.',
+            )}
+            control={
+              <Switch
+                checked={autoStartKernel}
                 disabled={!onUpdateAutomation || automationBusy}
                 onCheckedChange={(checked) => {
-                  if (onUpdateAutomation) void onUpdateAutomation({ auto_update_profiles: checked });
+                  if (onUpdateAutomation) void onUpdateAutomation({ auto_start_kernel: checked });
                 }}
-                aria-label={tr('订阅定时自动更新', 'Scheduled profile updates')}
-                className={cn(
-                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors',
-                  onUpdateAutomation && !automationBusy ? 'cursor-pointer' : 'cursor-not-allowed opacity-50',
-                  autoUpdateProfiles ? 'bg-accent border-accent-border' : 'bg-raised border-line-strong',
-                )}
-              >
-                <Switch.Thumb
-                  className={cn(
-                    'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
-                    autoUpdateProfiles ? 'translate-x-[18px] bg-on-accent' : 'translate-x-[2px] bg-text-3',
-                  )}
+                ariaLabel={tr('启动时自动拉起内核', 'Auto-start kernel on launch')}
+              />
+            }
+          />
+
+          <SettingRow
+            title={t('settings.kernel.autoSysProxyTitle')}
+            description={t('settings.kernel.autoSysProxyDesc')}
+            control={
+              <Switch
+                checked={autoEnableSysProxy}
+                disabled={!onUpdateAutomation || automationBusy}
+                onCheckedChange={(checked) => {
+                  if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_sysproxy: checked });
+                }}
+                ariaLabel={t('settings.kernel.autoSysProxyTitle')}
+              />
+            }
+          />
+
+          <SettingRow
+            title={t('settings.kernel.autoTunTitle')}
+            description={t('settings.kernel.autoTunDesc')}
+            control={
+              <Switch
+                checked={autoEnableTun}
+                disabled={!onUpdateAutomation || automationBusy}
+                onCheckedChange={(checked) => {
+                  if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
+                }}
+                ariaLabel={t('settings.kernel.autoTunTitle')}
+              />
+            }
+          />
+
+          <SettingRow
+            title={tr('订阅定时自动更新', 'Scheduled profile updates')}
+            description={tr(
+              '后台定期自动检查更新；失败时保留当前可用配置，不中断网络。',
+              'Periodically checks for updates in the background and keeps the active config on failure.',
+            )}
+            control={
+              <div className="flex items-center gap-3 shrink-0">
+                <SegmentedSwitch<string>
+                  value={String(defaultIntervalMin)}
+                  size="sm"
+                  disabled={!onUpdateAutomation || automationBusy || !autoUpdateProfiles}
+                  onChange={(val) => {
+                    const v = Math.trunc(Number(val));
+                    if (onUpdateAutomation && v > 0) {
+                      void onUpdateAutomation({ default_update_interval_min: v });
+                    }
+                  }}
+                  ariaLabel={tr('默认更新间隔', 'Default update interval')}
+                  options={[
+                    { value: '360', label: '6h' },
+                    { value: '720', label: '12h' },
+                    { value: '1440', label: '24h' },
+                  ]}
                 />
-              </Switch.Root>
-            </div>
-          </div>
+                <Switch
+                  checked={autoUpdateProfiles}
+                  disabled={!onUpdateAutomation || automationBusy}
+                  onCheckedChange={(checked) => {
+                    if (onUpdateAutomation) void onUpdateAutomation({ auto_update_profiles: checked });
+                  }}
+                  ariaLabel={tr('订阅定时自动更新', 'Scheduled profile updates')}
+                />
+              </div>
+            }
+          />
         </div>
 
         {kernelStatus?.last_error && (

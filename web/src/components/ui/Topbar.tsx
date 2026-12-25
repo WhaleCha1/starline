@@ -1,5 +1,4 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
-import * as Switch from '@radix-ui/react-switch';
 import { Copy, Loader2, Menu, Minus, Search, Square, X } from 'lucide-react';
 import type { ProxyMode, SysProxyStatusResponse } from '../../types';
 import { useI18n } from '../../i18n';
@@ -7,6 +6,7 @@ import { cn } from '../../lib/format';
 import { PageShell } from './PageShell';
 import { SegmentedSwitch, type SegmentedOption } from './SegmentedSwitch';
 import { StatusPill, type StatusPillState } from './StatusPill';
+import { Switch } from './Switch';
 
 export type SysProxyOwnership = 'off' | 'self' | 'external';
 
@@ -223,38 +223,20 @@ export function Topbar({
                       : t('common.external')
                     : t('common.off')}
               </span>
-              <Switch.Root
+              <Switch
                 checked={isSelfActive}
                 disabled={sysProxyPending || !sysProxySupported}
                 onCheckedChange={onToggleSysProxy}
-                aria-label={
+                ariaLabel={
                   isSelfActive
                     ? t('topbar.sysproxy.ariaDisable')
                     : isExternalActive
                       ? t('topbar.sysproxy.ariaTakeover')
                       : t('topbar.sysproxy.ariaEnable')
                 }
-                className="relative inline-flex h-6 w-8 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent disabled:cursor-not-allowed"
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    'inline-flex h-4 w-7 items-center rounded-full border transition-colors',
-                    isSelfActive
-                      ? 'bg-accent border-accent-border'
-                      : 'bg-overlay/45 border-line-strong/55',
-                  )}
-                >
-                  <Switch.Thumb
-                    className={cn(
-                      'block h-2.5 w-2.5 rounded-full shadow-card transition-transform',
-                      isSelfActive
-                        ? 'translate-x-[14px] bg-on-accent'
-                        : 'translate-x-[2px] bg-text-3',
-                    )}
-                  />
-                </span>
-              </Switch.Root>
+                size="sm"
+                className="after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-['']"
+              />
             </div>
           )}
 
