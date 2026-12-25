@@ -48,8 +48,8 @@ PRAGMA user_version = 1;
 	if err != nil {
 		t.Fatalf("schemaVersion: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("got user_version=%d, want 2", ver)
+	if ver != CurrentSchemaVersion {
+		t.Fatalf("got user_version=%d, want %d", ver, CurrentSchemaVersion)
 	}
 
 	bakPath := dbPath + ".pre-v1.bak"

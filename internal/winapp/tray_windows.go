@@ -114,6 +114,11 @@ const (
 	cmdOpenLogs       = 1006
 	cmdQuit           = 1007
 	cmdToggleSysProxy = 1008
+
+	// trayOpenDebounce matches Windows' default 500ms double-click window so a
+	// double-click (WM_LBUTTONUP + WM_LBUTTONDBLCLK + WM_LBUTTONUP) fires
+	// OnOpenDashboard cleanly once while keeping single-click instant.
+	trayOpenDebounce = 500 * time.Millisecond
 )
 
 // TrayConfig configures a Tray icon, menu actions, and OS lifecycle callbacks.
@@ -231,9 +236,7 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			ev := uint32(lParam & 0xFFFF)
 			switch ev {
 			case wmLButtonDblClk, wmLButtonUp:
-				if fn := t.config().OnOpenDashboard; fn != nil {
-					go fn()
-				}
+				t.invokeOpenDashboard()
 			case wmRButtonUp, wmContextMenu:
 				t.showMenu()
 			}
@@ -296,6 +299,7 @@ type Tray struct {
 	mu           sync.Mutex
 	cfg          TrayConfig
 	shutdownDone bool
+	lastOpenAt   time.Time
 	tooltip      string
 	pendingTip   string
 	state        TrayState
@@ -338,6 +342,21 @@ func (t *Tray) config() TrayConfig {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.cfg
+}
+
+func (t *Tray) invokeOpenDashboard() {
+	now := time.Now()
+	t.mu.Lock()
+	if !t.lastOpenAt.IsZero() && now.Sub(t.lastOpenAt) < trayOpenDebounce {
+		t.mu.Unlock()
+		return
+	}
+	t.lastOpenAt = now
+	fn := t.cfg.OnOpenDashboard
+	t.mu.Unlock()
+	if fn != nil {
+		go fn()
+	}
 }
 
 func (t *Tray) invokeShutdown() {

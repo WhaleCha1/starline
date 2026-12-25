@@ -2,11 +2,16 @@ package profile
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -325,4 +330,222 @@ func TestIsNoopJSTemplateEdgeCases(t *testing.T) {
 			t.Fatalf("expected real script (non-noop) for %q", src)
 		}
 	}
+}
+
+func TestFetcherIfModifiedSinceAndClearStaleValidatorsOn200(t *testing.T) {
+	const lm1 = "Wed, 24 Dec 2026 12:00:00 GMT"
+	var sawINM, sawIMS string
+	var mode atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawINM = r.Header.Get("If-None-Match")
+		sawIMS = r.Header.Get("If-Modified-Since")
+		switch mode.Load() {
+		case 1: // 200 with both validators
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Last-Modified", lm1)
+			_, _ = w.Write([]byte("body-1"))
+		case 2: // 304 omitting both headers -> retain old validators
+			w.WriteHeader(http.StatusNotModified)
+		case 3: // 200 omitting both headers -> MUST clear stale validators!
+			_, _ = w.Write([]byte("body-2"))
+		}
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(netguard.Options{AllowLoopbackForTest: true, Timeout: 5 * time.Second}, 1024)
+	ctx := context.Background()
+
+	mode.Store(1)
+	r1, err := f.FetchConditional(ctx, srv.URL, "", "", "")
+	if err != nil {
+		t.Fatalf("Fetch 1: %v", err)
+	}
+	if r1.ETag != `"v1"` || r1.LastModified != lm1 {
+		t.Fatalf("unexpected validators on 200: etag=%q lm=%q", r1.ETag, r1.LastModified)
+	}
+
+	mode.Store(2)
+	r2, err := f.FetchConditional(ctx, srv.URL, r1.ETag, r1.LastModified, "")
+	if err != nil {
+		t.Fatalf("Fetch 2 (304): %v", err)
+	}
+	if sawINM != `"v1"` || sawIMS != lm1 {
+		t.Fatalf("expected conditional headers sent, got INM=%q IMS=%q", sawINM, sawIMS)
+	}
+	if !r2.NotModified || r2.ETag != `"v1"` || r2.LastModified != lm1 {
+		t.Fatalf("expected 304 to retain old validators, got %+v", r2)
+	}
+
+	mode.Store(3)
+	r3, err := f.FetchConditional(ctx, srv.URL, r2.ETag, r2.LastModified, "")
+	if err != nil {
+		t.Fatalf("Fetch 3 (200 without validators): %v", err)
+	}
+	if r3.ETag != "" || r3.LastModified != "" {
+		t.Fatalf("stale validators carried across 200! got etag=%q lm=%q", r3.ETag, r3.LastModified)
+	}
+}
+
+func TestFetcherRetriesTransientErrorsNot4xxOrSSRF(t *testing.T) {
+	// 1. 503 twice then 200 succeeds on attempt 3.
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flaky503":
+			if attempts.Add(1) < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("recovered"))
+		case "/always404":
+			attempts.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/always503":
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(netguard.Options{AllowLoopbackForTest: true, Timeout: 5 * time.Second}, 1024)
+	f.retryBaseDelay = 2 * time.Millisecond
+
+	res, err := f.Fetch(context.Background(), srv.URL+"/flaky503", "", "")
+	if err != nil || string(res.Body) != "recovered" {
+		t.Fatalf("expected retry recovery on 503, got body=%q err=%v", string(res.Body), err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts for flaky503, got %d", got)
+	}
+
+	// 2. 404 must NOT retry.
+	attempts.Store(0)
+	if _, err := f.Fetch(context.Background(), srv.URL+"/always404", "", ""); err == nil {
+		t.Fatal("expected 404 error")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected 1 attempt for 404 (no retry), got %d", got)
+	}
+
+	// 3. Persistent 503 stops after initial + 2 retries.
+	attempts.Store(0)
+	if _, err := f.Fetch(context.Background(), srv.URL+"/always503", "", ""); err == nil {
+		t.Fatal("expected 503 error")
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts for always503, got %d", got)
+	}
+
+	// 4. Transient io.EOF retries once and succeeds.
+	var dialCalls atomic.Int32
+	eofFetcher := NewFetcher(netguard.Options{
+		AllowLoopbackForTest: true,
+		Timeout:              5 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if dialCalls.Add(1) == 1 {
+				return nil, io.EOF
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}, 1024)
+	eofFetcher.retryBaseDelay = 2 * time.Millisecond
+	res, err = eofFetcher.Fetch(context.Background(), srv.URL+"/flaky503", "", "")
+	// flaky503 already returned 200 on attempt 3 before; reset attempts to 2 so first real HTTP gets 200.
+	_ = res
+	if dialCalls.Load() < 2 {
+		t.Fatalf("expected io.EOF retry, got %d dial calls (err=%v)", dialCalls.Load(), err)
+	}
+}
+
+func TestFetcherFallbackProxyLoopbackOnly(t *testing.T) {
+	f := NewFetcher(netguard.Options{Timeout: 3 * time.Second}, 1024)
+	for _, valid := range []string{
+		"",
+		"http://127.0.0.1:7897",
+		"http://[::1]:7897",
+		"http://localhost:7897",
+		"https://127.0.0.1:7897",
+		"socks5://127.0.0.1:7897",
+	} {
+		if err := f.SetFallbackProxyURL(valid); err != nil {
+			t.Errorf("expected loopback proxy %q to be accepted, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"http://192.168.1.1:7897",
+		"http://10.0.0.1:7897",
+		"http://evil.example:7897",
+		"http://127.0.0.1.evil.example:7897",
+		"ftp://127.0.0.1:7897",
+		"socks5://127.0.0.1",
+		"http://127.0.0.1:99999",
+		"://bad",
+	} {
+		if err := f.SetFallbackProxyURL(invalid); err == nil {
+			t.Errorf("expected fallback proxy %q to be rejected", invalid)
+		}
+	}
+
+	// End-to-end: direct fetch fails with network error -> loopback HTTP proxy serves it.
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		_, _ = w.Write([]byte("via-fallback"))
+	}))
+	defer proxySrv.Close()
+
+	fbFetcher := NewFetcher(netguard.Options{
+		Timeout: 3 * time.Second,
+		LookupIP: func(_ context.Context, _, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, errors.New("connection reset by peer")
+		},
+	}, 1024)
+	fbFetcher.retryBaseDelay = 2 * time.Millisecond
+	if err := fbFetcher.SetFallbackProxyURL(proxySrv.URL); err != nil {
+		t.Fatalf("SetFallbackProxyURL: %v", err)
+	}
+
+	res, err := fbFetcher.Fetch(context.Background(), "http://sub.example/config.yaml", "", "")
+	if err != nil || string(res.Body) != "via-fallback" {
+		t.Fatalf("expected fallback proxy success, got body=%q err=%v", string(res.Body), err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected 1 proxy hit, got %d", proxyHits.Load())
+	}
+
+	// SSRF block MUST NOT trigger fallback proxy.
+	proxyHits.Store(0)
+	if _, err := fbFetcher.Fetch(context.Background(), "http://127.0.0.1:1/secret", "", ""); err == nil {
+		t.Fatal("expected SSRF block for loopback target")
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("fallback proxy must NOT be called on SSRF block, got %d hits", proxyHits.Load())
+	}
+}
+
+func TestFetcherDefaultUserAgentConcurrent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.Header.Get("User-Agent")))
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(netguard.Options{AllowLoopbackForTest: true, Timeout: 3 * time.Second}, 1024)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			f.SetDefaultUserAgent("agent/" + strings.Repeat("x", n+1))
+		}(i)
+		go func() {
+			defer wg.Done()
+			_, _ = f.Fetch(context.Background(), srv.URL, "", "")
+		}()
+	}
+	wg.Wait()
 }

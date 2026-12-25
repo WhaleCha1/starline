@@ -87,8 +87,8 @@ func (s *Server) loadRuleLayerSets(ctx context.Context) (globalSet map[ruleSig]s
 	if globalRules, err := s.store.GetGlobalRules(ctx); err == nil && len(globalRules) > 0 {
 		globalSet = buildRuleSigSet(globalRules)
 	}
-	if active, found, err := s.findActiveProfile(ctx); err == nil && found {
-		if ov, err := s.store.GetProfileOverride(ctx, active.ID); err == nil && strings.TrimSpace(ov.PatchJSON) != "" {
+	if activeID, err := s.findActiveProfileID(ctx); err == nil && activeID != "" {
+		if ov, err := s.store.GetProfileOverride(ctx, activeID); err == nil && strings.TrimSpace(ov.PatchJSON) != "" {
 			var patch compiler.TypedPatch
 			if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
 				ruleTemplate = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
@@ -282,6 +282,7 @@ func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPa
 }
 
 func (s *Server) buildRuleStack(ctx context.Context) (RuleStackResponse, error) {
+	rev := s.globalRulesRev.Load()
 	globalRules, err := s.store.GetGlobalRules(ctx)
 	if err != nil {
 		return RuleStackResponse{}, err
@@ -297,42 +298,187 @@ func (s *Server) buildRuleStack(ctx context.Context) (RuleStackResponse, error) 
 		ProfilePrependRules: []string{},
 	}
 
-	active, hasActive, err := s.findActiveProfile(ctx)
+	activeID, err := s.findActiveProfileID(ctx)
 	if err != nil {
 		return RuleStackResponse{}, err
 	}
-	if hasActive {
-		resp.ActiveProfileID = active.ID
-		resp.ActiveProfileName = active.Name
-		if len(active.ContentYAMLEnc) > 0 {
-			if plain, decErr := s.decryptBytes(active.ContentYAMLEnc); decErr == nil {
-				shape := nodes.InspectProfileYAML(plain)
-				resp.ProfileShape = &shape
+	if activeID != "" {
+		summaries, serr := s.store.ListProfileSummaries(ctx)
+		if serr != nil {
+			return RuleStackResponse{}, serr
+		}
+		var activeSum store.ProfileSummary
+		foundSum := false
+		for _, sum := range summaries {
+			if sum.ID == activeID {
+				activeSum = sum
+				foundSum = true
+				break
 			}
 		}
-		ov, ovErr := s.store.GetProfileOverride(ctx, active.ID)
-		if ovErr == nil && strings.TrimSpace(ov.PatchJSON) != "" {
-			var patch compiler.TypedPatch
-			if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
-				resp.RuleTemplate = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
-				resp.TemplateConfig = templateConfigFromPatch(patch)
-				if patch.PrependRules != nil {
-					resp.ProfilePrependRules = append([]string(nil), patch.PrependRules...)
+		if foundSum {
+			resp.ActiveProfileID = activeSum.ID
+			resp.ActiveProfileName = activeSum.Name
+
+			ov, ovErr := s.store.GetProfileOverride(ctx, activeSum.ID)
+			hasOv := ovErr == nil
+			if hasOv && strings.TrimSpace(ov.PatchJSON) != "" {
+				var patch compiler.TypedPatch
+				if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
+					resp.RuleTemplate = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
+					resp.TemplateConfig = templateConfigFromPatch(patch)
+					if patch.PrependRules != nil {
+						resp.ProfilePrependRules = append([]string(nil), patch.PrependRules...)
+					}
 				}
 			}
-		}
-		if len(globalRules) > 0 && len(active.ContentYAMLEnc) > 0 {
-			if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
-				ov = store.ProfileOverrideRecord{}
+
+			entry, cached := s.getProfileMetaCache(activeSum.ID)
+			profileFresh := cached && entry.profileUpdatedAt.Equal(activeSum.UpdatedAt)
+			ovFresh := profileFresh && entry.hasOverride == hasOv && (!hasOv || entry.overrideUpdatedAt.Equal(ov.UpdatedAt))
+
+			needShape := activeSum.HasContent
+			if needShape && profileFresh && entry.hasShape {
+				resp.ProfileShape = cloneProfileShape(&entry.shape)
+				needShape = false
 			}
-			if _, _, dangling, aerr := s.auditGlobalRulesForProfile(ctx, active, ov, globalRules); aerr == nil && len(dangling) > 0 {
-				resp.DanglingGlobalRules = dangling
+
+			needDangling := len(globalRules) > 0 && activeSum.HasContent
+			if needDangling && ovFresh && entry.globalRulesRev == rev && entry.hasDangling {
+				resp.DanglingGlobalRules = cloneDanglingRules(entry.dangling)
+				needDangling = false
+			}
+
+			if needShape || needDangling {
+				if active, gerr := s.store.GetProfile(ctx, activeSum.ID); gerr == nil && len(active.ContentYAMLEnc) > 0 {
+					var (
+						gotShape    bool
+						shape       nodes.ProfileShape
+						gotDangling bool
+						dangling    []compiler.DanglingRule
+					)
+					if needShape {
+						if plain, decErr := s.decryptBytes(active.ContentYAMLEnc); decErr == nil {
+							shape = nodes.InspectProfileYAML(plain)
+							resp.ProfileShape = cloneProfileShape(&shape)
+							gotShape = true
+						}
+					}
+					if needDangling {
+						ovForAudit := ov
+						if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
+							ovForAudit = store.ProfileOverrideRecord{}
+						}
+						if _, _, d, aerr := s.auditGlobalRulesForProfile(ctx, active, ovForAudit, globalRules); aerr == nil {
+							dangling = d
+							if len(dangling) > 0 {
+								resp.DanglingGlobalRules = cloneDanglingRules(dangling)
+							}
+							gotDangling = true
+						}
+					}
+					if gotShape || gotDangling {
+						s.updateProfileMetaCache(activeSum.ID, func(e *profileMetaCacheEntry) {
+							if !e.profileUpdatedAt.Equal(active.UpdatedAt) {
+								*e = profileMetaCacheEntry{profileUpdatedAt: active.UpdatedAt}
+							}
+							if gotShape {
+								e.hasShape = true
+								e.shape = *cloneProfileShape(&shape)
+							}
+							if gotDangling && s.globalRulesRev.Load() == rev && (ovErr == nil || errors.Is(ovErr, sql.ErrNoRows)) {
+								e.hasOverride = hasOv
+								if hasOv {
+									e.overrideUpdatedAt = ov.UpdatedAt
+								} else {
+									e.overrideUpdatedAt = time.Time{}
+								}
+								e.globalRulesRev = rev
+								e.hasDangling = true
+								e.dangling = cloneDanglingRules(dangling)
+							}
+						})
+					}
+				}
 			}
 		}
 	}
 
 	resp.ManagedModules = buildManagedModules(resp.TemplateConfig)
 	return resp, nil
+}
+
+func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store.ProfileOverrideRecord, hasOv bool, globalRules []string, compiledYAML []byte) RuleStackResponse {
+	if globalRules == nil {
+		globalRules = []string{}
+	}
+	resp := RuleStackResponse{
+		RuleTemplate:        compiler.RuleTemplatePreserve,
+		TemplateConfig:      defaultTemplateConfig(),
+		GlobalRules:         globalRules,
+		ProfilePrependRules: []string{},
+		ActiveProfileID:     active.ID,
+		ActiveProfileName:   active.Name,
+	}
+	if hasOv && strings.TrimSpace(ov.PatchJSON) != "" {
+		var patch compiler.TypedPatch
+		if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
+			resp.RuleTemplate = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
+			resp.TemplateConfig = templateConfigFromPatch(patch)
+			if patch.PrependRules != nil {
+				resp.ProfilePrependRules = append([]string(nil), patch.PrependRules...)
+			}
+		}
+	}
+	entry, cached := s.getProfileMetaCache(active.ID)
+	var shape nodes.ProfileShape
+	gotShape := false
+	if cached && entry.profileUpdatedAt.Equal(active.UpdatedAt) && entry.hasShape {
+		resp.ProfileShape = cloneProfileShape(&entry.shape)
+	} else if len(active.ContentYAMLEnc) > 0 {
+		if plain, err := s.decryptBytes(active.ContentYAMLEnc); err == nil {
+			shape = nodes.InspectProfileYAML(plain)
+			resp.ProfileShape = cloneProfileShape(&shape)
+			gotShape = true
+		}
+	}
+	var dangling []compiler.DanglingRule
+	gotDangling := false
+	if len(globalRules) > 0 && len(compiledYAML) > 0 {
+		var doc map[string]any
+		if err := yaml.Unmarshal(compiledYAML, &doc); err == nil {
+			dangling = compiler.AuditDanglingRules(doc, globalRules)
+			if len(dangling) > 0 {
+				resp.DanglingGlobalRules = cloneDanglingRules(dangling)
+			}
+			gotDangling = true
+		}
+	} else {
+		gotDangling = true
+	}
+	rev := s.globalRulesRev.Load()
+	s.updateProfileMetaCache(active.ID, func(e *profileMetaCacheEntry) {
+		if !e.profileUpdatedAt.Equal(active.UpdatedAt) {
+			*e = profileMetaCacheEntry{profileUpdatedAt: active.UpdatedAt}
+		}
+		if gotShape {
+			e.hasShape = true
+			e.shape = *cloneProfileShape(&shape)
+		}
+		if gotDangling {
+			e.hasOverride = hasOv
+			if hasOv {
+				e.overrideUpdatedAt = ov.UpdatedAt
+			} else {
+				e.overrideUpdatedAt = time.Time{}
+			}
+			e.globalRulesRev = rev
+			e.hasDangling = true
+			e.dangling = cloneDanglingRules(dangling)
+		}
+	})
+	resp.ManagedModules = buildManagedModules(resp.TemplateConfig)
+	return resp
 }
 
 func (s *Server) auditGlobalRulesForProfile(ctx context.Context, active store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, map[string]any, []compiler.DanglingRule, error) {
@@ -447,9 +593,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 			Warnings:       compiled.Warnings,
 			Invariants:     compiled.Invariants,
 		}
-		if stack, serr := s.buildRuleStack(ctx); serr == nil {
-			resp.Stack = &stack
-		}
+		stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, prevGlobal, compiled.YAML)
+		resp.Stack = &stack
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -467,10 +612,12 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.bumpGlobalRulesRev()
 
 	reloaded, status, applyErr := s.applyCompiledYAML(ctx, newCompiled.YAML, ".globalrepair-*.yaml")
 	if applyErr != nil {
 		_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+		s.bumpGlobalRulesRev()
 		errMsg := redact.Text(applyErr.Error())
 		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": false}, "err", started, errMsg)
 		writeJSON(w, status, RepairGlobalRulesResponse{
@@ -497,9 +644,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		Warnings:       newCompiled.Warnings,
 		Invariants:     newCompiled.Invariants,
 	}
-	if stack, serr := s.buildRuleStack(ctx); serr == nil {
-		resp.Stack = &stack
-	}
+	stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, saved, newCompiled.YAML)
+	resp.Stack = &stack
 
 	s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": reloaded}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
@@ -557,14 +703,20 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var compiled compiler.CompileResult
-	hasCompiled := false
+	var (
+		compiled    compiler.CompileResult
+		hasCompiled bool
+		activeOV    store.ProfileOverrideRecord
+		hasActiveOV bool
+	)
 	if hasActive {
 		ov, ovErr := s.store.GetProfileOverride(ctx, active.ID)
 		if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
 			writeError(w, http.StatusInternalServerError, ovErr.Error())
 			return
 		}
+		activeOV = ov
+		hasActiveOV = ovErr == nil
 		compiled, err = s.compileProfileWithGlobalRules(ctx, active, ov, validated)
 		if err != nil {
 			s.writeAudit(ctx, r, "rules.global.update", active.ID, nil, map[string]any{"count": len(validated)}, "err", started, err.Error())
@@ -579,6 +731,7 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.bumpGlobalRulesRev()
 
 	resp := UpdateGlobalRulesResponse{
 		OK:            true,
@@ -592,6 +745,7 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".globalrules-*.yaml")
 		if applyErr != nil {
 			_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+			s.bumpGlobalRulesRev()
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "rules.global.update", active.ID, nil, map[string]any{"count": len(saved), "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, UpdateGlobalRulesResponse{
@@ -608,7 +762,10 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Reloaded = reloaded
 	}
-	if stack, serr := s.buildRuleStack(ctx); serr == nil {
+	if hasCompiled {
+		stack := s.buildRuleStackFromCompiled(active, activeOV, hasActiveOV, saved, compiled.YAML)
+		resp.Stack = &stack
+	} else if stack, serr := s.buildRuleStack(ctx); serr == nil {
 		resp.Stack = &stack
 	}
 
@@ -753,7 +910,8 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	ov.UpdatedAt = time.Now().UTC()
 
 	// Always compile-validate before persisting, even for inactive profiles.
-	compiled, err := s.compileProfile(ctx, target, ov)
+	globalRules, _ := s.store.GetGlobalRules(ctx)
+	compiled, err := s.compileProfileWithGlobalRules(ctx, target, ov, globalRules)
 	if err != nil {
 		s.writeAudit(ctx, r, "rules.template.update", target.ID, nil, map[string]any{"rule_template": tpl}, "err", started, err.Error())
 		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
@@ -764,6 +922,7 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(target.ID)
 
 	apply := true
 	if req.Apply != nil {
@@ -785,6 +944,7 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		if applyErr != nil {
 			rollbackOV.UpdatedAt = time.Now().UTC()
 			_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
+			s.invalidateProfileMeta(target.ID)
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "rules.template.update", target.ID, nil, map[string]any{"rule_template": tpl, "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, UpdateRuleTemplateResponse{
@@ -802,7 +962,10 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Reloaded = reloaded
 	}
-	if stack, serr := s.buildRuleStack(ctx); serr == nil {
+	if target.Active {
+		stack := s.buildRuleStackFromCompiled(target, ov, true, globalRules, compiled.YAML)
+		resp.Stack = &stack
+	} else if stack, serr := s.buildRuleStack(ctx); serr == nil {
 		resp.Stack = &stack
 	}
 

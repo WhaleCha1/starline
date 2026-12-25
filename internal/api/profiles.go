@@ -151,7 +151,7 @@ func (s *Server) toProfileDTO(rec store.ProfileRecord) ProfileDTO {
 	if len(rec.ContentYAMLEnc) > 0 {
 		if plain, err := s.decryptBytes(rec.ContentYAMLEnc); err == nil {
 			shape := nodes.InspectProfileYAML(plain)
-			dto.Shape = &shape
+			dto.Shape = cloneProfileShape(&shape)
 		}
 	}
 	if !rec.LastUpdatedAt.IsZero() {
@@ -357,7 +357,208 @@ func (s *Server) compileAndApplyProfile(ctx context.Context, rec store.ProfileRe
 	if err := s.store.SetActiveProfile(ctx, rec.ID); err != nil {
 		return resp, http.StatusInternalServerError, err
 	}
+	s.invalidateAllProfileMeta()
 	return resp, http.StatusOK, nil
+}
+
+type profileMetaCacheEntry struct {
+	profileUpdatedAt  time.Time
+	hasOverride       bool
+	overrideUpdatedAt time.Time
+	globalRulesRev    uint64
+	hasRuleTemplate   bool
+	ruleTemplate      string
+	hasURLHost        bool
+	urlHost           string
+	hasShape          bool
+	shape             nodes.ProfileShape
+	hasDangling       bool
+	dangling          []compiler.DanglingRule
+}
+
+func cloneProfileShape(shape *nodes.ProfileShape) *nodes.ProfileShape {
+	if shape == nil {
+		return nil
+	}
+	cp := *shape
+	if shape.Regions != nil {
+		cp.Regions = append([]string(nil), shape.Regions...)
+	}
+	return &cp
+}
+
+func cloneDanglingRules(in []compiler.DanglingRule) []compiler.DanglingRule {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]compiler.DanglingRule(nil), in...)
+}
+
+func (s *Server) bumpGlobalRulesRev() {
+	s.globalRulesRev.Add(1)
+}
+
+func (s *Server) invalidateProfileMeta(profileID string) {
+	if profileID == "" {
+		return
+	}
+	s.profileMetaMu.Lock()
+	delete(s.profileMetaCache, profileID)
+	s.profileMetaMu.Unlock()
+}
+
+func (s *Server) invalidateAllProfileMeta() {
+	s.profileMetaMu.Lock()
+	clear(s.profileMetaCache)
+	s.profileMetaMu.Unlock()
+}
+
+func (s *Server) getProfileMetaCache(profileID string) (profileMetaCacheEntry, bool) {
+	s.profileMetaMu.Lock()
+	defer s.profileMetaMu.Unlock()
+	if s.profileMetaCache == nil {
+		return profileMetaCacheEntry{}, false
+	}
+	entry, ok := s.profileMetaCache[profileID]
+	return entry, ok
+}
+
+func (s *Server) updateProfileMetaCache(profileID string, fn func(entry *profileMetaCacheEntry)) {
+	if profileID == "" {
+		return
+	}
+	s.profileMetaMu.Lock()
+	defer s.profileMetaMu.Unlock()
+	if s.profileMetaCache == nil {
+		s.profileMetaCache = make(map[string]profileMetaCacheEntry)
+	}
+	entry := s.profileMetaCache[profileID]
+	fn(&entry)
+	s.profileMetaCache[profileID] = entry
+}
+
+func (s *Server) toProfileSummaryDTO(ctx context.Context, sum store.ProfileSummary) ProfileDTO {
+	warnings := sum.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	dto := ProfileDTO{
+		ID:                sum.ID,
+		Name:              sum.Name,
+		Kind:              sum.Kind,
+		HasURL:            sum.HasURL,
+		URLHost:           sum.URLHost,
+		HasContent:        sum.HasContent,
+		UserAgent:         sum.UserAgent,
+		UpdateIntervalMin: sum.UpdateIntervalMin,
+		LastError:         redact.Text(sum.LastError),
+		UploadBytes:       sum.UploadBytes,
+		DownloadBytes:     sum.DownloadBytes,
+		TotalBytes:        sum.TotalBytes,
+		Active:            sum.Active,
+		Warnings:          warnings,
+		RuleTemplate:      compiler.RuleTemplatePreserve,
+	}
+	if !sum.LastUpdatedAt.IsZero() {
+		dto.LastUpdatedAt = store.FormatTime(sum.LastUpdatedAt)
+	}
+	if !sum.ExpireAt.IsZero() {
+		dto.ExpireAt = store.FormatTime(sum.ExpireAt)
+	}
+	if !sum.CreatedAt.IsZero() {
+		dto.CreatedAt = store.FormatTime(sum.CreatedAt)
+	}
+	if !sum.UpdatedAt.IsZero() {
+		dto.UpdatedAt = store.FormatTime(sum.UpdatedAt)
+	}
+
+	entry, cached := s.getProfileMetaCache(sum.ID)
+	metaFresh := cached && entry.profileUpdatedAt.Equal(sum.UpdatedAt)
+
+	needURLHost := sum.HasURL && dto.URLHost == ""
+	if needURLHost && metaFresh && entry.hasURLHost {
+		dto.URLHost = entry.urlHost
+		needURLHost = false
+	}
+
+	needShape := sum.HasContent
+	if needShape && metaFresh && entry.hasShape {
+		dto.Shape = cloneProfileShape(&entry.shape)
+		needShape = false
+	}
+
+	if needURLHost || needShape {
+		if rec, err := s.store.GetProfile(ctx, sum.ID); err == nil {
+			var (
+				gotURLHost bool
+				urlHost    string
+				gotShape   bool
+				shape      nodes.ProfileShape
+			)
+			if needURLHost && len(rec.URLEnc) > 0 {
+				if plain, derr := s.decryptBytes(rec.URLEnc); derr == nil {
+					urlHost = extractURLHost(string(plain))
+					dto.URLHost = urlHost
+					gotURLHost = true
+				}
+			}
+			if needShape && len(rec.ContentYAMLEnc) > 0 {
+				if plain, derr := s.decryptBytes(rec.ContentYAMLEnc); derr == nil {
+					shape = nodes.InspectProfileYAML(plain)
+					dto.Shape = cloneProfileShape(&shape)
+					gotShape = true
+				}
+			}
+			if gotURLHost || gotShape {
+				s.updateProfileMetaCache(sum.ID, func(e *profileMetaCacheEntry) {
+					if !e.profileUpdatedAt.Equal(rec.UpdatedAt) {
+						*e = profileMetaCacheEntry{profileUpdatedAt: rec.UpdatedAt}
+					}
+					if gotURLHost {
+						e.hasURLHost = true
+						e.urlHost = urlHost
+					}
+					if gotShape {
+						e.hasShape = true
+						e.shape = *cloneProfileShape(&shape)
+					}
+				})
+			}
+		}
+	}
+
+	if s.store != nil {
+		ov, ovErr := s.store.GetProfileOverride(ctx, sum.ID)
+		hasOv := ovErr == nil
+		if metaFresh && entry.hasRuleTemplate && entry.hasOverride == hasOv && (!hasOv || entry.overrideUpdatedAt.Equal(ov.UpdatedAt)) {
+			dto.RuleTemplate = entry.ruleTemplate
+		} else {
+			tpl := compiler.RuleTemplatePreserve
+			if hasOv && strings.TrimSpace(ov.PatchJSON) != "" {
+				var patch compiler.TypedPatch
+				if json.Unmarshal([]byte(ov.PatchJSON), &patch) == nil {
+					tpl = compiler.NormalizeRuleTemplate(patch.RuleTemplate)
+				}
+			}
+			dto.RuleTemplate = tpl
+			if ovErr == nil || errors.Is(ovErr, sql.ErrNoRows) {
+				s.updateProfileMetaCache(sum.ID, func(e *profileMetaCacheEntry) {
+					if !e.profileUpdatedAt.Equal(sum.UpdatedAt) {
+						*e = profileMetaCacheEntry{profileUpdatedAt: sum.UpdatedAt}
+					}
+					e.hasOverride = hasOv
+					if hasOv {
+						e.overrideUpdatedAt = ov.UpdatedAt
+					} else {
+						e.overrideUpdatedAt = time.Time{}
+					}
+					e.hasRuleTemplate = true
+					e.ruleTemplate = tpl
+				})
+			}
+		}
+	}
+	return dto
 }
 
 // GET /api/profiles
@@ -366,14 +567,15 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store not configured")
 		return
 	}
-	recs, err := s.store.ListProfiles(r.Context())
+	ctx := r.Context()
+	summaries, err := s.store.ListProfileSummaries(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	out := make([]ProfileDTO, 0, len(recs))
-	for _, rec := range recs {
-		out = append(out, s.toProfileDTOWithCtx(r.Context(), rec))
+	out := make([]ProfileDTO, 0, len(summaries))
+	for _, sum := range summaries {
+		out = append(out, s.toProfileSummaryDTO(ctx, sum))
 	}
 	writeJSON(w, http.StatusOK, ProfilesListResponse{Profiles: out})
 }
@@ -487,6 +689,7 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(rec.ID)
 	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.create", rec.ID, nil, map[string]any{"name": dto.Name, "kind": dto.Kind, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusCreated, dto)
@@ -556,6 +759,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(rec.ID)
 	dto := s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.update", rec.ID, nil, map[string]any{"name": dto.Name, "has_url": dto.HasURL, "url_host": dto.URLHost}, "ok", started, "")
 	writeJSON(w, http.StatusOK, dto)
@@ -574,6 +778,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(rec.ID)
 	s.writeAudit(ctx, r, "profile.delete", rec.ID, map[string]any{"name": rec.Name}, map[string]any{"deleted": true}, "ok", started, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": rec.ID})
 }
@@ -661,6 +866,7 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.invalidateProfileMeta(rec.ID)
 		if rec.Active {
 			actResp, _, actErr := s.compileAndApplyProfile(ctx, rec)
 			resp.Warnings = actResp.Warnings
@@ -748,6 +954,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(rec.ID)
 
 	resp := ImportClashResponse{
 		ImportedCount:         len(bundle.Profiles),
@@ -864,6 +1071,7 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(rec.ID)
 
 	warnings := compiled.Warnings
 	if warnings == nil {
@@ -883,6 +1091,7 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		if actErr != nil {
 			rollbackOV.UpdatedAt = time.Now().UTC()
 			_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
+			s.invalidateProfileMeta(rec.ID)
 			var portErr kernel.ErrPortInUse
 			if errors.As(actErr, &portErr) {
 				s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())

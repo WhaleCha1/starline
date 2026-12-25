@@ -259,3 +259,210 @@ proxy-groups:
 		t.Fatalf("expected warning about stripped script field, got %+v", res.Warnings)
 	}
 }
+
+func TestPresetBalancedAndLongConnDefaultsAndOverrides(t *testing.T) {
+	baseBalancedUnset := `proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+sniffer:
+  enable: false
+  sniff:
+    HTTP:
+      override-destination: false
+`
+	resBal, err := Compile([]byte(baseBalancedUnset), Options{Preset: PresetBalanced})
+	if err != nil {
+		t.Fatalf("Compile balanced unset: %v", err)
+	}
+	var docBal map[string]any
+	if err := yaml.Unmarshal(resBal.YAML, &docBal); err != nil {
+		t.Fatalf("unmarshal balanced: %v", err)
+	}
+	if asInt(docBal["keep-alive-idle"]) != 60 || asInt(docBal["keep-alive-interval"]) != 30 {
+		t.Fatalf("balanced defaults want 60/30, got %v/%v", docBal["keep-alive-idle"], docBal["keep-alive-interval"])
+	}
+	// Explicit sniffer keys win over preset defaults; unset preset keys remain populated.
+	sniffer := docBal["sniffer"].(map[string]any)
+	if sniffer["enable"] != false {
+		t.Fatalf("expected explicit sniffer.enable=false to win, got %v", sniffer["enable"])
+	}
+	sniffMap := sniffer["sniff"].(map[string]any)
+	httpMap := sniffMap["HTTP"].(map[string]any)
+	if httpMap["override-destination"] != false {
+		t.Fatalf("expected explicit sniffer.sniff.HTTP.override-destination=false to win, got %v", httpMap["override-destination"])
+	}
+	if _, hasTLS := sniffMap["TLS"]; !hasTLS {
+		t.Fatalf("expected default sniffer.sniff.TLS preserved")
+	}
+	dstCIDRs := asStringSlice(sniffer["skip-dst-address"])
+	for _, want := range []string{"100.64.0.0/10", "198.18.0.0/15", "::1/128"} {
+		found := false
+		for _, c := range dstCIDRs {
+			if c == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("skip-dst-address missing %q (got %v)", want, dstCIDRs)
+		}
+	}
+	if len(asStringSlice(sniffer["skip-src-address"])) == 0 {
+		t.Errorf("skip-src-address should remain populated pending live dual-mode testing")
+	}
+
+	// Explicit positive keep-alive values preserved in both balanced and long_conn.
+	baseExplicitKA := `keep-alive-idle: 90
+keep-alive-interval: 45
+proxies:
+  - name: "GRPC-Str"
+    type: vless
+    network: grpc
+    server: 198.51.100.1
+    port: 443
+    grpc-opts:
+      ping-interval: "30s"
+  - name: "GRPC-Num"
+    type: vless
+    network: grpc
+    server: 198.51.100.2
+    port: 443
+    grpc-opts:
+      ping-interval: 15
+  - name: "GRPC-Zero"
+    type: vless
+    network: grpc
+    server: 198.51.100.3
+    port: 443
+    grpc-opts:
+      ping-interval: 0
+  - name: "GRPC-Empty"
+    type: vless
+    network: grpc
+    server: 198.51.100.4
+    port: 443
+    grpc-opts:
+      ping-interval: "   "
+  - name: "GRPC-Neg"
+    type: vless
+    network: grpc
+    server: 198.51.100.5
+    port: 443
+    grpc-opts:
+      ping-interval: -5
+  - name: "GRPC-Missing"
+    type: vless
+    network: grpc
+    server: 198.51.100.6
+    port: 443
+`
+	for _, preset := range []string{PresetBalanced, PresetLongConn} {
+		resKA, err := Compile([]byte(baseExplicitKA), Options{Preset: preset})
+		if err != nil {
+			t.Fatalf("Compile %s explicit KA: %v", preset, err)
+		}
+		var doc map[string]any
+		_ = yaml.Unmarshal(resKA.YAML, &doc)
+		if asInt(doc["keep-alive-idle"]) != 90 || asInt(doc["keep-alive-interval"]) != 45 {
+			t.Fatalf("%s should preserve positive keep-alive 90/45, got %v/%v", preset, doc["keep-alive-idle"], doc["keep-alive-interval"])
+		}
+		if preset == PresetLongConn {
+			for _, raw := range doc["proxies"].([]any) {
+				p := raw.(map[string]any)
+				opts := p["grpc-opts"].(map[string]any)
+				switch p["name"] {
+				case "GRPC-Str":
+					if got, ok := opts["ping-interval"].(string); !ok || got != "30s" {
+						t.Errorf("GRPC-Str ping-interval want \"30s\", got %#v", opts["ping-interval"])
+					}
+				case "GRPC-Num":
+					if asInt(opts["ping-interval"]) != 15 {
+						t.Errorf("GRPC-Num ping-interval want 15, got %#v", opts["ping-interval"])
+					}
+				default:
+					if asInt(opts["ping-interval"]) != 20 {
+						t.Errorf("%v ping-interval want 20, got %#v", p["name"], opts["ping-interval"])
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDNSLazyClosureAcrossAllUpstreamFieldsAndLoadBalance(t *testing.T) {
+	baseYAML := `dns:
+  nameserver:
+    - https://223.5.5.5/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query#LBFallback
+  proxy-server-nameserver:
+    - https://1.12.12.12/dns-query#LBProxyNS
+  direct-nameserver:
+    - https://223.5.5.5/dns-query#LBDirect
+  nameserver-policy:
+    "+.a.example": https://223.5.5.5/dns-query#LBPolicyStr
+    "+.b.example":
+      - https://223.5.5.5/dns-query#LBPolicyList
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - { name: LBFallback, type: load-balance, proxies: [US-01] }
+  - { name: LBProxyNS, type: load-balance, proxies: [US-01] }
+  - { name: LBDirect, type: load-balance, proxies: [US-01] }
+  - { name: LBPolicyStr, type: load-balance, proxies: [US-01] }
+  - { name: LBPolicyList, type: load-balance, proxies: [US-01] }
+  - { name: UnboundLB, type: load-balance, proxies: [US-01] }
+rules:
+  - MATCH,LBFallback
+`
+	res, err := Compile([]byte(baseYAML), Options{Preset: PresetBalanced})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.Invariants == nil || res.Invariants.FailCount != 0 {
+		t.Fatalf("expected 0 invariant failures, got %+v", res.Invariants)
+	}
+	var doc map[string]any
+	_ = yaml.Unmarshal(res.YAML, &doc)
+	for _, raw := range doc["proxy-groups"].([]any) {
+		g := raw.(map[string]any)
+		name := asString(g["name"])
+		if name == "UnboundLB" {
+			if _, hasLazy := g["lazy"]; hasLazy {
+				t.Errorf("UnboundLB should not be forced lazy: false under balanced preset")
+			}
+			continue
+		}
+		if g["lazy"] != false {
+			t.Errorf("DNS-bound load-balance group %q must have lazy: false, got %v", name, g["lazy"])
+		}
+	}
+
+	// Verify Compile reports dns_no_loop failure when fallback binds to a dialer-proxy group.
+	badYAML := `dns:
+  nameserver:
+    - https://223.5.5.5/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query#ExitGroup
+proxies:
+  - { name: ExitNode, type: vmess, dialer-proxy: FrontGroup, server: 198.51.100.1, port: 443 }
+  - { name: FrontNode, type: ss, server: 198.51.100.2, port: 443 }
+proxy-groups:
+  - { name: ExitGroup, type: select, proxies: [ExitNode] }
+  - { name: FrontGroup, type: url-test, proxies: [FrontNode] }
+rules:
+  - MATCH,ExitGroup
+`
+	badRes, err := Compile([]byte(badYAML), Options{Preset: PresetBalanced})
+	if err != nil {
+		t.Fatalf("Compile badYAML: %v", err)
+	}
+	if badRes.Invariants == nil || badRes.Invariants.FailCount == 0 {
+		t.Fatalf("expected dns_no_loop failure for fallback -> dialer-proxy, got %+v", badRes.Invariants)
+	}
+}

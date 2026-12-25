@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -11,8 +12,19 @@ import (
 	"starline/internal/store"
 )
 
-// DefaultSchedulerCheckInterval is the default polling interval for background subscription refreshes.
-const DefaultSchedulerCheckInterval = 5 * time.Minute
+const (
+	// DefaultSchedulerCheckInterval is the default polling interval for background subscription refreshes.
+	DefaultSchedulerCheckInterval = 5 * time.Minute
+	// DefaultStartupCatchupDelay is the delay after Start before the initial catchup check runs.
+	DefaultStartupCatchupDelay = 20 * time.Second
+)
+
+var refreshBackoffSteps = []time.Duration{
+	5 * time.Minute,
+	10 * time.Minute,
+	20 * time.Minute,
+	time.Hour,
+}
 
 // ProfileStore is the narrow persistence contract required by Scheduler.
 // *store.Store satisfies this interface directly.
@@ -29,29 +41,55 @@ type SubscriptionFetcher interface {
 
 // SchedulerOptions configures automatic background subscription refresh.
 type SchedulerOptions struct {
-	Store           ProfileStore
-	Fetcher         SubscriptionFetcher
-	DecryptFn       func([]byte) ([]byte, error)
-	EncryptFn       func([]byte) ([]byte, error)
+	Store     ProfileStore
+	Fetcher   SubscriptionFetcher
+	DecryptFn func([]byte) ([]byte, error)
+	EncryptFn func([]byte) ([]byte, error)
+	// ValidateAndApplyActive, when set, is called with the fetched YAML body
+	// BEFORE the new ContentYAMLEnc is persisted to the store for the active
+	// profile, eliminating the crash window between DB write and kernel reload.
+	ValidateAndApplyActive func(ctx context.Context, profileID string, yamlBody []byte) error
+	// OnActiveUpdated is called after persisting the active profile when
+	// ValidateAndApplyActive is not set. On failure, the previous YAML, ETag,
+	// userinfo, and LastUpdatedAt are restored cleanly.
 	OnActiveUpdated func(ctx context.Context, profileID string) error
 	CheckInterval   time.Duration
-	Enabled         *bool // Optional initial enabled state; defaults to true when nil.
-	NowFn           func() time.Time
-	Logger          func(level, msg string)
+	// StartupDelay controls the initial catchup check delay after Start().
+	// 0 defaults to DefaultStartupCatchupDelay (20s); negative disables it.
+	StartupDelay time.Duration
+	Enabled      *bool // Optional initial enabled state; defaults to true when nil.
+	NowFn        func() time.Time
+	Logger       func(level, msg string)
+}
+
+type profileBackoff struct {
+	failures    int
+	nextRetryAt time.Time
+}
+
+type profileLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // Scheduler periodically refreshes due remote subscriptions using ETag conditional GETs.
-// When the active profile receives new content, OnActiveUpdated is called to compile,
-// preflight, and atomically reload the kernel; failures preserve the previous working
-// configuration and record a redacted last_error.
+// When the active profile receives new content, ValidateAndApplyActive (preferred) or
+// OnActiveUpdated is called to compile, preflight, and atomically reload the kernel;
+// failures preserve the previous working configuration and record a redacted last_error
+// with exponential backoff.
 type Scheduler struct {
-	opts SchedulerOptions
+	opts            SchedulerOptions
+	backoffJitterFn func(time.Duration) time.Duration
 
 	mu      sync.Mutex
 	enabled bool
 	running bool
-	stopCh  chan struct{}
+	cancel  context.CancelFunc
 	doneCh  chan struct{}
+	backoff map[string]profileBackoff
+
+	profileLocksMu sync.Mutex
+	profileLocks   map[string]*profileLockEntry
 
 	runMu sync.Mutex
 }
@@ -61,6 +99,9 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 	if opts.CheckInterval <= 0 {
 		opts.CheckInterval = DefaultSchedulerCheckInterval
 	}
+	if opts.StartupDelay == 0 {
+		opts.StartupDelay = DefaultStartupCatchupDelay
+	}
 	if opts.NowFn == nil {
 		opts.NowFn = func() time.Time { return time.Now().UTC() }
 	}
@@ -69,9 +110,20 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		enabled = *opts.Enabled
 	}
 	return &Scheduler{
-		opts:    opts,
-		enabled: enabled,
+		opts:            opts,
+		backoffJitterFn: jitterBackoffTenPercent,
+		enabled:         enabled,
+		backoff:         make(map[string]profileBackoff),
+		profileLocks:    make(map[string]*profileLockEntry),
 	}
+}
+
+func jitterBackoffTenPercent(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	factor := 0.9 + rand.Float64()*0.2
+	return time.Duration(float64(base) * factor)
 }
 
 // Enabled returns whether automatic refreshes are currently enabled.
@@ -88,39 +140,136 @@ func (s *Scheduler) SetEnabled(enabled bool) {
 	s.mu.Unlock()
 }
 
-// Start launches the background polling loop (idempotent until Stop or ctx cancellation).
+// LockProfile acquires a per-profile mutex to serialize refreshes targeting the
+// same profile ID. Call the returned function to release the lock.
+func (s *Scheduler) LockProfile(id string) func() {
+	entry := s.retainProfileLock(id)
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			s.releaseProfileLock(id, entry)
+		})
+	}
+}
+
+// TryLockProfile attempts to acquire the per-profile mutex without blocking.
+// If acquired, it returns (unlock, true); otherwise (nil, false).
+func (s *Scheduler) TryLockProfile(id string) (func(), bool) {
+	entry := s.retainProfileLock(id)
+	if !entry.mu.TryLock() {
+		s.releaseProfileLock(id, entry)
+		return nil, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			s.releaseProfileLock(id, entry)
+		})
+	}, true
+}
+
+func (s *Scheduler) retainProfileLock(id string) *profileLockEntry {
+	s.profileLocksMu.Lock()
+	entry, ok := s.profileLocks[id]
+	if !ok {
+		entry = &profileLockEntry{}
+		s.profileLocks[id] = entry
+	}
+	entry.refs++
+	s.profileLocksMu.Unlock()
+	return entry
+}
+
+func (s *Scheduler) releaseProfileLock(id string, entry *profileLockEntry) {
+	s.profileLocksMu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && s.profileLocks[id] == entry {
+		delete(s.profileLocks, id)
+	}
+	s.profileLocksMu.Unlock()
+}
+
+func (s *Scheduler) inBackoff(id string, now time.Time) bool {
+	s.mu.Lock()
+	b, ok := s.backoff[id]
+	s.mu.Unlock()
+	return ok && now.Before(b.nextRetryAt)
+}
+
+func (s *Scheduler) recordBackoff(id string, now time.Time) {
+	s.mu.Lock()
+	b := s.backoff[id]
+	b.failures++
+	idx := b.failures - 1
+	if idx >= len(refreshBackoffSteps) {
+		idx = len(refreshBackoffSteps) - 1
+	}
+	delay := refreshBackoffSteps[idx]
+	if s.backoffJitterFn != nil {
+		delay = s.backoffJitterFn(delay)
+	}
+	b.nextRetryAt = now.Add(delay)
+	s.backoff[id] = b
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) clearBackoff(id string) {
+	s.mu.Lock()
+	delete(s.backoff, id)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) pruneBackoff(activeIDs map[string]struct{}) {
+	s.mu.Lock()
+	for id := range s.backoff {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.backoff, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Start launches the background polling loop (idempotent until Stop).
+// A cancellable child context is derived so Stop() immediately cancels any
+// in-flight subscription fetch.
 func (s *Scheduler) Start(ctx context.Context) {
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
 		return
 	}
-	stopCh := make(chan struct{})
+	runCtx, cancel := context.WithCancel(ctx)
 	doneCh := make(chan struct{})
 	s.running = true
-	s.stopCh = stopCh
+	s.cancel = cancel
 	s.doneCh = doneCh
 	interval := s.opts.CheckInterval
+	startupDelay := s.opts.StartupDelay
 	s.mu.Unlock()
 
-	go s.loop(ctx, interval, stopCh, doneCh)
+	go s.loop(runCtx, cancel, interval, startupDelay, doneCh)
 }
 
-// Stop terminates the background polling loop and waits for it to exit.
+// Stop immediately cancels any in-flight refresh and waits for the polling loop to exit.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
 		return
 	}
-	stopCh := s.stopCh
+	cancel := s.cancel
 	doneCh := s.doneCh
 	s.running = false
-	s.stopCh = nil
+	s.cancel = nil
 	s.doneCh = nil
 	s.mu.Unlock()
 
-	close(stopCh)
+	if cancel != nil {
+		cancel()
+	}
 	<-doneCh
 }
 
@@ -134,26 +283,41 @@ func (s *Scheduler) TriggerNow(ctx context.Context) error {
 	return s.runOnceLocked(ctx)
 }
 
-func (s *Scheduler) loop(ctx context.Context, interval time.Duration, stopCh, doneCh chan struct{}) {
+func (s *Scheduler) loop(ctx context.Context, cancel context.CancelFunc, interval, startupDelay time.Duration, doneCh chan struct{}) {
 	defer close(doneCh)
+	defer cancel()
+
+	var startupTimer *time.Timer
+	var startupCh <-chan time.Time
+	if startupDelay >= 0 {
+		startupTimer = time.NewTimer(startupDelay)
+		startupCh = startupTimer.C
+		defer startupTimer.Stop()
+	}
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	runCheck := func() {
+		if !s.Enabled() {
+			return
+		}
+		if !s.runMu.TryLock() {
+			return
+		}
+		_ = s.runOnceLocked(ctx)
+		s.runMu.Unlock()
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-stopCh:
-			return
+		case <-startupCh:
+			startupCh = nil
+			runCheck()
 		case <-ticker.C:
-			if !s.Enabled() {
-				continue
-			}
-			if !s.runMu.TryLock() {
-				continue
-			}
-			_ = s.runOnceLocked(ctx)
-			s.runMu.Unlock()
+			runCheck()
 		}
 	}
 }
@@ -168,9 +332,17 @@ func (s *Scheduler) runOnceLocked(ctx context.Context) error {
 
 	profiles, err := s.opts.Store.ListProfiles(ctx)
 	if err != nil {
-		s.logf("warn", "list profiles for scheduled refresh failed: %s", redact.Text(err.Error()))
+		if ctx.Err() == nil {
+			s.logf("warn", "list profiles for scheduled refresh failed: %s", redact.Text(err.Error()))
+		}
 		return err
 	}
+
+	activeIDs := make(map[string]struct{}, len(profiles))
+	for _, rec := range profiles {
+		activeIDs[rec.ID] = struct{}{}
+	}
+	s.pruneBackoff(activeIDs)
 
 	now := s.opts.NowFn().UTC()
 	var firstErr error
@@ -194,30 +366,45 @@ func (s *Scheduler) runOnceLocked(ctx context.Context) error {
 		if !rec.LastUpdatedAt.IsZero() && now.Sub(rec.LastUpdatedAt) < interval {
 			continue
 		}
+		if s.inBackoff(rec.ID, now) {
+			continue
+		}
+		unlock, ok := s.TryLockProfile(rec.ID)
+		if !ok {
+			continue
+		}
 		if err := s.refreshOne(ctx, rec, now); err != nil {
 			recordErr(err)
 		}
+		unlock()
 	}
 	return firstErr
 }
 
+func (s *Scheduler) recordRefreshFailure(ctx context.Context, prev store.ProfileRecord, now time.Time, msg string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	prev.LastError = msg
+	_ = s.opts.Store.UpsertProfile(ctx, prev)
+	s.recordBackoff(prev.ID, now)
+	s.logf("warn", "profile %s refresh failed: %s", prev.ID, msg)
+	return errors.New(msg)
+}
+
 func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now time.Time) error {
+	prev := rec
+
 	rawURL, err := s.opts.DecryptFn(rec.URLEnc)
 	if err != nil {
 		msg := redact.Text("decrypt subscription URL: " + err.Error())
-		rec.LastError = msg
-		_ = s.opts.Store.UpsertProfile(ctx, rec)
-		s.logf("warn", "profile %s refresh failed: %s", rec.ID, msg)
-		return errors.New(msg)
+		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
 	fres, ferr := s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
 	if ferr != nil {
 		msg := sanitizeFetchErr(string(rawURL), ferr)
-		rec.LastError = msg
-		_ = s.opts.Store.UpsertProfile(ctx, rec)
-		s.logf("warn", "profile %s refresh failed: %s", rec.ID, msg)
-		return errors.New(msg)
+		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
 	fetchedAt := fres.FetchedAt.UTC()
@@ -237,28 +424,49 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			s.logf("warn", "profile %s 304 metadata save failed: %s", rec.ID, redact.Text(err.Error()))
 			return err
 		}
+		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s not modified (304); skipped reload", rec.ID)
 		return nil
 	}
 
 	if len(fres.Body) == 0 {
 		msg := "fetched subscription body is empty; keeping previous config"
-		rec.LastError = msg
-		_ = s.opts.Store.UpsertProfile(ctx, rec)
-		s.logf("warn", "profile %s %s", rec.ID, msg)
-		return errors.New(msg)
+		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
 	encBody, err := s.opts.EncryptFn(fres.Body)
 	if err != nil {
 		msg := redact.Text("encrypt fetched profile YAML: " + err.Error())
-		rec.LastError = msg
-		_ = s.opts.Store.UpsertProfile(ctx, rec)
-		s.logf("warn", "profile %s refresh failed: %s", rec.ID, msg)
-		return errors.New(msg)
+		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
-	prev := rec
+	// Preferred crash-safe path: validate, compile, and apply active profile
+	// BEFORE committing the new YAML bytes to the store.
+	if rec.Active && s.opts.ValidateAndApplyActive != nil {
+		if actErr := s.opts.ValidateAndApplyActive(ctx, rec.ID, fres.Body); actErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			msg := redact.Text(actErr.Error())
+			prev.LastError = msg
+			_ = s.opts.Store.UpsertProfile(ctx, prev)
+			s.recordBackoff(prev.ID, now)
+			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
+			return errors.New(msg)
+		}
+		rec.ContentYAMLEnc = encBody
+		rec.ETag = fres.ETag
+		rec.LastUpdatedAt = fetchedAt
+		rec.LastError = ""
+		if err := s.opts.Store.UpsertProfile(ctx, rec); err != nil {
+			s.logf("warn", "profile %s save failed after reload: %s", rec.ID, redact.Text(err.Error()))
+			return err
+		}
+		s.clearBackoff(rec.ID)
+		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
+		return nil
+	}
+
 	rec.ContentYAMLEnc = encBody
 	rec.ETag = fres.ETag
 	rec.LastUpdatedAt = fetchedAt
@@ -271,17 +479,27 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 	if rec.Active && s.opts.OnActiveUpdated != nil {
 		if actErr := s.opts.OnActiveUpdated(ctx, rec.ID); actErr != nil {
 			msg := redact.Text(actErr.Error())
-			// Restore previous stored YAML and ETag so restarts stay on the last working config.
-			prev.LastUpdatedAt = fetchedAt
-			prev.LastError = msg
-			_ = s.opts.Store.UpsertProfile(ctx, prev)
+			// Restore previous stored YAML, ETag, userinfo, and LastUpdatedAt
+			// (use a detached short timeout so cancellation never strands bad YAML).
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			if ctx.Err() == nil {
+				prev.LastError = msg
+				s.recordBackoff(prev.ID, now)
+			}
+			_ = s.opts.Store.UpsertProfile(restoreCtx, prev)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
 			return errors.New(msg)
 		}
+		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
 	}
 
+	s.clearBackoff(rec.ID)
 	s.logf("info", "profile %s refreshed", rec.ID)
 	return nil
 }

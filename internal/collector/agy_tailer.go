@@ -142,6 +142,7 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 		modTime time.Time
 	}
 	files := make([]logFile, 0, len(entries))
+	present := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -151,6 +152,7 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 		if err != nil || !matched {
 			continue
 		}
+		present[name] = struct{}{}
 		info, err := e.Info()
 		if err != nil {
 			continue
@@ -161,6 +163,13 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 			modTime: info.ModTime(),
 		})
 	}
+	a.mu.Lock()
+	for name := range a.cursors {
+		if _, ok := present[name]; !ok {
+			delete(a.cursors, name)
+		}
+	}
+	a.mu.Unlock()
 	sort.Slice(files, func(i, j int) bool {
 		// Sort by filename descending (cli-YYYYMMDD_HHMMSS.log) then mtime descending.
 		if files[i].name != files[j].name {
@@ -215,9 +224,15 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 		return nil, err
 	}
 	size := st.Size()
-	cur, seen := a.cursors[fileName]
+	a.mu.RLock()
+	existing, seen := a.cursors[fileName]
+	var cur fileCursor
+	if seen && existing != nil {
+		cur = *existing
+	}
+	a.mu.RUnlock()
+
 	if !seen {
-		cur = &fileCursor{}
 		// Bounded initial backfill for very large files.
 		if a.maxBackfillKB > 0 && size > a.maxBackfillKB*1024 {
 			seekTo := size - a.maxBackfillKB*1024
@@ -232,10 +247,10 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 				}
 			}
 		}
-		a.cursors[fileName] = cur
 	}
 
-	if size < cur.offset {
+	truncated := seen && size < cur.offset
+	if truncated {
 		// File truncated/rotated.
 		cur.offset = 0
 		cur.lineNo = 0
@@ -266,6 +281,12 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 			break
 		}
 	}
+	a.mu.Lock()
+	prev, ok := a.cursors[fileName]
+	if !ok || prev == nil || truncated || cur.offset > prev.offset || (cur.offset == prev.offset && cur.lineNo > prev.lineNo) {
+		a.cursors[fileName] = &fileCursor{offset: cur.offset, lineNo: cur.lineNo}
+	}
+	a.mu.Unlock()
 	return events, nil
 }
 

@@ -1,9 +1,16 @@
 package collector
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"starline/internal/logging"
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 	"starline/internal/store"
@@ -339,5 +346,179 @@ func TestConnTrackerGapGuardAndResetLocked(t *testing.T) {
 	tr.SetClient(nil)
 	if tr.Connected() || tr.hasTotals || !tr.lastTotalsAt.IsZero() {
 		t.Fatalf("expected reset on SetClient(nil)")
+	}
+}
+
+func TestConnTrackerPollOnceSynchronous(t *testing.T) {
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/version" {
+			_, _ = fmt.Fprint(w, `{"version":"v1.18.0"}`)
+			return
+		}
+		if phase.Load() == 0 {
+			_, _ = fmt.Fprintf(w, `{"uploadTotal":100,"downloadTotal":200,"connections":[{"id":"sync-1","start":%q,"upload":10,"download":20,"chains":["DIRECT"],"metadata":{"host":"example.com"}}]}`, time.Now().UTC().Add(-2*time.Second).Format(time.RFC3339Nano))
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"uploadTotal":150,"downloadTotal":250,"connections":[]}`)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "sync.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr := NewConnTracker(mihomo.NewClient(srv.URL, ""), st, time.Second)
+	tr.PollOnce(context.Background())
+	phase.Store(1)
+	tr.PollOnce(context.Background())
+
+	ov, err := st.QueryOverview(context.Background(), time.Now().UTC().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("QueryOverview: %v", err)
+	}
+	if ov.ClosedCount != 1 {
+		t.Fatalf("expected PollOnce to persist 1 closed session synchronously, got %d", ov.ClosedCount)
+	}
+}
+
+func TestConnTrackerAsyncWriterFlushOnShutdown(t *testing.T) {
+	var phase atomic.Int32
+	poll3Reached := make(chan struct{})
+	var closeOnce atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/version" {
+			_, _ = fmt.Fprint(w, `{"version":"v1.18.0"}`)
+			return
+		}
+		switch phase.Add(1) {
+		case 1:
+			_, _ = fmt.Fprintf(w, `{"uploadTotal":100,"downloadTotal":200,"connections":[{"id":"async-1","start":%q,"upload":10,"download":20,"chains":["Exit-A","AI"],"metadata":{"host":"api.example.com"}}]}`, time.Now().UTC().Add(-2*time.Second).Format(time.RFC3339Nano))
+		case 2:
+			_, _ = fmt.Fprint(w, `{"uploadTotal":150,"downloadTotal":250,"connections":[]}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"uploadTotal":150,"downloadTotal":250,"connections":[]}`)
+			if closeOnce.CompareAndSwap(false, true) {
+				close(poll3Reached)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "async.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr := NewConnTracker(mihomo.NewClient(srv.URL, ""), st, 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tr.Run(ctx)
+	}()
+
+	select {
+	case <-poll3Reached:
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatalf("timed out waiting for third poll")
+	}
+
+	// Enqueue extra pending batches right before canceling to verify shutdown drain flushes them
+	// using the bounded drain context after ctx is canceled.
+	now := time.Now().UTC()
+	for i := 0; i < 10; i++ {
+		tr.persistClosedSessions(ctx, []store.ConnSession{{
+			ConnID:       fmt.Sprintf("pending-%d", i),
+			Host:         "api.example.com",
+			Chain:        []string{"Exit-A"},
+			ChainHead:    "Exit-A",
+			OpenTS:       now.Add(-time.Second),
+			CloseTS:      now,
+			DurationMS:   1000,
+			LastActiveTS: now,
+		}})
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ConnTracker.Run shutdown")
+	}
+
+	ov, err := st.QueryOverview(context.Background(), now.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("QueryOverview: %v", err)
+	}
+	if ov.ClosedCount != 11 {
+		t.Fatalf("expected 11 drained closed sessions (1 polled + 10 pending), got %d", ov.ClosedCount)
+	}
+}
+
+func TestConnTrackerAsyncWriterFullQueueNonBlocking(t *testing.T) {
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/version" {
+			_, _ = fmt.Fprint(w, `{"version":"v1.18.0"}`)
+			return
+		}
+		if phase.Load() == 0 {
+			_, _ = fmt.Fprintf(w, `{"uploadTotal":10,"downloadTotal":20,"connections":[{"id":"drop-1","start":%q,"upload":1,"download":2,"chains":["DIRECT"],"metadata":{"host":"example.com"}}]}`, time.Now().UTC().Format(time.RFC3339Nano))
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"uploadTotal":20,"downloadTotal":30,"connections":[]}`)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "full.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	lm, err := logging.NewManager("", "debug")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer lm.Close()
+
+	tr := NewConnTracker(mihomo.NewClient(srv.URL, ""), st, time.Second)
+	tr.SetLogger(lm)
+
+	// Fill sessionCh completely without starting runSessionWriter.
+	ch := make(chan []store.ConnSession, sessionQueueCap)
+	for i := 0; i < sessionQueueCap; i++ {
+		ch <- []store.ConnSession{{ConnID: fmt.Sprintf("fill-%d", i)}}
+	}
+	tr.writerMu.Lock()
+	tr.sessionCh = ch
+	tr.writerMu.Unlock()
+
+	tr.PollOnce(context.Background())
+	phase.Store(1)
+
+	start := time.Now()
+	tr.PollOnce(context.Background())
+	tr.persistClosedSessions(context.Background(), []store.ConnSession{{ConnID: "extra-1"}, {ConnID: "extra-2"}})
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("tick blocked on full sessionCh: elapsed=%v", elapsed)
+	}
+
+	if gotB, gotR := tr.droppedBatches.Load(), tr.droppedRows.Load(); gotB != 2 || gotR != 3 {
+		t.Fatalf("dropped stats = (%d batches, %d rows), want (2, 3)", gotB, gotR)
+	}
+	warns := lm.Query(logging.LogFilter{Source: "collector", Level: "warn"})
+	if len(warns) != 1 {
+		t.Fatalf("expected rate-limited drop warn to emit once, got %d (%+v)", len(warns), warns)
 	}
 }

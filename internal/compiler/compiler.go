@@ -230,12 +230,12 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 		return CompileResult{}, fmt.Errorf("marshal compiled YAML: %w", err)
 	}
 
-	// Layer 6: Universal & isolation invariant checks via cfgcheck.EvaluateInvariants
+	// Layer 6: Universal & isolation invariant checks via cfgcheck.EvaluateInvariantsWithDNS
 	meta, err := parsePolicyMetaBytes(outBytes)
 	if err != nil {
 		return CompileResult{}, fmt.Errorf("parse compiled policy metadata: %w", err)
 	}
-	invs := cfgcheck.EvaluateInvariants(meta, opts.Isolation)
+	invs := cfgcheck.EvaluateInvariantsWithDNS(meta, extractDNSNameservers(doc), opts.Isolation)
 	checkRes := &cfgcheck.CheckResult{
 		CheckedAt:          time.Now().UTC().Format(time.RFC3339),
 		MihomoSyntaxStatus: "skipped",
@@ -828,12 +828,44 @@ func parsePolicyMetaBytes(data []byte) (config.PolicyMeta, error) {
 	return meta, nil
 }
 
+var dnsUpstreamListKeys = []string{
+	"nameserver",
+	"fallback",
+	"proxy-server-nameserver",
+	"direct-nameserver",
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func extractDNSNameservers(doc map[string]any) []string {
 	dnsMap, ok := asStringMap(doc["dns"])
 	if !ok {
 		return nil
 	}
-	return asStringSlice(dnsMap["nameserver"])
+	var out []string
+	for _, key := range dnsUpstreamListKeys {
+		out = append(out, asStringSlice(dnsMap[key])...)
+	}
+	if policyMap, ok := asStringMap(dnsMap["nameserver-policy"]); ok {
+		for _, k := range sortedMapKeys(policyMap) {
+			switch val := policyMap[k].(type) {
+			case string:
+				if s := strings.TrimSpace(val); s != "" {
+					out = append(out, s)
+				}
+			case []any, []string:
+				out = append(out, asStringSlice(val)...)
+			}
+		}
+	}
+	return out
 }
 
 func extractDNSBoundGroups(nameservers []string) []string {

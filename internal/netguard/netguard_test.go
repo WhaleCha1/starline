@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsBlockedIP(t *testing.T) {
@@ -192,5 +193,143 @@ func TestReadLimited(t *testing.T) {
 	}
 	if _, err := ReadLimited(bytes.NewReader([]byte("x")), 0); err == nil {
 		t.Fatalf("expected error for invalid maxBytes=0")
+	}
+}
+
+func TestFakeIPIsNotBlocked(t *testing.T) {
+	if IsBlockedIP(net.ParseIP("198.18.0.1"), false) {
+		t.Fatal("198.18.0.1 (TUN fake-ip) must NOT be blocked")
+	}
+	if IsBlockedIP(net.ParseIP("198.19.255.254"), false) {
+		t.Fatal("198.19.255.254 (TUN fake-ip) must NOT be blocked")
+	}
+}
+
+func TestErrBlockedSentinel(t *testing.T) {
+	err := ValidateURLWithOptions(context.Background(), "http://127.0.0.1:8080/", Options{})
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected errors.Is(err, ErrBlocked), got %v", err)
+	}
+	err = ValidateURLWithOptions(context.Background(), "ftp://93.184.216.34/", Options{})
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected errors.Is(err, ErrBlocked) for scheme, got %v", err)
+	}
+}
+
+func TestIPCacheBoundsAndTTL(t *testing.T) {
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	c := newIPCache(10*time.Second, 2, func() time.Time { return now })
+
+	ip1 := []net.IP{net.ParseIP("93.184.216.34")}
+	c.set("Example.COM", ip1)
+
+	// Mutating original slice must not corrupt cache.
+	ip1[0][len(ip1[0])-1] = 99
+	got, ok := c.get("example.com")
+	if !ok || len(got) != 1 || got[0].String() != "93.184.216.34" {
+		t.Fatalf("unexpected cache hit: ok=%v got=%v", ok, got)
+	}
+
+	// Fill past maxEntries (2) -> oldest expiry evicted.
+	now = now.Add(2 * time.Second)
+	c.set("second.com", []net.IP{net.ParseIP("1.1.1.1")})
+	now = now.Add(2 * time.Second)
+	c.set("third.com", []net.IP{net.ParseIP("8.8.8.8")})
+
+	if len(c.entries) != 2 {
+		t.Fatalf("expected bounded cache size 2, got %d", len(c.entries))
+	}
+	if _, ok := c.get("example.com"); ok {
+		t.Fatal("expected oldest entry example.com to be evicted")
+	}
+	if _, ok := c.get("second.com"); !ok {
+		t.Fatal("expected second.com to remain cached")
+	}
+
+	// Advance past TTL -> expired entries miss and are removed.
+	now = now.Add(15 * time.Second)
+	if _, ok := c.get("third.com"); ok {
+		t.Fatal("expected third.com to expire after TTL")
+	}
+}
+
+func TestNewSafeHTTPClientPerIPSubTimeoutAndDNSCache(t *testing.T) {
+	// 1. Per-IP dial sub-timeout prevents one blackholed IP from burning the full client timeout.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	_, srvPort, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dialed []string
+	var start = time.Now()
+	client := NewSafeHTTPClient(Options{
+		Timeout:          5 * time.Second,
+		PerIPDialTimeout: 60 * time.Millisecond,
+		DNSCacheTTL:      10 * time.Second,
+		LookupIP: func(_ context.Context, _, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("93.184.216.35")}, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			if strings.HasPrefix(addr, "93.184.216.34:") {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", srvPort))
+		},
+	})
+
+	resp, err := client.Get("http://dual.example:" + srvPort + "/sub")
+	if err != nil {
+		t.Fatalf("expected fallback to second IP to succeed, got %v", err)
+	}
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if len(dialed) != 2 {
+		t.Fatalf("expected 2 dial attempts, got %v", dialed)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("per-IP sub-timeout failed: elapsed %v (expected << 5s)", elapsed)
+	}
+
+	// 2. CheckRedirect + DialContext share the client's short-TTL DNS cache (1 lookup, not 2).
+	var hopLookups atomic.Int32
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://cached-hop.example:"+srvPort+"/final", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	_, redirPort, _ := net.SplitHostPort(redirSrv.Listener.Addr().String())
+
+	cacheClient := NewSafeHTTPClient(Options{
+		AllowLoopbackForTest: true,
+		Timeout:              5 * time.Second,
+		DNSCacheTTL:          10 * time.Second,
+		LookupIP: func(_ context.Context, _, host string) ([]net.IP, error) {
+			if host == "cached-hop.example" {
+				hopLookups.Add(1)
+				return []net.IP{net.ParseIP("93.184.216.34")}, nil
+			}
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			if strings.HasPrefix(addr, "93.184.216.34:") {
+				return d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", srvPort))
+			}
+			return d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", redirPort))
+		},
+	})
+	resp2, err := cacheClient.Get(redirSrv.URL)
+	if err != nil {
+		t.Fatalf("cached redirect request failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if got := hopLookups.Load(); got != 1 {
+		t.Fatalf("expected 1 DNS lookup for cached-hop.example across CheckRedirect+DialContext, got %d", got)
 	}
 }

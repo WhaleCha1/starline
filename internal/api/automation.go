@@ -391,20 +391,26 @@ func (s *Server) pollServiceConnect(ctx context.Context) bool {
 	}
 }
 
-func (s *Server) findActiveProfile(ctx context.Context) (store.ProfileRecord, bool, error) {
+func (s *Server) findActiveProfileID(ctx context.Context) (string, error) {
 	if s.store == nil {
-		return store.ProfileRecord{}, false, nil
+		return "", nil
 	}
-	recs, err := s.store.ListProfiles(ctx)
-	if err != nil {
+	return s.store.GetActiveProfileID(ctx)
+}
+
+func (s *Server) findActiveProfile(ctx context.Context) (store.ProfileRecord, bool, error) {
+	id, err := s.findActiveProfileID(ctx)
+	if err != nil || id == "" {
 		return store.ProfileRecord{}, false, err
 	}
-	for _, rec := range recs {
-		if rec.Active {
-			return rec, true, nil
+	rec, err := s.store.GetProfile(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ProfileRecord{}, false, nil
 		}
+		return store.ProfileRecord{}, false, err
 	}
-	return store.ProfileRecord{}, false, nil
+	return rec, true, nil
 }
 
 func writeFileAtomic0600(targetPath string, data []byte) error {

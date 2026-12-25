@@ -33,6 +33,10 @@ func initCallback() {
 	})
 }
 
+// ipInterfaceChangeCallback runs on a Win32 threadpool thread owned by IP Helper.
+// It must remain strictly non-blocking: only perform a fast RWMutex lookup and
+// non-blocking Trigger(). Suspend/resume callers can likewise invoke w.Trigger()
+// safely from power broadcast handlers without blocking the UI/message loop.
 func ipInterfaceChangeCallback(callerContext, row, notificationType uintptr) uintptr {
 	_ = row
 	_ = notificationType

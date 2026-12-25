@@ -312,10 +312,12 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, serr.Error())
 			return
 		}
+		s.bumpGlobalRulesRev()
 
 		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
 		if applyErr != nil {
 			_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+			s.bumpGlobalRulesRev()
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, QuickRuleResponse{
@@ -368,11 +370,13 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateProfileMeta(active.ID)
 
 	reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
 	if applyErr != nil {
 		rollbackOV.UpdatedAt = time.Now().UTC()
 		_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
+		s.invalidateProfileMeta(active.ID)
 		errMsg := redact.Text(applyErr.Error())
 		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
 		writeJSON(w, status, QuickRuleResponse{

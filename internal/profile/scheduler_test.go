@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -255,5 +256,279 @@ func TestSchedulerFailurePreservesOldConfigAndRedactsError(t *testing.T) {
 	}
 	if rec.LastError == "" || strings.Contains(rec.LastError, "mysecrettoken") {
 		t.Fatalf("expected redacted reload last_error, got %q", rec.LastError)
+	}
+}
+
+func TestSchedulerBackoffAndSuccessReset(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	fs := newFakeProfileStore(store.ProfileRecord{
+		ID:                "p1",
+		Kind:              store.ProfileKindRemote,
+		URLEnc:            []byte("https://example.com/sub"),
+		UpdateIntervalMin: 5,
+		ContentYAMLEnc:    []byte("old"),
+	})
+
+	shouldFail := true
+	fetcher := &fakeSubFetcher{
+		handler: func(rawURL, etag, ua string) (FetchResult, error) {
+			if shouldFail {
+				return FetchResult{}, errors.New("temporary failure")
+			}
+			return FetchResult{Body: []byte("new"), StatusCode: 200, FetchedAt: now}, nil
+		},
+	}
+	sched := NewScheduler(SchedulerOptions{
+		Store:        fs,
+		Fetcher:      fetcher,
+		DecryptFn:    passthroughEnc,
+		EncryptFn:    passthroughEnc,
+		StartupDelay: -1,
+		NowFn:        func() time.Time { return now },
+	})
+	sched.backoffJitterFn = func(d time.Duration) time.Duration { return d }
+
+	wantSteps := []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, time.Hour, time.Hour}
+	for i, step := range wantSteps {
+		before := fetcher.callCount()
+		_ = sched.TriggerNow(context.Background())
+		if fetcher.callCount() != before+1 {
+			t.Fatalf("failure %d: expected fetch attempt, got %d", i+1, fetcher.callCount()-before)
+		}
+		// 1 second before retryAt -> skipped.
+		now = now.Add(step - time.Second)
+		_ = sched.TriggerNow(context.Background())
+		if fetcher.callCount() != before+1 {
+			t.Fatalf("failure %d: expected skip before %v backoff elapsed", i+1, step)
+		}
+		// Advance to exact retryAt.
+		now = now.Add(time.Second)
+	}
+
+	// Next attempt succeeds -> clears backoff.
+	shouldFail = false
+	if err := sched.TriggerNow(context.Background()); err != nil {
+		t.Fatalf("expected recovery success, got %v", err)
+	}
+	sched.mu.Lock()
+	_, exists := sched.backoff["p1"]
+	sched.mu.Unlock()
+	if exists {
+		t.Fatal("expected backoff cleared after successful refresh")
+	}
+
+	// Verify default ±10% jitter stays in bounds.
+	for i := 0; i < 50; i++ {
+		j := jitterBackoffTenPercent(10 * time.Minute)
+		if j < 9*time.Minute || j > 11*time.Minute {
+			t.Fatalf("jitter out of [9m,11m] range: %v", j)
+		}
+	}
+}
+
+func TestSchedulerFastStopCancelsInFlightFetch(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	fs := newFakeProfileStore(store.ProfileRecord{
+		ID:                "p-hang",
+		Kind:              store.ProfileKindRemote,
+		URLEnc:            []byte("https://example.com/hang"),
+		UpdateIntervalMin: 5,
+		ContentYAMLEnc:    []byte("old"),
+	})
+
+	started := make(chan struct{})
+	var ctxCanceled atomic.Bool
+	fetcher := &blockingFetcher{
+		fn: func(ctx context.Context) (FetchResult, error) {
+			close(started)
+			<-ctx.Done()
+			ctxCanceled.Store(true)
+			return FetchResult{}, ctx.Err()
+		},
+	}
+
+	sched := NewScheduler(SchedulerOptions{
+		Store:         fs,
+		Fetcher:       fetcher,
+		DecryptFn:     passthroughEnc,
+		EncryptFn:     passthroughEnc,
+		CheckInterval: time.Hour,
+		StartupDelay:  10 * time.Millisecond,
+		NowFn:         func() time.Time { return now },
+	})
+	sched.Start(context.Background())
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup catchup check never started")
+	}
+
+	stopStart := time.Now()
+	sched.Stop()
+	if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() took too long: %v", elapsed)
+	}
+	if !ctxCanceled.Load() {
+		t.Fatal("expected in-flight fetch context to be cancelled by Stop()")
+	}
+}
+
+type blockingFetcher struct {
+	fn func(ctx context.Context) (FetchResult, error)
+}
+
+func (b *blockingFetcher) Fetch(ctx context.Context, _, _, _ string) (FetchResult, error) {
+	return b.fn(ctx)
+}
+
+func TestSchedulerValidateAndApplyActiveBeforePersist(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-2 * time.Hour)
+	fs := newFakeProfileStore(store.ProfileRecord{
+		ID:                "p-active",
+		Kind:              store.ProfileKindRemote,
+		URLEnc:            []byte("https://example.com/sub"),
+		UpdateIntervalMin: 60,
+		ETag:              `"v1"`,
+		LastUpdatedAt:     oldTime,
+		Active:            true,
+		ContentYAMLEnc:    []byte("old-yaml"),
+	})
+
+	fetcher := &fakeSubFetcher{
+		handler: func(rawURL, etag, ua string) (FetchResult, error) {
+			return FetchResult{
+				Body:       []byte("bad-yaml"),
+				ETag:       `"v2"`,
+				StatusCode: 200,
+				FetchedAt:  now,
+			}, nil
+		},
+	}
+
+	sawOldInStoreDuringApply := false
+	sched := NewScheduler(SchedulerOptions{
+		Store:        fs,
+		Fetcher:      fetcher,
+		DecryptFn:    passthroughEnc,
+		EncryptFn:    passthroughEnc,
+		StartupDelay: -1,
+		NowFn:        func() time.Time { return now },
+		ValidateAndApplyActive: func(_ context.Context, id string, body []byte) error {
+			rec := fs.get(id)
+			sawOldInStoreDuringApply = string(rec.ContentYAMLEnc) == "old-yaml" && rec.ETag == `"v1"`
+			if string(body) == "bad-yaml" {
+				return errors.New("compile failed")
+			}
+			return nil
+		},
+	})
+
+	if err := sched.TriggerNow(context.Background()); err == nil {
+		t.Fatal("expected ValidateAndApplyActive failure")
+	}
+	if !sawOldInStoreDuringApply {
+		t.Fatal("expected store to still hold old YAML/ETag when ValidateAndApplyActive ran")
+	}
+	rec := fs.get("p-active")
+	if string(rec.ContentYAMLEnc) != "old-yaml" || rec.ETag != `"v1"` || !rec.LastUpdatedAt.Equal(oldTime) {
+		t.Fatalf("expected old record and LastUpdatedAt preserved, got %+v", rec)
+	}
+	if rec.LastError == "" {
+		t.Fatal("expected LastError recorded")
+	}
+}
+
+func TestSchedulerOnActiveUpdatedFailureDoesNotAdvanceLastUpdatedAt(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-2 * time.Hour)
+	fs := newFakeProfileStore(store.ProfileRecord{
+		ID:                "p1",
+		Kind:              store.ProfileKindRemote,
+		URLEnc:            []byte("https://example.com/sub"),
+		UpdateIntervalMin: 60,
+		ETag:              `"old"`,
+		TotalBytes:        50,
+		LastUpdatedAt:     oldTime,
+		Active:            true,
+		ContentYAMLEnc:    []byte("old-yaml"),
+	})
+
+	fetcher := &fakeSubFetcher{
+		handler: func(rawURL, etag, ua string) (FetchResult, error) {
+			return FetchResult{
+				Body:       []byte("new-bad-yaml"),
+				ETag:       `"new"`,
+				StatusCode: 200,
+				Userinfo:   Userinfo{TotalBytes: 999},
+				FetchedAt:  now,
+			}, nil
+		},
+	}
+
+	sched := NewScheduler(SchedulerOptions{
+		Store:        fs,
+		Fetcher:      fetcher,
+		DecryptFn:    passthroughEnc,
+		EncryptFn:    passthroughEnc,
+		StartupDelay: -1,
+		NowFn:        func() time.Time { return now },
+		OnActiveUpdated: func(context.Context, string) error {
+			return errors.New("reload failed")
+		},
+	})
+
+	if err := sched.TriggerNow(context.Background()); err == nil {
+		t.Fatal("expected OnActiveUpdated failure")
+	}
+	rec := fs.get("p1")
+	if string(rec.ContentYAMLEnc) != "old-yaml" || rec.ETag != `"old"` || rec.TotalBytes != 50 || !rec.LastUpdatedAt.Equal(oldTime) {
+		t.Fatalf("rollback must restore old YAML, ETag, userinfo, and LastUpdatedAt; got %+v", rec)
+	}
+}
+
+func TestSchedulerProfileLocksAndRefcountCleanup(t *testing.T) {
+	sched := NewScheduler(SchedulerOptions{StartupDelay: -1})
+
+	unlock1, ok := sched.TryLockProfile("p1")
+	if !ok {
+		t.Fatal("expected first TryLockProfile(p1) to succeed")
+	}
+	if _, ok2 := sched.TryLockProfile("p1"); ok2 {
+		t.Fatal("expected second TryLockProfile(p1) to fail while held")
+	}
+	unlockOther, okOther := sched.TryLockProfile("p2")
+	if !okOther {
+		t.Fatal("expected TryLockProfile(p2) to succeed independently")
+	}
+	unlockOther()
+	unlock1()
+
+	// LockProfile blocks until previous holder releases and cleans up entry afterwards.
+	done := make(chan struct{})
+	unlockA := sched.LockProfile("p3")
+	go func() {
+		unlockB := sched.LockProfile("p3")
+		unlockB()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("LockProfile(p3) should block while already held")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unlockA()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("LockProfile(p3) did not unblock after release")
+	}
+
+	sched.profileLocksMu.Lock()
+	remaining := len(sched.profileLocks)
+	sched.profileLocksMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 leaked profile lock entries, got %d", remaining)
 	}
 }

@@ -8,9 +8,13 @@ import (
 // DefaultDebounce is the default quiet window before invoking onChange after interface churn.
 const DefaultDebounce = 1500 * time.Millisecond
 
+// DefaultMaxWait caps how long continuous interface churn can defer onChange.
+const DefaultMaxWait = 5 * time.Second
+
 // Watcher monitors host network interface changes and invokes onChange after a debounce window.
 type Watcher struct {
 	debounce time.Duration
+	maxWait  time.Duration
 	onChange func()
 
 	mu       sync.Mutex
@@ -23,12 +27,27 @@ type Watcher struct {
 
 // New constructs a Watcher with the given debounce duration and change callback.
 // If debounce <= 0, DefaultDebounce (1.5s) is used.
+// Continuous event bursts are capped at DefaultMaxWait (5s), or debounce if larger.
 func New(debounce time.Duration, onChange func()) *Watcher {
+	return NewWithMaxWait(debounce, DefaultMaxWait, onChange)
+}
+
+// NewWithMaxWait constructs a Watcher with explicit debounce and maxWait durations.
+// If debounce <= 0, DefaultDebounce is used. If maxWait <= 0, DefaultMaxWait is used.
+// If maxWait < debounce, maxWait is raised to debounce.
+func NewWithMaxWait(debounce, maxWait time.Duration, onChange func()) *Watcher {
 	if debounce <= 0 {
 		debounce = DefaultDebounce
 	}
+	if maxWait <= 0 {
+		maxWait = DefaultMaxWait
+	}
+	if maxWait < debounce {
+		maxWait = debounce
+	}
 	return &Watcher{
 		debounce: debounce,
+		maxWait:  maxWait,
 		onChange: onChange,
 	}
 }
@@ -129,6 +148,7 @@ func (w *Watcher) runLoop(notifyCh, stopCh, doneCh chan struct{}) {
 
 	var timer *time.Timer
 	var timerCh <-chan time.Time
+	var firstEventAt time.Time
 
 	stopTimer := func() {
 		if timer == nil {
@@ -144,13 +164,41 @@ func (w *Watcher) runLoop(notifyCh, stopCh, doneCh chan struct{}) {
 	}
 	defer stopTimer()
 
+	fire := func() {
+		stopTimer()
+		firstEventAt = time.Time{}
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		if w.onChange != nil {
+			w.onChange()
+		}
+	}
+
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-notifyCh:
+			now := time.Now()
+			if firstEventAt.IsZero() {
+				firstEventAt = now
+			}
+			wait := w.debounce
+			if w.maxWait > 0 {
+				remaining := w.maxWait - now.Sub(firstEventAt)
+				if remaining <= 0 {
+					fire()
+					continue
+				}
+				if wait > remaining {
+					wait = remaining
+				}
+			}
 			if timer == nil {
-				timer = time.NewTimer(w.debounce)
+				timer = time.NewTimer(wait)
 			} else {
 				if !timer.Stop() {
 					select {
@@ -158,11 +206,12 @@ func (w *Watcher) runLoop(notifyCh, stopCh, doneCh chan struct{}) {
 					default:
 					}
 				}
-				timer.Reset(w.debounce)
+				timer.Reset(wait)
 			}
 			timerCh = timer.C
 		case <-timerCh:
 			timerCh = nil
+			firstEventAt = time.Time{}
 			select {
 			case <-stopCh:
 				return

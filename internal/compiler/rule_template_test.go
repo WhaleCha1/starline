@@ -132,10 +132,27 @@ dns:
 		}
 	}
 
-	// Verify all url-test groups have lazy: false.
+	// Verify all url-test groups have lazy: false, and check interval/tolerance tuning.
 	for name, g := range groupsByName {
-		if asString(g["type"]) == "url-test" && g["lazy"] != false {
+		if asString(g["type"]) != "url-test" {
+			continue
+		}
+		if g["lazy"] != false {
 			t.Errorf("url-test group %q must have lazy: false", name)
+		}
+		switch name {
+		case rulesets.GroupAuto:
+			if asInt(g["interval"]) != 300 || asInt(g["tolerance"]) != 50 {
+				t.Errorf("GroupAuto want interval=300 tolerance=50, got interval=%v tolerance=%v", g["interval"], g["tolerance"])
+			}
+		case rulesets.GroupNonHKAuto:
+			if asInt(g["interval"]) != 300 || asInt(g["tolerance"]) != 120 {
+				t.Errorf("GroupNonHKAuto want interval=300 tolerance=120, got interval=%v tolerance=%v", g["interval"], g["tolerance"])
+			}
+		default:
+			if asInt(g["interval"]) != 600 || asInt(g["tolerance"]) != 50 {
+				t.Errorf("region pool %q want interval=600 tolerance=50, got interval=%v tolerance=%v", name, g["interval"], g["tolerance"])
+			}
 		}
 	}
 
@@ -261,10 +278,113 @@ func TestCompileStarlineStandardAllHKAndDisabledModules(t *testing.T) {
 		t.Fatalf("expected DevPatchDomains routed to GroupAI when dev disabled")
 	}
 
-	// Default safe DNS was injected.
+	// Default safe DNS was injected with fake-ip-filter, nameserver-policy, domestic direct-nameserver, and no unproxied overseas fallback.
 	dnsMap, ok := asStringMap(doc["dns"])
 	if !ok || dnsMap["enable"] != true || len(asStringSlice(dnsMap["nameserver"])) == 0 {
 		t.Fatalf("expected safe default DNS injected, got %+v", doc["dns"])
+	}
+	if _, hasFallback := dnsMap["fallback"]; hasFallback {
+		t.Fatalf("defaultSafeDNS should not inject unproxied overseas fallback, got %+v", dnsMap["fallback"])
+	}
+	directNS := asStringSlice(dnsMap["direct-nameserver"])
+	if len(directNS) != 2 || !strings.Contains(directNS[0], "223.5.5.5") {
+		t.Fatalf("expected domestic direct-nameserver, got %+v", directNS)
+	}
+	fakeIPFilter := asStringSlice(dnsMap["fake-ip-filter"])
+	for _, want := range []string{"+.lan", "+.local", "localhost.ptlogin2.qq.com", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "ntp.*.com", "+.pool.ntp.org", "stun.*.*", "stun.*.*.*"} {
+		found := false
+		for _, item := range fakeIPFilter {
+			if item == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("defaultSafeDNS missing fake-ip-filter entry %q (got %v)", want, fakeIPFilter)
+		}
+	}
+	nsPolicy, ok := asStringMap(dnsMap["nameserver-policy"])
+	if !ok || asString(nsPolicy["+.lan"]) != "system" || asString(nsPolicy["+.local"]) != "system" {
+		t.Fatalf("defaultSafeDNS missing +.lan/+.local -> system policy, got %+v", dnsMap["nameserver-policy"])
+	}
+}
+
+func TestEnsureSafeDNSDanglingRefsAllUpstreamFields(t *testing.T) {
+	rawYAML := `proxies:
+  - name: "🇺🇸 美国 01"
+    type: vless
+    server: 198.51.100.1
+    port: 443
+dns:
+  enable: true
+  nameserver:
+    - https://223.5.5.5/dns-query#OldMainGroup
+  fallback:
+    - https://1.1.1.1/dns-query#OldFallbackGroup
+    - "#OnlyDanglingGroup"
+  proxy-server-nameserver:
+    - https://1.12.12.12/dns-query#OldProxyNSGroup
+  direct-nameserver:
+    - https://223.5.5.5/dns-query#OldDirectGroup
+  nameserver-policy:
+    "+.scalar.example": https://223.5.5.5/dns-query#OldPolicyScalarGroup
+    "+.list.example":
+      - https://223.5.5.5/dns-query#OldPolicyListGroup
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.onlydangling.example": "#GoneOnly"
+    "+.lan": system
+`
+	res, err := Compile([]byte(rawYAML), Options{
+		Patch: TypedPatch{RuleTemplate: RuleTemplateStarlineStandard},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.Invariants == nil || res.Invariants.FailCount != 0 {
+		t.Fatalf("expected 0 invariant failures, got %+v", res.Invariants)
+	}
+	for _, grp := range []string{"OldMainGroup", "OldFallbackGroup", "OnlyDanglingGroup", "OldProxyNSGroup", "OldDirectGroup", "OldPolicyScalarGroup", "OldPolicyListGroup", "GoneOnly"} {
+		found := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, grp) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected warning for dangling group %q, got warnings=%v", grp, res.Warnings)
+		}
+	}
+
+	var doc map[string]any
+	if err := yaml.Unmarshal(res.YAML, &doc); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+	dnsMap := doc["dns"].(map[string]any)
+	if got := asStringSlice(dnsMap["nameserver"]); len(got) != 1 || got[0] != "https://223.5.5.5/dns-query" {
+		t.Errorf("unexpected nameserver: %v", got)
+	}
+	if got := asStringSlice(dnsMap["fallback"]); len(got) != 1 || got[0] != "https://1.1.1.1/dns-query" {
+		t.Errorf("unexpected fallback: %v", got)
+	}
+	if got := asStringSlice(dnsMap["proxy-server-nameserver"]); len(got) != 1 || got[0] != "https://1.12.12.12/dns-query" {
+		t.Errorf("unexpected proxy-server-nameserver: %v", got)
+	}
+	if got := asStringSlice(dnsMap["direct-nameserver"]); len(got) != 1 || got[0] != "https://223.5.5.5/dns-query" {
+		t.Errorf("unexpected direct-nameserver: %v", got)
+	}
+	pol := dnsMap["nameserver-policy"].(map[string]any)
+	if asString(pol["+.scalar.example"]) != "https://223.5.5.5/dns-query" {
+		t.Errorf("unexpected scalar policy: %v", pol["+.scalar.example"])
+	}
+	if got := asStringSlice(pol["+.list.example"]); len(got) != 2 || got[0] != "https://223.5.5.5/dns-query" || got[1] != "https://1.12.12.12/dns-query#DIRECT" {
+		t.Errorf("unexpected list policy: %v", got)
+	}
+	if _, stillHas := pol["+.onlydangling.example"]; stillHas {
+		t.Errorf("expected +.onlydangling.example deleted when stripped empty")
+	}
+	if asString(pol["+.lan"]) != "system" {
+		t.Errorf("expected +.lan=system preserved, got %v", pol["+.lan"])
 	}
 }
 

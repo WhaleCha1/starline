@@ -108,11 +108,11 @@ SELECT
 	COALESCE(MAX(CASE WHEN is_ai_host = 1 THEN duration_ms ELSE 0 END), 0)
 FROM conn_sessions
 WHERE close_ts >= ?`, sqlTrueCliffCond(""))
-	err := s.db.QueryRowContext(ctx, query, sinceStr).Scan(&st.ClosedCount, &st.CliffDropCount, &st.LongestAIDurationMS)
+	err := s.reader().QueryRowContext(ctx, query, sinceStr).Scan(&st.ClosedCount, &st.CliffDropCount, &st.LongestAIDurationMS)
 	if err != nil {
 		return st, err
 	}
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.reader().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount); err != nil {
 		return st, err
 	}
@@ -121,7 +121,7 @@ SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount
 
 // QueryTrafficSince returns cumulative upload and download bytes for sessions closed at or after since.
 func (s *Store) QueryTrafficSince(ctx context.Context, since time.Time) (upBytes, downBytes int64, err error) {
-	err = s.db.QueryRowContext(ctx, `
+	err = s.reader().QueryRowContext(ctx, `
 SELECT COALESCE(SUM(up_bytes), 0), COALESCE(SUM(down_bytes), 0)
 FROM conn_sessions
 WHERE close_ts >= ?`, FormatTime(since)).Scan(&upBytes, &downBytes)
@@ -131,7 +131,7 @@ WHERE close_ts >= ?`, FormatTime(since)).Scan(&upBytes, &downBytes)
 // HasAnySessions reports whether conn_sessions contains at least one row.
 func (s *Store) HasAnySessions(ctx context.Context) (bool, error) {
 	var exists int
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conn_sessions LIMIT 1)`).Scan(&exists)
+	err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conn_sessions LIMIT 1)`).Scan(&exists)
 	return exists != 0, err
 }
 
@@ -168,7 +168,7 @@ func (s *Store) QuerySessionsCount(ctx context.Context, f SessionFilter) (int64,
 	clauses, args := buildSessionWhere(f)
 	query := fmt.Sprintf(`SELECT COUNT(*) FROM conn_sessions WHERE %s`, strings.Join(clauses, " AND "))
 	var total int64
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -198,7 +198,7 @@ LIMIT ?`, strings.Join(clauses, " AND "))
 }
 
 func (s *Store) scanConnSessions(ctx context.Context, query string, args ...any) ([]ConnSession, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +272,7 @@ FROM conn_sessions
 WHERE %s`, strings.Join(clauses, " AND "))
 
 	var c [9]sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(
+	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(
 		&c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7], &c[8],
 	); err != nil {
 		return nil, err
@@ -366,7 +366,7 @@ FROM conn_sessions
 WHERE %s`, sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
 	var st GroupWindowStats
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&st.ClosedCount, &st.CliffCount); err != nil {
+	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&st.ClosedCount, &st.CliffCount); err != nil {
 		return st, err
 	}
 	return st, nil
@@ -386,7 +386,7 @@ FROM conn_sessions
 WHERE %s
 GROUP BY host`, sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +432,7 @@ FROM (
 )
 GROUP BY hop`, sqlLongConnCond(""), sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +480,7 @@ WHERE %s
 GROUP BY minute_ts
 ORDER BY minute_ts ASC`, sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

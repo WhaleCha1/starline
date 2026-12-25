@@ -1,6 +1,10 @@
 package collector
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -70,4 +74,74 @@ func TestParseAgyLine(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAgyTailerCursorPruningAndRaceSafety(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "cli-20261224_010000.log")
+	f2 := filepath.Join(dir, "cli-20261224_020000.log")
+	line := "I1224 01:00:00.000000   100 machine_generate.go:1] Run: attempt 1 failed (unexpected EOF), retrying in 4s\n"
+	if err := os.WriteFile(f1, []byte(line), 0o600); err != nil {
+		t.Fatalf("write f1: %v", err)
+	}
+	if err := os.WriteFile(f2, []byte(line), 0o600); err != nil {
+		t.Fatalf("write f2: %v", err)
+	}
+
+	tailer := NewAgyTailer(dir, nil, time.Second, 10, 64)
+	ctx := context.Background()
+	tailer.ScanOnce(ctx)
+
+	tailer.mu.RLock()
+	if len(tailer.cursors) != 2 {
+		tailer.mu.RUnlock()
+		t.Fatalf("expected 2 cursors after initial scan, got %d", len(tailer.cursors))
+	}
+	f2Offset := tailer.cursors["cli-20261224_020000.log"].offset
+	tailer.mu.RUnlock()
+
+	// Remove f1 and re-scan -> its cursor must be pruned while f2 survives intact.
+	if err := os.Remove(f1); err != nil {
+		t.Fatalf("remove f1: %v", err)
+	}
+	tailer.ScanOnce(ctx)
+
+	tailer.mu.RLock()
+	if _, exists := tailer.cursors["cli-20261224_010000.log"]; exists {
+		tailer.mu.RUnlock()
+		t.Fatalf("expected deleted log cursor pruned")
+	}
+	cur2, exists := tailer.cursors["cli-20261224_020000.log"]
+	if !exists || cur2.offset != f2Offset {
+		tailer.mu.RUnlock()
+		t.Fatalf("expected surviving log cursor preserved with offset %d, got exists=%v cur=%+v", f2Offset, exists, cur2)
+	}
+	tailer.mu.RUnlock()
+
+	// Exercise concurrent ScanOnce calls + appends under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				tailer.ScanOnce(ctx)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			f, err := os.OpenFile(f2, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err == nil {
+				_, _ = f.WriteString(line)
+				_ = f.Close()
+			}
+			tmp := filepath.Join(dir, "cli-20261224_030000.log")
+			_ = os.WriteFile(tmp, []byte(line), 0o600)
+			_ = os.Remove(tmp)
+		}
+	}()
+	wg.Wait()
 }

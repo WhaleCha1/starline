@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +39,7 @@ func ParseTime(s string) (time.Time, error) {
 }
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version managed by this binary.
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 // Retention policy constants (days).
 const (
@@ -265,8 +267,39 @@ func IsAIHost(host string, chain []string) bool {
 }
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db     *sql.DB
+	readDB *sql.DB
+	path   string
+}
+
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+func readPoolSize() int {
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 2 {
+		n = 2
+	}
+	return n
+}
+
+func buildReadOnlyDSN(path string) string {
+	slash := filepath.ToSlash(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		slash = filepath.ToSlash(abs)
+	}
+	u := url.URL{Scheme: "file", Path: slash}
+	if len(slash) >= 2 && slash[1] == ':' {
+		u.Path = "/" + slash
+	}
+	return u.String() + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
 }
 
 func Open(path string) (*Store, error) {
@@ -279,25 +312,61 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
+	isBrandNew := false
 	dsn := path
 	if path == ":memory:" {
-		dsn = "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+		dsn = "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
 	} else if !strings.Contains(path, "?") {
-		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+		if info, statErr := os.Stat(path); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
+			isBrandNew = true
+			// Set auto_vacuum before journal_mode(WAL) writes the database header.
+			dsn = path + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+		} else {
+			dsn = path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+		}
 	}
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single writer/reader pool eliminates SQLITE_BUSY contention under pure-Go SQLite.
+	// Single writer pool eliminates SQLITE_BUSY write contention under pure-Go SQLite.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	s := &Store{db: db, path: path}
+	if isBrandNew {
+		ctx := context.Background()
+		if _, err := db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set PRAGMA auto_vacuum = INCREMENTAL: %w", err)
+		}
+		if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set PRAGMA journal_mode = WAL: %w", err)
+		}
+	}
+
+	s := &Store{db: db, readDB: db, path: path}
 	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+
+	if s.isFileBacked() && !strings.Contains(path, "?") {
+		rdb, err := sql.Open("sqlite", buildReadOnlyDSN(path))
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite reader pool: %w", err)
+		}
+		conns := readPoolSize()
+		rdb.SetMaxOpenConns(conns)
+		rdb.SetMaxIdleConns(conns)
+		if err := rdb.PingContext(context.Background()); err != nil {
+			_ = rdb.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("ping sqlite reader pool: %w", err)
+		}
+		s.readDB = rdb
 	}
 	return s, nil
 }
@@ -321,7 +390,12 @@ func (s *Store) DBSizeBytes() int64 {
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	var readErr error
+	if s.readDB != nil && s.readDB != s.db {
+		readErr = s.readDB.Close()
+	}
+	writeErr := s.db.Close()
+	return errors.Join(readErr, writeErr)
 }
 
 // Checkpoint bounds WAL growth (`PASSIVE` periodically, `TRUNCATE` on clean shutdown).
@@ -432,7 +506,6 @@ CREATE TABLE IF NOT EXISTS conn_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_conn_sessions_close_ts ON conn_sessions(close_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_conn_sessions_host ON conn_sessions(host);
-CREATE INDEX IF NOT EXISTS idx_conn_sessions_cliff ON conn_sessions(cliff_bucket, close_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_conn_sessions_chain_head ON conn_sessions(chain_head, close_ts DESC);
 
 CREATE TABLE IF NOT EXISTS proxy_health (
@@ -492,15 +565,32 @@ CREATE INDEX IF NOT EXISTS idx_idle_probes_started ON idle_probes(started_at DES
 	if err := s.migrateV2(ctx); err != nil {
 		return err
 	}
+	if err := s.migrateV3(ctx); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", CurrentSchemaVersion)); err != nil {
 		return fmt.Errorf("update PRAGMA user_version: %w", err)
 	}
 	return nil
 }
 
+func (s *Store) migrateV3(ctx context.Context) error {
+	stmts := []string{
+		`DROP INDEX IF EXISTS idx_conn_sessions_cliff`,
+		`CREATE INDEX IF NOT EXISTS idx_conn_sessions_conn_id ON conn_sessions(conn_id, close_ts DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_conn_sessions_close_id ON conn_sessions(close_ts DESC, id DESC)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate v3 index: %w", err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) SampleCount(ctx context.Context) (int64, error) {
 	var total int64
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT
 	(SELECT COUNT(*) FROM conn_sessions) +
 	(SELECT COUNT(*) FROM proxy_health) +

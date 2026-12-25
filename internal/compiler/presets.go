@@ -3,13 +3,19 @@ package compiler
 import "strings"
 
 const (
-	// PresetBalanced enables safe concurrent dialing, unified delay, moderate TCP keep-alive,
-	// and protocol sniffing that skips private/loopback address ranges.
+	// PresetBalanced enables safe concurrent dialing, unified delay, moderate TCP keep-alive
+	// (60s idle / 30s interval when unset), and protocol sniffing that skips private/loopback ranges.
 	PresetBalanced = "balanced"
 
-	// PresetLongConn inherits PresetBalanced, adds gRPC ping-interval keepalive for gRPC nodes,
-	// and enforces lazy: false across all automatic proxy groups.
+	// PresetLongConn inherits PresetBalanced, defaults TCP keep-alive to 15s / 15s when unset,
+	// adds gRPC ping-interval keepalive for gRPC nodes, and enforces lazy: false across all
+	// automatic proxy groups.
 	PresetLongConn = "long_conn"
+
+	balancedKeepAliveIdle     = 60
+	balancedKeepAliveInterval = 30
+	longConnKeepAliveIdle     = 15
+	longConnKeepAliveInterval = 15
 )
 
 // PresetNames returns supported declarative preset pack identifiers.
@@ -32,8 +38,19 @@ func applyPresetPack(doc map[string]any, preset string) {
 	// balanced base settings (applied to both balanced and long_conn)
 	doc["tcp-concurrent"] = true
 	doc["unified-delay"] = true
-	doc["keep-alive-idle"] = 15
-	doc["keep-alive-interval"] = 15
+
+	idleDefault := balancedKeepAliveIdle
+	intervalDefault := balancedKeepAliveInterval
+	if preset == PresetLongConn {
+		idleDefault = longConnKeepAliveIdle
+		intervalDefault = longConnKeepAliveInterval
+	}
+	if asInt(doc["keep-alive-idle"]) <= 0 {
+		doc["keep-alive-idle"] = idleDefault
+	}
+	if asInt(doc["keep-alive-interval"]) <= 0 {
+		doc["keep-alive-interval"] = intervalDefault
+	}
 
 	sniffer := map[string]any{
 		"enable":               true,
@@ -54,11 +71,13 @@ func applyPresetPack(doc map[string]any, preset string) {
 			"Mijia Cloud",
 			"+.push.apple.com",
 		},
+		// Keep skip-src-address until live dual-mode (TUN + system proxy) testing confirms removal is safe.
 		"skip-src-address": privateCIDRList(),
 		"skip-dst-address": privateCIDRList(),
 	}
+	// Preserve explicit user/upstream sniffer keys over preset defaults.
 	if existing, ok := asStringMap(doc["sniffer"]); ok {
-		doc["sniffer"] = deepMergeMaps(existing, sniffer)
+		doc["sniffer"] = deepMergeMaps(sniffer, existing)
 	} else {
 		doc["sniffer"] = sniffer
 	}
@@ -72,16 +91,44 @@ func privateCIDRList() []any {
 	return []any{
 		"127.0.0.0/8",
 		"10.0.0.0/8",
+		"100.64.0.0/10",
 		"172.16.0.0/12",
 		"192.168.0.0/16",
 		"169.254.0.0/16",
+		"198.18.0.0/15",
+		"::1/128",
 		"fc00::/7",
 		"fe80::/10",
 	}
 }
 
+func shouldInjectPingInterval(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) == ""
+	case int:
+		return x <= 0
+	case int64:
+		return x <= 0
+	case uint:
+		return x == 0
+	case uint64:
+		return x == 0
+	case float32:
+		return x <= 0
+	case float64:
+		return x <= 0
+	default:
+		return asInt(v) <= 0
+	}
+}
+
 func applyLongConnExtensions(doc map[string]any) {
-	// Add gRPC ping-interval: 20 to gRPC proxy nodes when unset or non-positive.
+	// Add gRPC ping-interval: 20 to gRPC proxy nodes when missing, empty string, or non-positive numeric.
+	// Preserve valid non-empty string durations (e.g. "30s").
 	if proxies, ok := doc["proxies"].([]any); ok {
 		for i, item := range proxies {
 			m, ok := asStringMap(item)
@@ -95,7 +142,7 @@ func applyLongConnExtensions(doc map[string]any) {
 				if !ok {
 					grpcOpts = map[string]any{}
 				}
-				if asInt(grpcOpts["ping-interval"]) <= 0 {
+				if shouldInjectPingInterval(grpcOpts["ping-interval"]) {
 					grpcOpts["ping-interval"] = 20
 				}
 				m["grpc-opts"] = grpcOpts

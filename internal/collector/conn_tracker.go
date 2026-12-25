@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"starline/internal/logging"
@@ -51,6 +52,12 @@ type trackedConn struct {
 	isAIHost     bool
 }
 
+const (
+	sessionQueueCap         = 64
+	sessionDrainTimeout     = 2 * time.Second
+	sessionDropWarnInterval = 10 * time.Second
+)
+
 // ConnTracker polls Mihomo /connections every interval, tracks idle time per connection,
 // and flushes closed connections to SQLite immediately on disappearance.
 type ConnTracker struct {
@@ -58,6 +65,13 @@ type ConnTracker struct {
 	store    *store.Store
 	interval time.Duration
 	logs     *logging.Manager
+
+	writerMu       sync.RWMutex
+	sessionCh      chan []store.ConnSession
+	sessionWG      sync.WaitGroup
+	droppedBatches atomic.Int64
+	droppedRows    atomic.Int64
+	lastDropWarnAt atomic.Int64
 
 	flushMu           sync.Mutex
 	mu                sync.RWMutex
@@ -149,6 +163,13 @@ func (t *ConnTracker) emitLog(level, msg string, opts ...logging.Option) {
 }
 
 func (t *ConnTracker) Run(ctx context.Context) {
+	ch := make(chan []store.ConnSession, sessionQueueCap)
+	t.writerMu.Lock()
+	t.sessionCh = ch
+	t.writerMu.Unlock()
+	t.sessionWG.Add(1)
+	go t.runSessionWriter(ctx, ch)
+
 	t.tick(ctx)
 	ticker := time.NewTicker(t.interval)
 	flushTicker := time.NewTicker(60 * time.Second)
@@ -157,6 +178,7 @@ func (t *ConnTracker) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			t.stopSessionWriter(ch)
 			flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = t.FlushActivityBuckets(flushCtx, time.Now().UTC(), true)
 			cancel()
@@ -168,6 +190,99 @@ func (t *ConnTracker) Run(ctx context.Context) {
 				t.emitLog("error", fmt.Sprintf("FlushActivityBuckets failed: %v", err))
 			}
 		}
+	}
+}
+
+func (t *ConnTracker) stopSessionWriter(ch chan []store.ConnSession) {
+	t.writerMu.Lock()
+	if t.sessionCh == ch {
+		t.sessionCh = nil
+	}
+	close(ch)
+	t.writerMu.Unlock()
+	t.sessionWG.Wait()
+}
+
+func (t *ConnTracker) runSessionWriter(ctx context.Context, ch <-chan []store.ConnSession) {
+	defer t.sessionWG.Done()
+	for batch := range ch {
+		if len(batch) == 0 || t.store == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			t.drainSessions(batch, ch)
+			return
+		}
+		if err := t.store.InsertConnSessions(ctx, batch); err != nil {
+			if ctx.Err() != nil {
+				t.drainSessions(batch, ch)
+				return
+			}
+			t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(batch), err))
+		}
+	}
+}
+
+func (t *ConnTracker) drainSessions(first []store.ConnSession, ch <-chan []store.ConnSession) {
+	drainCtx, cancel := context.WithTimeout(context.Background(), sessionDrainTimeout)
+	defer cancel()
+
+	skippedBatches := 0
+	skippedRows := 0
+	write := func(batch []store.ConnSession) {
+		if len(batch) == 0 || t.store == nil {
+			return
+		}
+		if drainCtx.Err() != nil {
+			skippedBatches++
+			skippedRows += len(batch)
+			return
+		}
+		if err := t.store.InsertConnSessions(drainCtx, batch); err != nil {
+			t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(batch), err))
+		}
+	}
+
+	write(first)
+	for batch := range ch {
+		write(batch)
+	}
+	if skippedBatches > 0 {
+		t.emitLog("warn", fmt.Sprintf("session writer drain timed out (%s); skipped %d batches (%d rows)", sessionDrainTimeout, skippedBatches, skippedRows))
+	}
+}
+
+func (t *ConnTracker) persistClosedSessions(ctx context.Context, closed []store.ConnSession) {
+	if len(closed) == 0 || t.store == nil {
+		return
+	}
+	t.writerMu.RLock()
+	ch := t.sessionCh
+	if ch != nil {
+		select {
+		case ch <- closed:
+			t.writerMu.RUnlock()
+			return
+		default:
+			t.writerMu.RUnlock()
+			droppedB := t.droppedBatches.Add(1)
+			droppedR := t.droppedRows.Add(int64(len(closed)))
+			nowNano := time.Now().UnixNano()
+			last := t.lastDropWarnAt.Load()
+			if nowNano-last >= int64(sessionDropWarnInterval) && t.lastDropWarnAt.CompareAndSwap(last, nowNano) {
+				t.emitLog("warn", fmt.Sprintf(
+					"closed session queue full (cap=%d); dropped batch of %d rows (total dropped=%d batches / %d rows)",
+					sessionQueueCap, len(closed), droppedB, droppedR,
+				))
+			}
+			return
+		}
+	}
+	t.writerMu.RUnlock()
+
+	// Keep PollOnce synchronous when invoked directly outside Run().
+	if err := t.store.InsertConnSessions(ctx, closed); err != nil {
+		t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(closed), err))
 	}
 }
 
@@ -204,10 +319,8 @@ func (t *ConnTracker) tick(ctx context.Context) {
 	}
 
 	closed := t.IngestSnapshotWithTotals(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt)
-	if len(closed) > 0 && t.store != nil {
-		if err := t.store.InsertConnSessions(ctx, closed); err != nil {
-			t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(closed), err))
-		}
+	if len(closed) > 0 {
+		t.persistClosedSessions(ctx, closed)
 		for _, cs := range closed {
 			if cs.CliffBucket != "" && cs.IsAIHost {
 				t.emitLog("warn",

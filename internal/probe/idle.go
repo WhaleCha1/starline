@@ -23,10 +23,18 @@ import (
 )
 
 const (
-	DefaultWaitSeconds = 75
-	MinWaitSeconds     = 10
-	MaxWaitSeconds     = 240
-	DefaultTargetHost  = "www.gstatic.com"
+	DefaultWaitSeconds  = 75
+	MinWaitSeconds      = 10
+	MaxWaitSeconds      = 240
+	DefaultTargetHost   = "www.gstatic.com"
+	MaxConcurrentProbes = 4
+)
+
+var (
+	// ErrTooManyProbes is returned when MaxConcurrentProbes probes are already running.
+	ErrTooManyProbes = errors.New("maximum concurrent idle probes reached")
+	// ErrRunnerStopped is returned when Start is called after Stop.
+	ErrRunnerStopped = errors.New("probe runner is stopping")
 )
 
 var reHostname = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$`)
@@ -69,22 +77,83 @@ type Runner struct {
 	store       *store.Store
 	chainLookup ChainLookup
 	baseCtx     context.Context
+	runCtx      context.Context
+	runCancel   context.CancelFunc
 
-	mu   sync.RWMutex
-	logs *logging.Manager
+	sem    chan struct{}
+	wg     sync.WaitGroup
+	execMu sync.Mutex
+	active map[int64]context.CancelFunc
+	closed bool
+
+	mu            sync.RWMutex
+	logs          *logging.Manager
+	dialTargetURL func(host string) string // nil uses probeURLForHost (test hook)
 }
 
 func NewRunner(baseCtx context.Context, rawProxyURL string, st *store.Store, lookup ChainLookup) (*Runner, error) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	u, err := url.Parse(rawProxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy url: %w", err)
 	}
+	runCtx, runCancel := context.WithCancel(baseCtx)
 	return &Runner{
 		proxyURL:    u,
 		store:       st,
 		chainLookup: lookup,
 		baseCtx:     baseCtx,
+		runCtx:      runCtx,
+		runCancel:   runCancel,
+		sem:         make(chan struct{}, MaxConcurrentProbes),
+		active:      make(map[int64]context.CancelFunc),
 	}, nil
+}
+
+// Cancel cancels an in-flight probe by ID. Returns true if the probe was active.
+func (r *Runner) Cancel(id int64) bool {
+	if r == nil {
+		return false
+	}
+	r.execMu.Lock()
+	cancel, ok := r.active[id]
+	r.execMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+// Stop cancels all active probes and waits until every probe has persisted its
+// terminal state to SQLite. Safe to call multiple times.
+func (r *Runner) Stop() {
+	if r == nil {
+		return
+	}
+	r.execMu.Lock()
+	if !r.closed {
+		r.closed = true
+		if r.runCancel != nil {
+			r.runCancel()
+		}
+		for _, cancel := range r.active {
+			if cancel != nil {
+				cancel()
+			}
+		}
+	}
+	r.execMu.Unlock()
+	r.wg.Wait()
+}
+
+func (r *Runner) isClosed() bool {
+	r.execMu.Lock()
+	closed := r.closed
+	r.execMu.Unlock()
+	return closed
 }
 
 // SetLogger attaches the unified structured logger (optional).
@@ -171,6 +240,15 @@ func (r *Runner) Start(ctx context.Context, waitSeconds int, targetHost string) 
 		return store.IdleProbe{}, err
 	}
 
+	if r.isClosed() {
+		return store.IdleProbe{}, ErrRunnerStopped
+	}
+	select {
+	case r.sem <- struct{}{}:
+	default:
+		return store.IdleProbe{}, ErrTooManyProbes
+	}
+
 	targetS := waitSeconds
 	initPhases := Phases{SilentTargetS: &targetS}
 	now := time.Now().UTC()
@@ -185,17 +263,57 @@ func (r *Runner) Start(ctx context.Context, waitSeconds int, targetHost string) 
 	}
 	id, err := r.store.CreateIdleProbe(ctx, p)
 	if err != nil {
+		<-r.sem
 		return store.IdleProbe{}, err
 	}
 	p.ID = id
+
+	r.execMu.Lock()
+	if r.closed {
+		r.execMu.Unlock()
+		<-r.sem
+		p.FinishedAt = time.Now().UTC()
+		p.Status = "error"
+		p.Detail = "probe cancelled by daemon shutdown"
+		_ = r.store.UpdateIdleProbe(context.Background(), p)
+		return store.IdleProbe{}, ErrRunnerStopped
+	}
+	pctx, pcancel := context.WithCancel(r.runCtx)
+	r.active[p.ID] = pcancel
+	r.wg.Add(1)
+	r.execMu.Unlock()
+
 	r.emitLog("info", fmt.Sprintf("idle probe #%d started: host=%s wait=%ds", p.ID, p.TargetHost, p.WaitSeconds))
 
-	go r.execute(p, initPhases)
+	go func() {
+		defer func() {
+			r.execMu.Lock()
+			cancel := r.active[p.ID]
+			delete(r.active, p.ID)
+			r.execMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			<-r.sem
+			r.wg.Done()
+		}()
+		r.execute(pctx, p, initPhases)
+	}()
 	return p, nil
 }
 
-func (r *Runner) execute(p store.IdleProbe, phases Phases) {
-	targetURL := probeURLForHost(p.TargetHost)
+func (r *Runner) execute(pctx context.Context, p store.IdleProbe, phases Phases) {
+	r.mu.RLock()
+	proxyURL := r.proxyURL
+	urlFn := r.dialTargetURL
+	r.mu.RUnlock()
+
+	var targetURL string
+	if urlFn != nil {
+		targetURL = urlFn(p.TargetHost)
+	} else {
+		targetURL = probeURLForHost(p.TargetHost)
+	}
 	method := http.MethodHead
 	if strings.Contains(targetURL, "generate_204") {
 		method = http.MethodGet
@@ -205,12 +323,10 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 	var dialStart, dialDone time.Time
 	var dialMu sync.Mutex
 
-	r.mu.RLock()
-	proxyURL := r.proxyURL
-	r.mu.RUnlock()
-
+	// ForceAttemptHTTP2 is intentionally left false (HTTP/1.1 default) because
+	// idle keep-alive probes specifically measure per-connection reuse across
+	// local HTTP CONNECT tunnels without changing framing semantics to H2 mux.
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyURL),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialMu.Lock()
 			if dialStart.IsZero() {
@@ -236,6 +352,9 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 			MinVersion: tls.VersionTLS12,
 		},
 	}
+	if proxyURL != nil && proxyURL.Scheme != "" && proxyURL.Host != "" {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
@@ -245,34 +364,38 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 
 	// Step 1: Establish keep-alive connection and capture httptrace phase timings.
 	t1 := time.Now()
-	status1, _, _, tr1, err := doTraceRequest(r.baseCtx, client, method, targetURL)
+	res1, err := doTraceRequest(pctx, client, method, targetURL)
 	dialMu.Lock()
 	ds, dd := dialStart, dialDone
 	dialMu.Unlock()
 	if !ds.IsZero() && !dd.IsZero() {
 		phases.TCPDialMS = round1(dd.Sub(ds).Seconds() * 1000)
 	}
-	if !ds.IsZero() && !tr1.tlsStart.IsZero() {
-		phases.ConnectMS = round1(tr1.tlsStart.Sub(ds).Seconds() * 1000)
-	} else if !tr1.connectStart.IsZero() && !tr1.tlsStart.IsZero() {
-		phases.ConnectMS = round1(tr1.tlsStart.Sub(tr1.connectStart).Seconds() * 1000)
+	if !ds.IsZero() && !res1.trace.tlsStart.IsZero() {
+		phases.ConnectMS = round1(res1.trace.tlsStart.Sub(ds).Seconds() * 1000)
+	} else if !res1.trace.connectStart.IsZero() && !res1.trace.tlsStart.IsZero() {
+		phases.ConnectMS = round1(res1.trace.tlsStart.Sub(res1.trace.connectStart).Seconds() * 1000)
 	}
-	if !tr1.tlsStart.IsZero() && !tr1.tlsDone.IsZero() {
-		phases.TLSMS = round1(tr1.tlsDone.Sub(tr1.tlsStart).Seconds() * 1000)
+	if !res1.trace.tlsStart.IsZero() && !res1.trace.tlsDone.IsZero() {
+		phases.TLSMS = round1(res1.trace.tlsDone.Sub(res1.trace.tlsStart).Seconds() * 1000)
 	}
-	if !tr1.firstResp.IsZero() {
-		base := tr1.wroteRequest
+	if !res1.trace.firstResp.IsZero() {
+		base := res1.trace.wroteRequest
 		if base.IsZero() {
-			base = tr1.tlsDone
+			base = res1.trace.tlsDone
 		}
 		if base.IsZero() {
 			base = t1
 		}
-		phases.FirstRespMS = round1(tr1.firstResp.Sub(base).Seconds() * 1000)
+		phases.FirstRespMS = round1(res1.trace.firstResp.Sub(base).Seconds() * 1000)
 	}
 	p.PhasesJSON = phases.marshal()
 
 	if err != nil {
+		if pctx.Err() != nil {
+			r.finish(p, "error", "", r.cancelDetail(), phases)
+			return
+		}
 		r.finish(p, "error", "", fmt.Sprintf("initial request failed: %s", redact.Text(err.Error())), phases)
 		return
 	}
@@ -286,17 +409,25 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 		}
 	}
 	p.ProxyChain = chainStr
-	p.Detail = fmt.Sprintf("connected (HTTP %d, rtt=%dms), waiting silently %ds", status1, rtt1, p.WaitSeconds)
-	_ = r.store.UpdateIdleProbe(r.baseCtx, p)
+
+	// Short-circuit immediately if the origin sent Connection: close; waiting
+	// for the silent window would waste time and misreport a dropped tunnel.
+	if res1.respClose {
+		r.finish(p, "error", chainStr, fmt.Sprintf("server sent Connection: close on initial request (HTTP %d, proto=%s, rtt=%dms); keep-alive probe skipped", res1.status, res1.proto, rtt1), phases)
+		return
+	}
+
+	p.Detail = fmt.Sprintf("connected (HTTP %d, rtt=%dms), waiting silently %ds", res1.status, rtt1, p.WaitSeconds)
+	_ = r.store.UpdateIdleProbe(pctx, p)
 
 	// Step 2: Silent idle wait.
 	waitStart := time.Now()
 	timer := time.NewTimer(time.Duration(p.WaitSeconds) * time.Second)
 	defer timer.Stop()
 	select {
-	case <-r.baseCtx.Done():
+	case <-pctx.Done():
 		phases.SilentElapsedS = round1(time.Since(waitStart).Seconds())
-		r.finish(p, "error", chainStr, "probe cancelled by daemon shutdown", phases)
+		r.finish(p, "error", chainStr, r.cancelDetail(), phases)
 		return
 	case <-timer.C:
 	}
@@ -304,18 +435,29 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 
 	// Step 3: Probe connection reuse on the exact same transport.
 	t2 := time.Now()
-	status2, reused, idleDur, _, err := doTraceRequest(r.baseCtx, client, method, targetURL)
+	res2, err := doTraceRequest(pctx, client, method, targetURL)
 	rtt2 := time.Since(t2).Milliseconds()
 	if err != nil {
+		if pctx.Err() != nil {
+			r.finish(p, "error", chainStr, r.cancelDetail(), phases)
+			return
+		}
 		r.finish(p, "dropped", chainStr, fmt.Sprintf("post-idle request failed after %ds: %s", p.WaitSeconds, redact.Text(err.Error())), phases)
 		return
 	}
 
-	if reused {
-		r.finish(p, "survived", chainStr, fmt.Sprintf("reused=true, idle=%.1fs, HTTP %d, rtt=%dms", idleDur.Seconds(), status2, rtt2), phases)
+	if res2.reused {
+		r.finish(p, "survived", chainStr, fmt.Sprintf("reused=true, idle=%.1fs, HTTP %d, rtt=%dms", res2.idleTime.Seconds(), res2.status, rtt2), phases)
 		return
 	}
-	r.finish(p, "dropped", chainStr, fmt.Sprintf("connection closed during %ds idle wait (reused=false), new conn HTTP %d, rtt=%dms", p.WaitSeconds, status2, rtt2), phases)
+	r.finish(p, "dropped", chainStr, fmt.Sprintf("connection closed during %ds idle wait (reused=false), new conn HTTP %d, rtt=%dms", p.WaitSeconds, res2.status, rtt2), phases)
+}
+
+func (r *Runner) cancelDetail() string {
+	if r.isClosed() || r.baseCtx.Err() != nil {
+		return "probe cancelled by daemon shutdown"
+	}
+	return "probe cancelled"
 }
 
 func (r *Runner) finish(p store.IdleProbe, status, chain, detail string, phases Phases) {
@@ -344,7 +486,16 @@ type traceTimes struct {
 	firstResp    time.Time
 }
 
-func doTraceRequest(ctx context.Context, client *http.Client, method, targetURL string) (int, bool, time.Duration, traceTimes, error) {
+type traceResult struct {
+	status    int
+	reused    bool
+	idleTime  time.Duration
+	respClose bool
+	proto     string
+	trace     traceTimes
+}
+
+func doTraceRequest(ctx context.Context, client *http.Client, method, targetURL string) (traceResult, error) {
 	var reused bool
 	var idleTime time.Duration
 	var tt traceTimes
@@ -405,7 +556,7 @@ func doTraceRequest(ctx context.Context, client *http.Client, method, targetURL 
 
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, targetURL, nil)
 	if err != nil {
-		return 0, false, 0, traceTimes{}, err
+		return traceResult{}, err
 	}
 	req.Header.Set("User-Agent", "starline-idle-probe/0.2")
 	resp, err := client.Do(req)
@@ -415,11 +566,18 @@ func doTraceRequest(ctx context.Context, client *http.Client, method, targetURL 
 	it := idleTime
 	mu.Unlock()
 	if err != nil {
-		return 0, r, it, snap, err
+		return traceResult{reused: r, idleTime: it, trace: snap}, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	return resp.StatusCode, r, it, snap, nil
+	return traceResult{
+		status:    resp.StatusCode,
+		reused:    r,
+		idleTime:  it,
+		respClose: resp.Close,
+		proto:     resp.Proto,
+		trace:     snap,
+	}, nil
 }
 
 // ComputePhases builds a Phases struct from captured trace timestamps (exported for unit tests).

@@ -4,9 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"starline/internal/netguard"
@@ -18,24 +25,35 @@ const (
 	DefaultMaxBodyBytes int64 = 10 << 20
 	// DefaultUserAgent is a generic Clash-compatible client User-Agent.
 	DefaultUserAgent = "clash.meta/1.19 starline/1.0"
+
+	defaultMaxRetries     = 2
+	defaultRetryBaseDelay = 250 * time.Millisecond
 )
 
 // FetchResult holds the result of a remote subscription HTTP fetch.
 type FetchResult struct {
-	Body        []byte    `json:"-"`
-	ETag        string    `json:"etag,omitempty"`
-	NotModified bool      `json:"not_modified"`
-	StatusCode  int       `json:"status_code"`
-	Userinfo    Userinfo  `json:"userinfo"`
-	ContentType string    `json:"content_type,omitempty"`
-	FetchedAt   time.Time `json:"fetched_at"`
+	Body         []byte    `json:"-"`
+	ETag         string    `json:"etag,omitempty"`
+	LastModified string    `json:"last_modified,omitempty"`
+	NotModified  bool      `json:"not_modified"`
+	StatusCode   int       `json:"status_code"`
+	Userinfo     Userinfo  `json:"userinfo"`
+	ContentType  string    `json:"content_type,omitempty"`
+	FetchedAt    time.Time `json:"fetched_at"`
 }
 
 // Fetcher downloads remote subscriptions via netguard's SSRF-safe HTTP client.
 type Fetcher struct {
-	client       *http.Client
-	maxBodyBytes int64
-	defaultUA    string
+	opts           netguard.Options
+	client         *http.Client
+	maxBodyBytes   int64
+	maxRetries     int
+	retryBaseDelay time.Duration
+
+	mu               sync.RWMutex
+	defaultUA        string
+	fallbackProxyURL string
+	fallbackClient   *http.Client
 }
 
 // NewFetcher constructs a Fetcher backed by netguard.NewSafeHTTPClient with
@@ -45,9 +63,12 @@ func NewFetcher(opts netguard.Options, maxBodyBytes int64) *Fetcher {
 		maxBodyBytes = DefaultMaxBodyBytes
 	}
 	return &Fetcher{
-		client:       netguard.NewSafeHTTPClient(opts),
-		maxBodyBytes: maxBodyBytes,
-		defaultUA:    DefaultUserAgent,
+		opts:           opts,
+		client:         netguard.NewSafeHTTPClient(opts),
+		maxBodyBytes:   maxBodyBytes,
+		maxRetries:     defaultMaxRetries,
+		retryBaseDelay: defaultRetryBaseDelay,
+		defaultUA:      DefaultUserAgent,
 	}
 }
 
@@ -55,8 +76,149 @@ func NewFetcher(opts netguard.Options, maxBodyBytes int64) *Fetcher {
 // call does not provide a per-profile User-Agent.
 func (f *Fetcher) SetDefaultUserAgent(ua string) {
 	if s := strings.TrimSpace(ua); s != "" {
+		f.mu.Lock()
 		f.defaultUA = s
+		f.mu.Unlock()
 	}
+}
+
+func (f *Fetcher) getDefaultUserAgent() string {
+	f.mu.RLock()
+	ua := f.defaultUA
+	f.mu.RUnlock()
+	return ua
+}
+
+// SetFallbackProxyURL configures an optional explicit loopback proxy URL used
+// only when a direct subscription fetch fails with a network error (never on
+// SSRF blocks, HTTP 4xx/5xx, or context cancellation). Environment proxy vars
+// are never honored. Passing an empty string clears the fallback proxy.
+// Only http, https, and socks5 URLs targeting localhost or a loopback IP are accepted.
+func (f *Fetcher) SetFallbackProxyURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		f.mu.Lock()
+		f.fallbackProxyURL = ""
+		f.fallbackClient = nil
+		f.mu.Unlock()
+		return nil
+	}
+
+	u, err := validateLoopbackProxyURL(raw)
+	if err != nil {
+		return err
+	}
+
+	timeout := f.opts.Timeout
+	if timeout <= 0 {
+		timeout = netguard.DefaultTimeout
+	}
+	maxRedirects := f.opts.MaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = netguard.DefaultMaxRedirects
+	}
+	allowLoopback := f.opts.AllowLoopbackForTest
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = http.ProxyURL(u)
+	base.DialContext = (&net.Dialer{
+		Timeout:   netguard.DefaultPerIPDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: base,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			if err := validateFallbackTargetURL(req.URL, allowLoopback); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			return nil
+		},
+	}
+
+	f.mu.Lock()
+	f.fallbackProxyURL = u.String()
+	f.fallbackClient = client
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fetcher) getFallbackClient() *http.Client {
+	f.mu.RLock()
+	c := f.fallbackClient
+	f.mu.RUnlock()
+	return c
+}
+
+func validateLoopbackProxyURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("fallback proxy URL is invalid")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" {
+		return nil, fmt.Errorf("disallowed fallback proxy scheme %q (only http/https/socks5 allowed)", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, errors.New("fallback proxy URL is missing host")
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("fallback proxy URL has invalid port")
+		}
+	} else if scheme == "socks5" {
+		return nil, errors.New("socks5 fallback proxy URL must specify a port")
+	}
+
+	if !isLoopbackHost(host) {
+		return nil, errors.New("fallback proxy URL must target loopback address (localhost, 127.0.0.0/8, or ::1)")
+	}
+	return u, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().WithZone("").IsLoopback()
+}
+
+func validateFallbackTargetURL(u *url.URL, allowLoopback bool) error {
+	if u == nil {
+		return fmt.Errorf("%w: empty URL", netguard.ErrBlocked)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: disallowed URL scheme %q", netguard.ErrBlocked, u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("%w: URL is missing host", netguard.ErrBlocked)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip := net.IP(addr.Unmap().WithZone("").AsSlice())
+		if netguard.IsBlockedIP(ip, allowLoopback) {
+			return fmt.Errorf("%w: IP address %s", netguard.ErrBlocked, addr.Unmap().String())
+		}
+		return nil
+	}
+	if !allowLoopback {
+		lower := strings.ToLower(strings.TrimSuffix(host, "."))
+		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
+			return fmt.Errorf("%w: local host %q", netguard.ErrBlocked, host)
+		}
+	}
+	return nil
 }
 
 // sanitizeFetchErr redacts any secret query strings, subscription paths, userinfo,
@@ -80,9 +242,105 @@ func sanitizeFetchErr(rawURL string, err error) string {
 	return redact.Text(msg)
 }
 
+func isRetryableStatus(code int) bool {
+	return code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func isRetryableErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, netguard.ErrBlocked) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "forcibly closed") ||
+		strings.Contains(lower, "unexpected eof")
+}
+
+func isNetworkFallbackEligible(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, netguard.ErrBlocked) {
+		return false
+	}
+	if strings.Contains(err.Error(), "stopped after") {
+		return false
+	}
+	return true
+}
+
+func jitteredRetryDelay(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := base * time.Duration(1<<uint(attempt-1))
+	// Apply ±25% jitter.
+	factor := 0.75 + rand.Float64()*0.5
+	return time.Duration(float64(d) * factor)
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (f *Fetcher) buildRequest(ctx context.Context, rawURL, etag, lastModified, userAgent string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	ua := strings.TrimSpace(userAgent)
+	if ua == "" {
+		ua = f.getDefaultUserAgent()
+	}
+	req.Header.Set("User-Agent", ua)
+	if etag = strings.TrimSpace(etag); etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	if lastModified = strings.TrimSpace(lastModified); lastModified != "" {
+		req.Header.Set("If-Modified-Since", lastModified)
+	}
+	return req, nil
+}
+
 // Fetch downloads a remote subscription with optional ETag conditional GET,
 // User-Agent selection, body size cap, and redacted error reporting.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL, etag, userAgent string) (FetchResult, error) {
+	return f.FetchConditional(ctx, rawURL, etag, "", userAgent)
+}
+
+// FetchConditional downloads a remote subscription with optional ETag
+// (If-None-Match) and Last-Modified (If-Modified-Since) conditional GET headers,
+// jittered retries on transient errors, optional loopback proxy fallback on
+// direct network failures, body size cap, and redacted error reporting.
+func (f *Fetcher) FetchConditional(ctx context.Context, rawURL, etag, lastModified, userAgent string) (FetchResult, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return FetchResult{}, errors.New("subscription URL is empty")
@@ -98,70 +356,110 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL, etag, userAgent string) (Fe
 	if parsed.Hostname() == "" {
 		return FetchResult{}, errors.New("subscription URL is missing host")
 	}
+	etag = strings.TrimSpace(etag)
+	lastModified = strings.TrimSpace(lastModified)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return FetchResult{}, fmt.Errorf("build subscription request: %s", sanitizeFetchErr(rawURL, err))
-	}
-	ua := strings.TrimSpace(userAgent)
-	if ua == "" {
-		ua = f.defaultUA
-	}
-	req.Header.Set("User-Agent", ua)
-	if etag = strings.TrimSpace(etag); etag != "" {
-		req.Header.Set("If-None-Match", etag)
+	var lastErr error
+	for attempt := 0; attempt <= f.maxRetries; attempt++ {
+		if attempt > 0 {
+			if err := waitRetry(ctx, jitteredRetryDelay(f.retryBaseDelay, attempt)); err != nil {
+				return FetchResult{}, fmt.Errorf("fetch subscription from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, err))
+			}
+		}
+
+		req, err := f.buildRequest(ctx, rawURL, etag, lastModified, userAgent)
+		if err != nil {
+			return FetchResult{}, fmt.Errorf("build subscription request: %s", sanitizeFetchErr(rawURL, err))
+		}
+
+		resp, err := f.client.Do(req)
+		if err != nil {
+			lastErr = err
+			if isRetryableErr(ctx, err) && attempt < f.maxRetries {
+				continue
+			}
+			break
+		}
+
+		if isRetryableStatus(resp.StatusCode) && attempt < f.maxRetries {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			continue
+		}
+
+		return f.handleResponse(resp, parsed, rawURL, etag, lastModified)
 	}
 
-	resp, err := f.client.Do(req)
-	if err != nil {
-		return FetchResult{}, fmt.Errorf("fetch subscription from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, err))
+	if fbClient := f.getFallbackClient(); fbClient != nil && isNetworkFallbackEligible(ctx, lastErr) {
+		if err := validateFallbackTargetURL(parsed, f.opts.AllowLoopbackForTest); err == nil {
+			req, reqErr := f.buildRequest(ctx, rawURL, etag, lastModified, userAgent)
+			if reqErr == nil {
+				resp, fbErr := fbClient.Do(req)
+				if fbErr == nil {
+					return f.handleResponse(resp, parsed, rawURL, etag, lastModified)
+				}
+				return FetchResult{}, fmt.Errorf("fetch subscription from %s (fallback proxy failed): %s", parsed.Host, sanitizeFetchErr(rawURL, fbErr))
+			}
+		}
 	}
+
+	return FetchResult{}, fmt.Errorf("fetch subscription from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, lastErr))
+}
+
+func (f *Fetcher) handleResponse(resp *http.Response, parsed *url.URL, rawURL, reqETag, reqLastModified string) (FetchResult, error) {
 	defer resp.Body.Close()
 
 	now := time.Now().UTC()
 	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
-	if respETag == "" {
-		respETag = etag
-	}
+	respLM := strings.TrimSpace(resp.Header.Get("Last-Modified"))
 	ui := ParseUserinfo(resp.Header.Get("Subscription-Userinfo"))
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode == http.StatusNotModified {
+		if respETag == "" {
+			respETag = reqETag
+		}
+		if respLM == "" {
+			respLM = reqLastModified
+		}
 		return FetchResult{
-			ETag:        respETag,
-			NotModified: true,
-			StatusCode:  resp.StatusCode,
-			Userinfo:    ui,
-			ContentType: contentType,
-			FetchedAt:   now,
+			ETag:         respETag,
+			LastModified: respLM,
+			NotModified:  true,
+			StatusCode:   resp.StatusCode,
+			Userinfo:     ui,
+			ContentType:  contentType,
+			FetchedAt:    now,
 		}, nil
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return FetchResult{
-			StatusCode:  resp.StatusCode,
-			ETag:        respETag,
-			Userinfo:    ui,
-			ContentType: contentType,
-			FetchedAt:   now,
+			StatusCode:   resp.StatusCode,
+			ETag:         respETag,
+			LastModified: respLM,
+			Userinfo:     ui,
+			ContentType:  contentType,
+			FetchedAt:    now,
 		}, fmt.Errorf("fetch subscription from %s returned HTTP %d", parsed.Host, resp.StatusCode)
 	}
 
 	body, err := netguard.ReadLimited(resp.Body, f.maxBodyBytes)
 	if err != nil {
 		return FetchResult{
-			StatusCode:  resp.StatusCode,
-			FetchedAt:   now,
+			StatusCode: resp.StatusCode,
+			FetchedAt:  now,
 		}, fmt.Errorf("read subscription body from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, err))
 	}
 
 	return FetchResult{
-		Body:        body,
-		ETag:        respETag,
-		NotModified: false,
-		StatusCode:  resp.StatusCode,
-		Userinfo:    ui,
-		ContentType: contentType,
-		FetchedAt:   now,
+		Body:         body,
+		ETag:         respETag,
+		LastModified: respLM,
+		NotModified:  false,
+		StatusCode:   resp.StatusCode,
+		Userinfo:     ui,
+		ContentType:  contentType,
+		FetchedAt:    now,
 	}, nil
 }

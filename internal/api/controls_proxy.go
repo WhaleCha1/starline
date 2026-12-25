@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"starline/internal/mihomo"
@@ -24,6 +25,7 @@ const (
 	teardownCloseTimeout    = 650 * time.Millisecond
 	teardownPassTimeout     = 1500 * time.Millisecond
 	teardownFollowUpDelay   = 80 * time.Millisecond
+	bulkCloseOverallTimeout = 5 * time.Second
 )
 
 type frozenConnEvidence struct {
@@ -797,10 +799,41 @@ func (s *Server) handleCloseConnectionsBulk(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	closed := 0
-	for _, m := range matched {
-		if err := mc.CloseConnection(ctx, m.ID); err == nil {
-			closed++
+	if len(matched) > 0 {
+		overallCtx, overallCancel := context.WithTimeout(ctx, bulkCloseOverallTimeout)
+		defer overallCancel()
+
+		workers := teardownMaxWorkers
+		if len(matched) < workers {
+			workers = len(matched)
 		}
+		jobs := make(chan string, len(matched))
+		for _, m := range matched {
+			jobs <- m.ID
+		}
+		close(jobs)
+
+		var closedCount atomic.Int64
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for id := range jobs {
+					if overallCtx.Err() != nil {
+						return
+					}
+					cctx, cancel := context.WithTimeout(overallCtx, teardownCloseTimeout)
+					err := mc.CloseConnection(cctx, id)
+					cancel()
+					if err == nil {
+						closedCount.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		closed = int(closedCount.Load())
 	}
 	resp := CloseConnectionsResponse{
 		MatchedCount: len(matched),

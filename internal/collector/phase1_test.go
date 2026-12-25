@@ -432,3 +432,122 @@ func TestActivityRingRecordConnTickDedupAndOverflow(t *testing.T) {
 		t.Fatalf("expected 0 allocs in steady-state recordConnTick for typical chain, got %.2f", allocs)
 	}
 }
+
+func TestProxyPollerLeafThrottlingAndPrune(t *testing.T) {
+	poller := NewProxyPoller(nil, nil, 60*time.Second)
+	t0 := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	makeSnap := func(leafAlive bool, leafDelay int, includeTemp bool) map[string]mihomo.ProxyInfo {
+		m := map[string]mihomo.ProxyInfo{
+			"AI-Group": {
+				Name:    "AI-Group",
+				Type:    "Selector",
+				Now:     "Leaf-1",
+				Alive:   true,
+				History: []mihomo.DelayHistory{{Delay: 80}},
+			},
+			"Leaf-1": {
+				Name:    "Leaf-1",
+				Type:    "Shadowsocks",
+				Alive:   leafAlive,
+				History: []mihomo.DelayHistory{{Delay: leafDelay}},
+			},
+		}
+		if includeTemp {
+			m["Temp-Group"] = mihomo.ProxyInfo{
+				Name:    "Temp-Group",
+				Type:    "Selector",
+				Now:     "Leaf-Temp",
+				Alive:   true,
+				History: []mihomo.DelayHistory{{Delay: 50}},
+			}
+			m["Leaf-Temp"] = mihomo.ProxyInfo{
+				Name:    "Leaf-Temp",
+				Type:    "Vmess",
+				Alive:   true,
+				History: []mihomo.DelayHistory{{Delay: 50}},
+			}
+		}
+		return m
+	}
+
+	countByName := func(recs []store.ProxyHealthRecord) map[string]int {
+		out := make(map[string]int, len(recs))
+		for _, r := range recs {
+			out[r.NodeName]++
+		}
+		return out
+	}
+
+	// Poll 1 (t0): initial baseline -> group + both leaves recorded.
+	recs, _ := poller.ingestProxies(makeSnap(true, 100, true), t0, t0)
+	cnt := countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 || cnt["Temp-Group"] != 1 || cnt["Leaf-Temp"] != 1 {
+		t.Fatalf("t0 expected all entries recorded, got %+v", cnt)
+	}
+	poller.recordExpectedSwitchAt("Temp-Group", "Leaf-Temp", t0)
+
+	// Poll 2 (+60s): small drift (+10ms < 15ms) -> AI-Group recorded, Leaf-1 skipped.
+	// Temp-Group & Leaf-Temp removed -> pruned from internal maps!
+	t1 := t0.Add(60 * time.Second)
+	recs, _ = poller.ingestProxies(makeSnap(true, 110, false), t1, t1)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
+		t.Fatalf("t1 expected AI-Group=1 Leaf-1=0, got %+v", cnt)
+	}
+	if _, ok := poller.lastNow["Temp-Group"]; ok {
+		t.Fatalf("expected deleted Temp-Group pruned from lastNow")
+	}
+	if _, ok := poller.lastExpectedAt["Temp-Group"]; ok {
+		t.Fatalf("expected deleted Temp-Group pruned from lastExpectedAt")
+	}
+	if _, ok := poller.lastHealthState["Leaf-Temp"]; ok {
+		t.Fatalf("expected deleted Leaf-Temp pruned from lastHealthState")
+	}
+
+	// Poll 3 (+120s): +14ms from baseline 100 -> still skipped (no baseline creep!).
+	t2 := t0.Add(120 * time.Second)
+	recs, _ = poller.ingestProxies(makeSnap(true, 114, false), t2, t2)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
+		t.Fatalf("t2 expected AI-Group=1 Leaf-1=0, got %+v", cnt)
+	}
+
+	// Poll 4 (+180s): +15ms from baseline 100 -> MUST record Leaf-1 and reset baseline to (115, t3).
+	t3 := t0.Add(180 * time.Second)
+	recs, _ = poller.ingestProxies(makeSnap(true, 115, false), t3, t3)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t3 expected AI-Group=1 Leaf-1=1 (delay >=15ms), got %+v", cnt)
+	}
+
+	// Poll 5 (+240s): alive flips true -> false -> MUST record immediately.
+	t4 := t0.Add(240 * time.Second)
+	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t4, t4)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t4 expected AI-Group=1 Leaf-1=1 (alive change), got %+v", cnt)
+	}
+
+	// Poll 6 (+4m59s after t4): unchanged -> skipped.
+	t5 := t4.Add(5*time.Minute - time.Second)
+	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t5, t5)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
+		t.Fatalf("t5 expected AI-Group=1 Leaf-1=0 (before 5m heartbeat), got %+v", cnt)
+	}
+
+	// Poll 7 (+5m00s after t4): unchanged -> 5m heartbeat MUST record Leaf-1.
+	t6 := t4.Add(5 * time.Minute)
+	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t6, t6)
+	cnt = countByName(recs)
+	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t6 expected AI-Group=1 Leaf-1=1 (5m heartbeat), got %+v", cnt)
+	}
+
+	// SetClient clears lastHealthState as well.
+	poller.SetClient(&mihomo.Client{})
+	if len(poller.lastHealthState) != 0 {
+		t.Fatalf("expected lastHealthState cleared on SetClient, got %+v", poller.lastHealthState)
+	}
+}

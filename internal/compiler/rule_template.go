@@ -12,7 +12,9 @@ import (
 const (
 	defaultURLTestURL       = "https://www.gstatic.com/generate_204"
 	defaultURLTestInterval  = 300
+	regionURLTestInterval   = 600
 	defaultURLTestTolerance = 50
+	nonHKURLTestTolerance   = 120
 )
 
 type regionPoolDef struct {
@@ -47,7 +49,7 @@ func isBuiltinProxyName(name string) bool {
 	}
 }
 
-func makeURLTestGroup(name string, members []string) map[string]any {
+func makeURLTestGroup(name string, members []string, interval int, tolerance int) map[string]any {
 	list := make([]any, len(members))
 	for i, m := range members {
 		list[i] = m
@@ -56,8 +58,8 @@ func makeURLTestGroup(name string, members []string) map[string]any {
 		"name":      name,
 		"type":      "url-test",
 		"url":       defaultURLTestURL,
-		"interval":  defaultURLTestInterval,
-		"tolerance": defaultURLTestTolerance,
+		"interval":  interval,
+		"tolerance": tolerance,
 		"lazy":      false,
 		"proxies":   list,
 	}
@@ -95,17 +97,57 @@ func dedupStrings(items []string) []string {
 
 func defaultSafeDNS() map[string]any {
 	return map[string]any{
-		"enable":             true,
-		"enhanced-mode":      "fake-ip",
-		"fake-ip-range":      "198.18.0.1/16",
+		"enable":        true,
+		"enhanced-mode": "fake-ip",
+		"fake-ip-range": "198.18.0.1/16",
+		"fake-ip-filter": []any{
+			"+.lan",
+			"+.local",
+			"localhost.ptlogin2.qq.com",
+			"+.msftconnecttest.com",
+			"+.msftncsi.com",
+			"time.*.com",
+			"ntp.*.com",
+			"+.pool.ntp.org",
+			"stun.*.*",
+			"stun.*.*.*",
+		},
 		"default-nameserver": []any{"223.5.5.5", "119.29.29.29"},
 		"nameserver":         []any{"https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"},
 		"proxy-server-nameserver": []any{
 			"https://223.5.5.5/dns-query",
 			"https://1.12.12.12/dns-query",
 		},
-		"fallback": []any{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+		"direct-nameserver": []any{
+			"https://223.5.5.5/dns-query",
+			"https://1.12.12.12/dns-query",
+		},
+		"nameserver-policy": map[string]any{
+			"+.lan":   "system",
+			"+.local": "system",
+		},
 	}
+}
+
+func stripDanglingDNSBinding(ns string, validGroups map[string]struct{}, validProxies map[string]struct{}) (cleaned string, danglingGrp string, changed bool) {
+	idx := strings.LastIndex(ns, "#")
+	if idx < 0 || idx+1 >= len(ns) {
+		return ns, "", false
+	}
+	grp := strings.TrimSpace(ns[idx+1:])
+	if amp := strings.Index(grp, "&"); amp >= 0 {
+		grp = strings.TrimSpace(grp[:amp])
+	}
+	if grp == "" || isBuiltinProxyName(grp) {
+		return ns, "", false
+	}
+	if _, okG := validGroups[grp]; okG {
+		return ns, "", false
+	}
+	if _, okP := validProxies[grp]; okP {
+		return ns, "", false
+	}
+	return strings.TrimSpace(ns[:idx]), grp, true
 }
 
 func ensureSafeDNS(doc map[string]any, validGroups map[string]struct{}, validProxies map[string]struct{}) []string {
@@ -121,44 +163,124 @@ func ensureSafeDNS(doc map[string]any, validGroups map[string]struct{}, validPro
 	}
 
 	var warns []string
-	cleaned := make([]any, 0, len(nameservers))
-	changed := false
-	for _, ns := range nameservers {
-		idx := strings.LastIndex(ns, "#")
-		if idx < 0 || idx+1 >= len(ns) {
-			cleaned = append(cleaned, ns)
+	anyChanged := false
+
+	for _, key := range dnsUpstreamListKeys {
+		items := asStringSlice(dnsMap[key])
+		if len(items) == 0 {
 			continue
 		}
-		grp := strings.TrimSpace(ns[idx+1:])
-		if amp := strings.Index(grp, "&"); amp >= 0 {
-			grp = strings.TrimSpace(grp[:amp])
+		cleaned := make([]any, 0, len(items))
+		keyChanged := false
+		for _, ns := range items {
+			stripped, grp, changed := stripDanglingDNSBinding(ns, validGroups, validProxies)
+			if !changed {
+				cleaned = append(cleaned, ns)
+				continue
+			}
+			if stripped != "" {
+				cleaned = append(cleaned, stripped)
+			}
+			keyChanged = true
+			warns = append(warns, fmt.Sprintf("removed dangling DNS group binding #%s in dns.%s under starline_standard template", grp, key))
 		}
-		if grp == "" || isBuiltinProxyName(grp) {
-			cleaned = append(cleaned, ns)
-			continue
+		if keyChanged {
+			anyChanged = true
+			if key == "nameserver" && len(cleaned) == 0 {
+				doc["dns"] = defaultSafeDNS()
+				return warns
+			}
+			if len(cleaned) == 0 {
+				delete(dnsMap, key)
+			} else {
+				dnsMap[key] = cleaned
+			}
 		}
-		if _, okG := validGroups[grp]; okG {
-			cleaned = append(cleaned, ns)
-			continue
-		}
-		if _, okP := validProxies[grp]; okP {
-			cleaned = append(cleaned, ns)
-			continue
-		}
-		stripped := strings.TrimSpace(ns[:idx])
-		if stripped != "" {
-			cleaned = append(cleaned, stripped)
-		}
-		changed = true
-		warns = append(warns, fmt.Sprintf("removed dangling DNS group binding #%s under starline_standard template", grp))
 	}
-	if changed {
-		if len(cleaned) == 0 {
-			doc["dns"] = defaultSafeDNS()
-		} else {
-			dnsMap["nameserver"] = cleaned
-			doc["dns"] = dnsMap
+
+	if policyMap, ok := asStringMap(dnsMap["nameserver-policy"]); ok {
+		keys := sortedMapKeys(policyMap)
+		policyChanged := false
+		for _, k := range keys {
+			rawVal := policyMap[k]
+			switch val := rawVal.(type) {
+			case string:
+				stripped, grp, changed := stripDanglingDNSBinding(val, validGroups, validProxies)
+				if !changed {
+					continue
+				}
+				policyChanged = true
+				warns = append(warns, fmt.Sprintf("removed dangling DNS group binding #%s in dns.nameserver-policy[%s] under starline_standard template", grp, k))
+				if stripped == "" {
+					delete(policyMap, k)
+				} else {
+					policyMap[k] = stripped
+				}
+			case []any:
+				cleaned := make([]any, 0, len(val))
+				valChanged := false
+				for _, elem := range val {
+					s, isStr := elem.(string)
+					if !isStr {
+						cleaned = append(cleaned, elem)
+						continue
+					}
+					stripped, grp, changed := stripDanglingDNSBinding(s, validGroups, validProxies)
+					if !changed {
+						cleaned = append(cleaned, s)
+						continue
+					}
+					valChanged = true
+					warns = append(warns, fmt.Sprintf("removed dangling DNS group binding #%s in dns.nameserver-policy[%s] under starline_standard template", grp, k))
+					if stripped != "" {
+						cleaned = append(cleaned, stripped)
+					}
+				}
+				if valChanged {
+					policyChanged = true
+					if len(cleaned) == 0 {
+						delete(policyMap, k)
+					} else {
+						policyMap[k] = cleaned
+					}
+				}
+			case []string:
+				cleaned := make([]any, 0, len(val))
+				valChanged := false
+				for _, s := range val {
+					stripped, grp, changed := stripDanglingDNSBinding(s, validGroups, validProxies)
+					if !changed {
+						cleaned = append(cleaned, s)
+						continue
+					}
+					valChanged = true
+					warns = append(warns, fmt.Sprintf("removed dangling DNS group binding #%s in dns.nameserver-policy[%s] under starline_standard template", grp, k))
+					if stripped != "" {
+						cleaned = append(cleaned, stripped)
+					}
+				}
+				if valChanged {
+					policyChanged = true
+					if len(cleaned) == 0 {
+						delete(policyMap, k)
+					} else {
+						policyMap[k] = cleaned
+					}
+				}
+			}
 		}
+		if policyChanged {
+			anyChanged = true
+			if len(policyMap) == 0 {
+				delete(dnsMap, "nameserver-policy")
+			} else {
+				dnsMap["nameserver-policy"] = policyMap
+			}
+		}
+	}
+
+	if anyChanged {
+		doc["dns"] = dnsMap
 	}
 	return warns
 }
@@ -363,18 +485,21 @@ func applyStarlineStandardTemplate(doc map[string]any, patch TypedPatch) (int, [
 	addGroup(makeSelectGroup(rulesets.GroupFallback, fallbackMembers))
 
 	// Auto selection groups (only created when non-empty).
+	// Keep lazy: false on all url-test groups; use a longer interval on secondary
+	// region pools to curb probe amplification and a higher tolerance on GroupNonHKAuto
+	// to reduce cross-region IP flapping on long-lived AI streams.
 	if len(usableNames) > 0 {
-		addGroup(makeURLTestGroup(rulesets.GroupAuto, usableNames))
+		addGroup(makeURLTestGroup(rulesets.GroupAuto, usableNames, defaultURLTestInterval, defaultURLTestTolerance))
 	}
 	if hasNonHKAuto {
-		addGroup(makeURLTestGroup(rulesets.GroupNonHKAuto, nonHKNames))
+		addGroup(makeURLTestGroup(rulesets.GroupNonHKAuto, nonHKNames, defaultURLTestInterval, nonHKURLTestTolerance))
 	}
 	for _, def := range canonicalRegionPools {
 		members := byBucket[def.bucket]
 		if len(members) == 0 {
 			continue
 		}
-		addGroup(makeURLTestGroup(def.name, members))
+		addGroup(makeURLTestGroup(def.name, members, regionURLTestInterval, defaultURLTestTolerance))
 	}
 
 	doc["proxy-groups"] = groups

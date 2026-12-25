@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"starline/internal/kernel"
@@ -102,6 +103,7 @@ func (s *Server) handleKernelStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshCollectorsFromKernel(ctx context.Context) {
+	s.invalidateLiveTargets()
 	if s.kernel == nil {
 		return
 	}
@@ -120,12 +122,22 @@ func (s *Server) refreshCollectorsFromKernel(ctx context.Context) {
 	}
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	var wg sync.WaitGroup
 	if s.tracker != nil {
-		s.tracker.PollOnce(pctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.tracker.PollOnce(pctx)
+		}()
 	}
 	if s.proxies != nil {
-		s.proxies.PollOnce(pctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.proxies.PollOnce(pctx)
+		}()
 	}
+	wg.Wait()
 }
 
 // POST /api/kernel/stop

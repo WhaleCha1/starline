@@ -13,6 +13,12 @@ import (
 	"starline/internal/store"
 )
 
+type healthState struct {
+	alive      bool
+	delayMS    int
+	recordedAt time.Time
+}
+
 // ProxyPoller snapshots Mihomo /proxies health metrics every interval and detects
 // policy group `now` switches into proxy_switches.
 type ProxyPoller struct {
@@ -21,24 +27,30 @@ type ProxyPoller struct {
 	interval time.Duration
 	logs     *logging.Manager
 
-	mu             sync.RWMutex
-	lastNow        map[string]string
-	lastExpectedAt map[string]time.Time
-	latest         map[string]mihomo.ProxyInfo
+	mu              sync.RWMutex
+	lastNow         map[string]string
+	lastExpectedAt  map[string]time.Time
+	lastHealthState map[string]healthState
+	latest          map[string]mihomo.ProxyInfo
 }
 
 func NewProxyPoller(client *mihomo.Client, st *store.Store, interval time.Duration) *ProxyPoller {
 	return &ProxyPoller{
-		client:         client,
-		store:          st,
-		interval:       interval,
-		lastNow:        make(map[string]string),
-		lastExpectedAt: make(map[string]time.Time),
-		latest:         make(map[string]mihomo.ProxyInfo),
+		client:          client,
+		store:           st,
+		interval:        interval,
+		lastNow:         make(map[string]string),
+		lastExpectedAt:  make(map[string]time.Time),
+		lastHealthState: make(map[string]healthState),
+		latest:          make(map[string]mihomo.ProxyInfo),
 	}
 }
 
-const expectedSwitchTTL = 10 * time.Second
+const (
+	expectedSwitchTTL   = 10 * time.Second
+	leafHealthHeartbeat = 5 * time.Minute
+	leafDelayThreshold  = 15
+)
 
 // SetClient updates the Mihomo API client atomically (safe for dynamic managed kernel starts).
 func (p *ProxyPoller) SetClient(c *mihomo.Client) {
@@ -49,6 +61,7 @@ func (p *ProxyPoller) SetClient(c *mihomo.Client) {
 		p.latest = make(map[string]mihomo.ProxyInfo)
 		p.lastNow = make(map[string]string)
 		p.lastExpectedAt = make(map[string]time.Time)
+		p.lastHealthState = make(map[string]healthState)
 	}
 	p.mu.Unlock()
 }
@@ -124,8 +137,10 @@ func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
 	records, switches := p.ingestProxies(proxies, startedAt, now)
 
 	if p.store != nil {
-		if err := p.store.InsertProxyHealthBatch(ctx, records); err != nil {
-			p.emitLog("error", fmt.Sprintf("store.InsertProxyHealthBatch failed: %v", err), "")
+		if len(records) > 0 {
+			if err := p.store.InsertProxyHealthBatch(ctx, records); err != nil {
+				p.emitLog("error", fmt.Sprintf("store.InsertProxyHealthBatch failed: %v", err), "")
+			}
 		}
 		if len(switches) > 0 {
 			if err := p.store.InsertProxySwitchesBatch(ctx, switches); err != nil {
@@ -147,7 +162,8 @@ func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollSta
 
 	p.mu.Lock()
 	for name, info := range proxies {
-		if mihomo.IsGroupType(info.Type) {
+		isGroup := mihomo.IsGroupType(info.Type)
+		if isGroup {
 			expAt, hasExp := p.lastExpectedAt[name]
 			if hasExp && now.Sub(expAt) > expectedSwitchTTL {
 				delete(p.lastExpectedAt, name)
@@ -177,7 +193,7 @@ func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollSta
 		}
 
 		delay := latestDelay(mihomo.EffectiveHistory(proxies, name))
-		if mihomo.IsGroupType(info.Type) || len(info.History) > 0 {
+		if isGroup {
 			records = append(records, store.ProxyHealthRecord{
 				TS:        now,
 				GroupName: name,
@@ -186,6 +202,41 @@ func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollSta
 				Alive:     info.Alive,
 				DelayMS:   delay,
 			})
+		} else if len(info.History) > 0 {
+			prev, seen := p.lastHealthState[name]
+			if !seen ||
+				prev.alive != info.Alive ||
+				absInt(delay-prev.delayMS) >= leafDelayThreshold ||
+				now.Sub(prev.recordedAt) >= leafHealthHeartbeat {
+				records = append(records, store.ProxyHealthRecord{
+					TS:        now,
+					GroupName: name,
+					NodeName:  name,
+					ProxyType: info.Type,
+					Alive:     info.Alive,
+					DelayMS:   delay,
+				})
+				p.lastHealthState[name] = healthState{
+					alive:      info.Alive,
+					delayMS:    delay,
+					recordedAt: now,
+				}
+			}
+		}
+	}
+	for name := range p.lastNow {
+		if info, ok := proxies[name]; !ok || !mihomo.IsGroupType(info.Type) {
+			delete(p.lastNow, name)
+		}
+	}
+	for name := range p.lastExpectedAt {
+		if info, ok := proxies[name]; !ok || !mihomo.IsGroupType(info.Type) {
+			delete(p.lastExpectedAt, name)
+		}
+	}
+	for name := range p.lastHealthState {
+		if _, ok := proxies[name]; !ok {
+			delete(p.lastHealthState, name)
 		}
 	}
 	p.latest = proxies
@@ -225,4 +276,11 @@ func latestDelay(hist []mihomo.DelayHistory) int {
 		}
 	}
 	return 0
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

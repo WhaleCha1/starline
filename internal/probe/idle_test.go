@@ -3,11 +3,17 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"starline/internal/store"
 )
 
 func TestComputePhases(t *testing.T) {
@@ -104,4 +110,177 @@ func TestRunnerSetProxyURLConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func waitForProbeStatus(t *testing.T, st *store.Store, id int64, timeout time.Duration) store.IdleProbe {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		probes, err := st.ListIdleProbes(context.Background(), 20)
+		if err != nil {
+			t.Fatalf("ListIdleProbes: %v", err)
+		}
+		for _, p := range probes {
+			if p.ID == id && p.Status != "running" {
+				return p
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for probe #%d to reach terminal status", id)
+	return store.IdleProbe{}
+}
+
+func TestRunnerShortCircuitsOnConnectionClose(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	st := openTestStore(t)
+	r, err := NewRunner(context.Background(), "", st, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer r.Stop()
+	r.dialTargetURL = func(string) string { return srv.URL + "/generate_204" }
+
+	started := time.Now()
+	p, err := r.Start(context.Background(), 30, "example.com")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	got := waitForProbeStatus(t, st, p.ID, 3*time.Second)
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("expected immediate short-circuit, took %v", elapsed)
+	}
+	if got.Status != "error" {
+		t.Fatalf("status = %q, want error (not dropped)", got.Status)
+	}
+	if !strings.Contains(got.Detail, "Connection: close") {
+		t.Fatalf("detail %q missing Connection: close", got.Detail)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("expected 1 request, got %d", n)
+	}
+}
+
+func TestRunnerConcurrencyCapAndCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	st := openTestStore(t)
+	r, err := NewRunner(context.Background(), "", st, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer r.Stop()
+	r.dialTargetURL = func(string) string { return srv.URL + "/generate_204" }
+
+	var ids []int64
+	for i := 0; i < MaxConcurrentProbes; i++ {
+		p, err := r.Start(context.Background(), 60, "example.com")
+		if err != nil {
+			t.Fatalf("Start #%d failed: %v", i+1, err)
+		}
+		ids = append(ids, p.ID)
+	}
+
+	if _, err := r.Start(context.Background(), 60, "example.com"); !errors.Is(err, ErrTooManyProbes) {
+		t.Fatalf("expected ErrTooManyProbes, got %v", err)
+	}
+
+	// Cancelling one active probe frees a slot for a new probe.
+	if !r.Cancel(ids[0]) {
+		t.Fatalf("Cancel(%d) returned false", ids[0])
+	}
+	got := waitForProbeStatus(t, st, ids[0], 3*time.Second)
+	if got.Status != "error" {
+		t.Fatalf("cancelled probe status = %q, want error", got.Status)
+	}
+
+	var p5 store.IdleProbe
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p5, err = r.Start(context.Background(), 60, "example.com")
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrTooManyProbes) || time.Now().After(deadline) {
+			t.Fatalf("expected freed slot after Cancel, got %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if p5.ID == 0 {
+		t.Fatal("expected non-zero probe ID for replacement probe")
+	}
+}
+
+func TestRunnerStopDrainsActiveProbes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	st := openTestStore(t)
+	r, err := NewRunner(context.Background(), "", st, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	r.dialTargetURL = func(string) string { return srv.URL + "/generate_204" }
+
+	p1, err := r.Start(context.Background(), 60, "example.com")
+	if err != nil {
+		t.Fatalf("Start p1: %v", err)
+	}
+	p2, err := r.Start(context.Background(), 60, "example.com")
+	if err != nil {
+		t.Fatalf("Start p2: %v", err)
+	}
+
+	// Give probes a moment to reach Step 2 silent wait.
+	time.Sleep(80 * time.Millisecond)
+
+	stopStart := time.Now()
+	r.Stop()
+	// Idempotent second Stop.
+	r.Stop()
+	if elapsed := time.Since(stopStart); elapsed > 3*time.Second {
+		t.Fatalf("Stop took too long: %v", elapsed)
+	}
+
+	// Both probes must already have persisted terminal status when Stop returns.
+	probes, err := st.ListIdleProbes(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("ListIdleProbes: %v", err)
+	}
+	seen := map[int64]string{}
+	for _, p := range probes {
+		seen[p.ID] = p.Status
+	}
+	for _, id := range []int64{p1.ID, p2.ID} {
+		if status := seen[id]; status != "error" {
+			t.Fatalf("probe #%d status after Stop = %q, want error", id, status)
+		}
+	}
+
+	if _, err := r.Start(context.Background(), 60, "example.com"); !errors.Is(err, ErrRunnerStopped) {
+		t.Fatalf("expected ErrRunnerStopped after Stop, got %v", err)
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	"gopkg.in/yaml.v3"
 
 	"starline/internal/config"
 	"starline/internal/mihomo"
@@ -283,7 +284,8 @@ func (c *Checker) runCheck(ctx context.Context) CheckResult {
 			})
 			errParts = append(errParts, "failed to load policy metadata")
 		} else {
-			invs := EvaluateInvariants(meta, c.cfg.Profile.Isolation)
+			extraDNS, _ := loadExtraDNSUpstreams(c.cfg.RepoConfigPath)
+			invs := EvaluateInvariantsWithDNS(meta, extraDNS, c.cfg.Profile.Isolation)
 			res.Invariants = append(res.Invariants, invs...)
 			for _, inv := range invs {
 				switch inv.Status {
@@ -321,6 +323,13 @@ func (c *Checker) runCheck(ctx context.Context) CheckResult {
 // EvaluateInvariants evaluates universal Clash/Mihomo graph invariants and any
 // declarative profile.Isolation rules on whitelist PolicyMeta.
 func EvaluateInvariants(meta config.PolicyMeta, isoRules []config.IsolationRule) []InvariantResult {
+	return EvaluateInvariantsWithDNS(meta, nil, isoRules)
+}
+
+// EvaluateInvariantsWithDNS evaluates universal Clash/Mihomo graph invariants
+// across PolicyMeta.DNSNameserver and any additional DNS upstream entries
+// (fallback, proxy-server-nameserver, direct-nameserver, nameserver-policy).
+func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []string, isoRules []config.IsolationRule) []InvariantResult {
 	groups := make(map[string]config.ProxyGroupMeta, len(meta.ProxyGroups))
 	for _, g := range meta.ProxyGroups {
 		groups[g.Name] = g
@@ -332,8 +341,11 @@ func EvaluateInvariants(meta config.PolicyMeta, isoRules []config.IsolationRule)
 
 	out := make([]InvariantResult, 0, 3+len(isoRules))
 
-	// Collect DNS-bound group names from `dns.nameserver` `#<group>` suffixes.
-	dnsBound := extractDNSBoundGroups(meta.DNSNameserver)
+	// Collect DNS-bound group names from all DNS upstream `#<group>` suffixes.
+	allDNS := make([]string, 0, len(meta.DNSNameserver)+len(extraDNSUpstreams))
+	allDNS = append(allDNS, meta.DNSNameserver...)
+	allDNS = append(allDNS, extraDNSUpstreams...)
+	dnsBound := extractDNSBoundGroups(allDNS)
 
 	// Collect dialer-proxy target group names structurally.
 	dialerTargets := make(map[string]struct{})
@@ -347,37 +359,35 @@ func EvaluateInvariants(meta config.PolicyMeta, isoRules []config.IsolationRule)
 	// 1. Universal DNS anti-loop check: detect cycles and dialer-proxy dependencies from DNS-bound groups.
 	dnsStatus := "pass"
 	dnsMsg := "所有 DNS 绑定策略组均无环路且不依赖 dialer-proxy 代理"
-	if len(meta.DNSNameserver) == 0 {
+	var issues []string
+	for _, grp := range dnsBound {
+		if isBuiltinTarget(grp) {
+			continue
+		}
+		if _, ok := groups[grp]; !ok {
+			if n, isNode := nodes[grp]; isNode {
+				if strings.TrimSpace(n.DialerProxy) != "" {
+					issues = append(issues, fmt.Sprintf("%s 依赖 dialer-proxy %s", grp, n.DialerProxy))
+				}
+				continue
+			}
+			issues = append(issues, fmt.Sprintf("DNS 绑定组不存在: %s", grp))
+			continue
+		}
+		if cycle := detectCycleFrom(grp, groups, nodes); cycle != "" {
+			issues = append(issues, "存在环路: "+cycle)
+			continue
+		}
+		if dep := findDialerProxyDep(grp, groups, nodes); dep != "" {
+			issues = append(issues, fmt.Sprintf("%s 依赖 dialer-proxy 代理 (%s)", grp, dep))
+		}
+	}
+	if len(issues) > 0 {
+		dnsStatus = "fail"
+		dnsMsg = strings.Join(issues, "; ")
+	} else if len(meta.DNSNameserver) == 0 {
 		dnsStatus = "warn"
 		dnsMsg = "未配置 dns.nameserver"
-	} else {
-		var issues []string
-		for _, grp := range dnsBound {
-			if isBuiltinTarget(grp) {
-				continue
-			}
-			if _, ok := groups[grp]; !ok {
-				if n, isNode := nodes[grp]; isNode {
-					if strings.TrimSpace(n.DialerProxy) != "" {
-						issues = append(issues, fmt.Sprintf("%s 依赖 dialer-proxy %s", grp, n.DialerProxy))
-					}
-					continue
-				}
-				issues = append(issues, fmt.Sprintf("DNS 绑定组不存在: %s", grp))
-				continue
-			}
-			if cycle := detectCycleFrom(grp, groups, nodes); cycle != "" {
-				issues = append(issues, "存在环路: "+cycle)
-				continue
-			}
-			if dep := findDialerProxyDep(grp, groups, nodes); dep != "" {
-				issues = append(issues, fmt.Sprintf("%s 依赖 dialer-proxy 代理 (%s)", grp, dep))
-			}
-		}
-		if len(issues) > 0 {
-			dnsStatus = "fail"
-			dnsMsg = strings.Join(issues, "; ")
-		}
 	}
 	out = append(out, InvariantResult{
 		ID:      "dns_no_loop",
@@ -583,6 +593,60 @@ func checkForbiddenProviders(root string, groups map[string]config.ProxyGroupMet
 	return hits
 }
 
+func loadExtraDNSUpstreams(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		DNS struct {
+			Nameserver            []string       `yaml:"nameserver"`
+			Fallback              []string       `yaml:"fallback"`
+			ProxyServerNameserver []string       `yaml:"proxy-server-nameserver"`
+			DirectNameserver      []string       `yaml:"direct-nameserver"`
+			NameserverPolicy      map[string]any `yaml:"nameserver-policy"`
+		} `yaml:"dns"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	var out []string
+	out = append(out, raw.DNS.Nameserver...)
+	out = append(out, raw.DNS.Fallback...)
+	out = append(out, raw.DNS.ProxyServerNameserver...)
+	out = append(out, raw.DNS.DirectNameserver...)
+	if len(raw.DNS.NameserverPolicy) > 0 {
+		keys := make([]string, 0, len(raw.DNS.NameserverPolicy))
+		for k := range raw.DNS.NameserverPolicy {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			switch val := raw.DNS.NameserverPolicy[k].(type) {
+			case string:
+				if s := strings.TrimSpace(val); s != "" {
+					out = append(out, s)
+				}
+			case []any:
+				for _, elem := range val {
+					if s, ok := elem.(string); ok {
+						if trimmed := strings.TrimSpace(s); trimmed != "" {
+							out = append(out, trimmed)
+						}
+					}
+				}
+			case []string:
+				for _, s := range val {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
 func extractDNSBoundGroups(nameservers []string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -668,7 +732,12 @@ func findDialerProxyDep(start string, groups map[string]config.ProxyGroupMeta, n
 }
 
 func isAutoGroupType(t string) bool {
-	return strings.EqualFold(t, "url-test") || strings.EqualFold(t, "fallback")
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "url-test", "fallback", "load-balance":
+		return true
+	default:
+		return false
+	}
 }
 
 func isBuiltinTarget(name string) bool {

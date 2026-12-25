@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,7 +11,10 @@ import (
 	"starline/internal/redact"
 )
 
-const MaxSystemLogRows = 50000
+const (
+	MaxSystemLogRows         = 50000
+	retentionDeleteBatchSize = 2000
+)
 
 // ControlAuditRecord logs every mutating control action (including dry_run).
 type ControlAuditRecord struct {
@@ -218,7 +223,7 @@ WHERE %s
 ORDER BY ts DESC, id DESC
 LIMIT ?`, strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +366,7 @@ WHERE %s
 ORDER BY id DESC
 LIMIT ?`, strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +433,7 @@ func (s *Store) QueryActivityBuckets(ctx context.Context, groupName string, star
 	if strings.TrimSpace(groupName) == "" {
 		groupName = "__all__"
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT bucket_ts, group_name, up_delta, down_delta, idle_ms_max, drop_count, cliff_count, dominant_tail_node
 FROM activity_buckets
 WHERE group_name = ? AND bucket_ts >= ? AND bucket_ts <= ?
@@ -451,7 +456,31 @@ ORDER BY bucket_ts ASC`, groupName, FormatTime(start), FormatTime(end))
 	return out, rows.Err()
 }
 
-// CleanupRetention enforces retention windows per PHASE1_DESIGN §7:
+func (s *Store) deleteBatched(ctx context.Context, table, whereClause string, args ...any) (int64, error) {
+	query := fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT ?)`, table, table, whereClause)
+	batchArgs := make([]any, 0, len(args)+1)
+	batchArgs = append(batchArgs, args...)
+	batchArgs = append(batchArgs, retentionDeleteBatchSize)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		res, err := s.db.ExecContext(ctx, query, batchArgs...)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n == 0 || n < int64(retentionDeleteBatchSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
+// CleanupRetention enforces retention windows per PHASE1_DESIGN §7 using bounded
+// batched deletes to avoid long write locks:
 // conn_sessions/activity_buckets/agy_events: 30d; proxy_health: 14d;
 // system_logs: 7d and 50k rows max; control_audit/idle_probes: 90d.
 func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionReport, error) {
@@ -459,14 +488,6 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 		now = time.Now().UTC()
 	}
 	var rep RetentionReport
-	exec := func(query string, args ...any) (int64, error) {
-		res, err := s.db.ExecContext(ctx, query, args...)
-		if err != nil {
-			return 0, err
-		}
-		n, _ := res.RowsAffected()
-		return n, nil
-	}
 
 	d30 := FormatTime(now.AddDate(0, 0, -RetentionSessionsDays))
 	d14 := FormatTime(now.AddDate(0, 0, -RetentionHealthDays))
@@ -474,36 +495,41 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 	d90 := FormatTime(now.AddDate(0, 0, -RetentionAuditDays))
 
 	var err error
-	if rep.ConnSessions, err = exec(`DELETE FROM conn_sessions WHERE close_ts < ?`, d30); err != nil {
+	if rep.ConnSessions, err = s.deleteBatched(ctx, "conn_sessions", "close_ts < ?", d30); err != nil {
 		return rep, err
 	}
-	if rep.ActivityBuckets, err = exec(`DELETE FROM activity_buckets WHERE bucket_ts < ?`, d30); err != nil {
+	if rep.ActivityBuckets, err = s.deleteBatched(ctx, "activity_buckets", "bucket_ts < ?", d30); err != nil {
 		return rep, err
 	}
-	if rep.AgyEvents, err = exec(`DELETE FROM agy_events WHERE ts < ?`, d30); err != nil {
+	if rep.AgyEvents, err = s.deleteBatched(ctx, "agy_events", "ts < ?", d30); err != nil {
 		return rep, err
 	}
-	if rep.ProxyHealth, err = exec(`DELETE FROM proxy_health WHERE ts < ?`, d14); err != nil {
+	if rep.ProxyHealth, err = s.deleteBatched(ctx, "proxy_health", "ts < ?", d14); err != nil {
 		return rep, err
 	}
-	nAge, err := exec(`DELETE FROM system_logs WHERE ts < ?`, d7)
+	nAge, err := s.deleteBatched(ctx, "system_logs", "ts < ?", d7)
 	if err != nil {
 		return rep, err
 	}
-	nCap, err := exec(`
-DELETE FROM system_logs
-WHERE id NOT IN (
-	SELECT id FROM system_logs ORDER BY id DESC LIMIT ?
-)`, MaxSystemLogRows)
-	if err != nil {
-		return rep, err
-	}
-	rep.SystemLogs = nAge + nCap
+	rep.SystemLogs = nAge
 
-	if rep.ControlAudit, err = exec(`DELETE FROM control_audit WHERE ts < ?`, d90); err != nil {
+	var cutoffID int64
+	capErr := s.db.QueryRowContext(ctx, `SELECT id FROM system_logs ORDER BY id DESC LIMIT 1 OFFSET ?`, MaxSystemLogRows).Scan(&cutoffID)
+	if capErr != nil && !errors.Is(capErr, sql.ErrNoRows) {
+		return rep, capErr
+	}
+	if capErr == nil {
+		nCap, err := s.deleteBatched(ctx, "system_logs", "id <= ?", cutoffID)
+		if err != nil {
+			return rep, err
+		}
+		rep.SystemLogs += nCap
+	}
+
+	if rep.ControlAudit, err = s.deleteBatched(ctx, "control_audit", "ts < ?", d90); err != nil {
 		return rep, err
 	}
-	if rep.IdleProbes, err = exec(`DELETE FROM idle_probes WHERE started_at < ?`, d90); err != nil {
+	if rep.IdleProbes, err = s.deleteBatched(ctx, "idle_probes", "started_at < ?", d90); err != nil {
 		return rep, err
 	}
 	return rep, nil

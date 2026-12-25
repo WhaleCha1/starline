@@ -100,4 +100,66 @@ func TestWatcherDefaultDebounce(t *testing.T) {
 	if w.debounce != DefaultDebounce {
 		t.Fatalf("expected DefaultDebounce %v, got %v", DefaultDebounce, w.debounce)
 	}
+	if w.maxWait != DefaultMaxWait {
+		t.Fatalf("expected DefaultMaxWait %v, got %v", DefaultMaxWait, w.maxWait)
+	}
+}
+
+func TestWatcherMaxWaitPreventsStarvation(t *testing.T) {
+	var calls atomic.Int32
+	fired := make(chan time.Time, 8)
+
+	debounce := 80 * time.Millisecond
+	maxWait := 200 * time.Millisecond
+	w := NewWithMaxWait(debounce, maxWait, func() {
+		calls.Add(1)
+		select {
+		case fired <- time.Now():
+		default:
+		}
+	})
+	if err := w.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop()
+
+	stopSend := make(chan struct{})
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			w.Trigger()
+			select {
+			case <-stopSend:
+				return
+			case <-ticker.C:
+			}
+			if time.Since(start) > 600*time.Millisecond {
+				return
+			}
+		}
+	}()
+
+	select {
+	case fireAt := <-fired:
+		close(stopSend)
+		elapsed := fireAt.Sub(start)
+		if elapsed > maxWait+150*time.Millisecond {
+			t.Fatalf("continuous events starved callback for %v (maxWait=%v)", elapsed, maxWait)
+		}
+		if elapsed < debounce {
+			t.Fatalf("callback fired too early: %v (debounce=%v)", elapsed, debounce)
+		}
+	case <-time.After(800 * time.Millisecond):
+		close(stopSend)
+		t.Fatal("timed out waiting for maxWait-capped callback during continuous events")
+	}
+
+	if got := calls.Load(); got < 1 {
+		t.Fatalf("expected at least 1 callback within maxWait, got %d", got)
+	}
+	<-done
 }

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"starline/internal/assets"
@@ -157,6 +158,10 @@ type Server struct {
 	liveTargetsMu  sync.Mutex
 	liveTargets    map[string]bool
 	liveTargetsExp time.Time
+
+	profileMetaMu    sync.Mutex
+	profileMetaCache map[string]profileMetaCacheEntry
+	globalRulesRev   atomic.Uint64
 
 	quickProbeOverrides map[string]string // test-only URL overrides for whitelisted presets
 }
@@ -837,7 +842,52 @@ func (s *Server) handleReliability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ReliabilityResponse{Nodes: out})
 }
 
-const maxProxyChainHops = 16
+const (
+	maxProxyChainHops        = 16
+	maxNodeLabelCacheEntries = 2048
+)
+
+type nodeLabelCacheKey struct {
+	rawName string
+	rawType string
+}
+
+var (
+	nodeLabelCacheMu sync.Mutex
+	nodeLabelCache   = make(map[nodeLabelCacheKey]nodes.ParsedNode, 256)
+)
+
+func parseNodeLabelCached(rawName, rawType string) nodes.ParsedNode {
+	key := nodeLabelCacheKey{rawName: rawName, rawType: rawType}
+	nodeLabelCacheMu.Lock()
+	if cached, ok := nodeLabelCache[key]; ok {
+		nodeLabelCacheMu.Unlock()
+		return cached
+	}
+	nodeLabelCacheMu.Unlock()
+
+	parsed := nodes.ParseNodeLabel(rawName, rawType)
+
+	nodeLabelCacheMu.Lock()
+	if len(nodeLabelCache) >= maxNodeLabelCacheEntries {
+		clear(nodeLabelCache)
+	}
+	nodeLabelCache[key] = parsed
+	nodeLabelCacheMu.Unlock()
+	return parsed
+}
+
+func nodeLabelCacheLen() int {
+	nodeLabelCacheMu.Lock()
+	defer nodeLabelCacheMu.Unlock()
+	return len(nodeLabelCache)
+}
+
+func resetNodeLabelCache() {
+	nodeLabelCacheMu.Lock()
+	clear(nodeLabelCache)
+	nodeLabelCacheMu.Unlock()
+}
 
 func latestPositiveHistoryDelay(history []mihomo.DelayHistory) int {
 	for i := len(history) - 1; i >= 0; i-- {
@@ -906,7 +956,7 @@ func resolveProxyChainHops(
 			if !ok {
 				alive = true
 			}
-			parsed := nodes.ParseNodeLabel(cur, nodeType)
+			parsed := parseNodeLabelCached(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
 				Name:        cur,
 				Type:        nodeType,
@@ -929,7 +979,7 @@ func resolveProxyChainHops(
 			if delay == 0 {
 				delay = latestDelayFromProxy(proxyMap, cur)
 			}
-			parsed := nodes.ParseNodeLabel(cur, nodeType)
+			parsed := parseNodeLabelCached(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
 				Name:        cur,
 				Type:        nodeType,
@@ -953,7 +1003,7 @@ func resolveProxyChainHops(
 			dp = strings.TrimSpace(nm.DialerProxy)
 		}
 		if dp != "" {
-			parsed := nodes.ParseNodeLabel(cur, nodeType)
+			parsed := parseNodeLabelCached(cur, nodeType)
 			hops = append(hops, ProxyChainHopDTO{
 				Name:        cur,
 				Type:        nodeType,
@@ -973,7 +1023,7 @@ func resolveProxyChainHops(
 			continue
 		}
 
-		parsed := nodes.ParseNodeLabel(cur, nodeType)
+		parsed := parseNodeLabelCached(cur, nodeType)
 		hops = append(hops, ProxyChainHopDTO{
 			Name:        cur,
 			Type:        nodeType,
@@ -1048,7 +1098,7 @@ func buildProxyMemberMeta(
 		if delay == 0 && isGroup {
 			delay = latestDelayFromProxy(proxyMap, member)
 		}
-		parsed := nodes.ParseNodeLabel(member, mType)
+		parsed := parseNodeLabelCached(member, mType)
 		meta[member] = ProxyMemberMetaDTO{
 			Type:        mType,
 			DelayMS:     delay,
@@ -1073,6 +1123,11 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	names := s.sortedGroupNamesWithGraph(proxyMap, groupMetaMap, &graph, false)
 	det := s.effectiveDetection(r.Context()).Effective
 
+	var batchHist map[string][]store.DelayPoint
+	if s.store != nil && len(names) > 0 {
+		batchHist, _ = s.store.QueryProxyHistoryBatch(r.Context(), names, 60)
+	}
+
 	groups := make([]ProxyGroupDTO, 0, len(names))
 	for _, name := range names {
 		info := proxyMap[name]
@@ -1080,7 +1135,7 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		if all == nil {
 			all = []string{}
 		}
-		hist := s.mergedProxyHistory(r.Context(), proxyMap, name)
+		hist := mergeProxyHistory(proxyMap, name, batchHist[name])
 		delay := 0
 		for i := len(hist) - 1; i >= 0; i-- {
 			if hist[i].Delay > 0 {
@@ -1123,11 +1178,10 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ProxiesResponse{Groups: groups})
 }
 
-func (s *Server) mergedProxyHistory(ctx context.Context, proxyMap map[string]mihomo.ProxyInfo, name string) []ProxyHistoryPoint {
-	seen := make(map[string]int)
+func mergeProxyHistory(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist []store.DelayPoint) []ProxyHistoryPoint {
+	seen := make(map[string]int, len(dbHist))
 	points := make([]ProxyHistoryPoint, 0)
 
-	dbHist, _ := s.store.QueryProxyHistory(ctx, name, 60)
 	for _, dp := range dbHist {
 		if dp.Delay <= 0 {
 			continue

@@ -41,6 +41,14 @@ type ProfileRecord struct {
 	UpdatedAt         time.Time
 }
 
+// ProfileSummary carries profile metadata without loading encrypted URL or YAML BLOBs.
+type ProfileSummary struct {
+	ProfileRecord
+	HasURL     bool
+	HasContent bool
+	URLHost    string // optional empty, API computes if needed or caches
+}
+
 // ProfileOverrideRecord stores declarative override settings for one profile.
 type ProfileOverrideRecord struct {
 	ProfileID  string
@@ -162,7 +170,7 @@ func scanProfileRow(scan func(dest ...any) error) (ProfileRecord, error) {
 
 // ListProfiles returns all stored profiles ordered with active profile first.
 func (s *Store) ListProfiles(ctx context.Context) ([]ProfileRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT id, name, kind, url_enc, user_agent, update_interval_min,
        etag, last_updated_at, last_error,
        upload_bytes, download_bytes, total_bytes, expire_at,
@@ -185,9 +193,75 @@ ORDER BY active DESC, updated_at DESC, name ASC, id ASC`)
 	return out, rows.Err()
 }
 
+// ListProfileSummaries returns all stored profiles ordered identically to ListProfiles
+// without fetching the url_enc or content_yaml_enc BLOB columns.
+func (s *Store) ListProfileSummaries(ctx context.Context) ([]ProfileSummary, error) {
+	rows, err := s.reader().QueryContext(ctx, `
+SELECT id, name, kind,
+       CASE WHEN url_enc IS NOT NULL AND length(url_enc) > 0 THEN 1 ELSE 0 END,
+       user_agent, update_interval_min,
+       etag, last_updated_at, last_error,
+       upload_bytes, download_bytes, total_bytes, expire_at,
+       active,
+       CASE WHEN content_yaml_enc IS NOT NULL AND length(content_yaml_enc) > 0 THEN 1 ELSE 0 END,
+       warnings_json, created_at, updated_at
+FROM profiles
+ORDER BY active DESC, updated_at DESC, name ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ProfileSummary, 0)
+	for rows.Next() {
+		var ps ProfileSummary
+		var lastUpd, expireStr, warningsJSON, createdStr, updatedStr string
+		var activeInt, hasURLInt, hasContentInt int
+		if err := rows.Scan(
+			&ps.ID, &ps.Name, &ps.Kind, &hasURLInt, &ps.UserAgent, &ps.UpdateIntervalMin,
+			&ps.ETag, &lastUpd, &ps.LastError,
+			&ps.UploadBytes, &ps.DownloadBytes, &ps.TotalBytes, &expireStr,
+			&activeInt, &hasContentInt, &warningsJSON, &createdStr, &updatedStr,
+		); err != nil {
+			return nil, err
+		}
+		ps.Active = activeInt != 0
+		ps.HasURL = hasURLInt != 0
+		ps.HasContent = hasContentInt != 0
+		if lastUpd != "" {
+			ps.LastUpdatedAt, _ = ParseTime(lastUpd)
+		}
+		if expireStr != "" {
+			ps.ExpireAt, _ = ParseTime(expireStr)
+		}
+		if createdStr != "" {
+			ps.CreatedAt, _ = ParseTime(createdStr)
+		}
+		if updatedStr != "" {
+			ps.UpdatedAt, _ = ParseTime(updatedStr)
+		}
+		ps.Warnings = unmarshalWarningsJSON(warningsJSON)
+		out = append(out, ps)
+	}
+	return out, rows.Err()
+}
+
+// GetActiveProfileID returns the ID of the active profile, or "", nil if none is active.
+func (s *Store) GetActiveProfileID(ctx context.Context) (string, error) {
+	var id string
+	err := s.reader().QueryRowContext(ctx, `SELECT id FROM profiles WHERE active = 1 LIMIT 1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 // GetProfile fetches a single profile by ID, returning sql.ErrNoRows if absent.
 func (s *Store) GetProfile(ctx context.Context, id string) (ProfileRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 SELECT id, name, kind, url_enc, user_agent, update_interval_min,
        etag, last_updated_at, last_error,
        upload_bytes, download_bytes, total_bytes, expire_at,
@@ -295,7 +369,7 @@ func (s *Store) SetActiveProfile(ctx context.Context, id string) error {
 func (s *Store) GetProfileOverride(ctx context.Context, profileID string) (ProfileOverrideRecord, error) {
 	var o ProfileOverrideRecord
 	var updStr string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT profile_id, preset, patch_json, custom_yaml, updated_at
 FROM profile_overrides
 WHERE profile_id = ?`, strings.TrimSpace(profileID)).Scan(
@@ -341,7 +415,7 @@ ON CONFLICT(profile_id) DO UPDATE SET
 
 // GetAppState retrieves a key/value entry from app_state.
 func (s *Store) GetAppState(ctx context.Context, key string) (value string, found bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT value FROM app_state WHERE key = ?`, strings.TrimSpace(key)).Scan(&value)
+	err = s.reader().QueryRowContext(ctx, `SELECT value FROM app_state WHERE key = ?`, strings.TrimSpace(key)).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}

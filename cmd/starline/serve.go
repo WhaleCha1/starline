@@ -238,7 +238,11 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	if err != nil {
 		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "sqlite open failed", err)
 	}
-	defer func() { _ = st.Close() }()
+	var closeStoreOnce sync.Once
+	closeStore := func() {
+		closeStoreOnce.Do(func() { _ = st.Close() })
+	}
+	defer closeStore()
 
 	logMgr.AttachStore(st)
 
@@ -279,6 +283,29 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var wg sync.WaitGroup
+	var bgMu sync.Mutex
+	var bgClosed bool
+	spawnBG := func(fn func()) bool {
+		bgMu.Lock()
+		if bgClosed {
+			bgMu.Unlock()
+			return false
+		}
+		wg.Add(1)
+		bgMu.Unlock()
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+		return true
+	}
+	startBG := func(fn func(context.Context)) {
+		spawnBG(func() {
+			fn(ctx)
+		})
+	}
+
 	var tracker *collector.ConnTracker
 	var proxyPoller *collector.ProxyPoller
 	var checker *cfgcheck.Checker
@@ -300,7 +327,9 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		mihomoLogsMu.Unlock()
 
 		ls := collector.NewLogStream(mc, logMgr, cfg.LogLevel)
-		go ls.Run(lctx)
+		spawnBG(func() {
+			ls.Run(lctx)
+		})
 	}
 
 	syncRuntimeClient := func(mc *mihomo.Client) {
@@ -316,7 +345,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		}
 		if mc != nil {
 			startMihomoLogStream(mc)
-			go func() {
+			spawnBG(func() {
 				pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
 				defer pcancel()
 				if tracker != nil {
@@ -325,7 +354,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 				if proxyPoller != nil {
 					proxyPoller.PollOnce(pctx)
 				}
-			}()
+			})
 			return
 		}
 		mihomoLogsMu.Lock()
@@ -354,6 +383,20 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	})
 	kernelMgr := kernelRT.manager
 	serviceAvailable := kernelRT.serviceAvailable
+
+	var exitCleanupOnce sync.Once
+	runExitCleanup := func(timeout time.Duration) {
+		exitCleanupOnce.Do(func() {
+			safeDisableSysProxy()
+			if kernelMgr.Capabilities().ManageLifecycle {
+				kctx, kcancel := context.WithTimeout(context.Background(), timeout)
+				if err := kernelMgr.Stop(kctx); err != nil {
+					logMgr.Warn("system", fmt.Sprintf("managed kernel stop on exit warning: %v", err))
+				}
+				kcancel()
+			}
+		})
+	}
 	svcMgr := svcmgr.NewManager(svcmgr.WithDataDir(dataDir))
 	autostartMgr := autostart.NewDefault()
 	exePath, _ := os.Executable()
@@ -378,27 +421,13 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "probe runner init failed", err)
 	}
 	probeRunner.SetLogger(logMgr)
+	defer probeRunner.Stop()
 
 	checker = cfgcheck.NewChecker(cfg, kernelMgr.Client())
 
 	var currentMode atomic.Value
 	currentMode.Store("rule")
-	if mc := kernelMgr.Client(); mc != nil {
-		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		if rc, err := mc.GetConfigs(cctx); err == nil && rc.Mode != "" {
-			currentMode.Store(strings.ToLower(rc.Mode))
-		}
-		cancel()
-	}
 
-	var wg sync.WaitGroup
-	startBG := func(fn func(context.Context)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fn(ctx)
-		}()
-	}
 	// Both collectors are nil-client safe and receive live clients dynamically via OnStateChange.
 	startBG(tracker.Run)
 	startBG(proxyPoller.Run)
@@ -424,9 +453,11 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 			proxyPoller.PollOnce(rctx)
 		}
 	})
+	netWatcherStarted := false
 	if err := netWatcher.Start(); err != nil {
 		logMgr.Warn("system", fmt.Sprintf("network change watcher disabled: %v", err))
 	} else {
+		netWatcherStarted = true
 		defer netWatcher.Stop()
 	}
 
@@ -534,6 +565,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		},
 	})
 	httpSrv := api.NewHTTPServer(cfg.ListenAddr, srv.Handler())
+	httpSrv.MaxHeaderBytes = 1 << 20
 
 	secretState := "unset"
 	if cfg.Secret != "" {
@@ -562,11 +594,22 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		errCh <- httpSrv.Serve(ln)
 	}()
 
+	// Sync initial Mihomo routing mode asynchronously so a hung kernel never delays UI startup.
+	if mc := kernelMgr.Client(); mc != nil {
+		spawnBG(func() {
+			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			if rc, err := mc.GetConfigs(cctx); err == nil && rc.Mode != "" {
+				currentMode.Store(strings.ToLower(rc.Mode))
+			}
+		})
+	}
+
 	profileScheduler.Start(ctx)
 	defer profileScheduler.Stop()
 
 	if automationCfg.AutoStartKernel && kernelMgr.Mode() != "external" && kernelMgr.Capabilities().ManageLifecycle {
-		go func() {
+		spawnBG(func() {
 			actx, acancel := context.WithTimeout(ctx, 20*time.Second)
 			defer acancel()
 			if err := srv.AutoStartActiveProfile(actx); err != nil {
@@ -580,8 +623,12 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 				}
 				srv.ApplyStartupTakeover(actx, automationCfg)
 			}
-		}()
+		})
 	}
+
+	shouldOpen := opts.serveCfg.open || (!opts.serveCfg.noTray && !opts.serveCfg.silent)
+	var windowVisible atomic.Bool
+	windowVisible.Store(shouldOpen)
 
 	var tray *winapp.Tray
 	if !opts.serveCfg.noTray {
@@ -596,11 +643,14 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 			logMgr:              logMgr,
 			currentMode:         &currentMode,
 			safeDisableSysProxy: safeDisableSysProxy,
+			runExitCleanup:      runExitCleanup,
+			windowVisible:       windowVisible.Load,
+			setWindowVisible:    windowVisible.Store,
+			spawnBG:             spawnBG,
 			stop:                stop,
 		})
 	}
 
-	shouldOpen := opts.serveCfg.open || (!opts.serveCfg.noTray && !opts.serveCfg.silent)
 	if shouldOpen {
 		go func() {
 			if err := winapp.OpenNativeWindow(dashboardURL, dataDir); err != nil {
@@ -619,8 +669,27 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 
 	// Graceful shutdown order:
-	// httpSrv.Shutdown(5s) -> stop tray -> restore sysproxy (if owned) -> stop managed kernel
-	// -> cancel collectors/probes/logs -> wg.Wait() -> WAL TRUNCATE -> db.Close() -> logs.Close() -> releaseMutex()
+	// cancel ctx -> stop netWatcher & profileScheduler -> httpSrv.Shutdown(5s) ->
+	// CloseNativeWindow(3s) -> tray.Stop(3s) -> safeDisableSysProxy (once) ->
+	// kernelMgr.Stop(5s, once) -> probeRunner.Stop() -> wg.Wait() -> WAL TRUNCATE -> st.Close()
+	stop()
+
+	bgMu.Lock()
+	bgClosed = true
+	bgMu.Unlock()
+
+	mihomoLogsMu.Lock()
+	if mihomoLogsCancel != nil {
+		mihomoLogsCancel()
+		mihomoLogsCancel = nil
+	}
+	mihomoLogsMu.Unlock()
+
+	if netWatcherStarted {
+		netWatcher.Stop()
+	}
+	profileScheduler.Stop()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = httpSrv.Shutdown(shutdownCtx)
 	cancel()
@@ -631,24 +700,10 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		tray.Stop()
 	}
 
-	safeDisableSysProxy()
+	runExitCleanup(5 * time.Second)
 
-	if kernelMgr.Capabilities().ManageLifecycle {
-		kctx, kcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := kernelMgr.Stop(kctx); err != nil {
-			logMgr.Warn("system", fmt.Sprintf("managed kernel stop on exit warning: %v", err))
-		}
-		kcancel()
-	}
+	probeRunner.Stop()
 
-	mihomoLogsMu.Lock()
-	if mihomoLogsCancel != nil {
-		mihomoLogsCancel()
-		mihomoLogsCancel = nil
-	}
-	mihomoLogsMu.Unlock()
-
-	stop()
 	doneCh := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -659,6 +714,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		cpCtx, cpCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = st.Checkpoint(cpCtx, "TRUNCATE")
 		cpCancel()
+		closeStore()
 	case <-time.After(6 * time.Second):
 		logMgr.Warn("system", "timed out waiting for collectors to exit; skipping final WAL truncate")
 	}

@@ -212,7 +212,7 @@ func (s *Store) ListIdleProbes(ctx context.Context, limit int) ([]IdleProbe, err
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT id, started_at, finished_at, wait_seconds, target_host, proxy_chain, status, elapsed_s, detail, phases_json
 FROM idle_probes
 ORDER BY started_at DESC, id DESC
@@ -244,7 +244,7 @@ LIMIT ?`, limit)
 
 func (s *Store) HasAnyProbes(ctx context.Context) (bool, error) {
 	var exists int
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM idle_probes LIMIT 1)`).Scan(&exists)
+	err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM idle_probes LIMIT 1)`).Scan(&exists)
 	return exists != 0, err
 }
 
@@ -267,7 +267,7 @@ WHERE %s
 ORDER BY ts DESC, id DESC
 LIMIT ?`, strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +290,7 @@ func (s *Store) QueryProxySwitches(ctx context.Context, since time.Time, limit i
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT id, ts, group_name, from_node, to_node, source
 FROM proxy_switches
 WHERE ts >= ?
@@ -318,6 +318,80 @@ func (s *Store) QueryReliability(ctx context.Context, since time.Time) ([]Reliab
 	return s.QueryReliabilityRange(ctx, since, time.Time{}, "all")
 }
 
+type delayStats struct {
+	avg float64
+	p95 float64
+}
+
+func (s *Store) queryProxyDelayStats(ctx context.Context, start, end time.Time) (map[string]delayStats, error) {
+	dClauses := []string{"ts >= ?", "delay_ms > 0"}
+	dArgs := []any{FormatTime(start)}
+	if !end.IsZero() {
+		dClauses = append(dClauses, "ts <= ?")
+		dArgs = append(dArgs, FormatTime(end))
+	}
+	dQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, strings.Join(dClauses, " AND "))
+	dRows, err := s.reader().QueryContext(ctx, dQuery, dArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer dRows.Close()
+
+	delays := make(map[string][]int)
+	for dRows.Next() {
+		var node string
+		var delay int
+		if err := dRows.Scan(&node, &delay); err != nil {
+			return nil, err
+		}
+		delays[node] = append(delays[node], delay)
+	}
+	if err := dRows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]delayStats, len(delays))
+	for node, vals := range delays {
+		if len(vals) == 0 {
+			continue
+		}
+		sort.Ints(vals)
+		var sum int64
+		for _, v := range vals {
+			sum += int64(v)
+		}
+		avg := math.Round((float64(sum)/float64(len(vals)))*10) / 10
+		p95Idx := int(math.Ceil(0.95*float64(len(vals)))) - 1
+		if p95Idx < 0 {
+			p95Idx = 0
+		}
+		if p95Idx >= len(vals) {
+			p95Idx = len(vals) - 1
+		}
+		out[node] = delayStats{avg: avg, p95: float64(vals[p95Idx])}
+	}
+	return out, nil
+}
+
+func applyProxyDelayStats(byNode map[string]*ReliabilityAgg, stats map[string]delayStats, scope string) {
+	for node, st := range stats {
+		agg, ok := byNode[node]
+		if !ok {
+			if normalizeScope(scope) != "all" {
+				// Do not emit unattributed proxy_health rows for direct/proxy filtered tables.
+				continue
+			}
+			agg = &ReliabilityAgg{
+				Name:      node,
+				ChainHead: node,
+			}
+			byNode[node] = agg
+		}
+		agg.AvgDelayMS = st.avg
+		agg.P95DelayMS = st.p95
+	}
+}
+
 func (s *Store) QueryReliabilityRange(ctx context.Context, start, end time.Time, scope string) ([]ReliabilityAgg, error) {
 	sinceStr := FormatTime(start)
 	clauses := []string{"close_ts >= ?", "chain_head != ''"}
@@ -341,7 +415,7 @@ FROM conn_sessions
 WHERE %s
 GROUP BY chain_head`, sqlLongConnCond(""), sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -377,65 +451,11 @@ GROUP BY chain_head`, sqlLongConnCond(""), sqlTrueCliffCond(""), strings.Join(cl
 		return nil, err
 	}
 
-	// Collect latency samples per node_name from proxy_health.
-	dClauses := []string{"ts >= ?", "delay_ms > 0"}
-	dArgs := []any{sinceStr}
-	if !end.IsZero() {
-		dClauses = append(dClauses, "ts <= ?")
-		dArgs = append(dArgs, FormatTime(end))
-	}
-	dQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, strings.Join(dClauses, " AND "))
-	dRows, err := s.db.QueryContext(ctx, dQuery, dArgs...)
+	delayMap, err := s.queryProxyDelayStats(ctx, start, end)
 	if err != nil {
 		return nil, err
 	}
-	defer dRows.Close()
-
-	delays := make(map[string][]int)
-	for dRows.Next() {
-		var node string
-		var delay int
-		if err := dRows.Scan(&node, &delay); err != nil {
-			return nil, err
-		}
-		delays[node] = append(delays[node], delay)
-	}
-	if err := dRows.Err(); err != nil {
-		return nil, err
-	}
-
-	for node, vals := range delays {
-		if len(vals) == 0 {
-			continue
-		}
-		sort.Ints(vals)
-		var sum int64
-		for _, v := range vals {
-			sum += int64(v)
-		}
-		avg := math.Round((float64(sum)/float64(len(vals)))*10) / 10
-		p95Idx := int(math.Ceil(0.95*float64(len(vals)))) - 1
-		if p95Idx < 0 {
-			p95Idx = 0
-		}
-		if p95Idx >= len(vals) {
-			p95Idx = len(vals) - 1
-		}
-		agg, ok := byNode[node]
-		if !ok {
-			if normalizeScope(scope) != "all" {
-				// Do not emit unattributed proxy_health rows for direct/proxy filtered tables.
-				continue
-			}
-			agg = &ReliabilityAgg{
-				Name:      node,
-				ChainHead: node,
-			}
-			byNode[node] = agg
-		}
-		agg.AvgDelayMS = avg
-		agg.P95DelayMS = float64(vals[p95Idx])
-	}
+	applyProxyDelayStats(byNode, delayMap, scope)
 
 	out := make([]ReliabilityAgg, 0, len(byNode))
 	for _, agg := range byNode {
@@ -454,11 +474,11 @@ func (s *Store) QueryProxyHistory(ctx context.Context, nodeName string, limit in
 	if limit <= 0 || limit > 200 {
 		limit = 60
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT ts, delay_ms
 FROM proxy_health
 WHERE node_name = ? AND delay_ms > 0
-ORDER BY ts DESC
+ORDER BY ts DESC, id DESC
 LIMIT ?`, nodeName, limit)
 	if err != nil {
 		return nil, err
@@ -483,6 +503,65 @@ LIMIT ?`, nodeName, limit)
 	return tmp, nil
 }
 
+// QueryProxyHistoryBatch fetches recent delay history for multiple nodes in a single SQL query.
+// Results per node are ordered chronologically (ascending), matching QueryProxyHistory.
+func (s *Store) QueryProxyHistoryBatch(ctx context.Context, nodeNames []string, limitPerNode int) (map[string][]DelayPoint, error) {
+	if limitPerNode <= 0 || limitPerNode > 200 {
+		limitPerNode = 60
+	}
+	unique := make([]string, 0, len(nodeNames))
+	seen := make(map[string]struct{}, len(nodeNames))
+	for _, n := range nodeNames {
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		unique = append(unique, n)
+	}
+	out := make(map[string][]DelayPoint, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	placeholders := make([]string, len(unique))
+	args := make([]any, 0, len(unique)+1)
+	for i, n := range unique {
+		placeholders[i] = "?"
+		args = append(args, n)
+	}
+	args = append(args, limitPerNode)
+
+	query := fmt.Sprintf(`
+SELECT node_name, ts, delay_ms
+FROM (
+	SELECT node_name, ts, delay_ms,
+	       ROW_NUMBER() OVER (PARTITION BY node_name ORDER BY ts DESC, id DESC) AS rn
+	FROM proxy_health
+	WHERE node_name IN (%s) AND delay_ms > 0
+)
+WHERE rn <= ?
+ORDER BY node_name ASC, rn DESC`, strings.Join(placeholders, ","))
+
+	rows, err := s.reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var node string
+		var dp DelayPoint
+		if err := rows.Scan(&node, &dp.Time, &dp.Delay); err != nil {
+			return nil, err
+		}
+		out[node] = append(out[node], dp)
+	}
+	return out, rows.Err()
+}
+
 // QueryProxyDelaySamples returns non-timeout positive delay samples (0 < delay_ms < maxDelayMS)
 // sorted ascending for nodeName within [start, end].
 func (s *Store) QueryProxyDelaySamples(ctx context.Context, nodeName string, start, end time.Time, maxDelayMS int) ([]int, error) {
@@ -492,7 +571,7 @@ func (s *Store) QueryProxyDelaySamples(ctx context.Context, nodeName string, sta
 	if maxDelayMS <= 0 {
 		maxDelayMS = 3500
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT delay_ms
 FROM proxy_health
 WHERE node_name = ? AND ts >= ? AND ts <= ? AND delay_ms > 0 AND delay_ms < ?

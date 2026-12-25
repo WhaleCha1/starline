@@ -250,3 +250,85 @@ func TestPublishConflictAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected publish success result: pr=%+v err=%v", pr, err)
 	}
 }
+
+func TestEvaluateInvariantsAllDNSFieldsAndLoadBalance(t *testing.T) {
+	// extraDNSUpstreams binds a load-balance group missing lazy: false and lacking exclude-filter.
+	meta := config.PolicyMeta{
+		DNSNameserver: []string{"https://223.5.5.5/dns-query"},
+		Proxies: []config.ProxyNodeMeta{
+			{Name: "Exit-Chain", Type: "vmess", DialerProxy: "Front-LB"},
+		},
+		ProxyGroups: []config.ProxyGroupMeta{
+			{Name: "Front-LB", Type: "load-balance", Use: []string{"prov-a"}},
+			{Name: "Exit-Group", Type: "select", Proxies: []string{"Exit-Chain"}},
+		},
+	}
+	invs := EvaluateInvariantsWithDNS(meta, []string{"https://1.1.1.1/dns-query#Exit-Group"}, nil)
+	byID := make(map[string]InvariantResult, len(invs))
+	for _, inv := range invs {
+		byID[inv.ID] = inv
+	}
+	if byID["dns_no_loop"].Status != "fail" {
+		t.Errorf("expected dns_no_loop fail for extraDNSUpstreams -> dialer-proxy, got %+v", byID["dns_no_loop"])
+	}
+	if byID["cold_start_lazy"].Status != "fail" || !strings.Contains(byID["cold_start_lazy"].Message, "Front-LB") {
+		t.Errorf("expected cold_start_lazy fail for load-balance Front-LB, got %+v", byID["cold_start_lazy"])
+	}
+	if byID["bad_node_exclusion"].Status != "fail" || !strings.Contains(byID["bad_node_exclusion"].Message, "Front-LB") {
+		t.Errorf("expected bad_node_exclusion fail for load-balance Front-LB, got %+v", byID["bad_node_exclusion"])
+	}
+
+	// Empty DNSNameserver with no issues in extraDNSUpstreams stays warn.
+	warnMeta := config.PolicyMeta{}
+	warnInvs := EvaluateInvariantsWithDNS(warnMeta, []string{"https://223.5.5.5/dns-query"}, nil)
+	if warnInvs[0].ID != "dns_no_loop" || warnInvs[0].Status != "warn" {
+		t.Errorf("expected dns_no_loop warn when nameserver empty, got %+v", warnInvs[0])
+	}
+
+	// Checker.Check loads fallback, proxy-server-nameserver, direct-nameserver, and nameserver-policy from YAML.
+	cfgPath := filepath.Join(t.TempDir(), "dns-extra.yaml")
+	content := `
+dns:
+  nameserver:
+    - https://223.5.5.5/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query#FallbackLB
+  direct-nameserver:
+    - https://223.5.5.5/dns-query#MissingDirect
+  nameserver-policy:
+    "+.a.example": https://223.5.5.5/dns-query#MissingScalar
+    "+.b.example":
+      - https://223.5.5.5/dns-query#MissingList
+proxy-groups:
+  - { name: FallbackLB, type: load-balance, proxies: [NodeA] }
+proxies:
+  - { name: NodeA, type: ss }
+rules:
+  - MATCH,DIRECT
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chk := NewChecker(config.Config{RepoConfigPath: cfgPath}, nil)
+	res, err := chk.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	chkByID := make(map[string]InvariantResult, len(res.Invariants))
+	for _, inv := range res.Invariants {
+		chkByID[inv.ID] = inv
+	}
+	dnsRes := chkByID["dns_no_loop"]
+	if dnsRes.Status != "fail" {
+		t.Fatalf("expected dns_no_loop fail, got %+v", dnsRes)
+	}
+	for _, needle := range []string{"MissingDirect", "MissingScalar", "MissingList"} {
+		if !strings.Contains(dnsRes.Message, needle) {
+			t.Errorf("dns_no_loop message missing %q: %s", needle, dnsRes.Message)
+		}
+	}
+	lazyRes := chkByID["cold_start_lazy"]
+	if lazyRes.Status != "fail" || !strings.Contains(lazyRes.Message, "FallbackLB") {
+		t.Errorf("expected cold_start_lazy fail for FallbackLB, got %+v", lazyRes)
+	}
+}

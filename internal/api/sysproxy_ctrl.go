@@ -177,13 +177,13 @@ func (s *Server) handleDiagExport(w http.ResponseWriter, r *http.Request) {
 	var hist any
 	var rel any
 	if s.store != nil {
-		if recs, err := s.store.ListProfiles(ctx); err == nil {
+		if recs, err := s.store.ListProfileSummaries(ctx); err == nil {
 			summaries = make([]diagbundle.ProfileSummary, 0, len(recs))
 			for _, rec := range recs {
 				status := "ready"
 				if rec.LastError != "" {
 					status = "error"
-				} else if len(rec.ContentYAMLEnc) == 0 {
+				} else if !rec.HasContent {
 					status = "empty"
 				}
 				ps := diagbundle.ProfileSummary{
@@ -191,7 +191,7 @@ func (s *Server) handleDiagExport(w http.ResponseWriter, r *http.Request) {
 					Name:          rec.Name,
 					Kind:          rec.Kind,
 					Active:        rec.Active,
-					HasURL:        len(rec.URLEnc) > 0,
+					HasURL:        rec.HasURL,
 					Status:        status,
 					LastError:     redact.Text(rec.LastError),
 					UploadBytes:   rec.UploadBytes,

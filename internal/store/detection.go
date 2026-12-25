@@ -54,7 +54,7 @@ type GroupDetectionReport struct {
 
 func (s *Store) GetAppSetting(ctx context.Context, key string) (valueJSON string, updatedAt time.Time, found bool, err error) {
 	var updStr string
-	err = s.db.QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?`, key).Scan(&valueJSON, &updStr)
+	err = s.reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?`, key).Scan(&valueJSON, &updStr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", time.Time{}, false, nil
 	}
@@ -223,7 +223,7 @@ func (s *Store) QueryAgyEventTimestamps(ctx context.Context, start, end time.Tim
 		args = append(args, FormatTime(end))
 	}
 	query := fmt.Sprintf(`SELECT ts FROM agy_events WHERE %s ORDER BY ts ASC`, strings.Join(clauses, " AND "))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -255,6 +255,43 @@ func (s *Store) paddedErrTimestamps(ctx context.Context, start, end time.Time, c
 	return s.QueryAgyEventTimestamps(ctx, errStart, errEnd)
 }
 
+func (s *Store) queryDetectionCandidateMeta(ctx context.Context, extraClauses []string, extraArgs []any, cfg config.DetectionConfig, needChain bool) ([]ConnSession, error) {
+	winCond := sqlAnyDetectionWindowCond("", cfg)
+	if winCond == "0" {
+		return nil, nil
+	}
+	clauses := append(append([]string{}, extraClauses...), winCond)
+	chainExpr := "''"
+	if needChain {
+		chainExpr = "chain_json"
+	}
+	query := fmt.Sprintf(`
+SELECT id, host, %s, chain_head, close_ts, duration_ms, idle_before_close_ms
+FROM conn_sessions
+WHERE %s`, chainExpr, strings.Join(clauses, " AND "))
+
+	rows, err := s.reader().QueryContext(ctx, query, extraArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ConnSession, 0)
+	for rows.Next() {
+		var cs ConnSession
+		var chainJSON, closeStr string
+		if err := rows.Scan(&cs.ID, &cs.Host, &chainJSON, &cs.ChainHead, &closeStr, &cs.DurationMS, &cs.IdleBeforeCloseMS); err != nil {
+			return nil, err
+		}
+		if needChain && chainJSON != "" {
+			_ = json.Unmarshal([]byte(chainJSON), &cs.Chain)
+		}
+		cs.CloseTS, _ = ParseTime(closeStr)
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) queryDetectionCandidates(ctx context.Context, extraClauses []string, extraArgs []any, cfg config.DetectionConfig) ([]ConnSession, error) {
 	winCond := sqlAnyDetectionWindowCond("", cfg)
 	if winCond == "0" {
@@ -277,7 +314,7 @@ func (s *Store) QueryOverviewWithDetection(ctx context.Context, since time.Time,
 	cfg = config.NormalizeDetection(cfg)
 	sinceStr := FormatTime(since)
 	var st OverviewStats
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.reader().QueryRowContext(ctx, `
 SELECT
 	COUNT(*),
 	COALESCE(MAX(CASE WHEN is_ai_host = 1 THEN duration_ms ELSE 0 END), 0)
@@ -285,14 +322,14 @@ FROM conn_sessions
 WHERE close_ts >= ?`, sinceStr).Scan(&st.ClosedCount, &st.LongestAIDurationMS); err != nil {
 		return st, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount); err != nil {
 		return st, err
 	}
 	errTS, err := s.paddedErrTimestamps(ctx, since, time.Time{}, cfg.CorrelationWindowS)
 	if err != nil {
 		return st, err
 	}
-	cands, err := s.queryDetectionCandidates(ctx, []string{"close_ts >= ?"}, []any{sinceStr}, cfg)
+	cands, err := s.queryDetectionCandidateMeta(ctx, []string{"close_ts >= ?"}, []any{sinceStr}, cfg, false)
 	if err != nil {
 		return st, err
 	}
@@ -340,7 +377,12 @@ func (s *Store) QuerySessionsWithDetection(ctx context.Context, f SessionFilter,
 		return res, err
 	}
 
-	cands, err := s.queryDetectionCandidates(ctx, baseClauses, baseArgs, cfg)
+	var cands []ConnSession
+	if f.CliffOnly {
+		cands, err = s.queryDetectionCandidates(ctx, baseClauses, baseArgs, cfg)
+	} else {
+		cands, err = s.queryDetectionCandidateMeta(ctx, baseClauses, baseArgs, cfg, false)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -496,7 +538,7 @@ func (s *Store) QueryHistogramWithDetection(ctx context.Context, since time.Time
 	if err != nil {
 		return nil, err
 	}
-	cands, err := s.queryDetectionCandidates(ctx, clauses, args, cfg)
+	cands, err := s.queryDetectionCandidateMeta(ctx, clauses, args, cfg, false)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +608,7 @@ func (s *Store) QueryTimelineDropsFiltered(ctx context.Context, f TimelineDropFi
 	}
 
 	// Collect unique basenames before applying process filter so dropdown options stay intact.
-	procRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT process FROM conn_sessions WHERE %s AND process != ''`, strings.Join(baseClauses, " AND ")), baseArgs...)
+	procRows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT process FROM conn_sessions WHERE %s AND process != ''`, strings.Join(baseClauses, " AND ")), baseArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -648,12 +690,12 @@ func (s *Store) QueryGroupStatsWithDetection(ctx context.Context, groupName stri
 	clauses, args := buildGroupWindowWhere(groupName, start, end, hostExact)
 
 	// 1. Exact total closed count.
-	if err := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM conn_sessions WHERE %s`, strings.Join(clauses, " AND ")), args...).Scan(&rep.ClosedCount); err != nil {
+	if err := s.reader().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM conn_sessions WHERE %s`, strings.Join(clauses, " AND ")), args...).Scan(&rep.ClosedCount); err != nil {
 		return rep, err
 	}
 
 	// 2. Domain stats baseline (counts + rule info).
-	domRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	domRows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`
 SELECT
 	host,
 	COUNT(*),
@@ -682,7 +724,7 @@ GROUP BY host`, strings.Join(clauses, " AND ")), args...)
 	}
 
 	// 3. Per-minute drop baseline.
-	minRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	minRows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`
 SELECT
 	substr(close_ts, 1, 16) || ':00.000Z' AS minute_ts,
 	COUNT(*)
@@ -726,7 +768,7 @@ ORDER BY minute_ts ASC`, strings.Join(clauses, " AND ")), args...)
 		candClauses = append(candClauses, "EXISTS (SELECT 1 FROM json_each(cs.chain_json) WHERE value = ?)")
 		candArgs = append(candArgs, g)
 	}
-	candRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	candRows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`
 SELECT
 	hop,
 	COUNT(*),
@@ -782,7 +824,7 @@ GROUP BY hop`, longMinMS, strings.Join(candClauses, " AND ")), candArgs...)
 	if err != nil {
 		return rep, err
 	}
-	winCands, err := s.queryDetectionCandidates(ctx, clauses, args, cfg)
+	winCands, err := s.queryDetectionCandidateMeta(ctx, clauses, args, cfg, true)
 	if err != nil {
 		return rep, err
 	}
@@ -911,7 +953,7 @@ FROM conn_sessions
 WHERE %s
 GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -953,7 +995,7 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 	if err != nil {
 		return nil, err
 	}
-	winCands, err := s.queryDetectionCandidates(ctx, clauses, args, cfg)
+	winCands, err := s.queryDetectionCandidateMeta(ctx, clauses, args, cfg, false)
 	if err != nil {
 		return nil, err
 	}
@@ -997,59 +1039,11 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 	}
 
 	// Attach latency stats from proxy_health.
-	dClauses := []string{"ts >= ?", "delay_ms > 0"}
-	dArgs := []any{sinceStr}
-	if !end.IsZero() {
-		dClauses = append(dClauses, "ts <= ?")
-		dArgs = append(dArgs, FormatTime(end))
-	}
-	dRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, strings.Join(dClauses, " AND ")), dArgs...)
+	delayMap, err := s.queryProxyDelayStats(ctx, start, end)
 	if err != nil {
 		return nil, err
 	}
-	delays := make(map[string][]int)
-	for dRows.Next() {
-		var node string
-		var delay int
-		if err := dRows.Scan(&node, &delay); err != nil {
-			dRows.Close()
-			return nil, err
-		}
-		delays[node] = append(delays[node], delay)
-	}
-	dErr := dRows.Err()
-	dRows.Close()
-	if dErr != nil {
-		return nil, dErr
-	}
-	for node, vals := range delays {
-		if len(vals) == 0 {
-			continue
-		}
-		sort.Ints(vals)
-		var sum int64
-		for _, v := range vals {
-			sum += int64(v)
-		}
-		avg := math.Round((float64(sum)/float64(len(vals)))*10) / 10
-		p95Idx := int(math.Ceil(0.95*float64(len(vals)))) - 1
-		if p95Idx < 0 {
-			p95Idx = 0
-		}
-		if p95Idx >= len(vals) {
-			p95Idx = len(vals) - 1
-		}
-		agg, ok := byNode[node]
-		if !ok {
-			if normalizeScope(scope) != "all" {
-				continue
-			}
-			agg = &ReliabilityAgg{Name: node, ChainHead: node}
-			byNode[node] = agg
-		}
-		agg.AvgDelayMS = avg
-		agg.P95DelayMS = float64(vals[p95Idx])
-	}
+	applyProxyDelayStats(byNode, delayMap, scope)
 
 	out := make([]ReliabilityAgg, 0, len(byNode))
 	for _, agg := range byNode {

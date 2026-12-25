@@ -192,6 +192,13 @@ func (g *groupGraph) tier(name, groupType string, hasProviderUse bool) string {
 	return "business"
 }
 
+func (s *Server) invalidateLiveTargets() {
+	s.liveTargetsMu.Lock()
+	s.liveTargets = nil
+	s.liveTargetsExp = time.Time{}
+	s.liveTargetsMu.Unlock()
+}
+
 func (s *Server) collectRuleTargets(ctx context.Context) map[string]bool {
 	targets := make(map[string]bool)
 	for _, rl := range s.repoRules {
@@ -218,16 +225,19 @@ func (s *Server) collectRuleTargets(ctx context.Context) map[string]bool {
 	liveTargets := make(map[string]bool)
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if liveRules, err := mc.GetRules(rctx); err == nil {
-		for _, rl := range liveRules {
-			if t := strings.TrimSpace(rl.Proxy); t != "" {
-				liveTargets[t] = true
-			}
+	liveRules, err := mc.GetRules(rctx)
+	if err != nil {
+		// Do not cache empty results on transient controller errors.
+		return liveTargets
+	}
+	for _, rl := range liveRules {
+		if t := strings.TrimSpace(rl.Proxy); t != "" {
+			liveTargets[t] = true
 		}
 	}
 	s.liveTargetsMu.Lock()
 	s.liveTargets = liveTargets
-	s.liveTargetsExp = now.Add(liveTargetsCacheTTL)
+	s.liveTargetsExp = time.Now().Add(liveTargetsCacheTTL)
 	s.liveTargetsMu.Unlock()
 	return liveTargets
 }
