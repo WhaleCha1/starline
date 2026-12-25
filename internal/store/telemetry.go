@@ -116,6 +116,36 @@ VALUES (?, ?, ?, ?, ?)`, FormatTime(rec.TS), rec.GroupName, rec.FromNode, rec.To
 	return err
 }
 
+func (s *Store) InsertProxySwitchesBatch(ctx context.Context, recs []ProxySwitchRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO proxy_switches (ts, group_name, from_node, to_node, source)
+VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, rec := range recs {
+		src := strings.TrimSpace(rec.Source)
+		if src == "" {
+			src = "poller"
+		}
+		if _, err := stmt.ExecContext(ctx, FormatTime(rec.TS), rec.GroupName, rec.FromNode, rec.ToNode, src); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) InsertAgyEvents(ctx context.Context, events []AgyEvent) (int64, error) {
 	if len(events) == 0 {
 		return 0, nil

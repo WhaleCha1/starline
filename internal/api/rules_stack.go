@@ -362,6 +362,9 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 	}
 
 	ctx := r.Context()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	active, hasActive, err := s.findActiveProfile(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -540,6 +543,9 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	prevGlobal, err := s.store.GetGlobalRules(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -664,6 +670,9 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	var target store.ProfileRecord
 	if strings.TrimSpace(req.ProfileID) != "" {
 		rec, ok := s.getProfileOr404(w, r, req.ProfileID)

@@ -1,6 +1,7 @@
 package svcpipc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,7 +101,8 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		return err
 	}
 
-	line, err := svcproto.ReadFrame(conn, c.opts.MaxFrameBytes)
+	br := bufio.NewReaderSize(conn, svcproto.FrameReadBufferSize)
+	line, err := svcproto.ReadFrameBuffered(br, c.opts.MaxFrameBytes)
 	if err != nil {
 		return err
 	}

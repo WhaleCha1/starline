@@ -1,8 +1,11 @@
 package probe
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -50,4 +53,55 @@ func TestComputePhasesUnmeasuredAreNull(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
+}
+
+func TestRunnerSetProxyURLConcurrent(t *testing.T) {
+	r, err := NewRunner(context.Background(), "http://127.0.0.1:7897", nil, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if got := r.ProxyURL(); got != "http://127.0.0.1:7897" {
+		t.Fatalf("initial ProxyURL = %q, want http://127.0.0.1:7897", got)
+	}
+
+	// Sanitization and invalid update handling.
+	r.SetProxyURL("http://user:pass@127.0.0.1:17897?token=secret")
+	if got := r.ProxyURL(); got != "http://127.0.0.1:17897" {
+		t.Fatalf("sanitized ProxyURL = %q, want http://127.0.0.1:17897", got)
+	}
+	r.SetProxyURL("")
+	r.SetProxyURL("not-a-url")
+	r.SetProxyURL("://bad")
+	if got := r.ProxyURL(); got != "http://127.0.0.1:17897" {
+		t.Fatalf("invalid SetProxyURL must preserve previous URL, got %q", got)
+	}
+
+	var nilRunner *Runner
+	nilRunner.SetProxyURL("http://127.0.0.1:9999")
+	if got := nilRunner.ProxyURL(); got != "" {
+		t.Fatalf("nil Runner ProxyURL = %q, want empty", got)
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				port := 10000 + (id*200+j)%5000
+				r.SetProxyURL(fmt.Sprintf("http://127.0.0.1:%d", port))
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				got := r.ProxyURL()
+				if !strings.HasPrefix(got, "http://127.0.0.1:") {
+					t.Errorf("unexpected concurrent ProxyURL: %q", got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

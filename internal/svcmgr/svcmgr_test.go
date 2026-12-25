@@ -218,3 +218,79 @@ func TestJoinEscapedWinArgs(t *testing.T) {
 		t.Fatalf("expected spaced path quoted, got: %s", got)
 	}
 }
+
+func TestBinaryStatusHashDriftDetection(t *testing.T) {
+	base := t.TempDir()
+	stagedExe := filepath.Join(base, "staged", "starline-svc.exe")
+	installedExe := filepath.Join(base, "installed", "starline-svc.exe")
+	kernelExe := filepath.Join(base, "staged", "mihomo.exe")
+	for _, p := range []string{stagedExe, installedExe, kernelExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	if err := os.WriteFile(kernelExe, []byte("kernel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Matching hash -> NeedsUpgrade=false.
+	if err := os.WriteFile(stagedExe, []byte("same-binary-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installedExe, []byte("same-binary-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(
+		WithBinaryLocator(func(string) (string, string) { return stagedExe, kernelExe }),
+		WithStagedSvcPath(installedExe),
+		WithPlatformSupported(true),
+	)
+	stMatch := mgr.BinaryStatus(base)
+	if stMatch.NeedsUpgrade {
+		t.Fatalf("expected NeedsUpgrade=false on matching hash, got %+v", stMatch)
+	}
+	if stMatch.StagedHash == "" || stMatch.StagedHash != stMatch.InstalledHash {
+		t.Fatalf("expected matching non-empty hashes, got %+v", stMatch)
+	}
+	if stMatch.InstalledSvcPath != installedExe {
+		t.Fatalf("expected InstalledSvcPath=%q, got %q", installedExe, stMatch.InstalledSvcPath)
+	}
+
+	// 2. Mismatched hash -> NeedsUpgrade=true.
+	if err := os.WriteFile(stagedExe, []byte("new-binary-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stDiff := mgr.BinaryStatus(base)
+	if !stDiff.NeedsUpgrade {
+		t.Fatalf("expected NeedsUpgrade=true on mismatched hash, got %+v", stDiff)
+	}
+	if stDiff.StagedHash == "" || stDiff.InstalledHash == "" || stDiff.StagedHash == stDiff.InstalledHash {
+		t.Fatalf("expected differing non-empty hashes, got %+v", stDiff)
+	}
+
+	// 3. Missing installed exe -> NeedsUpgrade=false (never false-positive).
+	missingInstalled := filepath.Join(base, "missing", "starline-svc.exe")
+	mgrMissingInstalled := NewManager(
+		WithBinaryLocator(func(string) (string, string) { return stagedExe, kernelExe }),
+		WithStagedSvcPath(missingInstalled),
+		WithPlatformSupported(true),
+	)
+	stMissing := mgrMissingInstalled.BinaryStatus(base)
+	if stMissing.NeedsUpgrade || stMissing.InstalledSvcPath != "" || stMissing.InstalledHash != "" {
+		t.Fatalf("expected no upgrade / empty installed fields when not installed, got %+v", stMissing)
+	}
+	if stMissing.StagedHash == "" {
+		t.Fatalf("expected StagedHash populated even when installed exe missing, got %+v", stMissing)
+	}
+
+	// 4. Missing staged exe -> NeedsUpgrade=false.
+	mgrNoStaged := NewManager(
+		WithBinaryLocator(func(string) (string, string) { return "", kernelExe }),
+		WithStagedSvcPath(installedExe),
+		WithPlatformSupported(true),
+	)
+	stNoStaged := mgrNoStaged.BinaryStatus(base)
+	if stNoStaged.NeedsUpgrade || stNoStaged.StagedHash != "" {
+		t.Fatalf("expected NeedsUpgrade=false and empty StagedHash when candidate missing, got %+v", stNoStaged)
+	}
+}

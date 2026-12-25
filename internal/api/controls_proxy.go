@@ -210,17 +210,15 @@ var quickProbePresets = []quickProbePreset{
 }
 
 func (s *Server) resolveMixedProxyURL(ctx context.Context) string {
+	if pu := s.currentProxyURL(); pu != "" {
+		return pu
+	}
 	if mc := s.mihomoClient(); mc != nil {
 		cctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		rc, err := mc.GetConfigs(cctx)
 		cancel()
 		if err == nil && rc.MixedPort > 0 {
 			return fmt.Sprintf("http://127.0.0.1:%d", rc.MixedPort)
-		}
-	}
-	if s.probeRun != nil {
-		if pu := s.probeRun.ProxyURL(); pu != "" {
-			return pu
 		}
 	}
 	return ""
@@ -412,9 +410,6 @@ func (s *Server) mihomoClient() *mihomo.Client {
 func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	group := strings.TrimSpace(r.PathValue("group"))
-	if unesc, err := url.PathUnescape(group); err == nil && unesc != "" {
-		group = unesc
-	}
 	if group == "" {
 		writeError(w, http.StatusBadRequest, "group name is required")
 		return
@@ -438,10 +433,22 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	beforeMap, _ := mc.Proxies(ctx)
 	previous := ""
-	if info, ok := beforeMap[group]; ok {
-		previous = info.Now
+	foundPrev := false
+	if s.proxies != nil {
+		if snap := s.proxies.Snapshot(); snap != nil {
+			if info, ok := snap[group]; ok {
+				previous = info.Now
+				foundPrev = true
+			}
+		}
+	}
+	if !foundPrev {
+		if beforeMap, err := mc.Proxies(ctx); err == nil {
+			if info, ok := beforeMap[group]; ok {
+				previous = info.Now
+			}
+		}
 	}
 
 	var frozen map[string]frozenConnEvidence
@@ -509,9 +516,6 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUnpinProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	group := strings.TrimSpace(r.PathValue("group"))
-	if unesc, err := url.PathUnescape(group); err == nil && unesc != "" {
-		group = unesc
-	}
 	if group == "" {
 		writeError(w, http.StatusBadRequest, "group name is required")
 		return
@@ -633,11 +637,15 @@ func (s *Server) handleProxyDelay(w http.ResponseWriter, r *http.Request) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[idx] = DelayTestItem{Name: nodeName, Alive: false, Error: "cancelled"}
 				return
 			}
-			delay, err := mc.GetProxyDelay(ctx, nodeName, testURL, timeoutMS)
+			nodeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond+500*time.Millisecond)
+			delay, err := mc.GetProxyDelay(nodeCtx, nodeName, testURL, timeoutMS)
+			cancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				results[idx] = DelayTestItem{Name: nodeName, DelayMS: 0, Alive: false, Error: redact.Text(err.Error())}
 				return
 			}
@@ -646,11 +654,14 @@ func (s *Server) handleProxyDelay(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 
-	// Persist delay outcomes into proxy_health.
-	if s.store != nil {
+	// Persist completed (non-cancelled) delay outcomes into proxy_health.
+	if s.store != nil && ctx.Err() == nil {
 		now := time.Now().UTC()
 		healthRecs := make([]store.ProxyHealthRecord, 0, len(results))
 		for _, res := range results {
+			if res.Name == "" {
+				continue
+			}
 			healthRecs = append(healthRecs, store.ProxyHealthRecord{
 				TS:        now,
 				GroupName: groupLabel,
@@ -659,7 +670,9 @@ func (s *Server) handleProxyDelay(w http.ResponseWriter, r *http.Request) {
 				DelayMS:   res.DelayMS,
 			})
 		}
-		_ = s.store.InsertProxyHealthBatch(ctx, healthRecs)
+		if len(healthRecs) > 0 {
+			_ = s.store.InsertProxyHealthBatch(ctx, healthRecs)
+		}
 	}
 
 	resp := DelayTestResponse{

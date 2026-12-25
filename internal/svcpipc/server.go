@@ -1,6 +1,7 @@
 package svcpipc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -169,13 +170,14 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) handleConn(ctx context.Context, conn Conn) {
+	br := bufio.NewReaderSize(conn, svcproto.FrameReadBufferSize)
 	peer := conn.Peer()
 	if err := ValidateCallerDir(peer, s.opts.AllowedCallerDir); err != nil {
 		s.logf("warn", "ipc caller rejected pid=%d image=%q reason=%v", peer.PID, peer.ImagePath, err)
 		// Best-effort read of one request to echo its ID, then reject.
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		id := ""
-		if line, rerr := svcproto.ReadFrame(conn, s.opts.MaxFrameBytes); rerr == nil {
+		if line, rerr := svcproto.ReadFrameBuffered(br, s.opts.MaxFrameBytes); rerr == nil {
 			var req svcproto.Request
 			if json.Unmarshal(line, &req) == nil {
 				id = req.ID
@@ -191,7 +193,7 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-		raw, err := svcproto.ReadFrame(conn, s.opts.MaxFrameBytes)
+		raw, err := svcproto.ReadFrameBuffered(br, s.opts.MaxFrameBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return

@@ -175,13 +175,23 @@ func (t *windowsPipeTransport) Dial(ctx context.Context, addr string) (net.Conn,
 }
 
 type winPipeListener struct {
-	addr    string
-	sa      *windows.SecurityAttributes
-	closeEv windows.Handle
+	addr string
+	sa   *windows.SecurityAttributes
 
-	mu     sync.Mutex
-	first  windows.Handle
-	closed bool
+	mu            sync.Mutex
+	first         windows.Handle
+	closeEv       windows.Handle
+	closed        bool
+	activeAccepts int
+}
+
+func (l *winPipeListener) releaseCloseEvLocked() windows.Handle {
+	if !l.closed || l.activeAccepts != 0 || l.closeEv == 0 {
+		return 0
+	}
+	ev := l.closeEv
+	l.closeEv = 0
+	return ev
 }
 
 func (l *winPipeListener) Addr() string {
@@ -198,18 +208,40 @@ func (l *winPipeListener) Close() error {
 	first := l.first
 	l.first = 0
 	closeEv := l.closeEv
+	evToClose := l.releaseCloseEvLocked()
 	l.mu.Unlock()
 
-	if closeEv != 0 {
+	if closeEv != 0 && evToClose == 0 {
 		_ = windows.SetEvent(closeEv)
 	}
 	if first != 0 {
 		_ = windows.CloseHandle(first)
 	}
+	if evToClose != 0 {
+		_ = windows.CloseHandle(evToClose)
+	}
 	return nil
 }
 
 func (l *winPipeListener) Accept() (Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	closeEv := l.closeEv
+	l.activeAccepts++
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.activeAccepts--
+		evToClose := l.releaseCloseEvLocked()
+		l.mu.Unlock()
+		if evToClose != 0 {
+			_ = windows.CloseHandle(evToClose)
+		}
+	}()
+
 	for {
 		l.mu.Lock()
 		if l.closed {
@@ -250,7 +282,7 @@ func (l *winPipeListener) Accept() (Conn, error) {
 			return nil, fmt.Errorf("ConnectNamedPipe: %w", err)
 		}
 
-		handles := []windows.Handle{ev, l.closeEv}
+		handles := []windows.Handle{ev, closeEv}
 		idx, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
 		if werr != nil || idx == windows.WAIT_OBJECT_0+1 {
 			_ = windows.CancelIoEx(h, ov)
@@ -322,10 +354,24 @@ type winPipeConn struct {
 	closed atomic.Bool
 
 	readMu  sync.Mutex
+	readEv  windows.Handle
 	writeMu sync.Mutex
+	writeEv windows.Handle
 	readDL  atomic.Int64 // unix nanos, 0 means none
 	writeDL atomic.Int64
 	closeMu sync.Mutex
+}
+
+func ensureManualResetEvent(ev *windows.Handle) (windows.Handle, error) {
+	if *ev != 0 {
+		return *ev, nil
+	}
+	h, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	*ev = h
+	return h, nil
 }
 
 func newWinPipeConn(h windows.Handle, addr string, peer PeerInfo) *winPipeConn {
@@ -375,13 +421,38 @@ func (c *winPipeConn) Close() error {
 	h := c.h
 	c.h = 0
 	c.closeMu.Unlock()
+
+	var closeErr error
 	if h != 0 {
 		_ = windows.CancelIoEx(h, nil)
 		// Avoid FlushFileBuffers here because it can block indefinitely if the peer stops reading.
 		_ = windows.DisconnectNamedPipe(h)
-		return windows.CloseHandle(h)
+		closeErr = windows.CloseHandle(h)
 	}
-	return nil
+
+	// Acquire readMu/writeMu only after closing h and releasing closeMu so in-flight
+	// I/O has been canceled and cannot race with closing the reusable event handles.
+	c.readMu.Lock()
+	readEv := c.readEv
+	c.readEv = 0
+	c.readMu.Unlock()
+	if readEv != 0 {
+		if err := windows.CloseHandle(readEv); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+
+	c.writeMu.Lock()
+	writeEv := c.writeEv
+	c.writeEv = 0
+	c.writeMu.Unlock()
+	if writeEv != 0 {
+		if err := windows.CloseHandle(writeEv); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+
+	return closeErr
 }
 
 func (c *winPipeConn) handle() (windows.Handle, error) {
@@ -428,11 +499,13 @@ func (c *winPipeConn) Read(p []byte) (int, error) {
 		return 0, errTimeout{}
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	ev, err := ensureManualResetEvent(&c.readEv)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
+	if err := windows.ResetEvent(ev); err != nil {
+		return 0, err
+	}
 
 	ov := &windows.Overlapped{HEvent: ev}
 	var n uint32
@@ -496,11 +569,13 @@ func (c *winPipeConn) Write(p []byte) (int, error) {
 		return 0, errTimeout{}
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	ev, err := ensureManualResetEvent(&c.writeEv)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
+	if err := windows.ResetEvent(ev); err != nil {
+		return 0, err
+	}
 
 	ov := &windows.Overlapped{HEvent: ev}
 	var n uint32

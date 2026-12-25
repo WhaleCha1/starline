@@ -271,6 +271,9 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	if err := s.kernel.Rollback(ctx); err != nil {
 		s.writeAudit(ctx, r, "config.rollback", "last_good", nil, nil, "err", started, err.Error())
 		s.writeKernelErr(w, err)

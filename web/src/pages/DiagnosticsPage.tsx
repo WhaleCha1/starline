@@ -61,7 +61,7 @@ export interface DiagnosticsPageProps {
   probes: ProbeRecord[];
   probesLoading: boolean;
   probesError: string | null;
-  nowMs: number;
+  nowMs?: number;
   refreshTick: number;
   onRefresh: () => void;
   onJumpToCliffSessions: () => void;
@@ -91,6 +91,16 @@ function parseTab(raw: string | null): DiagnosticsTab {
   return 'drops';
 }
 
+function useNowTicker(intervalMs = 1000, enabled = true) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs, enabled]);
+  return now;
+}
+
 export function DiagnosticsPage({
   windowRange,
   onWindowRangeChange,
@@ -114,6 +124,8 @@ export function DiagnosticsPage({
   initialCliffOnly = false,
 }: DiagnosticsPageProps) {
   const navigate = useNavigate();
+  const localNowMs = useNowTicker(1000, nowMs === undefined);
+  const effectiveNowMs = nowMs ?? localNowMs;
   const { locale, t } = useI18n();
   const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -595,7 +607,7 @@ export function DiagnosticsPage({
                 onStartProbe={handleStartProbe}
                 submitting={probeSubmitting}
                 submitError={probeSubmitError}
-                nowMs={nowMs}
+                nowMs={effectiveNowMs}
                 probeTargets={probeTargets}
                 activeChainSummary={activeChainInfo.chain}
                 activeChainGroup={activeChainInfo.groupName}
@@ -684,7 +696,7 @@ export function DiagnosticsPage({
           activeLoading={activeLoading}
           activeError={activeError}
           lastActiveFetchMs={lastActiveFetchMs}
-          nowMs={nowMs}
+          nowMs={effectiveNowMs}
           windowRange={windowRange}
           refreshTick={refreshTick}
           onRefresh={onRefresh}

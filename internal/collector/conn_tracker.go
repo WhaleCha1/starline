@@ -59,6 +59,7 @@ type ConnTracker struct {
 	interval time.Duration
 	logs     *logging.Manager
 
+	flushMu           sync.Mutex
 	mu                sync.RWMutex
 	active            map[string]*trackedConn
 	ring              *activityStore
@@ -89,19 +90,32 @@ func NewConnTracker(client *mihomo.Client, st *store.Store, interval time.Durati
 // SetClient updates the Mihomo API client atomically (safe for dynamic managed kernel starts).
 func (t *ConnTracker) SetClient(c *mihomo.Client) {
 	t.mu.Lock()
+	changed := t.client != c
 	t.client = c
-	if c == nil {
-		t.connected = false
-		t.currentUpBps = 0
-		t.currentDownBps = 0
-		t.lastTotalsAt = time.Time{}
+	if c == nil || changed {
+		t.resetLocked()
 	}
 	t.mu.Unlock()
-	if c == nil {
-		t.mihomoVersionMu.Lock()
-		t.mihomoVersion = ""
-		t.mihomoVersionMu.Unlock()
+}
+
+func (t *ConnTracker) resetLocked() {
+	t.connected = false
+	t.hasTotals = false
+	t.lastUploadTotal = 0
+	t.lastDownloadTotal = 0
+	t.lastTotalsAt = time.Time{}
+	t.currentUpBps = 0
+	t.currentDownBps = 0
+	t.lastPollAt = time.Time{}
+	t.lastError = ""
+	t.active = make(map[string]*trackedConn)
+	if t.ring != nil {
+		// Clear stale per-connection rings while retaining pending minute buckets for flush.
+		t.ring.conns = make(map[string]*connRing)
 	}
+	t.mihomoVersionMu.Lock()
+	t.mihomoVersion = ""
+	t.mihomoVersionMu.Unlock()
 }
 
 func (t *ConnTracker) getClient() *mihomo.Client {
@@ -113,7 +127,7 @@ func (t *ConnTracker) getClient() *mihomo.Client {
 
 // PollOnce triggers a single connection poll tick immediately (no-op when client is nil).
 func (t *ConnTracker) PollOnce(ctx context.Context) {
-	t.tick(ctx, time.Now().UTC())
+	t.tick(ctx)
 }
 
 // SetLogger attaches the unified structured logger (optional).
@@ -135,8 +149,7 @@ func (t *ConnTracker) emitLog(level, msg string, opts ...logging.Option) {
 }
 
 func (t *ConnTracker) Run(ctx context.Context) {
-	now := time.Now().UTC()
-	t.tick(ctx, now)
+	t.tick(ctx)
 	ticker := time.NewTicker(t.interval)
 	flushTicker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
@@ -148,8 +161,8 @@ func (t *ConnTracker) Run(ctx context.Context) {
 			_ = t.FlushActivityBuckets(flushCtx, time.Now().UTC(), true)
 			cancel()
 			return
-		case now := <-ticker.C:
-			t.tick(ctx, now.UTC())
+		case <-ticker.C:
+			t.tick(ctx)
 		case now := <-flushTicker.C:
 			if err := t.FlushActivityBuckets(ctx, now.UTC(), false); err != nil {
 				t.emitLog("error", fmt.Sprintf("FlushActivityBuckets failed: %v", err))
@@ -158,7 +171,7 @@ func (t *ConnTracker) Run(ctx context.Context) {
 	}
 }
 
-func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
+func (t *ConnTracker) tick(ctx context.Context) {
 	client := t.getClient()
 	if client == nil {
 		t.mu.Lock()
@@ -166,7 +179,10 @@ func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
 		t.mu.Unlock()
 		return
 	}
-	snap, err := client.Connections(ctx)
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	snap, err := client.Connections(reqCtx)
+	sampleAt := time.Now().UTC()
 	if err != nil {
 		t.mu.Lock()
 		wasConnected := t.connected
@@ -180,14 +196,14 @@ func (t *ConnTracker) tick(ctx context.Context, now time.Time) {
 	}
 
 	if t.GetMihomoVersion() == "" {
-		if v, verr := client.Version(ctx); verr == nil && v.Version != "" {
+		if v, verr := client.Version(reqCtx); verr == nil && v.Version != "" {
 			t.mihomoVersionMu.Lock()
 			t.mihomoVersion = v.Version
 			t.mihomoVersionMu.Unlock()
 		}
 	}
 
-	closed := t.IngestSnapshotWithTotals(snap.Connections, snap.UploadTotal, snap.DownloadTotal, now)
+	closed := t.IngestSnapshotWithTotals(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt)
 	if len(closed) > 0 && t.store != nil {
 		if err := t.store.InsertConnSessions(ctx, closed); err != nil {
 			t.emitLog("error", fmt.Sprintf("store.InsertConnSessions failed (%d rows): %v", len(closed), err))
@@ -219,6 +235,10 @@ func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, upload
 func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool) []store.ConnSession {
 	seen := make(map[string]struct{}, len(conns))
 
+	var warnMsg string
+	isGap := false
+	gapThreshold := 10 * t.interval
+
 	t.mu.Lock()
 	t.connected = true
 	t.lastPollAt = now
@@ -233,9 +253,15 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 			t.lastTotalsAt = now
 			t.currentUpBps = 0
 			t.currentDownBps = 0
-			t.mu.Unlock()
-			t.emitLog("warn", "mihomo counters reset detected; clearing active baseline without emitting drop events")
-			t.mu.Lock()
+			warnMsg = "mihomo counters reset detected; clearing active baseline without emitting drop events"
+		} else if t.hasTotals && !t.lastTotalsAt.IsZero() && gapThreshold > 0 && now.Sub(t.lastTotalsAt) > gapThreshold {
+			isGap = true
+			t.lastUploadTotal = uploadTotal
+			t.lastDownloadTotal = downloadTotal
+			t.lastTotalsAt = now
+			t.currentUpBps = 0
+			t.currentDownBps = 0
+			warnMsg = "poll gap detected (system sleep or stall); resetting rate baseline and skipping cliff attribution for this tick"
 		} else if t.hasTotals && !t.lastTotalsAt.IsZero() {
 			if dt := now.Sub(t.lastTotalsAt); dt >= 200*time.Millisecond {
 				secs := dt.Seconds()
@@ -264,6 +290,9 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 			t.currentDownBps = 0
 		}
 	} else if trackTotals && t.hasTotals && (t.lastUploadTotal > 0 || t.lastDownloadTotal > 0) {
+		if !t.lastTotalsAt.IsZero() && gapThreshold > 0 && now.Sub(t.lastTotalsAt) > gapThreshold {
+			isGap = true
+		}
 		t.currentUpBps = 0
 		t.currentDownBps = 0
 		t.lastUploadTotal = 0
@@ -382,7 +411,10 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 		if len(tc.chain) > 0 {
 			chainHead = tc.chain[0]
 		}
-		cliffBucket := store.ClassifyTrueCliffBucket(durationMS, idleMS, chainHead, tc.chain)
+		cliffBucket := ""
+		if !isGap {
+			cliffBucket = store.ClassifyTrueCliffBucket(durationMS, idleMS, chainHead, tc.chain)
+		}
 		if t.ring != nil {
 			t.ring.recordConnTick(tc.id, tc.isAIHost, tc.openTS, now, 0, 0, idleMS, true, cliffBucket, tc.chain)
 		}
@@ -409,6 +441,9 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 		})
 	}
 	t.mu.Unlock()
+	if warnMsg != "" {
+		t.emitLog("warn", warnMsg)
+	}
 	return closed
 }
 
@@ -477,19 +512,51 @@ func (t *ConnTracker) ConnActivity(connID string, window time.Duration, now time
 }
 
 // FlushActivityBuckets persists completed 60s activity buckets (or all buckets if includeCurrent=true)
-// into SQLite activity_buckets.
+// into SQLite activity_buckets. Pending buckets remain intact until the DB upsert succeeds so no
+// buckets are lost on transient write errors.
 func (t *ConnTracker) FlushActivityBuckets(ctx context.Context, now time.Time, includeCurrent bool) error {
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
+
+	if t.store == nil {
+		t.mu.Lock()
+		if t.ring != nil {
+			_ = t.ring.drainBuckets(now, includeCurrent)
+		}
+		t.lastFlushAt = now
+		t.mu.Unlock()
+		return nil
+	}
+
 	t.mu.Lock()
-	var buckets []store.ActivityBucket
+	var snaps []pendingBucketSnapshot
 	if t.ring != nil {
-		buckets = t.ring.drainBuckets(now, includeCurrent)
+		snaps = t.ring.snapshotBuckets(now, includeCurrent)
+	}
+	t.mu.Unlock()
+
+	if len(snaps) == 0 {
+		t.mu.Lock()
+		t.lastFlushAt = now
+		t.mu.Unlock()
+		return nil
+	}
+
+	buckets := make([]store.ActivityBucket, len(snaps))
+	for i := range snaps {
+		buckets[i] = snaps[i].bucket
+	}
+	if err := t.store.UpsertActivityBuckets(ctx, buckets); err != nil {
+		return err
+	}
+
+	t.mu.Lock()
+	if t.ring != nil {
+		t.ring.commitFlushedBuckets(snaps)
 	}
 	t.lastFlushAt = now
 	t.mu.Unlock()
-	if len(buckets) == 0 || t.store == nil {
-		return nil
-	}
-	return t.store.UpsertActivityBuckets(ctx, buckets)
+	return nil
 }
 
 // CurrentRate returns the latest aggregate upload/download bytes-per-second rate.

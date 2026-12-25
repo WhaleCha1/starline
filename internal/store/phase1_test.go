@@ -31,16 +31,26 @@ func TestPhase1TablesMigrationsAndRetention(t *testing.T) {
 	if err := st.InsertProxySwitch(ctx, ProxySwitchRecord{TS: now, GroupName: "g", FromNode: "b", ToNode: "c", Source: "api"}); err != nil {
 		t.Fatalf("InsertProxySwitch api: %v", err)
 	}
+	// InsertProxySwitchesBatch (empty no-op + multi-row with default and explicit source).
+	if err := st.InsertProxySwitchesBatch(ctx, nil); err != nil {
+		t.Fatalf("InsertProxySwitchesBatch empty: %v", err)
+	}
+	if err := st.InsertProxySwitchesBatch(ctx, []ProxySwitchRecord{
+		{TS: now.Add(time.Second), GroupName: "g2", FromNode: "x", ToNode: "y"},
+		{TS: now.Add(2 * time.Second), GroupName: "g3", FromNode: "m", ToNode: "n", Source: "cli"},
+	}); err != nil {
+		t.Fatalf("InsertProxySwitchesBatch: %v", err)
+	}
 	sws, err := st.QueryProxySwitches(ctx, now.Add(-time.Hour), 10)
-	if err != nil || len(sws) != 2 {
+	if err != nil || len(sws) != 4 {
 		t.Fatalf("QueryProxySwitches: %+v err=%v", sws, err)
 	}
 	sources := map[string]bool{}
 	for _, sw := range sws {
 		sources[sw.Source] = true
 	}
-	if !sources["poller"] || !sources["api"] {
-		t.Fatalf("expected poller and api sources, got %+v", sources)
+	if !sources["poller"] || !sources["api"] || !sources["cli"] {
+		t.Fatalf("expected poller, api, and cli sources, got %+v", sources)
 	}
 
 	// idle_probes.phases_json.
@@ -101,7 +111,7 @@ func TestPhase1TablesMigrationsAndRetention(t *testing.T) {
 		t.Fatalf("QuerySystemLogs: %+v err=%v", logs, err)
 	}
 
-	// activity_buckets upsert & query.
+	// activity_buckets additive upsert & query.
 	b := ActivityBucket{
 		BucketTS:         now,
 		GroupName:        "__all__",
@@ -115,13 +125,25 @@ func TestPhase1TablesMigrationsAndRetention(t *testing.T) {
 	if err := st.UpsertActivityBuckets(ctx, []ActivityBucket{b}); err != nil {
 		t.Fatalf("UpsertActivityBuckets 1: %v", err)
 	}
-	b.UpDelta = 500
-	if err := st.UpsertActivityBuckets(ctx, []ActivityBucket{b}); err != nil {
+	b2 := ActivityBucket{
+		BucketTS:         now,
+		GroupName:        "__all__",
+		UpDelta:          500,
+		DownDelta:        350,
+		IdleMSMax:        12000, // smaller than existing 30000; MAX must keep 30000
+		DropCount:        2,
+		CliffCount:       0,
+		DominantTailNode: "", // empty must preserve existing "tw"
+	}
+	if err := st.UpsertActivityBuckets(ctx, []ActivityBucket{b2}); err != nil {
 		t.Fatalf("UpsertActivityBuckets 2: %v", err)
 	}
 	gotB, err := st.QueryActivityBuckets(ctx, "__all__", now.Add(-time.Hour), now.Add(time.Hour))
-	if err != nil || len(gotB) != 1 || gotB[0].UpDelta != 500 {
+	if err != nil || len(gotB) != 1 {
 		t.Fatalf("QueryActivityBuckets: %+v err=%v", gotB, err)
+	}
+	if gotB[0].UpDelta != 600 || gotB[0].DownDelta != 550 || gotB[0].IdleMSMax != 30000 || gotB[0].DropCount != 3 || gotB[0].CliffCount != 1 || gotB[0].DominantTailNode != "tw" {
+		t.Fatalf("unexpected additive bucket: %+v", gotB[0])
 	}
 
 	// Retention cleanup removes 10d-old system_log while preserving fresh rows.

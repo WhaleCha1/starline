@@ -2,8 +2,11 @@ package svcmgr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,6 +36,10 @@ type BinaryInfo struct {
 	CanOneClickInstall bool   `json:"can_one_click_install"`
 	SvcExePath         string `json:"svc_exe_path,omitempty"`
 	KernelExePath      string `json:"kernel_exe_path,omitempty"`
+	InstalledSvcPath   string `json:"installed_svc_path,omitempty"`
+	StagedHash         string `json:"staged_hash,omitempty"`
+	InstalledHash      string `json:"installed_hash,omitempty"`
+	NeedsUpgrade       bool   `json:"needs_upgrade"`
 }
 
 // InstallOptions configures a single-UAC elevated service installation.
@@ -221,7 +228,8 @@ func isRegularNonSymlink(path string) bool {
 	return info.Mode().IsRegular()
 }
 
-// BinaryStatus inspects whether local binaries required for one-click service installation exist.
+// BinaryStatus inspects whether local binaries required for one-click service installation exist
+// and whether an installed starline-svc binary differs by SHA-256 from the staged candidate binary.
 func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = m.dataDir
@@ -229,13 +237,41 @@ func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 	svcExe, mihomoExe := m.locateFn(dataDir)
 	svcFound := svcExe != ""
 	kernelFound := mihomoExe != ""
-	return BinaryInfo{
+	info := BinaryInfo{
 		SvcExeFound:        svcFound,
 		KernelExeFound:     kernelFound,
 		CanOneClickInstall: m.platformSupported && svcFound && kernelFound,
 		SvcExePath:         svcExe,
 		KernelExePath:      mihomoExe,
 	}
+	if svcFound && isRegularNonSymlink(svcExe) {
+		if h, err := fileSHA256Hex(svcExe); err == nil {
+			info.StagedHash = h
+		}
+	}
+	if m.stagedSvcPath != "" && isRegularNonSymlink(m.stagedSvcPath) {
+		info.InstalledSvcPath = m.stagedSvcPath
+		if h, err := fileSHA256Hex(m.stagedSvcPath); err == nil {
+			info.InstalledHash = h
+		}
+	}
+	if info.StagedHash != "" && info.InstalledHash != "" && info.StagedHash != info.InstalledHash {
+		info.NeedsUpgrade = true
+	}
+	return info
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Install elevates starline-svc.exe exactly once with strictly whitelisted install arguments.

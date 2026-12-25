@@ -24,6 +24,9 @@ const (
 	SubscriberBufSize  = 128
 	MaxJSONLSizeMB     = 10
 	MaxJSONLBackups    = 3
+	StoreBatchSize     = 32
+	StoreFlushInterval = 250 * time.Millisecond
+	StoreFlushTimeout  = 2 * time.Second
 )
 
 // Entry is the unified structured log envelope emitted to ring buffer, SSE, JSONL, and SQLite.
@@ -94,10 +97,11 @@ type Manager struct {
 
 	totalDropped atomic.Uint64
 
-	storeCh   chan store.SystemLogRecord
-	storeDone chan struct{}
-	storeOnce sync.Once
-	st        *store.Store
+	storeClosing atomic.Bool
+	storeCh      chan store.SystemLogRecord
+	storeDone    chan struct{}
+	storeOnce    sync.Once
+	st           *store.Store
 }
 
 // NewManager initializes structured logging. If logDir is non-empty, writes redacted JSONL
@@ -142,20 +146,126 @@ func (m *Manager) AttachStore(st *store.Store) {
 	if st == nil {
 		return
 	}
+	m.attachStoreWriter(st, st.InsertSystemLogsBatch)
+}
+
+func (m *Manager) attachStoreWriter(st *store.Store, batchFn func(context.Context, []store.SystemLogRecord) error) {
+	if batchFn == nil {
+		return
+	}
 	m.storeOnce.Do(func() {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
+		ch := make(chan store.SystemLogRecord, 256)
+		done := make(chan struct{})
 		m.st = st
-		m.storeCh = make(chan store.SystemLogRecord, 256)
-		m.storeDone = make(chan struct{})
-		go m.runStoreWriter()
+		m.storeCh = ch
+		m.storeDone = done
+		m.mu.Unlock()
+		go m.runStoreWriter(ch, done, batchFn)
 	})
 }
 
-func (m *Manager) runStoreWriter() {
-	defer close(m.storeDone)
-	for rec := range m.storeCh {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = m.st.InsertSystemLog(ctx, rec)
-		cancel()
+func (m *Manager) runStoreWriter(storeCh <-chan store.SystemLogRecord, done chan struct{}, batchFn func(context.Context, []store.SystemLogRecord) error) {
+	defer close(done)
+
+	batch := make([]store.SystemLogRecord, 0, StoreBatchSize)
+	timer := time.NewTimer(StoreFlushInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	timerActive := false
+	stopTimer := func() {
+		if !timerActive {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive = false
+	}
+
+	var (
+		drainCtx    context.Context
+		drainCancel context.CancelFunc
+	)
+	defer func() {
+		if drainCancel != nil {
+			drainCancel()
+		}
+	}()
+
+	flush := func(closing bool) {
+		if len(batch) == 0 {
+			return
+		}
+		var (
+			ctx    context.Context
+			cancel context.CancelFunc
+		)
+		if closing || m.storeClosing.Load() {
+			if drainCtx == nil {
+				drainCtx, drainCancel = context.WithTimeout(context.Background(), StoreFlushTimeout)
+			}
+			ctx = drainCtx
+		} else {
+			ctx, cancel = context.WithTimeout(context.Background(), StoreFlushTimeout)
+		}
+		m.flushStoreBatch(ctx, batchFn, batch)
+		if cancel != nil {
+			cancel()
+		}
+		clear(batch)
+		batch = batch[:0]
+		stopTimer()
+	}
+
+	for {
+		var timerCh <-chan time.Time
+		if timerActive {
+			timerCh = timer.C
+		}
+		select {
+		case rec, ok := <-storeCh:
+			if !ok {
+				flush(true)
+				return
+			}
+			batch = append(batch, rec)
+			if len(batch) >= StoreBatchSize {
+				flush(false)
+			} else if !timerActive {
+				timer.Reset(StoreFlushInterval)
+				timerActive = true
+			}
+		case <-timerCh:
+			timerActive = false
+			flush(false)
+		}
+	}
+}
+
+func (m *Manager) flushStoreBatch(ctx context.Context, batchFn func(context.Context, []store.SystemLogRecord) error, batch []store.SystemLogRecord) {
+	if err := batchFn(ctx, batch); err != nil {
+		m.totalDropped.Add(uint64(len(batch)))
+		if m.logger != nil {
+			m.logger.Error("persist system logs batch failed",
+				slog.String("source", "logging"),
+				slog.Int("batch_size", len(batch)),
+				slog.String("error", redact.Text(err.Error())),
+			)
+		}
 	}
 }
 
@@ -352,11 +462,16 @@ func (m *Manager) Emit(source, level, message string, opts ...Option) Entry {
 			Message:    e.Message,
 			FieldsJSON: fieldsJSON,
 		}
-		select {
-		case storeCh <- rec:
-		default:
-			m.totalDropped.Add(1)
+		m.mu.RLock()
+		ch := m.storeCh
+		if ch != nil {
+			select {
+			case ch <- rec:
+			default:
+				m.totalDropped.Add(1)
+			}
 		}
+		m.mu.RUnlock()
 	}
 
 	return e
@@ -466,13 +581,15 @@ func (m *Manager) Close() error {
 		}
 	}
 	storeCh := m.storeCh
+	storeDone := m.storeDone
 	m.storeCh = nil
 	rotator := m.rotator
 	m.mu.Unlock()
 
 	if storeCh != nil {
+		m.storeClosing.Store(true)
 		close(storeCh)
-		<-m.storeDone
+		<-storeDone
 	}
 	if rotator != nil {
 		return rotator.Close()

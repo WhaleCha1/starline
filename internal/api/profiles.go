@@ -581,6 +581,9 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 // POST /api/profiles/{id}/activate
 func (s *Server) handleActivateProfile(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
 	if !ok {
 		return
@@ -791,21 +794,34 @@ func (s *Server) handleGetProfileOverrides(w http.ResponseWriter, r *http.Reques
 // PUT /api/profiles/{id}/overrides
 func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
-	if !ok {
-		return
-	}
 	var req UpdateProfileOverrideRequest
 	if err := decodeJSONBody(w, r, maxCustomYAMLBytes+64<<10, &req, true); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
 		return
 	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	ctx := r.Context()
-	ov, err := s.store.GetProfileOverride(ctx, rec.ID)
+	prevOV, err := s.store.GetProfileOverride(ctx, rec.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	rollbackOV := prevOV
+	if errors.Is(err, sql.ErrNoRows) {
+		rollbackOV = store.ProfileOverrideRecord{
+			ProfileID: rec.ID,
+			Preset:    compiler.PresetBalanced,
+			PatchJSON: "{}",
+		}
+	}
+	ov := rollbackOV
 	ov.ProfileID = rec.ID
 	if req.Preset != nil {
 		if !isValidPreset(*req.Preset) {
@@ -836,14 +852,28 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		ov.CustomYAML = *req.CustomYAML
 	}
 
+	// Compile-validate BEFORE persisting so invalid overrides are never written to SQLite.
+	compiled, err := s.compileProfile(ctx, rec, ov)
+	if err != nil {
+		s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": req.Apply}, "err", started, err.Error())
+		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
+		return
+	}
+
 	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
+	warnings := compiled.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
 	resp := UpdateProfileOverrideResponse{
-		Override: s.toOverrideDTO(ov),
-		Warnings: []string{},
+		Override:      s.toOverrideDTO(ov),
+		Warnings:      warnings,
+		Invariants:    compiled.Invariants,
+		FilteredCount: compiled.FilteredCount,
 	}
 	if req.Apply && rec.Active {
 		actResp, status, actErr := s.compileAndApplyProfile(ctx, rec)
@@ -851,6 +881,8 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		resp.Invariants = actResp.Invariants
 		resp.FilteredCount = actResp.FilteredCount
 		if actErr != nil {
+			rollbackOV.UpdatedAt = time.Now().UTC()
+			_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
 			var portErr kernel.ErrPortInUse
 			if errors.As(actErr, &portErr) {
 				s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())
@@ -897,6 +929,9 @@ func (s *Server) setCurrentProxyURL(pu string) {
 	s.proxyURLMu.Lock()
 	s.proxyURL = pu
 	s.proxyURLMu.Unlock()
+	if s.probeRun != nil {
+		s.probeRun.SetProxyURL(pu)
+	}
 }
 
 // CompileProfileForTest is unused in production; kept internal.

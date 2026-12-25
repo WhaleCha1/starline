@@ -260,3 +260,84 @@ func TestConnTrackerCurrentRate(t *testing.T) {
 		t.Fatalf("stale rate (>5s) = (%d, %d), want (0, 0)", up, down)
 	}
 }
+
+func TestConnTrackerGapGuardAndResetLocked(t *testing.T) {
+	tr := NewConnTracker(nil, nil, time.Second)
+	t0 := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+
+	// Baseline snapshot with an active proxy connection.
+	tr.IngestSnapshotWithTotals([]mihomo.Connection{
+		{
+			ID:       "gap-conn",
+			Start:    t0.Format(time.RFC3339Nano),
+			Upload:   100,
+			Download: 200,
+			Chains:   []string{"Exit-A", "AI-Primary"},
+			Metadata: mihomo.Metadata{Host: "api.example.com"},
+		},
+	}, 1000, 2000, t0)
+
+	// Simulate sleep/stall gap of 59s (> 10*1s interval) where the connection disappears.
+	tGap := t0.Add(59 * time.Second)
+	closed := tr.IngestSnapshotWithTotals(nil, 100000, 200000, tGap)
+	if len(closed) != 1 {
+		t.Fatalf("expected 1 closed connection after gap, got %d", len(closed))
+	}
+	if closed[0].CliffBucket != "" {
+		t.Fatalf("expected empty CliffBucket on sleep/gap tick, got %q", closed[0].CliffBucket)
+	}
+	if up, down := tr.CurrentRate(tGap); up != 0 || down != 0 {
+		t.Fatalf("expected zero rate on gap tick, got (%d, %d)", up, down)
+	}
+
+	// Next normal tick after 1s computes clean rate from the post-gap baseline.
+	tNext := tGap.Add(time.Second)
+	tr.IngestSnapshotWithTotals([]mihomo.Connection{
+		{
+			ID:       "after-gap",
+			Start:    tNext.Format(time.RFC3339Nano),
+			Upload:   50,
+			Download: 100,
+			Chains:   []string{"Exit-A", "AI-Primary"},
+			Metadata: mihomo.Metadata{Host: "api.example.com"},
+		},
+	}, 101000, 202000, tNext)
+	if up, down := tr.CurrentRate(tNext); up != 1000 || down != 2000 {
+		t.Fatalf("expected post-gap rate (1000, 2000), got (%d, %d)", up, down)
+	}
+
+	// Seed version so we can verify SetClient clears it.
+	tr.mihomoVersionMu.Lock()
+	tr.mihomoVersion = "v1.2.3"
+	tr.mihomoVersionMu.Unlock()
+
+	// Switching client pointer must invoke resetLocked (while retaining pending buckets).
+	c1 := &mihomo.Client{}
+	c2 := &mihomo.Client{}
+	tr.SetClient(c1)
+	if tr.hasTotals || !tr.lastTotalsAt.IsZero() || tr.currentUpBps != 0 || tr.currentDownBps != 0 {
+		t.Fatalf("expected totals reset on client change: hasTotals=%v lastTotalsAt=%v up=%d down=%d", tr.hasTotals, tr.lastTotalsAt, tr.currentUpBps, tr.currentDownBps)
+	}
+	if len(tr.active) != 0 || len(tr.ring.conns) != 0 {
+		t.Fatalf("expected active and ring.conns cleared on client change: active=%d conns=%d", len(tr.active), len(tr.ring.conns))
+	}
+	if tr.GetMihomoVersion() != "" {
+		t.Fatalf("expected mihomoVersion cleared on client change, got %q", tr.GetMihomoVersion())
+	}
+	if len(tr.ring.pending) == 0 {
+		t.Fatalf("expected pending activity buckets preserved across client change")
+	}
+
+	// Setting another non-nil client also resets newly populated state.
+	tr.IngestSnapshotWithTotals([]mihomo.Connection{
+		{ID: "c1-conn", Start: tNext.Format(time.RFC3339Nano), Upload: 10, Download: 20},
+	}, 500, 600, tNext.Add(time.Second))
+	tr.SetClient(c2)
+	if tr.hasTotals || len(tr.active) != 0 || len(tr.ring.conns) != 0 {
+		t.Fatalf("expected reset on SetClient(c2)")
+	}
+	tr.SetClient(nil)
+	if tr.Connected() || tr.hasTotals || !tr.lastTotalsAt.IsZero() {
+		t.Fatalf("expected reset on SetClient(nil)")
+	}
+}

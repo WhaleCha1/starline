@@ -256,3 +256,179 @@ func TestLogStreamReconnectAndWarnErrorPersistence(t *testing.T) {
 		}
 	}
 }
+
+func TestFlushActivityBucketsZeroLossAndAdditiveRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flush.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	t0 := time.Date(2026, 12, 24, 12, 0, 5, 0, time.UTC)
+	tr1 := NewConnTracker(nil, st, time.Second)
+	tr1.IngestSnapshot([]mihomo.Connection{
+		{
+			ID:       "c1",
+			Start:    t0.Format(time.RFC3339Nano),
+			Upload:   100,
+			Download: 300,
+			Chains:   []string{"Exit-A", "AI-Primary"},
+			Metadata: mihomo.Metadata{Host: "api.example.com"},
+		},
+	}, t0)
+
+	// Cancelled context simulates a transient DB write failure -> pending buckets MUST stay intact.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tr1.FlushActivityBuckets(canceledCtx, t0.Add(time.Minute), false); err == nil {
+		t.Fatalf("expected FlushActivityBuckets error on canceled ctx")
+	}
+
+	// Retry succeeds and persists the retained bucket cleanly.
+	ctx := context.Background()
+	if err := tr1.FlushActivityBuckets(ctx, t0.Add(time.Minute), false); err != nil {
+		t.Fatalf("retry FlushActivityBuckets: %v", err)
+	}
+
+	// Simulate restart in the SAME minute with a fresh ConnTracker writing to the same DB.
+	tr2 := NewConnTracker(nil, st, time.Second)
+	tr2.IngestSnapshot([]mihomo.Connection{
+		{
+			ID:       "c2",
+			Start:    t0.Add(10 * time.Second).Format(time.RFC3339Nano),
+			Upload:   250,
+			Download: 700,
+			Chains:   []string{"Exit-B", "AI-Primary"},
+			Metadata: mihomo.Metadata{Host: "api.example.com"},
+		},
+	}, t0.Add(10*time.Second))
+	tr2.IngestSnapshot(nil, t0.Add(69*time.Second)) // 59s idle cliff in next minute bucket
+	if err := tr2.FlushActivityBuckets(ctx, t0.Add(2*time.Minute), true); err != nil {
+		t.Fatalf("tr2 FlushActivityBuckets: %v", err)
+	}
+
+	rows, err := st.QueryActivityBuckets(ctx, AllGroupsKey, t0.Add(-time.Minute), t0.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("QueryActivityBuckets: %v", err)
+	}
+	if len(rows) == 0 {
+		t.Fatalf("expected rows for __all__")
+	}
+	firstMin := rows[0]
+	if firstMin.UpDelta != 350 || firstMin.DownDelta != 1000 {
+		t.Fatalf("expected additive same-minute totals (350, 1000), got (%d, %d)", firstMin.UpDelta, firstMin.DownDelta)
+	}
+
+	// Verify concurrent tick delta subtraction during commitFlushedBuckets.
+	tr3 := NewConnTracker(nil, st, time.Second)
+	m := t0.Add(5 * time.Minute)
+	tr3.ring.recordBucket(m.Truncate(time.Minute).Unix(), AllGroupsKey, 100, 200, 5000, false, "", "Exit-A")
+	snaps := tr3.ring.snapshotBuckets(m.Add(time.Minute), false)
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(snaps))
+	}
+	// Simulate concurrent tick arriving before commit.
+	tr3.ring.recordBucket(m.Truncate(time.Minute).Unix(), AllGroupsKey, 40, 60, 2000, true, "59s", "Exit-B")
+	tr3.ring.commitFlushedBuckets(snaps)
+	agg := tr3.ring.pending[m.Truncate(time.Minute).Unix()][AllGroupsKey]
+	if agg == nil {
+		t.Fatalf("expected residual pending agg after concurrent tick")
+	}
+	if agg.upDelta != 40 || agg.downDelta != 60 || agg.dropCount != 1 || agg.cliffCount != 1 || agg.dominantTail() != "Exit-B" {
+		t.Fatalf("unexpected residual agg: up=%d down=%d drop=%d cliff=%d tail=%q", agg.upDelta, agg.downDelta, agg.dropCount, agg.cliffCount, agg.dominantTail())
+	}
+}
+
+func TestProxyPollerClientResetExpectedTTLAndBatchSwitches(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	poller := NewProxyPoller(nil, nil, 60*time.Second)
+
+	snapA := map[string]mihomo.ProxyInfo{
+		"G1": {Name: "G1", Type: "Selector", Now: "A", Alive: true},
+	}
+	poller.ingestProxies(snapA, t0, t0)
+	poller.recordExpectedSwitchAt("G1", "B", t0.Add(2*time.Second))
+
+	// Past expectedSwitchTTL (10s), stale lastExpectedAt entry must be cleaned up.
+	snapC := map[string]mihomo.ProxyInfo{
+		"G1": {Name: "G1", Type: "Selector", Now: "C", Alive: true},
+	}
+	_, sw := poller.ingestProxies(snapC, t0.Add(time.Second), t0.Add(15*time.Second))
+	if len(sw) != 1 || sw[0].FromNode != "B" || sw[0].ToNode != "C" {
+		t.Fatalf("expected expired expectedSwitch to allow B->C switch, got %+v", sw)
+	}
+	if len(poller.lastExpectedAt) != 0 {
+		t.Fatalf("expected expired lastExpectedAt deleted, got %+v", poller.lastExpectedAt)
+	}
+
+	// SetClient change / nil must clear lastNow, lastExpectedAt, latest.
+	poller.recordExpectedSwitchAt("G1", "D", t0.Add(20*time.Second))
+	poller.SetClient(&mihomo.Client{})
+	if len(poller.lastNow) != 0 || len(poller.lastExpectedAt) != 0 || len(poller.latest) != 0 {
+		t.Fatalf("expected poller state cleared on client change")
+	}
+
+	// End-to-end batch switch persistence via tick().
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if phase.Load() == 0 {
+			_, _ = fmt.Fprint(w, `{"proxies":{"G1":{"name":"G1","type":"Selector","now":"N1","alive":true},"G2":{"name":"G2","type":"Selector","now":"M1","alive":true}}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"proxies":{"G1":{"name":"G1","type":"Selector","now":"N2","alive":true},"G2":{"name":"G2","type":"Selector","now":"M2","alive":true}}}`)
+	}))
+	defer srv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "switches.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	poller2 := NewProxyPoller(mihomo.NewClient(srv.URL, ""), st, time.Minute)
+	poller2.PollOnce(context.Background())
+	phase.Store(1)
+	poller2.PollOnce(context.Background())
+
+	got, err := st.QueryProxySwitches(context.Background(), time.Now().UTC().Add(-time.Hour), 20)
+	if err != nil {
+		t.Fatalf("QueryProxySwitches: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 batched switches, got %d (%+v)", len(got), got)
+	}
+}
+
+func TestActivityRingRecordConnTickDedupAndOverflow(t *testing.T) {
+	ring := newActivityStore()
+	t0 := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	// Overflow chain (>8 unique groups) must attribute to every unique group without panicking.
+	chain := []string{"Node-0", "G1", "G2", "G1", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "  "}
+	ring.recordConnTick("conn-ovf", true, t0, t0, 10, 20, 0, false, "", chain)
+	for i := 1; i <= 10; i++ {
+		g := fmt.Sprintf("G%d", i)
+		if ring.groups[g] == nil {
+			t.Fatalf("expected overflow group %s recorded", g)
+		}
+	}
+
+	// Single-hop chain attributes to __all__ and the single hop.
+	ring.recordConnTick("conn-1hop", false, t0, t0, 5, 5, 0, false, "", []string{"DIRECT"})
+	if ring.groups["DIRECT"] == nil {
+		t.Fatalf("expected single-hop DIRECT recorded")
+	}
+
+	// Steady-state 4-hop chain should not allocate in recordConnTick.
+	typical := []string{"Exit-A", "AI-Auto", "AI-Primary", "AI-Auto"}
+	ring.recordConnTick("conn-fast", true, t0, t0, 1, 1, 0, false, "", typical)
+	allocs := testing.AllocsPerRun(100, func() {
+		ring.recordConnTick("conn-fast", true, t0, t0, 10, 20, 0, false, "", typical)
+	})
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocs in steady-state recordConnTick for typical chain, got %.2f", allocs)
+	}
+}

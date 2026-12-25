@@ -1,12 +1,17 @@
 package mihomo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -185,5 +190,191 @@ func TestClientControlAndStreaming(t *testing.T) {
 	})
 	if len(lines) != 2 || lines[1].Payload != "line2" {
 		t.Fatalf("StreamLogs got %+v", lines)
+	}
+}
+
+func TestClientPathEscaping(t *testing.T) {
+	special := "⚡台湾节点 100%/a?b#c"
+	escaped := url.PathEscape(special)
+	var gotURI string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.RequestURI
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.RequestURI, "/delay?"):
+			_ = json.NewEncoder(w).Encode(map[string]int{"delay": 99})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "")
+	ctx := context.Background()
+
+	if err := c.SwitchProxy(ctx, special, "target"); err != nil {
+		t.Fatalf("SwitchProxy: %v", err)
+	}
+	if want := "/proxies/" + escaped; gotURI != want {
+		t.Fatalf("SwitchProxy URI = %q, want %q", gotURI, want)
+	}
+
+	if err := c.UnpinProxy(ctx, special); err != nil {
+		t.Fatalf("UnpinProxy: %v", err)
+	}
+	if want := "/proxies/" + escaped; gotURI != want {
+		t.Fatalf("UnpinProxy URI = %q, want %q", gotURI, want)
+	}
+
+	delay, err := c.GetProxyDelay(ctx, special, "https://www.gstatic.com/generate_204", 50000)
+	if err != nil || delay != 99 {
+		t.Fatalf("GetProxyDelay: delay=%d err=%v", delay, err)
+	}
+	if !strings.HasPrefix(gotURI, "/proxies/"+escaped+"/delay?") {
+		t.Fatalf("GetProxyDelay URI prefix mismatch: %q", gotURI)
+	}
+	if !strings.Contains(gotURI, "timeout=30000") {
+		t.Fatalf("expected timeout clamped to 30000, got URI %q", gotURI)
+	}
+
+	if err := c.CloseConnection(ctx, special); err != nil {
+		t.Fatalf("CloseConnection: %v", err)
+	}
+	if want := "/connections/" + escaped; gotURI != want {
+		t.Fatalf("CloseConnection URI = %q, want %q", gotURI, want)
+	}
+}
+
+func TestClientGetProxyDelayTightensLongParentDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "")
+	parent, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := c.GetProxyDelay(parent, "node-a", "https://www.gstatic.com/generate_204", 100)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected timeout error from tightened delay deadline")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
+		t.Fatalf("expected deadline exceeded error, got: %v", err)
+	}
+	if elapsed < 1500*time.Millisecond || elapsed > 5*time.Second {
+		t.Fatalf("expected delay call to time out near 2.1s, took %v", elapsed)
+	}
+}
+
+func TestClientOversizedResponseRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		_, _ = w.Write([]byte(`{"version":"`))
+		total := maxMihomoResponseBytes + 1024
+		for written := 0; written < total; written += len(chunk) {
+			n := len(chunk)
+			if written+n > total {
+				n = total - written
+			}
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`"}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.Version(ctx)
+	if err == nil {
+		t.Fatalf("expected oversized response error")
+	}
+	if !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected error mentioning exceeded limit, got: %v", err)
+	}
+}
+
+func TestClientCloseIdleConnections(t *testing.T) {
+	var closedCount atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(VersionResponse{Meta: true, Version: "v1"})
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateClosed {
+			closedCount.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	// Nil receiver must be a safe no-op.
+	var nilClient *Client
+	nilClient.CloseIdleConnections()
+
+	c := NewClient(srv.URL, "")
+	if _, err := c.Version(context.Background()); err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	if err := c.doRequest(context.Background(), c.stream, http.MethodGet, "/version", nil, &VersionResponse{}); err != nil {
+		t.Fatalf("stream Version: %v", err)
+	}
+
+	c.CloseIdleConnections()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if closedCount.Load() >= 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected both http and stream idle connections to close, closed=%d", closedCount.Load())
+}
+
+func TestClientStreamLogsCancellation(t *testing.T) {
+	firstSent := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fl, _ := w.(http.Flusher)
+		fmt.Fprintln(w, `{"type":"info","payload":"first"}`)
+		if fl != nil {
+			fl.Flush()
+		}
+		close(firstSent)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var got []LogLine
+	done := make(chan error, 1)
+	go func() {
+		done <- c.StreamLogs(ctx, "info", func(ll LogLine) {
+			got = append(got, ll)
+			cancel()
+		})
+	}()
+
+	<-firstSent
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("StreamLogs did not exit promptly after ctx cancel")
+	}
+	if len(got) != 1 || got[0].Payload != "first" {
+		t.Fatalf("unexpected log lines: %+v", got)
 	}
 }

@@ -87,8 +87,13 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	rc := http.NewResponseController(w)
+
 	// Send initial comment so client detects live stream immediately.
-	_, _ = fmt.Fprint(w, ": connected\n\n")
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	keepalive := time.NewTicker(15 * time.Second)
@@ -103,18 +108,27 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if d := droppedFn(); d > lastDropped {
-				lastDropped = d
-				_, _ = fmt.Fprintf(w, "event: dropped\ndata: {\"dropped_count\":%d}\n\n", d)
-			}
 			b, err := json.Marshal(toLogDTO(entry))
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.ID, b)
+			if d := droppedFn(); d > lastDropped {
+				lastDropped = d
+				_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if _, err := fmt.Fprintf(w, "event: dropped\ndata: {\"dropped_count\":%d}\n\n", d); err != nil {
+					return
+				}
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.ID, b); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

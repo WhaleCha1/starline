@@ -94,12 +94,37 @@ func (r *Runner) SetLogger(logs *logging.Manager) {
 	r.mu.Unlock()
 }
 
+// SetProxyURL updates the local proxy URL used by subsequent probes.
+// Invalid URLs or URLs missing scheme/host are ignored.
+func (r *Runner) SetProxyURL(raw string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return
+	}
+	r.mu.Lock()
+	r.proxyURL = u
+	r.mu.Unlock()
+}
+
 // ProxyURL returns the sanitized scheme://host proxy URL string without userinfo or query parameters.
 func (r *Runner) ProxyURL() string {
-	if r == nil || r.proxyURL == nil || r.proxyURL.Scheme == "" || r.proxyURL.Host == "" {
+	if r == nil {
 		return ""
 	}
-	u := url.URL{Scheme: r.proxyURL.Scheme, Host: r.proxyURL.Host}
+	r.mu.RLock()
+	pu := r.proxyURL
+	r.mu.RUnlock()
+	if pu == nil || pu.Scheme == "" || pu.Host == "" {
+		return ""
+	}
+	u := url.URL{Scheme: pu.Scheme, Host: pu.Host}
 	return u.String()
 }
 
@@ -180,8 +205,12 @@ func (r *Runner) execute(p store.IdleProbe, phases Phases) {
 	var dialStart, dialDone time.Time
 	var dialMu sync.Mutex
 
+	r.mu.RLock()
+	proxyURL := r.proxyURL
+	r.mu.RUnlock()
+
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(r.proxyURL),
+		Proxy: http.ProxyURL(proxyURL),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialMu.Lock()
 			if dialStart.IsZero() {

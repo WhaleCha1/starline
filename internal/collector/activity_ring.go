@@ -259,6 +259,14 @@ type bucketAgg struct {
 	dropCount  int64
 	cliffCount int64
 	tailCounts map[string]int
+	gen        uint64
+}
+
+type pendingBucketSnapshot struct {
+	minuteTS   int64
+	bucket     store.ActivityBucket
+	tailCounts map[string]int
+	hadGen     uint64
 }
 
 func (b *bucketAgg) addTail(node string) {
@@ -440,6 +448,7 @@ func (a *activityStore) recordBucket(minuteTS int64, groupName string, upDelta, 
 		}
 	}
 	agg.addTail(tailNode)
+	agg.gen++
 }
 
 func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now time.Time, upDelta, downDelta, idleMS int64, dropped bool, cliff string, chain []string) {
@@ -477,25 +486,51 @@ func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now tim
 	}
 
 	// Attribute to __all__ and every policy group hop (chain[1:]).
-	seen := make(map[string]struct{}, len(chain)+1)
-	targets := make([]string, 0, len(chain)+1)
-	targets = append(targets, AllGroupsKey)
-	seen[AllGroupsKey] = struct{}{}
-	for i := 1; i < len(chain); i++ {
-		g := strings.TrimSpace(chain[i])
-		if g == "" {
-			continue
-		}
-		if _, dup := seen[g]; dup {
-			continue
-		}
-		seen[g] = struct{}{}
-		targets = append(targets, g)
-	}
-	// If Mihomo reports only a single hop, still attribute to it so single-hop groups show activity.
-	if len(chain) == 1 && strings.TrimSpace(chain[0]) != "" {
+	// Stack-backed fast path avoids per-connection per-second map/slice allocations.
+	var targetBuf [8]string
+	targets := targetBuf[:1]
+	targets[0] = AllGroupsKey
+	var overflowSeen map[string]struct{}
+
+	if len(chain) == 1 {
+		// If Mihomo reports only a single hop, still attribute to it so single-hop groups show activity.
 		g := strings.TrimSpace(chain[0])
-		if _, dup := seen[g]; !dup {
+		if g != "" && g != AllGroupsKey {
+			targets = append(targets, g)
+		}
+	} else {
+		for i := 1; i < len(chain); i++ {
+			g := strings.TrimSpace(chain[i])
+			if g == "" {
+				continue
+			}
+			if overflowSeen != nil {
+				if _, dup := overflowSeen[g]; dup {
+					continue
+				}
+				overflowSeen[g] = struct{}{}
+				targets = append(targets, g)
+				continue
+			}
+			dup := false
+			for _, existing := range targets {
+				if existing == g {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if len(targets) < len(targetBuf) {
+				targets = append(targets, g)
+				continue
+			}
+			overflowSeen = make(map[string]struct{}, len(targets)+len(chain))
+			for _, existing := range targets {
+				overflowSeen[existing] = struct{}{}
+			}
+			overflowSeen[g] = struct{}{}
 			targets = append(targets, g)
 		}
 	}
@@ -515,6 +550,100 @@ func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now tim
 			})
 		}
 		a.recordBucket(minuteTS, g, upDelta, downDelta, idleMS, dropped, cliff, tailNode)
+	}
+}
+
+func (a *activityStore) snapshotBuckets(now time.Time, includeCurrent bool) []pendingBucketSnapshot {
+	if len(a.pending) == 0 {
+		return nil
+	}
+	cutoff := now.UTC().Truncate(time.Minute).Unix()
+	keys := make([]int64, 0, len(a.pending))
+	for k := range a.pending {
+		if includeCurrent || k < cutoff {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+
+	out := make([]pendingBucketSnapshot, 0, len(keys)*4)
+	for _, minuteTS := range keys {
+		bt := time.Unix(minuteTS, 0).UTC()
+		byGroup := a.pending[minuteTS]
+		for groupName, agg := range byGroup {
+			var tails map[string]int
+			if len(agg.tailCounts) > 0 {
+				tails = make(map[string]int, len(agg.tailCounts))
+				for k, v := range agg.tailCounts {
+					tails[k] = v
+				}
+			}
+			out = append(out, pendingBucketSnapshot{
+				minuteTS: minuteTS,
+				bucket: store.ActivityBucket{
+					BucketTS:         bt,
+					GroupName:        groupName,
+					UpDelta:          agg.upDelta,
+					DownDelta:        agg.downDelta,
+					IdleMSMax:        agg.idleMSMax,
+					DropCount:        agg.dropCount,
+					CliffCount:       agg.cliffCount,
+					DominantTailNode: agg.dominantTail(),
+				},
+				tailCounts: tails,
+				hadGen:     agg.gen,
+			})
+		}
+	}
+	return out
+}
+
+func (a *activityStore) commitFlushedBuckets(snaps []pendingBucketSnapshot) {
+	for _, snap := range snaps {
+		byGroup := a.pending[snap.minuteTS]
+		if byGroup == nil {
+			continue
+		}
+		agg := byGroup[snap.bucket.GroupName]
+		if agg == nil {
+			continue
+		}
+		if agg.gen == snap.hadGen {
+			delete(byGroup, snap.bucket.GroupName)
+			if len(byGroup) == 0 {
+				delete(a.pending, snap.minuteTS)
+			}
+			continue
+		}
+		// New data arrived while flushing; subtract only the flushed delta.
+		agg.upDelta -= snap.bucket.UpDelta
+		if agg.upDelta < 0 {
+			agg.upDelta = 0
+		}
+		agg.downDelta -= snap.bucket.DownDelta
+		if agg.downDelta < 0 {
+			agg.downDelta = 0
+		}
+		agg.dropCount -= snap.bucket.DropCount
+		if agg.dropCount < 0 {
+			agg.dropCount = 0
+		}
+		agg.cliffCount -= snap.bucket.CliffCount
+		if agg.cliffCount < 0 {
+			agg.cliffCount = 0
+		}
+		if agg.idleMSMax <= snap.bucket.IdleMSMax {
+			agg.idleMSMax = 0
+		}
+		for node, count := range snap.tailCounts {
+			if cur, ok := agg.tailCounts[node]; ok {
+				if cur <= count {
+					delete(agg.tailCounts, node)
+				} else {
+					agg.tailCounts[node] = cur - count
+				}
+			}
+		}
 	}
 }
 

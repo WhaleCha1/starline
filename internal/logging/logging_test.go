@@ -1,9 +1,12 @@
 package logging
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,5 +104,176 @@ func TestRingBufferCapacity(t *testing.T) {
 	}
 	if entries[0].ID != 151 {
 		t.Fatalf("expected oldest surviving ID=151, got %d", entries[0].ID)
+	}
+}
+
+type recordedBatch struct {
+	recs        []store.SystemLogRecord
+	at          time.Time
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+func newMockBatchRecorder() (func(context.Context, []store.SystemLogRecord) error, <-chan recordedBatch) {
+	ch := make(chan recordedBatch, 32)
+	fn := func(ctx context.Context, recs []store.SystemLogRecord) error {
+		cp := make([]store.SystemLogRecord, len(recs))
+		copy(cp, recs)
+		deadline, hasDeadline := ctx.Deadline()
+		var rem time.Duration
+		if hasDeadline {
+			rem = time.Until(deadline)
+		}
+		ch <- recordedBatch{
+			recs:        cp,
+			at:          time.Now(),
+			hasDeadline: hasDeadline,
+			remaining:   rem,
+		}
+		return nil
+	}
+	return fn, ch
+}
+
+func TestStoreWriterBatchSizeThreshold(t *testing.T) {
+	mgr, err := NewManager("", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	batchFn, batches := newMockBatchRecorder()
+	mgr.attachStoreWriter(nil, batchFn)
+
+	start := time.Now()
+	for i := 0; i < StoreBatchSize; i++ {
+		mgr.Warn("mihomo", "size threshold entry")
+	}
+
+	select {
+	case b := <-batches:
+		if len(b.recs) != StoreBatchSize {
+			t.Fatalf("expected batch size %d, got %d", StoreBatchSize, len(b.recs))
+		}
+		if elapsed := b.at.Sub(start); elapsed >= StoreFlushInterval {
+			t.Fatalf("expected size flush before timer interval %v, took %v", StoreFlushInterval, elapsed)
+		}
+		if !b.hasDeadline || b.remaining <= 0 || b.remaining > StoreFlushTimeout {
+			t.Fatalf("expected bounded deadline in (0, %v], has=%v rem=%v", StoreFlushTimeout, b.hasDeadline, b.remaining)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for size-triggered batch flush")
+	}
+}
+
+func TestStoreWriterTimerThreshold(t *testing.T) {
+	mgr, err := NewManager("", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	batchFn, batches := newMockBatchRecorder()
+	mgr.attachStoreWriter(nil, batchFn)
+
+	const count = 5
+	start := time.Now()
+	for i := 0; i < count; i++ {
+		mgr.Warn("mihomo", "timer threshold entry")
+	}
+
+	select {
+	case b := <-batches:
+		if len(b.recs) != count {
+			t.Fatalf("expected batch size %d, got %d", count, len(b.recs))
+		}
+		elapsed := b.at.Sub(start)
+		if elapsed < StoreFlushInterval-40*time.Millisecond {
+			t.Fatalf("expected timer flush near %v, flushed too early in %v", StoreFlushInterval, elapsed)
+		}
+		if elapsed > StoreFlushInterval+500*time.Millisecond {
+			t.Fatalf("expected timer flush near %v, flushed too late in %v", StoreFlushInterval, elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for timer-triggered batch flush")
+	}
+}
+
+func TestStoreWriterShutdownDrainAndSQLite(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "drain.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mgr, err := NewManager("", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const total = StoreBatchSize*2 + 7
+	var (
+		mu         sync.Mutex
+		batchSizes []int
+		flushed    int
+	)
+	mgr.attachStoreWriter(st, func(ctx context.Context, recs []store.SystemLogRecord) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("expected bounded context deadline on batch flush")
+		}
+		mu.Lock()
+		batchSizes = append(batchSizes, len(recs))
+		flushed += len(recs)
+		mu.Unlock()
+		return st.InsertSystemLogsBatch(ctx, recs)
+	})
+
+	for i := 0; i < total; i++ {
+		mgr.Warn("mihomo", "drain entry")
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	mu.Lock()
+	gotFlushed := flushed
+	sizes := append([]int(nil), batchSizes...)
+	mu.Unlock()
+
+	if gotFlushed != total {
+		t.Fatalf("expected %d total records flushed on shutdown, got %d (batches=%v)", total, gotFlushed, sizes)
+	}
+	if len(sizes) != 3 || sizes[0] != StoreBatchSize || sizes[1] != StoreBatchSize || sizes[2] != 7 {
+		t.Fatalf("expected batches [%d %d 7], got %v", StoreBatchSize, StoreBatchSize, sizes)
+	}
+
+	dbLogs, err := st.QuerySystemLogs(t.Context(), store.SystemLogFilter{Since: time.Now().Add(-time.Hour), Limit: 200})
+	if err != nil {
+		t.Fatalf("QuerySystemLogs: %v", err)
+	}
+	if len(dbLogs) != total {
+		t.Fatalf("expected %d persisted rows in SQLite, got %d", total, len(dbLogs))
+	}
+}
+
+func TestStoreWriterBatchErrorNonBlocking(t *testing.T) {
+	mgr, err := NewManager("", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.attachStoreWriter(nil, func(context.Context, []store.SystemLogRecord) error {
+		return errors.New("simulated sqlite failure Bearer secret-token")
+	})
+
+	for i := 0; i < 4; i++ {
+		mgr.Error("mihomo", "error entry")
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := mgr.DroppedCount(); got != 4 {
+		t.Fatalf("expected DroppedCount=4 after failed batch, got %d", got)
 	}
 }

@@ -157,6 +157,10 @@ func (s *Server) buildServiceStatusResponse(ctx context.Context) ServiceStatusRe
 		resp.SvcExeFound = info.SvcExeFound
 		resp.KernelExeFound = info.KernelExeFound
 		resp.CanOneClickInstall = info.CanOneClickInstall
+		resp.InstalledSvcPath = info.InstalledSvcPath
+		resp.StagedHash = info.StagedHash
+		resp.InstalledHash = info.InstalledHash
+		resp.NeedsUpgrade = info.NeedsUpgrade
 	}
 	return resp
 }

@@ -1,6 +1,7 @@
 package svcproto
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,9 @@ const (
 
 	// MaxFrameBytes bounds a single JSON-line IPC request or response frame (4 MiB).
 	MaxFrameBytes = 4 << 20
+
+	// FrameReadBufferSize is the recommended bufio.Reader buffer size for IPC frame reads.
+	FrameReadBufferSize = 64 * 1024
 )
 
 // Whitelisted IPC method names. Arbitrary executable paths, CLI flags, URLs,
@@ -279,13 +283,99 @@ func WriteFrameLimit(w io.Writer, v any, maxBytes int) error {
 	return nil
 }
 
+// ReadFrameBuffered reads a single newline-terminated JSON frame from r bounded by maxBytes.
+// It uses ReadSlice('\n') to avoid single-byte syscalls while preserving unread bytes for
+// consecutive frames on the same *bufio.Reader. Returned slices do not alias r's buffer.
+func ReadFrameBuffered(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("ipc frame reader is nil")
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxFrameBytes
+	}
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+				frag = frag[:len(frag)-1]
+			}
+			if len(frag) > maxBytes-len(buf) {
+				return nil, fmt.Errorf("%w: exceeds %d bytes", ErrFrameTooLarge, maxBytes)
+			}
+			if len(buf) == 0 {
+				trimmed := bytes.TrimRight(frag, "\r")
+				out := make([]byte, len(trimmed))
+				copy(out, trimmed)
+				return out, nil
+			}
+			buf = append(buf, frag...)
+			return bytes.TrimRight(buf, "\r"), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(frag) > maxBytes-len(buf) {
+				return nil, fmt.Errorf("%w: exceeds %d bytes", ErrFrameTooLarge, maxBytes)
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(frag) > 0 {
+				if len(frag) > maxBytes-len(buf) {
+					return nil, fmt.Errorf("%w: exceeds %d bytes", ErrFrameTooLarge, maxBytes)
+				}
+				if len(buf) == 0 {
+					trimmed := bytes.TrimRight(frag, "\r")
+					out := make([]byte, len(trimmed))
+					copy(out, trimmed)
+					return out, nil
+				}
+				buf = append(buf, frag...)
+				return bytes.TrimRight(buf, "\r"), nil
+			}
+			if len(buf) == 0 {
+				return nil, io.EOF
+			}
+			return bytes.TrimRight(buf, "\r"), nil
+		}
+		return nil, err
+	}
+}
+
 // ReadFrame reads a single newline-terminated JSON frame bounded by MaxFrameBytes.
-// It fails closed without buffering unbounded bytes when a peer omits the delimiter.
+// When r is a *bufio.Reader it delegates to ReadFrameBuffered for fast buffered reads.
+// For unbuffered readers it avoids reading past '\n' so consecutive frames are never lost,
+// and fails closed without buffering unbounded bytes when a peer omits the delimiter.
 func ReadFrame(r io.Reader, maxBytes int) ([]byte, error) {
+	if br, ok := r.(*bufio.Reader); ok {
+		return ReadFrameBuffered(br, maxBytes)
+	}
 	if maxBytes <= 0 {
 		maxBytes = MaxFrameBytes
 	}
 	buf := make([]byte, 0, 1024)
+	if br, ok := r.(io.ByteReader); ok {
+		for {
+			ch, err := br.ReadByte()
+			if err == nil {
+				if ch == '\n' {
+					return bytes.TrimRight(buf, "\r"), nil
+				}
+				if len(buf)+1 > maxBytes {
+					return nil, fmt.Errorf("%w: exceeds %d bytes", ErrFrameTooLarge, maxBytes)
+				}
+				buf = append(buf, ch)
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				if len(buf) == 0 {
+					return nil, io.EOF
+				}
+				return bytes.TrimRight(buf, "\r"), nil
+			}
+			return nil, err
+		}
+	}
 	var b [1]byte
 	for {
 		n, err := r.Read(b[:])

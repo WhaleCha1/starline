@@ -146,6 +146,8 @@ type Server struct {
 	webFS               fs.FS
 	mux                 *http.ServeMux
 
+	configMu sync.Mutex
+
 	proxyURLMu sync.RWMutex
 	proxyURL   string
 

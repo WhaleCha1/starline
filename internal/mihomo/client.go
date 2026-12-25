@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,6 +15,12 @@ import (
 	"time"
 
 	"starline/internal/redact"
+)
+
+const (
+	maxMihomoResponseBytes = 32 << 20 // 32 MiB
+	maxDrainBytes          = 4096
+	maxDelayTimeoutMs      = 30000
 )
 
 // Client talks directly to the local Mihomo external controller API.
@@ -24,12 +31,24 @@ type Client struct {
 	stream  *http.Client
 }
 
+func newLocalTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil // Always talk directly to local controller.
+	tr.DialContext = (&net.Dialer{
+		Timeout:   2 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.ExpectContinueTimeout = 1 * time.Second
+	tr.MaxIdleConns = 16
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 30 * time.Second
+	return tr
+}
+
 func NewClient(baseURL, secret string) *Client {
-	transport := &http.Transport{
-		Proxy:               nil, // Always talk directly to local controller.
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     30 * time.Second,
-	}
+	transport := newLocalTransport()
+	streamTransport := transport.Clone()
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		secret:  secret,
@@ -38,8 +57,21 @@ func NewClient(baseURL, secret string) *Client {
 			Transport: transport,
 		},
 		stream: &http.Client{
-			Transport: transport, // No fixed timeout; controlled strictly by request ctx.
+			Transport: streamTransport, // No fixed timeout; controlled strictly by request ctx.
 		},
+	}
+}
+
+// CloseIdleConnections closes idle connections on both the control and stream HTTP clients.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+	if c.stream != nil {
+		c.stream.CloseIdleConnections()
 	}
 }
 
@@ -191,10 +223,19 @@ func (c *Client) doRequest(ctx context.Context, client *http.Client, method, pat
 		return fmt.Errorf("mihomo %s %s returned %d: %s", method, redact.Text(path), resp.StatusCode, redact.SanitizeLogLine(string(raw)))
 	}
 	if out == nil || resp.StatusCode == http.StatusNoContent {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	limited := &io.LimitedReader{R: resp.Body, N: maxMihomoResponseBytes + 1}
+	err = json.NewDecoder(limited).Decode(out)
+	if limited.N == 0 {
+		return fmt.Errorf("mihomo %s %s response exceeded %d bytes", method, redact.Text(path), maxMihomoResponseBytes)
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+	return nil
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
@@ -243,6 +284,8 @@ func (c *Client) UnpinProxy(ctx context.Context, group string) error {
 func (c *Client) GetProxyDelay(ctx context.Context, name, testURL string, timeoutMs int) (int, error) {
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
+	} else if timeoutMs > maxDelayTimeoutMs {
+		timeoutMs = maxDelayTimeoutMs
 	}
 	q := url.Values{}
 	if testURL != "" {
@@ -251,12 +294,8 @@ func (c *Client) GetProxyDelay(ctx context.Context, name, testURL string, timeou
 	q.Set("timeout", strconv.Itoa(timeoutMs))
 	path := "/proxies/" + url.PathEscape(name) + "/delay?" + q.Encode()
 
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
-		defer cancel()
-	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
+	defer cancel()
 
 	var resp struct {
 		Delay int `json:"delay"`
@@ -435,12 +474,12 @@ func (c *Client) StreamLogs(ctx context.Context, level string, onLine func(LogLi
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
 		var entry LogLine
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		if err := json.Unmarshal(line, &entry); err != nil {
 			continue
 		}
 		if onLine != nil {

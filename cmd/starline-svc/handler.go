@@ -8,9 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"starline/internal/mihomo"
 	"starline/internal/redact"
@@ -21,12 +24,17 @@ import (
 const (
 	// ServiceName is the Windows SCM service identifier.
 	ServiceName = "StarlineService"
-	// ServiceVersion identifies the starline-svc protocol/build version.
-	ServiceVersion = "0.1.0-p2b"
 
 	defaultControllerPort = 9097
 	defaultMixedPort      = 7897
 	defaultReadyTimeout   = 5 * time.Second
+)
+
+// Build-time injectable version metadata via:
+// -ldflags "-X main.ServiceVersion=... -X main.ServiceBuildID=..."
+var (
+	ServiceVersion = "0.2.0"
+	ServiceBuildID = ""
 )
 
 // KernelUpgrader delegates signed kernel upgrades to an updater implementation
@@ -77,6 +85,7 @@ type Handler struct {
 
 	mu            sync.RWMutex
 	proc          KernelProcess
+	ctrlClient    *mihomo.Client
 	running       bool
 	state         string
 	ctrlURL       string
@@ -191,10 +200,6 @@ func (h *Handler) handleStart(ctx context.Context, req svcproto.Request) svcprot
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodePortInUse, err.Error())
 	}
 
-	tunRequested := false
-	if p.EnableTUN != nil {
-		tunRequested = *p.EnableTUN
-	}
 	sanitized, secret, warnings, err := svcproto.SanitizeYAMLWithSecret(raw, svcproto.SanitizeOptions{
 		RunDir:         h.cfg.RunDir,
 		ControllerPort: ctrlPort,
@@ -240,12 +245,14 @@ func (h *Handler) handleStart(ctx context.Context, req svcproto.Request) svcprot
 
 	_ = atomicWriteFile(h.lastGoodPath, sanitized, 0o600)
 	ver, meta := proc.Version()
-	tunEffective := tunRequested && h.cfg.AllowTUN
+	tunEffective := extractYAMLTunEnabled(sanitized) && h.cfg.AllowTUN
+	ctrlClient := resolveControllerClient(proc, ctrlURL, secret)
 
 	h.mu.Lock()
 	h.watchGen++
 	gen := h.watchGen
 	h.proc = proc
+	h.ctrlClient = ctrlClient
 	h.running = true
 	h.state = "running"
 	h.ctrlURL = ctrlURL
@@ -316,11 +323,43 @@ func (h *Handler) handleSetTUN(ctx context.Context, req svcproto.Request) svcpro
 	}
 
 	h.mu.RLock()
+	proc := h.proc
+	ctrlClient := h.ctrlClient
+	secret := h.secret
 	raw := append([]byte(nil), h.lastRawYAML...)
 	running := h.running
 	h.mu.RUnlock()
 
-	if !running || len(raw) == 0 {
+	if !running || proc == nil {
+		return svcproto.NewErrorResponse(req.ID, svcproto.CodeNotRunning, "kernel must be running before toggling TUN")
+	}
+
+	if ctrlClient != nil {
+		if err := ctrlClient.PatchTUN(ctx, p.Enabled); err != nil {
+			h.logf("warn", "tun hot-patch failed, falling back to full reload: %s", sanitizeSecret(err.Error(), secret))
+		} else {
+			tunNow := p.Enabled
+			if rc, cfgErr := ctrlClient.GetConfigs(ctx); cfgErr == nil {
+				tunNow = rc.TUNEnabled
+			}
+			if tunNow == p.Enabled {
+				h.persistActiveTUNEnabled(tunNow)
+				h.mu.Lock()
+				h.tunEnabled = tunNow
+				h.lastError = ""
+				h.mu.Unlock()
+				h.logf("info", "kernel tun hot-patched tun=%t", tunNow)
+				resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
+				if err != nil {
+					return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
+				}
+				return resp
+			}
+			h.logf("warn", "tun hot-patch readback mismatch (want=%t got=%t), falling back to full reload", p.Enabled, tunNow)
+		}
+	}
+
+	if len(raw) == 0 {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeNotRunning, "kernel must be running before toggling TUN")
 	}
 	return h.applyConfigLocked(ctx, req.ID, raw, &p.Enabled)
@@ -452,6 +491,7 @@ func (h *Handler) stopLocked(ctx context.Context) error {
 	h.watchGen++
 	proc := h.proc
 	h.proc = nil
+	h.ctrlClient = nil
 	h.running = false
 	h.state = "stopped"
 	h.tunEnabled = false
@@ -480,6 +520,7 @@ func (h *Handler) watchProc(gen uint64, proc KernelProcess) {
 	}
 	secret := h.secret
 	h.proc = nil
+	h.ctrlClient = nil
 	h.running = false
 	h.state = "stopped"
 	h.tunEnabled = false
@@ -532,6 +573,112 @@ func (h *Handler) logf(level, format string, args ...any) {
 	h.mu.RUnlock()
 	msg := sanitizeSecret(fmt.Sprintf(format, args...), secret)
 	h.cfg.Logger(level, msg)
+}
+
+func resolveControllerClient(proc KernelProcess, ctrlURL, secret string) *mihomo.Client {
+	if ep, ok := proc.(*execKernelProcess); ok && ep.client != nil {
+		return ep.client
+	}
+	if strings.TrimSpace(ctrlURL) == "" {
+		return nil
+	}
+	return mihomo.NewClient(ctrlURL, secret)
+}
+
+func (h *Handler) persistActiveTUNEnabled(enabled bool) {
+	for _, p := range []string{h.activeCfgPath, h.lastGoodPath} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				h.logf("warn", "read %s to update tun.enable: %v", filepath.Base(p), err)
+			}
+			continue
+		}
+		updated, err := patchYAMLTunEnabled(raw, enabled)
+		if err != nil {
+			h.logf("warn", "patch %s tun.enable: %v", filepath.Base(p), err)
+			continue
+		}
+		if err := atomicWriteFile(p, updated, 0o600); err != nil {
+			h.logf("warn", "write %s tun.enable: %v", filepath.Base(p), err)
+		}
+	}
+}
+
+func extractYAMLTunEnabled(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(data, &doc); err != nil || doc == nil {
+		return false
+	}
+	for k, v := range doc {
+		if !strings.EqualFold(strings.TrimSpace(k), "tun") {
+			continue
+		}
+		tunMap, ok := v.(map[string]any)
+		if !ok {
+			return false
+		}
+		for tk, tv := range tunMap {
+			if strings.EqualFold(strings.TrimSpace(tk), "enable") {
+				b, ok := tv.(bool)
+				return ok && b
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func patchYAMLTunEnabled(data []byte, enabled bool) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("YAML root must be a mapping")
+	}
+	root := doc.Content[0]
+	boolVal := strconv.FormatBool(enabled)
+
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if !strings.EqualFold(strings.TrimSpace(root.Content[i].Value), "tun") {
+			continue
+		}
+		tunNode := root.Content[i+1]
+		if tunNode.Kind != yaml.MappingNode {
+			return nil, errors.New("tun configuration must be a mapping")
+		}
+		for j := 0; j+1 < len(tunNode.Content); j += 2 {
+			if strings.EqualFold(strings.TrimSpace(tunNode.Content[j].Value), "enable") {
+				tunNode.Content[j+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: boolVal}
+				return yaml.Marshal(&doc)
+			}
+		}
+		tunNode.Content = append(tunNode.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enable"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: boolVal},
+		)
+		return yaml.Marshal(&doc)
+	}
+
+	root.Content = append(root.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "tun"},
+		&yaml.Node{
+			Kind: yaml.MappingNode,
+			Tag:  "!!map",
+			Content: []*yaml.Node{
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enable"},
+				{Kind: yaml.ScalarNode, Tag: "!!bool", Value: boolVal},
+			},
+		},
+	)
+	return yaml.Marshal(&doc)
 }
 
 func sanitizeSecret(msg, secret string) string {

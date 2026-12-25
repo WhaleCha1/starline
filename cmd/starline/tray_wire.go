@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +30,21 @@ type trayWiring struct {
 
 func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 	var tray *winapp.Tray
-	tray = winapp.NewTrayWithConfig("Starline — 网络路由工作台", winapp.TrayConfig{
+	tray = winapp.NewTrayWithConfig("Starline — 网络路由工作台", buildTrayConfig(ctx, w, func(tip string) {
+		if tray != nil {
+			tray.UpdateTooltip(tip)
+		}
+	}))
+	if err := tray.Start(); err != nil {
+		w.logMgr.Warn("system", fmt.Sprintf("system tray disabled: %v", err))
+		return nil
+	}
+	go syncTrayState(ctx, tray, w)
+	return tray
+}
+
+func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(string)) winapp.TrayConfig {
+	return winapp.TrayConfig{
 		OnOpenDashboard: func() {
 			if err := winapp.OpenNativeWindow(w.dashboardURL, w.dataDir); err != nil {
 				w.logMgr.Warn("system", fmt.Sprintf("open dashboard failed: %v", err))
@@ -75,15 +88,17 @@ func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 			defer cancel()
 			status, err := w.kernelMgr.Status(hctx)
 			if err != nil || !status.Connected {
-				tray.UpdateTooltip(fmt.Sprintf("starline — 内核 %s", status.State))
+				if updateTooltip != nil {
+					updateTooltip(fmt.Sprintf("starline — 内核 %s", status.State))
+				}
 				w.logMgr.Warn("system", fmt.Sprintf("tray health check: kernel disconnected (state=%s)", status.State))
 				return
 			}
-			if status.Mode != "" {
-				w.currentMode.Store(strings.ToLower(status.Mode))
+			// status.Mode is the kernel adapter mode (managed/service/external), not the routing mode.
+			if updateTooltip != nil {
+				updateTooltip(fmt.Sprintf("starline — %s | Mihomo %s", status.Mode, status.Version))
 			}
-			tray.UpdateTooltip(fmt.Sprintf("starline — %s | Mihomo %s", status.Mode, status.Version))
-			w.logMgr.Info("system", fmt.Sprintf("tray health check: ok (mode=%s, version=%s)", status.Mode, status.Version))
+			w.logMgr.Info("system", fmt.Sprintf("tray health check: ok (kernel_mode=%s, version=%s)", status.Mode, status.Version))
 		},
 		OnOpenLogs: func() {
 			if err := winapp.OpenFolder(w.logDir); err != nil {
@@ -147,13 +162,7 @@ func startTray(ctx context.Context, w trayWiring) *winapp.Tray {
 			stProxy, err := w.sysProxyMgr.Status()
 			return err == nil && stProxy.Enabled
 		},
-	})
-	if err := tray.Start(); err != nil {
-		w.logMgr.Warn("system", fmt.Sprintf("system tray disabled: %v", err))
-		return nil
 	}
-	go syncTrayState(ctx, tray, w)
-	return tray
 }
 
 func syncTrayState(ctx context.Context, tray *winapp.Tray, w trayWiring) {

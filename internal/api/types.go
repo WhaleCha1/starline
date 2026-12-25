@@ -956,6 +956,10 @@ type ServiceStatusResponse struct {
 	SvcExeFound        bool   `json:"svc_exe_found"`
 	KernelExeFound     bool   `json:"kernel_exe_found"`
 	CanOneClickInstall bool   `json:"can_one_click_install"`
+	InstalledSvcPath   string `json:"installed_svc_path,omitempty"`
+	StagedHash         string `json:"staged_hash,omitempty"`
+	InstalledHash      string `json:"installed_hash,omitempty"`
+	NeedsUpgrade       bool   `json:"needs_upgrade"`
 }
 
 type ServiceConfirmRequest struct {

@@ -168,9 +168,16 @@ $ExeSvc = Join-Path $BinDir "starline-svc.exe"
 
 Push-Location $RepoRoot
 try {
+  $SvcLdFlags = "-s -w -X main.ServiceVersion=$Version"
+  if (Get-Command git -ErrorAction SilentlyContinue) {
+    $gitSha = (& git rev-parse --short HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitSha)) {
+      $SvcLdFlags = "$SvcLdFlags -X main.ServiceBuildID=$gitSha"
+    }
+  }
   Invoke-GoBuild -OutputPath $ExeGui -Package $PkgMain -LdFlags "-s -w -H windowsgui"
   Invoke-GoBuild -OutputPath $ExeCtl -Package $PkgCtl -LdFlags "-s -w"
-  Invoke-GoBuild -OutputPath $ExeSvc -Package $PkgSvc -LdFlags "-s -w"
+  Invoke-GoBuild -OutputPath $ExeSvc -Package $PkgSvc -LdFlags $SvcLdFlags
 } finally {
   Pop-Location
 }

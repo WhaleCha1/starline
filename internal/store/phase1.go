@@ -395,12 +395,12 @@ INSERT INTO activity_buckets (
 	bucket_ts, group_name, up_delta, down_delta, idle_ms_max, drop_count, cliff_count, dominant_tail_node
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(bucket_ts, group_name) DO UPDATE SET
-	up_delta = excluded.up_delta,
-	down_delta = excluded.down_delta,
-	idle_ms_max = excluded.idle_ms_max,
-	drop_count = excluded.drop_count,
-	cliff_count = excluded.cliff_count,
-	dominant_tail_node = excluded.dominant_tail_node`)
+	up_delta = activity_buckets.up_delta + excluded.up_delta,
+	down_delta = activity_buckets.down_delta + excluded.down_delta,
+	idle_ms_max = MAX(activity_buckets.idle_ms_max, excluded.idle_ms_max),
+	drop_count = activity_buckets.drop_count + excluded.drop_count,
+	cliff_count = activity_buckets.cliff_count + excluded.cliff_count,
+	dominant_tail_node = CASE WHEN excluded.dominant_tail_node != '' THEN excluded.dominant_tail_node ELSE activity_buckets.dominant_tail_node END`)
 	if err != nil {
 		return err
 	}

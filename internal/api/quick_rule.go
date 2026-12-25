@@ -251,6 +251,9 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	active, hasActive, err := s.findActiveProfile(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

@@ -38,13 +38,17 @@ func NewProxyPoller(client *mihomo.Client, st *store.Store, interval time.Durati
 	}
 }
 
+const expectedSwitchTTL = 10 * time.Second
+
 // SetClient updates the Mihomo API client atomically (safe for dynamic managed kernel starts).
 func (p *ProxyPoller) SetClient(c *mihomo.Client) {
 	p.mu.Lock()
+	changed := p.client != c
 	p.client = c
-	if c == nil {
+	if c == nil || changed {
 		p.latest = make(map[string]mihomo.ProxyInfo)
 		p.lastNow = make(map[string]string)
+		p.lastExpectedAt = make(map[string]time.Time)
 	}
 	p.mu.Unlock()
 }
@@ -107,8 +111,10 @@ func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
 	if client == nil {
 		return
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	startedAt := time.Now().UTC()
-	proxies, err := client.Proxies(ctx)
+	proxies, err := client.Proxies(reqCtx)
 	if err != nil {
 		msg := fmt.Sprintf("mihomo /proxies poll failed: %s", redact.Text(err.Error()))
 		p.emitLog("warn", msg, "")
@@ -121,11 +127,13 @@ func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
 		if err := p.store.InsertProxyHealthBatch(ctx, records); err != nil {
 			p.emitLog("error", fmt.Sprintf("store.InsertProxyHealthBatch failed: %v", err), "")
 		}
-		for _, sw := range switches {
-			if err := p.store.InsertProxySwitch(ctx, sw); err != nil {
-				p.emitLog("error", fmt.Sprintf("store.InsertProxySwitch failed: %v", err), sw.GroupName)
+		if len(switches) > 0 {
+			if err := p.store.InsertProxySwitchesBatch(ctx, switches); err != nil {
+				p.emitLog("error", fmt.Sprintf("store.InsertProxySwitchesBatch failed (%d rows): %v", len(switches), err), "")
 			} else {
-				p.emitLog("info", fmt.Sprintf("proxy switch detected: %s -> %s", sw.FromNode, sw.ToNode), sw.GroupName)
+				for _, sw := range switches {
+					p.emitLog("info", fmt.Sprintf("proxy switch detected: %s -> %s", sw.FromNode, sw.ToNode), sw.GroupName)
+				}
 			}
 		}
 	}
@@ -141,11 +149,18 @@ func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollSta
 	for name, info := range proxies {
 		if mihomo.IsGroupType(info.Type) {
 			expAt, hasExp := p.lastExpectedAt[name]
+			if hasExp && now.Sub(expAt) > expectedSwitchTTL {
+				delete(p.lastExpectedAt, name)
+				hasExp = false
+			}
 			if hasExp && pollStartedAt.Before(expAt) {
 				// Snapshot predates an API switch; keep the expected baseline and skip switch diff.
 				info.Now = p.lastNow[name]
 				proxies[name] = info
 			} else {
+				if hasExp {
+					delete(p.lastExpectedAt, name)
+				}
 				if prev, had := p.lastNow[name]; had && info.Now != "" && prev != info.Now {
 					switches = append(switches, store.ProxySwitchRecord{
 						TS:        now,
