@@ -16,6 +16,7 @@ const (
 	valProxyEnable   = "ProxyEnable"
 	valProxyServer   = "ProxyServer"
 	valProxyOverride = "ProxyOverride"
+	valAutoConfigURL = "AutoConfigURL"
 
 	internetOptionRefresh         = 37
 	internetOptionSettingsChanged = 39
@@ -64,6 +65,12 @@ func (windowsBackend) Read() (ProxySettings, error) {
 		return ProxySettings{}, fmt.Errorf("read %s: %w", valProxyOverride, err)
 	}
 
+	if v, _, err := k.GetStringValue(valAutoConfigURL); err == nil {
+		out.AutoConfigURL = v
+	} else if !errors.Is(err, registry.ErrNotExist) {
+		return ProxySettings{}, fmt.Errorf("read %s: %w", valAutoConfigURL, err)
+	}
+
 	return out, nil
 }
 
@@ -78,8 +85,10 @@ func (windowsBackend) Write(settings ProxySettings) error {
 	if settings.Enabled {
 		enableVal = 1
 	}
-	if err := k.SetDWordValue(valProxyEnable, enableVal); err != nil {
-		return fmt.Errorf("write %s: %w", valProxyEnable, err)
+	if !settings.Enabled {
+		if err := k.SetDWordValue(valProxyEnable, enableVal); err != nil {
+			return fmt.Errorf("write %s: %w", valProxyEnable, err)
+		}
 	}
 
 	if settings.Server == "" && !settings.Enabled {
@@ -99,6 +108,22 @@ func (windowsBackend) Write(settings ProxySettings) error {
 	} else {
 		if err := k.SetStringValue(valProxyOverride, settings.Bypass); err != nil {
 			return fmt.Errorf("write %s: %w", valProxyOverride, err)
+		}
+	}
+
+	if settings.AutoConfigURL == "" {
+		if err := k.DeleteValue(valAutoConfigURL); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return fmt.Errorf("delete %s: %w", valAutoConfigURL, err)
+		}
+	} else {
+		if err := k.SetStringValue(valAutoConfigURL, settings.AutoConfigURL); err != nil {
+			return fmt.Errorf("write %s: %w", valAutoConfigURL, err)
+		}
+	}
+
+	if settings.Enabled {
+		if err := k.SetDWordValue(valProxyEnable, enableVal); err != nil {
+			return fmt.Errorf("write %s: %w", valProxyEnable, err)
 		}
 	}
 

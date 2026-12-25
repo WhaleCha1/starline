@@ -36,6 +36,73 @@ func TestNormalizeMirrorAndMetaRulesURL(t *testing.T) {
 	}
 }
 
+func TestAlternateMirrorAndMetaRulesFallbackURL(t *testing.T) {
+	cases := []struct {
+		mirror string
+		want   string
+	}{
+		{"", MirrorGitHub},
+		{MirrorJSDelivr, MirrorGitHub},
+		{" JSDelivr ", MirrorGitHub},
+		{MirrorGitHub, MirrorJSDelivr},
+		{" GitHub ", MirrorJSDelivr},
+		{"unknown", MirrorGitHub},
+	}
+	for _, tc := range cases {
+		if got := AlternateMirror(tc.mirror); got != tc.want {
+			t.Errorf("AlternateMirror(%q) = %q, want %q", tc.mirror, got, tc.want)
+		}
+	}
+
+	rel := "geosite/category-ai-!cn.mrs"
+	if got, want := MetaRulesFallbackURL(MirrorJSDelivr, rel), "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/"+rel; got != want {
+		t.Errorf("MetaRulesFallbackURL(jsdelivr) = %q, want %q", got, want)
+	}
+	if got, want := MetaRulesFallbackURL(MirrorGitHub, rel), "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/"+rel; got != want {
+		t.Errorf("MetaRulesFallbackURL(github) = %q, want %q", got, want)
+	}
+	if got, want := MetaRulesFallbackURL("invalid", "/"+rel), "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/"+rel; got != want {
+		t.Errorf("MetaRulesFallbackURL(invalid leading slash) = %q, want %q", got, want)
+	}
+	if got, want := MetaRulesFallbackURL("", "/"+rel), "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/"+rel; got != want {
+		t.Errorf("MetaRulesFallbackURL(empty leading slash) = %q, want %q", got, want)
+	}
+}
+
+func TestCoreProviderIDs(t *testing.T) {
+	got := CoreProviderIDs()
+	want := []string{
+		"sl-private-domain",
+		"sl-private-ip",
+		"sl-cn-domain",
+		"sl-cn-ip",
+		"sl-gfw",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("CoreProviderIDs() len = %d, want %d (%v)", len(got), len(want), got)
+	}
+	byID := make(map[string]ProviderSpec, len(Providers()))
+	for _, p := range Providers() {
+		byID[p.ID] = p
+	}
+	for i, id := range want {
+		if got[i] != id {
+			t.Errorf("CoreProviderIDs()[%d] = %q, want %q", i, got[i], id)
+		}
+		if !IsManagedProviderID(id) {
+			t.Errorf("CoreProviderIDs() contains unmanaged ID %q", id)
+		}
+		if _, ok := byID[id]; !ok {
+			t.Errorf("CoreProviderIDs() ID %q missing from Providers()", id)
+		}
+	}
+
+	got[0] = "mutated"
+	if CoreProviderIDs()[0] == "mutated" {
+		t.Errorf("CoreProviderIDs() did not return a defensive copy")
+	}
+}
+
 func TestProvidersIntegrityAndSafePaths(t *testing.T) {
 	providers := Providers()
 	if len(providers) != 15 {

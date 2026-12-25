@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,9 +24,10 @@ var ErrUnsupported = errors.New("system proxy is not supported on this platform"
 
 // ProxySettings holds the OS system proxy configuration snapshot.
 type ProxySettings struct {
-	Enabled bool   `json:"enabled"`
-	Server  string `json:"server"`
-	Bypass  string `json:"bypass"`
+	Enabled       bool   `json:"enabled"`
+	Server        string `json:"server"`
+	Bypass        string `json:"bypass"`
+	AutoConfigURL string `json:"auto_config_url,omitempty"`
 }
 
 // RegistryBackend abstracts OS proxy storage and change notification so unit
@@ -39,12 +41,13 @@ type RegistryBackend interface {
 
 // Status reports current system proxy state and crash-recovery metadata.
 type Status struct {
-	Enabled     bool   `json:"enabled"`
-	Server      string `json:"server"`
-	Bypass      string `json:"bypass"`
-	Dirty       bool   `json:"dirty"`
-	RecoveredAt string `json:"recovered_at,omitempty"`
-	Supported   bool   `json:"supported"`
+	Enabled       bool   `json:"enabled"`
+	Server        string `json:"server"`
+	Bypass        string `json:"bypass"`
+	AutoConfigURL string `json:"auto_config_url,omitempty"`
+	Dirty         bool   `json:"dirty"`
+	RecoveredAt   string `json:"recovered_at,omitempty"`
+	Supported     bool   `json:"supported"`
 }
 
 type stateSnapshot struct {
@@ -114,6 +117,7 @@ func (m *Manager) Status() (Status, error) {
 		st.Enabled = cur.Enabled
 		st.Server = cur.Server
 		st.Bypass = cur.Bypass
+		st.AutoConfigURL = cur.AutoConfigURL
 	}
 
 	return st, nil
@@ -155,9 +159,10 @@ func (m *Manager) Enable(server, bypass string) error {
 	}
 
 	applied := ProxySettings{
-		Enabled: true,
-		Server:  normServer,
-		Bypass:  normBypass,
+		Enabled:       true,
+		Server:        normServer,
+		Bypass:        normBypass,
+		AutoConfigURL: "",
 	}
 	newSnap := stateSnapshot{
 		Dirty:       true,
@@ -183,6 +188,8 @@ func (m *Manager) Enable(server, bypass string) error {
 
 // Disable precisely restores the original OS settings recorded before Enable
 // and clears the dirty flag. Calling Disable when already clean is a no-op.
+// If the OS proxy has been modified externally since Enable applied it,
+// Disable leaves the external settings untouched and clears dirty.
 func (m *Manager) Disable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -199,12 +206,32 @@ func (m *Manager) Disable() error {
 		return nil
 	}
 
+	if hasAppliedSignature(snap.Applied) {
+		cur, err := m.backend.Read()
+		if err != nil {
+			return fmt.Errorf("read current system proxy: %w", err)
+		}
+		if !settingsMatchApplied(cur, snap.Applied) {
+			log.Printf("sysproxy: system proxy modified externally (current enabled=%t server=%q auto_config_url=%q != applied enabled=%t server=%q auto_config_url=%q); skipping restore and clearing dirty state",
+				cur.Enabled, cur.Server, cur.AutoConfigURL,
+				snap.Applied.Enabled, snap.Applied.Server, snap.Applied.AutoConfigURL)
+			cleaned := stateSnapshot{
+				Dirty:       false,
+				Original:    snap.Original,
+				UpdatedAt:   m.now().UTC().Format(time.RFC3339),
+				RecoveredAt: snap.RecoveredAt,
+			}
+			if err := m.writeStateAtomic(cleaned); err != nil {
+				return fmt.Errorf("clear sysproxy dirty state: %w", err)
+			}
+			return nil
+		}
+	}
+
 	if err := m.backend.Write(snap.Original); err != nil {
 		return fmt.Errorf("restore original system proxy: %w", err)
 	}
-	if err := m.backend.Notify(); err != nil {
-		return fmt.Errorf("notify system proxy restore: %w", err)
-	}
+	notifyErr := m.backend.Notify()
 
 	cleaned := stateSnapshot{
 		Dirty:       false,
@@ -213,7 +240,14 @@ func (m *Manager) Disable() error {
 		RecoveredAt: snap.RecoveredAt,
 	}
 	if err := m.writeStateAtomic(cleaned); err != nil {
-		return fmt.Errorf("clear sysproxy dirty state: %w", err)
+		stateErr := fmt.Errorf("clear sysproxy dirty state: %w", err)
+		if notifyErr != nil {
+			return errors.Join(fmt.Errorf("notify system proxy restore: %w", notifyErr), stateErr)
+		}
+		return stateErr
+	}
+	if notifyErr != nil {
+		return fmt.Errorf("notify system proxy restore: %w", notifyErr)
 	}
 	return nil
 }
@@ -221,6 +255,9 @@ func (m *Manager) Disable() error {
 // RecoverIfDirty checks sysproxy-state.json on startup. If dirty=true (e.g.,
 // after a crash or forced kill), it automatically restores the saved original
 // settings, clears dirty, records RecoveredAt, and returns (true, nil).
+// If the OS proxy has been modified externally since Enable applied it,
+// RecoverIfDirty leaves the external settings untouched, clears dirty, and
+// returns (false, nil).
 func (m *Manager) RecoverIfDirty() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -236,12 +273,32 @@ func (m *Manager) RecoverIfDirty() (bool, error) {
 		return false, ErrUnsupported
 	}
 
+	if hasAppliedSignature(snap.Applied) {
+		cur, err := m.backend.Read()
+		if err != nil {
+			return false, fmt.Errorf("read current system proxy: %w", err)
+		}
+		if !settingsMatchApplied(cur, snap.Applied) {
+			log.Printf("sysproxy: system proxy modified externally during recovery (current enabled=%t server=%q auto_config_url=%q != applied enabled=%t server=%q auto_config_url=%q); skipping restore and clearing dirty state",
+				cur.Enabled, cur.Server, cur.AutoConfigURL,
+				snap.Applied.Enabled, snap.Applied.Server, snap.Applied.AutoConfigURL)
+			cleaned := stateSnapshot{
+				Dirty:       false,
+				Original:    snap.Original,
+				UpdatedAt:   m.now().UTC().Format(time.RFC3339),
+				RecoveredAt: snap.RecoveredAt,
+			}
+			if err := m.writeStateAtomic(cleaned); err != nil {
+				return false, fmt.Errorf("clear sysproxy dirty state: %w", err)
+			}
+			return false, nil
+		}
+	}
+
 	if err := m.backend.Write(snap.Original); err != nil {
 		return false, fmt.Errorf("recover original system proxy: %w", err)
 	}
-	if err := m.backend.Notify(); err != nil {
-		return false, fmt.Errorf("notify system proxy recovery: %w", err)
-	}
+	notifyErr := m.backend.Notify()
 
 	ts := m.now().UTC().Format(time.RFC3339)
 	cleaned := stateSnapshot{
@@ -251,9 +308,33 @@ func (m *Manager) RecoverIfDirty() (bool, error) {
 		RecoveredAt: ts,
 	}
 	if err := m.writeStateAtomic(cleaned); err != nil {
-		return true, fmt.Errorf("persist recovered sysproxy state: %w", err)
+		stateErr := fmt.Errorf("persist recovered sysproxy state: %w", err)
+		if notifyErr != nil {
+			return true, errors.Join(fmt.Errorf("notify system proxy recovery: %w", notifyErr), stateErr)
+		}
+		return true, stateErr
+	}
+	if notifyErr != nil {
+		return true, fmt.Errorf("notify system proxy recovery: %w", notifyErr)
 	}
 	return true, nil
+}
+
+func hasAppliedSignature(s ProxySettings) bool {
+	return s.Enabled || strings.TrimSpace(s.Server) != "" || strings.TrimSpace(s.AutoConfigURL) != ""
+}
+
+func settingsMatchApplied(cur, applied ProxySettings) bool {
+	if cur.Enabled != applied.Enabled {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(cur.Server), strings.TrimSpace(applied.Server)) {
+		return false
+	}
+	if strings.TrimSpace(cur.AutoConfigURL) != strings.TrimSpace(applied.AutoConfigURL) {
+		return false
+	}
+	return true
 }
 
 func normalizeServer(raw string) (string, error) {
@@ -279,7 +360,8 @@ func normalizeServer(raw string) (string, error) {
 }
 
 func (m *Manager) readState() (stateSnapshot, bool, error) {
-	data, err := os.ReadFile(m.StatePath())
+	path := m.StatePath()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return stateSnapshot{}, false, nil
@@ -288,7 +370,12 @@ func (m *Manager) readState() (stateSnapshot, bool, error) {
 	}
 	var snap stateSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return stateSnapshot{}, false, fmt.Errorf("parse sysproxy state file: %w", err)
+		quarantinePath := fmt.Sprintf("%s.corrupt-%d", path, m.now().UTC().Unix())
+		if renErr := os.Rename(path, quarantinePath); renErr != nil {
+			return stateSnapshot{}, false, fmt.Errorf("parse sysproxy state file: %w (quarantine rename to %s failed: %v)", err, quarantinePath, renErr)
+		}
+		log.Printf("sysproxy: quarantined corrupt state file %s to %s: %v", path, quarantinePath, err)
+		return stateSnapshot{}, false, nil
 	}
 	return snap, true, nil
 }

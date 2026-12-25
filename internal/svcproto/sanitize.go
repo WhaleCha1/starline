@@ -13,11 +13,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
 
-const defaultControllerPort = 9097
+const (
+	defaultControllerPort = 9097
+	maxYAMLDepth          = 32
+	maxYAMLNodes          = 50000
+	maxYAMLAliases        = 100
+)
 
 // randRead is replaceable in unit tests to verify fail-closed CSPRNG secret generation.
 var randRead = rand.Read
@@ -78,7 +84,7 @@ var allowedGeodataLoaders = map[string]struct{}{
 
 var (
 	drivePrefixPattern = regexp.MustCompile(`^[A-Za-z]:`)
-	safeIfacePattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
+	safeIfacePattern   = regexp.MustCompile(`^[\p{L}\p{N}._-](?:[\p{L}\p{N}._ -]{0,62}[\p{L}\p{N}._-])?$`)
 	safeHijackPattern  = regexp.MustCompile(`^(?:[a-zA-Z0-9]+://)?[A-Za-z0-9._:\[\]-]+:[0-9]{1,5}$`)
 )
 
@@ -115,8 +121,19 @@ func SanitizeYAMLWithSecret(raw []byte, opts SanitizeOptions) ([]byte, string, [
 		return nil, "", nil, errors.New("YAML configuration is empty")
 	}
 
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		return nil, "", nil, fmt.Errorf("parse YAML: %w", err)
+	}
+	if root.Kind == 0 || len(root.Content) == 0 {
+		return nil, "", nil, errors.New("YAML configuration is empty")
+	}
+	if err := validateYAMLNodeTree(&root); err != nil {
+		return nil, "", nil, err
+	}
+
 	var doc map[string]any
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
+	if err := root.Decode(&doc); err != nil {
 		return nil, "", nil, fmt.Errorf("parse YAML: %w", err)
 	}
 	if doc == nil {
@@ -258,10 +275,10 @@ func ValidateRelativeSafePath(rawPath, runDir string) (string, error) {
 		if strings.Contains(part, ":") {
 			return "", fmt.Errorf("disallowed colon in path segment %q", rawPath)
 		}
-		// Reject reserved Windows device names (e.g. NUL, CON.yaml).
-		base := strings.ToUpper(part)
+		// Reject reserved Windows device names (e.g. NUL, CON.yaml, "CON ", "NUL.").
+		base := strings.ToUpper(strings.TrimRight(part, " ."))
 		if dot := strings.IndexByte(base, '.'); dot >= 0 {
-			base = base[:dot]
+			base = strings.TrimRight(base[:dot], " ")
 		}
 		if _, reserved := reservedWinDeviceNames[base]; reserved {
 			return "", fmt.Errorf("disallowed reserved device name in path %q", rawPath)
@@ -345,6 +362,9 @@ func isNetworkTransportPath(childLoc string) bool {
 		".h2-opts.path",
 		".http-opts.path",
 		".xhttp-opts.path",
+		".httpupgrade-opts.path",
+		".splithttp-opts.path",
+		".meek-opts.path",
 		".plugin-opts.path",
 		".grpc-opts.path",
 		".ws-path",
@@ -426,7 +446,15 @@ func sanitizePathsAndProviders(node any, runDir, loc string) error {
 			}
 			if inProvider && kl == "url" {
 				if rawURL, ok := child.(string); ok {
-					u, err := url.Parse(strings.TrimSpace(rawURL))
+					trimmedURL := strings.TrimSpace(rawURL)
+					if trimmedURL == "" {
+						if pType, hasType := findKeyCI(v, "type"); hasType {
+							if typeStr, isStr := pType.(string); isStr && strings.EqualFold(strings.TrimSpace(typeStr), "file") {
+								continue
+							}
+						}
+					}
+					u, err := url.Parse(trimmedURL)
 					if err != nil {
 						return fmt.Errorf("invalid URL in %q: %w", childLoc, err)
 					}
@@ -473,7 +501,8 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 			kl := strings.ToLower(strings.TrimSpace(k))
 			switch kl {
 			case "enable", "auto-route", "auto-redirect", "auto-detect-interface",
-				"strict-route", "endpoint-independent-nat", "gso":
+				"strict-route", "endpoint-independent-nat", "gso",
+				"disable-icmp-forwarding":
 				if _, ok := val.(bool); !ok {
 					return fmt.Errorf("tun.%s must be a boolean", k)
 				}
@@ -497,7 +526,7 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 				}
 			case "device":
 				s, ok := val.(string)
-				if !ok || !safeIfacePattern.MatchString(strings.TrimSpace(s)) {
+				if !ok || !isSafeIfaceName(s) {
 					return fmt.Errorf("invalid tun.device %v", val)
 				}
 			case "mtu", "gso-max-size", "udp-timeout":
@@ -508,8 +537,9 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 				if kl == "mtu" && (n < 576 || n > 65535) {
 					return fmt.Errorf("tun.mtu %d out of valid range [576, 65535]", n)
 				}
-			case "inet4-address", "inet6-address", "route-exclude-address",
-				"inet4-route-exclude-address", "inet6-route-exclude-address":
+			case "inet4-address", "inet6-address", "route-address",
+				"inet4-route-address", "inet6-route-address",
+				"route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address":
 				list, err := asStringList(val, "tun."+k)
 				if err != nil {
 					return err
@@ -519,13 +549,26 @@ func sanitizeTUNBlock(doc map[string]any, opts SanitizeOptions, warnings *[]stri
 						return fmt.Errorf("invalid CIDR prefix %q in tun.%s", entry, k)
 					}
 				}
+			case "route-address-set", "route-exclude-address-set":
+				list, err := asStringList(val, "tun."+k)
+				if err != nil {
+					return err
+				}
+				for _, entry := range list {
+					if strings.TrimSpace(entry) == "" {
+						return fmt.Errorf("empty entry in tun.%s", k)
+					}
+					if err := validateControlFreeStringOrList(entry, "tun."+k); err != nil {
+						return err
+					}
+				}
 			case "include-interface", "exclude-interface":
 				list, err := asStringList(val, "tun."+k)
 				if err != nil {
 					return err
 				}
 				for _, entry := range list {
-					if !safeIfacePattern.MatchString(strings.TrimSpace(entry)) {
+					if !isSafeIfaceName(entry) {
 						return fmt.Errorf("invalid interface name %q in tun.%s", entry, k)
 					}
 				}
@@ -691,6 +734,139 @@ func asStringList(val any, field string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("%s must be a list of strings", field)
 	}
+}
+
+func isSafeIfaceName(s string) bool {
+	if s == "" || utf8.RuneCountInString(s) > 64 {
+		return false
+	}
+	return safeIfacePattern.MatchString(s)
+}
+
+type yamlExpandStats struct {
+	nodes  int
+	height int
+}
+
+// validateYAMLNodeTree bounds raw AST node count, nesting depth, total alias count,
+// cyclic aliases, and memoized expanded node count/depth before decoding into Go maps/slices.
+func validateYAMLNodeTree(root *yaml.Node) error {
+	var rawNodes int
+	var aliasCount int
+
+	var walkRaw func(n *yaml.Node, depth int) error
+	walkRaw = func(n *yaml.Node, depth int) error {
+		if n == nil {
+			return nil
+		}
+		rawNodes++
+		if rawNodes > maxYAMLNodes {
+			return fmt.Errorf("%s: YAML AST node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
+		}
+		nextDepth := depth
+		if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
+			nextDepth++
+			if nextDepth > maxYAMLDepth {
+				return fmt.Errorf("%s: YAML nesting depth exceeds %d", CodeSanitizeRejected, maxYAMLDepth)
+			}
+		}
+		if n.Kind == yaml.AliasNode {
+			aliasCount++
+			if aliasCount > maxYAMLAliases {
+				return fmt.Errorf("%s: YAML alias count exceeds %d", CodeSanitizeRejected, maxYAMLAliases)
+			}
+			if n.Alias == nil {
+				return fmt.Errorf("%s: unresolved YAML alias", CodeSanitizeRejected)
+			}
+			return nil
+		}
+		for _, child := range n.Content {
+			if err := walkRaw(child, nextDepth); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := walkRaw(root, 0); err != nil {
+		return err
+	}
+
+	inStack := make(map[*yaml.Node]bool)
+	memo := make(map[*yaml.Node]yamlExpandStats)
+
+	var expand func(n *yaml.Node) (yamlExpandStats, error)
+	expand = func(n *yaml.Node) (yamlExpandStats, error) {
+		if n == nil {
+			return yamlExpandStats{}, nil
+		}
+		if inStack[n] {
+			return yamlExpandStats{}, fmt.Errorf("%s: recursive YAML alias detected", CodeSanitizeRejected)
+		}
+		if cached, ok := memo[n]; ok {
+			return cached, nil
+		}
+
+		inStack[n] = true
+		defer delete(inStack, n)
+
+		var stats yamlExpandStats
+		switch n.Kind {
+		case yaml.AliasNode:
+			if n.Alias == nil {
+				return yamlExpandStats{}, fmt.Errorf("%s: unresolved YAML alias", CodeSanitizeRejected)
+			}
+			var err error
+			stats, err = expand(n.Alias)
+			if err != nil {
+				return yamlExpandStats{}, err
+			}
+		case yaml.ScalarNode:
+			stats = yamlExpandStats{nodes: 1, height: 0}
+		case yaml.DocumentNode:
+			for _, child := range n.Content {
+				cs, err := expand(child)
+				if err != nil {
+					return yamlExpandStats{}, err
+				}
+				stats.nodes += cs.nodes
+				if stats.nodes > maxYAMLNodes {
+					return yamlExpandStats{}, fmt.Errorf("%s: expanded YAML node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
+				}
+				if cs.height > stats.height {
+					stats.height = cs.height
+				}
+			}
+		case yaml.MappingNode, yaml.SequenceNode:
+			stats.nodes = 1
+			maxChildHeight := 0
+			for _, child := range n.Content {
+				cs, err := expand(child)
+				if err != nil {
+					return yamlExpandStats{}, err
+				}
+				stats.nodes += cs.nodes
+				if stats.nodes > maxYAMLNodes {
+					return yamlExpandStats{}, fmt.Errorf("%s: expanded YAML node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
+				}
+				if cs.height > maxChildHeight {
+					maxChildHeight = cs.height
+				}
+			}
+			stats.height = maxChildHeight + 1
+			if stats.height > maxYAMLDepth {
+				return yamlExpandStats{}, fmt.Errorf("%s: YAML nesting depth exceeds %d", CodeSanitizeRejected, maxYAMLDepth)
+			}
+		default:
+			stats = yamlExpandStats{nodes: 1, height: 0}
+		}
+
+		memo[n] = stats
+		return stats, nil
+	}
+
+	_, err := expand(root)
+	return err
 }
 
 func asInt(val any) (int, bool) {

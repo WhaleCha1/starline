@@ -28,6 +28,9 @@ const (
 	defaultControllerPort = 9097
 	defaultMixedPort      = 7897
 	defaultReadyTimeout   = 5 * time.Second
+
+	maxAutoRestarts = 3
+	restartWindow   = 60 * time.Second
 )
 
 // Build-time injectable version metadata via:
@@ -97,9 +100,14 @@ type Handler struct {
 	lastError     string
 	lastWarnings  []string
 	activeCfgPath string
-	lastGoodPath  string
-	lastRawYAML   []byte
-	watchGen      uint64
+	// lastGoodPath stores a synced snapshot of the last configuration that passed
+	// preflight and started/reloaded cleanly (kept in sync by persistActiveTUNEnabled)
+	// for diagnostics and manual recovery; Handler does not auto-restore from it.
+	lastGoodPath string
+	lastRawYAML  []byte
+	watchGen     uint64
+	watchCancel  context.CancelFunc
+	crashTimes   []time.Time
 }
 
 // NewHandler creates a Handler ready to serve IPC requests.
@@ -243,14 +251,18 @@ func (h *Handler) handleStart(ctx context.Context, req svcproto.Request) svcprot
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, msg)
 	}
 
-	_ = atomicWriteFile(h.lastGoodPath, sanitized, 0o600)
+	if err := atomicWriteFile(h.lastGoodPath, sanitized, 0o600); err != nil {
+		h.logf("warn", "write last_good.yaml failed: %s", sanitizeSecret(err.Error(), secret))
+	}
 	ver, meta := proc.Version()
 	tunEffective := extractYAMLTunEnabled(sanitized) && h.cfg.AllowTUN
 	ctrlClient := resolveControllerClient(proc, ctrlURL, secret)
+	watchCtx, watchCancel := context.WithCancel(context.Background())
 
 	h.mu.Lock()
 	h.watchGen++
 	gen := h.watchGen
+	h.watchCancel = watchCancel
 	h.proc = proc
 	h.ctrlClient = ctrlClient
 	h.running = true
@@ -266,7 +278,7 @@ func (h *Handler) handleStart(ctx context.Context, req svcproto.Request) svcprot
 	h.lastRawYAML = append([]byte(nil), raw...)
 	h.mu.Unlock()
 
-	go h.watchProc(gen, proc)
+	go h.watchProc(gen, watchCtx, proc)
 
 	h.logf("info", "kernel started pid=%d ctrl=%s mixed_port=%d tun=%t", proc.PID(), ctrlURL, mixedPort, tunEffective)
 	resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
@@ -421,7 +433,9 @@ func (h *Handler) applyConfigLocked(ctx context.Context, reqID string, rawYAML [
 		return svcproto.NewErrorResponse(reqID, svcproto.CodeInternal, msg)
 	}
 
-	_ = atomicWriteFile(h.lastGoodPath, sanitized, 0o600)
+	if err := atomicWriteFile(h.lastGoodPath, sanitized, 0o600); err != nil {
+		h.logf("warn", "write last_good.yaml failed: %s", sanitizeSecret(err.Error(), secret))
+	}
 
 	h.mu.Lock()
 	h.lastRawYAML = append([]byte(nil), rawYAML...)
@@ -449,6 +463,8 @@ func (h *Handler) handleUpgradeKernel(ctx context.Context, req svcproto.Request)
 	if err := svcproto.ValidateSemver(p.Version); err != nil {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInvalidRequest, err.Error())
 	}
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
 	if h.cfg.Upgrader == nil {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeUnavailable, "kernel upgrader is not configured")
 	}
@@ -489,6 +505,8 @@ func (h *Handler) handleUWPExempt(ctx context.Context, req svcproto.Request) svc
 func (h *Handler) stopLocked(ctx context.Context) error {
 	h.mu.Lock()
 	h.watchGen++
+	watchCancel := h.watchCancel
+	h.watchCancel = nil
 	proc := h.proc
 	h.proc = nil
 	h.ctrlClient = nil
@@ -497,8 +515,12 @@ func (h *Handler) stopLocked(ctx context.Context) error {
 	h.tunEnabled = false
 	h.secret = ""
 	h.ctrlURL = ""
+	h.crashTimes = nil
 	h.mu.Unlock()
 
+	if watchCancel != nil {
+		watchCancel()
+	}
 	if proc == nil {
 		return nil
 	}
@@ -507,7 +529,28 @@ func (h *Handler) stopLocked(ctx context.Context) error {
 	return err
 }
 
-func (h *Handler) watchProc(gen uint64, proc KernelProcess) {
+func restartBackoff(attempt int) time.Duration {
+	if attempt <= 1 {
+		return time.Second
+	}
+	if attempt == 2 {
+		return 2 * time.Second
+	}
+	return 4 * time.Second
+}
+
+func pruneCrashTimes(times []time.Time, now time.Time, window time.Duration) []time.Time {
+	cutoff := now.Add(-window)
+	out := times[:0]
+	for _, ts := range times {
+		if ts.After(cutoff) {
+			out = append(out, ts)
+		}
+	}
+	return out
+}
+
+func (h *Handler) watchProc(gen uint64, watchCtx context.Context, proc KernelProcess) {
 	waitCh := proc.Wait()
 	if waitCh == nil {
 		return
@@ -519,6 +562,9 @@ func (h *Handler) watchProc(gen uint64, proc KernelProcess) {
 		return
 	}
 	secret := h.secret
+	raw := append([]byte(nil), h.lastRawYAML...)
+	mixedPort := h.mixedPort
+	tunWant := h.tunEnabled
 	h.proc = nil
 	h.ctrlClient = nil
 	h.running = false
@@ -529,10 +575,141 @@ func (h *Handler) watchProc(gen uint64, proc KernelProcess) {
 	if exitErr != nil {
 		h.lastError = sanitizeSecret(fmt.Sprintf("kernel exited unexpectedly: %v", exitErr), secret)
 	}
-	h.mu.Unlock()
-	if exitErr != nil {
-		h.logf("warn", "kernel exited unexpectedly pid=%d: %s", proc.PID(), sanitizeSecret(exitErr.Error(), secret))
+	if exitErr == nil || len(raw) == 0 || watchCtx.Err() != nil || h.cfg.KernelExe == "" {
+		h.mu.Unlock()
+		if exitErr != nil {
+			h.logf("warn", "kernel exited unexpectedly pid=%d: %s", proc.PID(), sanitizeSecret(exitErr.Error(), secret))
+		}
+		return
 	}
+	now := time.Now()
+	h.crashTimes = pruneCrashTimes(h.crashTimes, now, restartWindow)
+	if len(h.crashTimes) >= maxAutoRestarts {
+		msg := fmt.Sprintf("kernel exited unexpectedly (%s); crash-loop guard stopped restart after %d attempts in %s", sanitizeSecret(exitErr.Error(), secret), maxAutoRestarts, restartWindow)
+		h.lastError = msg
+		h.mu.Unlock()
+		h.logf("error", "%s", msg)
+		return
+	}
+	h.crashTimes = append(h.crashTimes, now)
+	attempt := len(h.crashTimes)
+	h.mu.Unlock()
+
+	delay := restartBackoff(attempt)
+	h.logf("warn", "kernel exited unexpectedly pid=%d: %s (auto-restart %d/%d in %s)", proc.PID(), sanitizeSecret(exitErr.Error(), secret), attempt, maxAutoRestarts, delay)
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-watchCtx.Done():
+		return
+	}
+
+	h.attemptAutoRestart(gen, watchCtx, raw, mixedPort, tunWant)
+}
+
+func (h *Handler) attemptAutoRestart(gen uint64, watchCtx context.Context, raw []byte, mixedPort int, tunWant bool) {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
+	h.mu.RLock()
+	stillValid := h.watchGen == gen && watchCtx.Err() == nil && h.cfg.KernelExe != ""
+	h.mu.RUnlock()
+	if !stillValid {
+		return
+	}
+
+	restartCtx, cancel := context.WithTimeout(watchCtx, 15*time.Second)
+	defer cancel()
+
+	if err := h.cfg.RestrictDir(h.cfg.RunDir); err != nil {
+		h.setLastError(fmt.Sprintf("auto-restart prepare run dir: %v", err))
+		h.logf("error", "auto-restart prepare run dir failed: %v", err)
+		return
+	}
+	if mixedPort <= 0 {
+		mixedPort = defaultMixedPort
+	}
+	ctrlPort, err := allocateLoopbackPort(h.cfg.ControllerPort)
+	if err != nil {
+		h.setLastError(fmt.Sprintf("auto-restart allocate port: %v", err))
+		h.logf("error", "auto-restart allocate port failed: %v", err)
+		return
+	}
+	sanitized, secret, warnings, err := svcproto.SanitizeYAMLWithSecret(raw, svcproto.SanitizeOptions{
+		RunDir:         h.cfg.RunDir,
+		ControllerPort: ctrlPort,
+		MixedPort:      mixedPort,
+		AllowTUN:       h.cfg.AllowTUN,
+		ForceTUN:       &tunWant,
+	})
+	if err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError("auto-restart sanitize failed: " + msg)
+		h.logf("error", "auto-restart sanitize failed: %s", msg)
+		return
+	}
+	candPath := filepath.Join(h.cfg.RunDir, "candidate.yaml")
+	if err := atomicWriteFile(candPath, sanitized, 0o600); err != nil {
+		h.setLastError(sanitizeSecret(err.Error(), secret))
+		return
+	}
+	defer func() { _ = os.Remove(candPath) }()
+
+	if err := h.cfg.Runner.Preflight(restartCtx, h.cfg.KernelExe, h.cfg.RunDir, candPath, secret); err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError("auto-restart preflight failed: " + msg)
+		h.logf("error", "auto-restart preflight failed: %s", msg)
+		return
+	}
+	if err := atomicWriteFile(h.activeCfgPath, sanitized, 0o600); err != nil {
+		h.setLastError(sanitizeSecret(err.Error(), secret))
+		return
+	}
+	ctrlURL := fmt.Sprintf("http://127.0.0.1:%d", ctrlPort)
+	proc, err := h.cfg.Runner.Start(restartCtx, h.cfg.KernelExe, h.cfg.RunDir, h.activeCfgPath, ctrlURL, secret)
+	if err != nil {
+		msg := sanitizeSecret(err.Error(), secret)
+		h.setLastError("auto-restart start failed: " + msg)
+		h.logf("error", "auto-restart start failed: %s", msg)
+		return
+	}
+	if err := atomicWriteFile(h.lastGoodPath, sanitized, 0o600); err != nil {
+		h.logf("warn", "write last_good.yaml failed: %s", sanitizeSecret(err.Error(), secret))
+	}
+
+	ver, meta := proc.Version()
+	tunEffective := extractYAMLTunEnabled(sanitized) && h.cfg.AllowTUN
+	ctrlClient := resolveControllerClient(proc, ctrlURL, secret)
+	nextCtx, nextCancel := context.WithCancel(context.Background())
+
+	h.mu.Lock()
+	if h.watchGen != gen || watchCtx.Err() != nil {
+		h.mu.Unlock()
+		nextCancel()
+		_ = proc.Stop(context.Background())
+		return
+	}
+	h.watchGen++
+	nextGen := h.watchGen
+	h.watchCancel = nextCancel
+	h.proc = proc
+	h.ctrlClient = ctrlClient
+	h.running = true
+	h.state = "running"
+	h.ctrlURL = ctrlURL
+	h.secret = secret
+	h.mixedPort = mixedPort
+	h.tunEnabled = tunEffective
+	h.kernelVersion = ver
+	h.meta = meta
+	h.lastError = ""
+	h.lastWarnings = warnings
+	h.mu.Unlock()
+
+	go h.watchProc(nextGen, nextCtx, proc)
+	h.logf("info", "kernel auto-restarted pid=%d ctrl=%s tun=%t", proc.PID(), ctrlURL, tunEffective)
 }
 
 func (h *Handler) statusSnapshot() svcproto.StatusResult {
@@ -701,6 +878,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
@@ -710,11 +892,48 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameWithRetry(tmpName, path, 6, 50*time.Millisecond); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
 	return nil
+}
+
+// buildKernelEnv returns nil (inherit parent env verbatim) unless GOMEMLIMIT or GOGC
+// is explicitly configured in lookup, in which case only set/non-empty entries are
+// forwarded without ever hardcoding a default memory limit.
+func buildKernelEnv(base []string, lookup func(string) (string, bool)) []string {
+	var overrides []struct{ key, val string }
+	for _, key := range []string{"GOMEMLIMIT", "GOGC"} {
+		if val, ok := lookup(key); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				overrides = append(overrides, struct{ key, val string }{key: key, val: trimmed})
+			}
+		}
+	}
+	if len(overrides) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		skip := false
+		if ok {
+			for _, ov := range overrides {
+				if strings.EqualFold(k, ov.key) {
+					skip = true
+					break
+				}
+			}
+		}
+		if !skip {
+			out = append(out, kv)
+		}
+	}
+	for _, ov := range overrides {
+		out = append(out, ov.key+"="+ov.val)
+	}
+	return out
 }
 
 func allocateLoopbackPort(preferred int) (int, error) {
@@ -770,6 +989,9 @@ func (r *execProcessRunner) Start(ctx context.Context, exePath, runDir, cfgPath,
 	}
 	cmd := exec.Command(exePath, "-d", runDir, "-f", cfgPath)
 	cmd.Dir = runDir
+	if env := buildKernelEnv(os.Environ(), os.LookupEnv); env != nil {
+		cmd.Env = env
+	}
 	configureHiddenProc(cmd)
 
 	if err := cmd.Start(); err != nil {

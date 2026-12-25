@@ -1,12 +1,16 @@
 package coexist
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"starline/internal/sysproxy"
 )
@@ -18,7 +22,8 @@ const (
 	ModeExclusive     = "exclusive"
 	ModeParallelTrial = "parallel_trial"
 
-	defaultMaxPortProbe = 64
+	defaultMaxPortProbe   = 64
+	defaultDetectCacheTTL = 2500 * time.Millisecond
 )
 
 // ProcessInfo represents a read-only OS process snapshot entry.
@@ -47,12 +52,87 @@ type DetectOptions struct {
 	OwnPID              int
 	ManagedPID          int
 	ExpectedProxyServer string
+	OwnAdapterNames     []string
 	MaxPortProbe        int
 
 	PortChecker    func(port int) bool
 	ProcessLister  func() ([]ProcessInfo, error)
 	AdapterLister  func() ([]string, error)
 	SysProxyReader func() (enabled bool, server string, err error)
+}
+
+type detectCacheKey struct {
+	defaultPort         int
+	ownPID              int
+	managedPID          int
+	expectedProxyServer string
+	ownAdapters         string
+	maxPortProbe        int
+}
+
+type detectCache struct {
+	mu        sync.Mutex
+	key       detectCacheKey
+	status    Status
+	expiresAt time.Time
+	valid     bool
+}
+
+var defaultDetectCache detectCache
+
+func (c *detectCache) get(key detectCacheKey, now time.Time) (Status, bool) {
+	if c == nil {
+		return Status{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.key != key || now.After(c.expiresAt) {
+		return Status{}, false
+	}
+	return cloneStatus(c.status), true
+}
+
+func (c *detectCache) set(key detectCacheKey, st Status, ttl time.Duration, now time.Time) {
+	if c == nil || ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.key = key
+	c.status = cloneStatus(st)
+	c.expiresAt = now.Add(ttl)
+	c.valid = true
+	c.mu.Unlock()
+}
+
+func cloneStatus(st Status) Status {
+	if len(st.ExternalKernels) > 0 {
+		copied := make([]string, len(st.ExternalKernels))
+		copy(copied, st.ExternalKernels)
+		st.ExternalKernels = copied
+	}
+	return st
+}
+
+func makeDetectCacheKey(opts DetectOptions, defaultPort, ownPID, maxProbe int) detectCacheKey {
+	var adaptersKey string
+	if len(opts.OwnAdapterNames) > 0 {
+		norm := make([]string, 0, len(opts.OwnAdapterNames))
+		for _, a := range opts.OwnAdapterNames {
+			if t := strings.ToLower(strings.TrimSpace(a)); t != "" {
+				norm = append(norm, t)
+			}
+		}
+		sort.Strings(norm)
+		adaptersKey = strings.Join(norm, "\x00")
+	}
+	return detectCacheKey{
+		defaultPort:         defaultPort,
+		ownPID:              ownPID,
+		managedPID:          opts.ManagedPID,
+		expectedProxyServer: normalizeServer(opts.ExpectedProxyServer),
+		ownAdapters:         adaptersKey,
+		maxPortProbe:        maxProbe,
+	}
 }
 
 var knownExternalKernels = map[string]struct{}{
@@ -71,11 +151,44 @@ var knownExternalKernels = map[string]struct{}{
 	"mihomo":                  {},
 }
 
-var tunAdapterKeywords = []string{"meta", "wintun", "clash", "mihomo"}
+var tunAdapterKeywords = []string{"wintun", "clash", "mihomo"}
 
 // Detect performs pure read-only, unprivileged coexistence checks.
 // It never writes registry keys, binds ports persistently, starts TUN, or signals processes.
+// Default OS-backed calls are cached for 2.5s to avoid repeated process/interface/registry polling.
 func Detect(opts DetectOptions) Status {
+	useCache := opts.PortChecker == nil && opts.ProcessLister == nil && opts.AdapterLister == nil && opts.SysProxyReader == nil
+	if useCache {
+		return detectWithCache(opts, &defaultDetectCache, defaultDetectCacheTTL, time.Now)
+	}
+	return detectUncached(opts)
+}
+
+func detectWithCache(opts DetectOptions, cache *detectCache, ttl time.Duration, now func() time.Time) Status {
+	defaultPort := opts.DefaultPort
+	if defaultPort <= 0 || defaultPort > 65535 {
+		defaultPort = DefaultMixedPort
+	}
+	ownPID := opts.OwnPID
+	if ownPID <= 0 {
+		ownPID = os.Getpid()
+	}
+	maxProbe := opts.MaxPortProbe
+	if maxProbe <= 0 {
+		maxProbe = defaultMaxPortProbe
+	}
+
+	ts := now()
+	key := makeDetectCacheKey(opts, defaultPort, ownPID, maxProbe)
+	if cached, ok := cache.get(key, ts); ok {
+		return cached
+	}
+	st := detectUncached(opts)
+	cache.set(key, st, ttl, ts)
+	return cloneStatus(st)
+}
+
+func detectUncached(opts DetectOptions) Status {
 	defaultPort := opts.DefaultPort
 	if defaultPort <= 0 || defaultPort > 65535 {
 		defaultPort = DefaultMixedPort
@@ -155,15 +268,21 @@ func Detect(opts DetectOptions) Status {
 
 	// Read-only network adapter inspection.
 	if adapters, err := adapterLister(); err == nil {
-		for _, name := range adapters {
-			lower := strings.ToLower(name)
-			for _, kw := range tunAdapterKeywords {
-				if strings.Contains(lower, kw) {
-					st.HasWintunAdapter = true
-					break
+		var ownSet map[string]struct{}
+		if len(opts.OwnAdapterNames) > 0 {
+			ownSet = make(map[string]struct{}, len(opts.OwnAdapterNames))
+			for _, own := range opts.OwnAdapterNames {
+				if norm := strings.ToLower(strings.TrimSpace(own)); norm != "" {
+					ownSet[norm] = struct{}{}
 				}
 			}
-			if st.HasWintunAdapter {
+		}
+		for _, name := range adapters {
+			if _, isOwn := ownSet[strings.ToLower(strings.TrimSpace(name))]; isOwn {
+				continue
+			}
+			if isTUNAdapterName(name) {
+				st.HasWintunAdapter = true
 				break
 			}
 		}
@@ -200,16 +319,81 @@ func buildConflictSummary(st Status) string {
 	return fmt.Sprintf("%s。建议先退出旧客户端或改用空闲端口并行试用。", strings.Join(reasons, "；"))
 }
 
+func isTUNAdapterName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range tunAdapterKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return containsMetaToken(lower)
+}
+
+// containsMetaToken matches "meta" only as a standalone token (optionally suffixed
+// with digits, e.g. "Meta", "Meta Tunnel", "meta0", "meta-tun") so unrelated adapter
+// names like "Metal Ethernet", "MetaLink VPN", or "Metadata" do not false-positive.
+func containsMetaToken(s string) bool {
+	const token = "meta"
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || !isASCIILetterOrDigit(s[start-1])
+		// Allow trailing digits (e.g. "meta0") before a token boundary.
+		tail := end
+		for tail < len(s) && s[tail] >= '0' && s[tail] <= '9' {
+			tail++
+		}
+		rightOK := tail == len(s) || !isASCIILetterOrDigit(s[tail])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func isASCIILetterOrDigit(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
 func defaultPortInUse(port int) bool {
+	return checkDualStackPortInUse(port, net.Listen)
+}
+
+func checkDualStackPortInUse(port int, listen func(network, addr string) (net.Listener, error)) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
-	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
+	if ln4, err := listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+		return true
+	} else {
+		_ = ln4.Close()
+	}
+	if ln6, err := listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err != nil {
+		return isAddrInUseErr(err)
+	} else {
+		_ = ln6.Close()
+	}
+	return false
+}
+
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EADDRINUSE) {
 		return true
 	}
-	_ = ln.Close()
-	return false
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address")
 }
 
 func defaultListAdapters() ([]string, error) {

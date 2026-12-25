@@ -45,6 +45,12 @@ func newDefaultTransport(allowedUserSID string) Transport {
 
 // BuildPipeSDDL constructs a restrictive protected DACL granting full access only to
 // SYSTEM (SY), BUILTIN\Administrators (BA), and optionally the recorded interactive user SID.
+//
+// Note: dropping FILE_CREATE_PIPE_INSTANCE (0x0004) via explicit mask 0x0012019b was tested
+// locally and breaks subsequent CreateNamedPipe instances with "Access is denied." when the
+// listener runs under a non-elevated user token (e.g. interactive mode and unit tests).
+// Keeping GRGW preserves full functionality while retaining the protected SY/BA/user DACL
+// and FILE_FLAG_FIRST_PIPE_INSTANCE squatting protection.
 func BuildPipeSDDL(allowedUserSID string) (string, error) {
 	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 	if allowedUserSID != "" {
@@ -223,6 +229,28 @@ func (l *winPipeListener) Close() error {
 	return nil
 }
 
+func (l *winPipeListener) ensureNextInstance() {
+	l.mu.Lock()
+	if l.closed || l.first != 0 {
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+
+	next, err := createNamedPipeInstance(l.addr, l.sa, false)
+	if err != nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closed || l.first != 0 {
+		l.mu.Unlock()
+		_ = windows.CloseHandle(next)
+		return
+	}
+	l.first = next
+	l.mu.Unlock()
+}
+
 func (l *winPipeListener) Accept() (Conn, error) {
 	l.mu.Lock()
 	if l.closed {
@@ -260,6 +288,10 @@ func (l *winPipeListener) Accept() (Conn, error) {
 			}
 		}
 
+		// Pre-create the next listening instance immediately so the pipe never has
+		// zero listening instances in the kernel while accepting or returning h.
+		l.ensureNextInstance()
+
 		ev, err := windows.CreateEvent(nil, 1, 0, nil)
 		if err != nil {
 			_ = windows.CloseHandle(h)
@@ -270,6 +302,7 @@ func (l *winPipeListener) Accept() (Conn, error) {
 		err = windows.ConnectNamedPipe(h, ov)
 		if err == nil || errors.Is(err, errorPipeConnected) {
 			_ = windows.CloseHandle(ev)
+			l.ensureNextInstance()
 			peer := queryPipePeer(h)
 			return newWinPipeConn(h, l.addr, peer), nil
 		}
@@ -310,6 +343,7 @@ func (l *winPipeListener) Accept() (Conn, error) {
 			return nil, fmt.Errorf("GetOverlappedResult(ConnectNamedPipe): %w", gerr)
 		}
 
+		l.ensureNextInstance()
 		peer := queryPipePeer(h)
 		return newWinPipeConn(h, l.addr, peer), nil
 	}
@@ -353,13 +387,14 @@ type winPipeConn struct {
 	peer   PeerInfo
 	closed atomic.Bool
 
-	readMu  sync.Mutex
-	readEv  windows.Handle
-	writeMu sync.Mutex
-	writeEv windows.Handle
-	readDL  atomic.Int64 // unix nanos, 0 means none
-	writeDL atomic.Int64
-	closeMu sync.Mutex
+	readMu     sync.Mutex
+	readEv     windows.Handle
+	readWakeEv windows.Handle
+	writeMu    sync.Mutex
+	writeEv    windows.Handle
+	readDL     atomic.Int64 // unix nanos, 0 means none
+	writeDL    atomic.Int64
+	closeMu    sync.Mutex
 }
 
 func ensureManualResetEvent(ev *windows.Handle) (windows.Handle, error) {
@@ -401,6 +436,12 @@ func (c *winPipeConn) SetReadDeadline(t time.Time) error {
 	} else {
 		c.readDL.Store(t.UnixNano())
 	}
+	c.closeMu.Lock()
+	wake := c.readWakeEv
+	if wake != 0 && !c.closed.Load() {
+		_ = windows.SetEvent(wake)
+	}
+	c.closeMu.Unlock()
 	return nil
 }
 
@@ -420,6 +461,9 @@ func (c *winPipeConn) Close() error {
 	c.closeMu.Lock()
 	h := c.h
 	c.h = 0
+	// Zero readWakeEv under closeMu so concurrent SetReadDeadline never signals a closed handle.
+	wakeEv := c.readWakeEv
+	c.readWakeEv = 0
 	c.closeMu.Unlock()
 
 	var closeErr error
@@ -436,6 +480,11 @@ func (c *winPipeConn) Close() error {
 	readEv := c.readEv
 	c.readEv = 0
 	c.readMu.Unlock()
+	if wakeEv != 0 {
+		if err := windows.CloseHandle(wakeEv); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
 	if readEv != 0 {
 		if err := windows.CloseHandle(readEv); err != nil && closeErr == nil {
 			closeErr = err
@@ -483,6 +532,29 @@ func (c *winPipeConn) waitTimeoutMs(dlNanos int64) (uint32, bool) {
 	return uint32(ms), false
 }
 
+func (c *winPipeConn) ensureReadEvents() (windows.Handle, windows.Handle, error) {
+	ev, err := ensureManualResetEvent(&c.readEv)
+	if err != nil {
+		return 0, 0, err
+	}
+	c.closeMu.Lock()
+	if c.closed.Load() {
+		c.closeMu.Unlock()
+		return 0, 0, net.ErrClosed
+	}
+	if c.readWakeEv == 0 {
+		w, werr := windows.CreateEvent(nil, 1, 0, nil)
+		if werr != nil {
+			c.closeMu.Unlock()
+			return 0, 0, werr
+		}
+		c.readWakeEv = w
+	}
+	wakeEv := c.readWakeEv
+	c.closeMu.Unlock()
+	return ev, wakeEv, nil
+}
+
 func (c *winPipeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -499,12 +571,20 @@ func (c *winPipeConn) Read(p []byte) (int, error) {
 		return 0, errTimeout{}
 	}
 
-	ev, err := ensureManualResetEvent(&c.readEv)
+	ev, wakeEv, err := c.ensureReadEvents()
 	if err != nil {
 		return 0, err
 	}
 	if err := windows.ResetEvent(ev); err != nil {
 		return 0, err
+	}
+	if err := windows.ResetEvent(wakeEv); err != nil {
+		return 0, err
+	}
+	// Re-check deadline after resetting wakeEv so a concurrent SetReadDeadline is never missed.
+	waitMs, expired = c.waitTimeoutMs(c.readDL.Load())
+	if expired {
+		return 0, errTimeout{}
 	}
 
 	ov := &windows.Overlapped{HEvent: ev}
@@ -523,16 +603,42 @@ func (c *winPipeConn) Read(p []byte) (int, error) {
 		return 0, err
 	}
 
-	res, werr := windows.WaitForSingleObject(ev, waitMs)
-	if werr != nil {
-		_ = windows.CancelIoEx(h, ov)
-		_ = windows.GetOverlappedResult(h, ov, &n, true)
-		return 0, werr
-	}
-	if res == uint32(windows.WAIT_TIMEOUT) {
-		_ = windows.CancelIoEx(h, ov)
-		_ = windows.GetOverlappedResult(h, ov, &n, true)
-		return 0, errTimeout{}
+	handles := []windows.Handle{ev, wakeEv}
+	for {
+		res, werr := windows.WaitForMultipleObjects(handles, false, waitMs)
+		if werr != nil {
+			_ = windows.CancelIoEx(h, ov)
+			_ = windows.GetOverlappedResult(h, ov, &n, true)
+			return 0, werr
+		}
+		if res == uint32(windows.WAIT_OBJECT_0)+1 {
+			_ = windows.ResetEvent(wakeEv)
+			waitMs, expired = c.waitTimeoutMs(c.readDL.Load())
+			if expired {
+				_ = windows.CancelIoEx(h, ov)
+				gerr := windows.GetOverlappedResult(h, ov, &n, true)
+				if gerr == nil && n > 0 {
+					return int(n), nil
+				}
+				if errors.Is(gerr, errorBrokenPipe) || errors.Is(gerr, errorNoData) || errors.Is(gerr, windows.ERROR_HANDLE_EOF) {
+					return int(n), io.EOF
+				}
+				return 0, errTimeout{}
+			}
+			continue
+		}
+		if res == uint32(windows.WAIT_TIMEOUT) {
+			_ = windows.CancelIoEx(h, ov)
+			gerr := windows.GetOverlappedResult(h, ov, &n, true)
+			if gerr == nil && n > 0 {
+				return int(n), nil
+			}
+			if errors.Is(gerr, errorBrokenPipe) || errors.Is(gerr, errorNoData) || errors.Is(gerr, windows.ERROR_HANDLE_EOF) {
+				return int(n), io.EOF
+			}
+			return 0, errTimeout{}
+		}
+		break
 	}
 	gerr := windows.GetOverlappedResult(h, ov, &n, false)
 	if gerr != nil {

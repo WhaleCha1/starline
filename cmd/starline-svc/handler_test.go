@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"starline/internal/mihomo"
 	"starline/internal/svcpipc"
@@ -316,5 +317,148 @@ func TestServiceVersionVariable(t *testing.T) {
 	defer func() { ServiceVersion = orig }()
 	if ServiceVersion != "9.9.9-test" {
 		t.Fatal("ServiceVersion must be assignable")
+	}
+}
+
+type blockingUpgrader struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (u *blockingUpgrader) Upgrade(_ context.Context, version string) (svcproto.UpgradeKernelResult, error) {
+	close(u.entered)
+	<-u.release
+	return svcproto.UpgradeKernelResult{Version: version, Applied: true}, nil
+}
+
+func TestHandleUpgradeKernelHoldsOpMu(t *testing.T) {
+	up := &blockingUpgrader{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h := NewHandler(HandlerConfig{
+		RunDir:      t.TempDir(),
+		Upgrader:    up,
+		RestrictDir: func(dir string) error { return os.MkdirAll(dir, 0o700) },
+	})
+
+	params, err := json.Marshal(svcproto.UpgradeKernelParams{Version: "v1.19.40"})
+	if err != nil {
+		t.Fatalf("marshal upgrade params: %v", err)
+	}
+	upgradeDone := make(chan svcproto.Response, 1)
+	go func() {
+		upgradeDone <- h.Handle(context.Background(), svcproto.Request{
+			ID:     "up-1",
+			Method: svcproto.MethodUpgradeKernel,
+			Params: params,
+		}, svcpipc.PeerInfo{})
+	}()
+
+	select {
+	case <-up.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upgrade did not start")
+	}
+
+	stopDone := make(chan svcproto.Response, 1)
+	go func() {
+		stopDone <- h.Handle(context.Background(), svcproto.Request{
+			ID:     "stop-1",
+			Method: svcproto.MethodStop,
+		}, svcpipc.PeerInfo{})
+	}()
+
+	// Stop must stay blocked on opMu while Upgrade is executing.
+	select {
+	case resp := <-stopDone:
+		t.Fatalf("handleStop bypassed opMu while upgrade was active: %+v", resp)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(up.release)
+	if resp := <-upgradeDone; !resp.OK {
+		t.Fatalf("expected upgrade OK, got %+v", resp)
+	}
+	if resp := <-stopDone; !resp.OK {
+		t.Fatalf("expected stop OK after upgrade released opMu, got %+v", resp)
+	}
+}
+
+func TestBuildKernelEnvOnlyPassesThroughWhenSet(t *testing.T) {
+	base := []string{"PATH=C:\\Windows", "TEMP=C:\\Temp"}
+	if got := buildKernelEnv(base, func(string) (string, bool) { return "", false }); got != nil {
+		t.Fatalf("expected nil env when unset, got %v", got)
+	}
+	if got := buildKernelEnv(base, func(string) (string, bool) { return "   ", true }); got != nil {
+		t.Fatalf("expected nil env when whitespace-only, got %v", got)
+	}
+
+	got := buildKernelEnv(append([]string{"GOMEMLIMIT=old"}, base...), func(k string) (string, bool) {
+		if k == "GOMEMLIMIT" {
+			return " 512MiB ", true
+		}
+		if k == "GOGC" {
+			return "80", true
+		}
+		return "", false
+	})
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "GOMEMLIMIT=512MiB") || !strings.Contains(joined, "GOGC=80") {
+		t.Fatalf("expected explicit GOMEMLIMIT and GOGC forwarded, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "GOMEMLIMIT=old") {
+		t.Fatalf("expected old GOMEMLIMIT replaced, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "256MiB") {
+		t.Fatalf("must never hardcode 256MiB, got:\n%s", joined)
+	}
+}
+
+func TestCrashLoopGuardHelpersAndExplicitStop(t *testing.T) {
+	now := time.Now()
+	times := []time.Time{
+		now.Add(-90 * time.Second),
+		now.Add(-30 * time.Second),
+		now.Add(-5 * time.Second),
+	}
+	pruned := pruneCrashTimes(times, now, restartWindow)
+	if len(pruned) != 2 {
+		t.Fatalf("expected 2 recent crashes within window, got %d", len(pruned))
+	}
+	if restartBackoff(1) != time.Second || restartBackoff(2) != 2*time.Second || restartBackoff(3) != 4*time.Second {
+		t.Fatal("unexpected restart backoff sequence")
+	}
+
+	// Verify explicit Stop cancels pending crash backoff restart cleanly.
+	runDir := t.TempDir()
+	runner := &fakeRunner{}
+	h := NewHandler(HandlerConfig{
+		RunDir:         runDir,
+		KernelExe:      filepath.Join(runDir, "mihomo.exe"),
+		ControllerPort: 19497,
+		Runner:         runner,
+		RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
+	})
+	_ = mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
+		YAML: []byte("mixed-port: 7897\nproxies: []\n"),
+	}), svcpipc.PeerInfo{}))
+	firstProc := runner.lastProc
+
+	// Simulate unexpected crash (enters 1s backoff).
+	firstProc.waitCh <- context.DeadlineExceeded
+	time.Sleep(80 * time.Millisecond)
+
+	// Explicit Stop must cancel backoff timer before a restart occurs.
+	st := mustDecodeStatus(t, h.Handle(context.Background(), svcproto.Request{ID: "stop-1", Method: svcproto.MethodStop}, svcpipc.PeerInfo{}))
+	if st.Running {
+		t.Fatal("expected stopped after explicit Stop")
+	}
+	time.Sleep(1150 * time.Millisecond)
+	runner.mu.Lock()
+	afterProc := runner.lastProc
+	runner.mu.Unlock()
+	if afterProc != firstProc {
+		t.Fatal("explicit Stop must prevent pending auto-restart from spawning a new process")
 	}
 }

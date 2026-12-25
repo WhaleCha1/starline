@@ -1,6 +1,10 @@
 package compiler
 
-import "strings"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 const (
 	// PresetBalanced enables safe concurrent dialing, unified delay, moderate TCP keep-alive
@@ -166,4 +170,43 @@ func applyLongConnExtensions(doc map[string]any) {
 		}
 		doc["proxy-groups"] = groups
 	}
+}
+
+func warnNonIntegerGRPCPingIntervals(doc map[string]any) []string {
+	proxies, ok := doc["proxies"].([]any)
+	if !ok {
+		return nil
+	}
+	var warns []string
+	for i, item := range proxies {
+		m, ok := asStringMap(item)
+		if !ok {
+			continue
+		}
+		grpcOpts, ok := asStringMap(m["grpc-opts"])
+		if !ok {
+			continue
+		}
+		raw, exists := grpcOpts["ping-interval"]
+		if !exists || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			continue
+		}
+		name := strings.TrimSpace(asString(m["name"]))
+		if name == "" {
+			name = fmt.Sprintf("#%d", i+1)
+		}
+		warns = append(warns, fmt.Sprintf("proxy %q has non-integer grpc-opts.ping-interval %q; Mihomo requires integer seconds", name, s))
+	}
+	return warns
 }

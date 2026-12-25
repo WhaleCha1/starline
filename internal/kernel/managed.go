@@ -59,6 +59,8 @@ type ManagedOptions struct {
 	Backoff        []time.Duration // Backoff schedule; defaults to [1s, 3s, 10s, 30s]
 	ReadyTimeout   time.Duration   // Health probe timeout after start/reload; defaults to 5s
 	StableDuration time.Duration   // Continuous healthy uptime before resetting RestartCount (default 60s)
+	GOMEMLIMIT     string          // Optional GOMEMLIMIT passed to child Mihomo env when non-empty and unset in env
+	GOGC           string          // Optional GOGC passed to child Mihomo env when non-empty and unset in env
 	Logger         func(level, msg string)
 	OnStateChange  func(state string)
 }
@@ -688,6 +690,10 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 		a.logf("info", "preferred port %d busy, auto-shifted mixed-port to %d", basePort, mixedPort)
 	}
 	a.mu.Lock()
+	if a.gen != gen || a.stopRequested || ctx.Err() != nil {
+		a.mu.Unlock()
+		return errors.New("start cancelled")
+	}
 	a.mixedPort = mixedPort
 	a.portAutoShifted = autoShifted
 	a.mu.Unlock()
@@ -705,6 +711,9 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	}
 
 	// 4. Patch active.yaml atomically with controller port, secret, and mixed-port.
+	if a.isGenCancelled(ctx, gen) {
+		return errors.New("start cancelled")
+	}
 	raw, err := os.ReadFile(activePath)
 	if err != nil {
 		return fmt.Errorf("read active.yaml: %w", err)
@@ -713,17 +722,29 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	if err != nil {
 		return fmt.Errorf("prepare active.yaml: %w", err)
 	}
+	if a.isGenCancelled(ctx, gen) {
+		return errors.New("start cancelled")
+	}
 	if err := atomicWriteFile(activePath, patched, 0o600); err != nil {
 		return fmt.Errorf("write active.yaml: %w", err)
 	}
 
 	// 5. Preflight syntax check: <exe> -t -d <WorkDir> -f <active.yaml>.
+	if a.isGenCancelled(ctx, gen) {
+		return errors.New("start cancelled")
+	}
 	if err := a.preflight(ctx, exePath, activePath, secret); err != nil {
-		a.setLastError(err.Error(), secret)
+		if a.isGenCancelled(ctx, gen) {
+			return errors.New("start cancelled")
+		}
+		a.setLastErrorIfGen(gen, err.Error(), secret)
 		return err
 	}
 
 	// 6. Create Job Object (Windows KILL_ON_JOB_CLOSE).
+	if a.isGenCancelled(ctx, gen) {
+		return errors.New("start cancelled")
+	}
 	job, err := newJobObject()
 	if err != nil {
 		return err
@@ -733,6 +754,9 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	args := []string{"-d", a.opts.WorkDir, "-f", activePath}
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = a.opts.WorkDir
+	if env := buildChildEnv(os.Environ(), a.opts.GOMEMLIMIT, a.opts.GOGC); env != nil {
+		cmd.Env = env
+	}
 	configureHiddenProc(cmd)
 	stderrBuf := newCappedBuffer(maxStderrCaptureBytes)
 	cmd.Stderr = stderrBuf
@@ -740,7 +764,7 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	if err := cmd.Start(); err != nil {
 		_ = job.close()
 		msg := sanitizeKernelText(fmt.Sprintf("start mihomo failed: %s", err.Error()), secret)
-		a.setLastError(msg, secret)
+		a.setLastErrorIfGen(gen, msg, secret)
 		return errors.New(msg)
 	}
 
@@ -755,7 +779,7 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 	client := mihomo.NewClient(baseURL, secret)
 
 	a.mu.Lock()
-	if a.gen != gen || a.stopRequested {
+	if a.gen != gen || a.stopRequested || ctx.Err() != nil {
 		a.mu.Unlock()
 		_ = job.close()
 		_ = cmd.Process.Kill()
@@ -794,30 +818,54 @@ func (a *ManagedMihomoAdapter) launchOnce(ctx context.Context, gen uint64, exePa
 			a.cmd = nil
 			a.job = nil
 		}
+		cancelled := a.gen != gen || a.stopRequested || ctx.Err() != nil
 		a.mu.Unlock()
+		if cancelled {
+			return errors.New("start cancelled")
+		}
 		detail := sanitizeKernelText(probeErr.Error(), secret)
 		if stderrTail := sanitizeKernelText(stderrBuf.String(), secret); stderrTail != "" {
 			detail = fmt.Sprintf("%s: %s", detail, stderrTail)
 		}
-		a.setLastError(detail, secret)
+		a.setLastErrorIfGen(gen, detail, secret)
 		return errors.New(detail)
 	}
 
 	a.mu.Lock()
+	if a.gen != gen || a.stopRequested || ctx.Err() != nil {
+		cmdToKill := a.cmd
+		jobToClose := a.job
+		if a.cmd == cmd {
+			a.cmd = nil
+			a.job = nil
+			a.client = nil
+			a.secret = ""
+			a.baseURL = ""
+		}
+		a.mu.Unlock()
+		if jobToClose != nil {
+			_ = jobToClose.close()
+		}
+		if cmdToKill != nil && cmdToKill.Process != nil {
+			_ = cmdToKill.Process.Kill()
+		}
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+		return errors.New("start cancelled")
+	}
 	a.lastVersion = ver.Version
 	a.lastMeta = ver.Meta
 	a.lastError = ""
+	changed := a.state != StateRunning
+	a.state = StateRunning
+	cb := a.opts.OnStateChange
+	a.pendingWait = &procExit{cmd: cmd, waitDone: waitDone, stderr: stderrBuf, secret: secret, startedAt: time.Now()}
 	a.mu.Unlock()
-	a.setState(StateRunning)
-
-	// Hand over exit notification to the active watch session via a tiny registry stored on a?
-	// Instead, store waitDone in a per-process map or keep a single pendingWait channel!
-	a.mu.Lock()
-	if a.gen == gen {
-		// Stash in a closure-safe slot via a field.
-		a.pendingWait = &procExit{cmd: cmd, waitDone: waitDone, stderr: stderrBuf, secret: secret, startedAt: time.Now()}
+	if changed && cb != nil {
+		cb(StateRunning)
 	}
-	a.mu.Unlock()
 	return nil
 }
 
@@ -831,6 +879,18 @@ type procExit struct {
 
 func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{}, exePath, activePath string) {
 	defer close(doneCh)
+
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	defer loopCancel()
+	stopWatcherDone := make(chan struct{})
+	defer close(stopWatcherDone)
+	go func() {
+		select {
+		case <-stopCh:
+			loopCancel()
+		case <-stopWatcherDone:
+		}
+	}()
 
 	for {
 		a.mu.Lock()
@@ -859,10 +919,8 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 			a.mu.Unlock()
 			return
 		}
-		if a.job != nil {
-			_ = a.job.close()
-			a.job = nil
-		}
+		jobToClose := a.job
+		a.job = nil
 		a.cmd = nil
 		a.client = nil
 		uptime := time.Since(pe.startedAt)
@@ -884,14 +942,18 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 		backoffList := a.opts.Backoff
 		a.mu.Unlock()
 
+		if jobToClose != nil {
+			_ = jobToClose.close()
+		}
+
 		a.logf("warn", "%s (restart_count=%d/%d)", sanitized, count, maxRestarts)
 
 		if count >= maxRestarts {
-			a.setState(StateDegraded)
+			a.setStateIfGen(gen, StateDegraded)
 			return
 		}
 
-		a.setState(StateStarting)
+		a.setStateIfGen(gen, StateStarting)
 
 		// Loop backoff + relaunch until either healthy, degraded, or stopped.
 		for {
@@ -911,20 +973,17 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 			case <-timer.C:
 			}
 
-			a.mu.RLock()
-			cancelled := a.gen != gen || a.stopRequested
-			a.mu.RUnlock()
-			if cancelled {
+			if a.isGenCancelled(loopCtx, gen) {
 				return
 			}
 
-			err := a.launchOnce(context.Background(), gen, exePath, activePath)
+			err := a.launchOnce(loopCtx, gen, exePath, activePath)
 			if err == nil {
 				break
 			}
 
 			a.mu.Lock()
-			if a.gen != gen || a.stopRequested {
+			if a.gen != gen || a.stopRequested || loopCtx.Err() != nil {
 				a.mu.Unlock()
 				return
 			}
@@ -935,7 +994,7 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 
 			a.logf("warn", "restart attempt failed: %s (restart_count=%d/%d)", err.Error(), count, maxRestarts)
 			if count >= maxRestarts {
-				a.setState(StateDegraded)
+				a.setStateIfGen(gen, StateDegraded)
 				return
 			}
 		}
@@ -1012,8 +1071,33 @@ func waitReadyWithExit(ctx context.Context, client *mihomo.Client, waitDone <-ch
 	}
 }
 
+func (a *ManagedMihomoAdapter) isGenCancelled(ctx context.Context, gen uint64) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	a.mu.RLock()
+	cancelled := a.gen != gen || a.stopRequested
+	a.mu.RUnlock()
+	return cancelled
+}
+
 func (a *ManagedMihomoAdapter) setState(state string) {
 	a.mu.Lock()
+	changed := a.state != state
+	a.state = state
+	cb := a.opts.OnStateChange
+	a.mu.Unlock()
+	if changed && cb != nil {
+		cb(state)
+	}
+}
+
+func (a *ManagedMihomoAdapter) setStateIfGen(gen uint64, state string) {
+	a.mu.Lock()
+	if a.gen != gen || a.stopRequested {
+		a.mu.Unlock()
+		return
+	}
 	changed := a.state != state
 	a.state = state
 	cb := a.opts.OnStateChange
@@ -1028,6 +1112,55 @@ func (a *ManagedMihomoAdapter) setLastError(msg, secret string) {
 	a.mu.Lock()
 	a.lastError = clean
 	a.mu.Unlock()
+}
+
+func (a *ManagedMihomoAdapter) setLastErrorIfGen(gen uint64, msg, secret string) {
+	clean := sanitizeKernelText(msg, secret)
+	a.mu.Lock()
+	if a.gen == gen && !a.stopRequested {
+		a.lastError = clean
+	}
+	a.mu.Unlock()
+}
+
+func buildChildEnv(base []string, goMemLimit, goGC string) []string {
+	goMemLimit = strings.TrimSpace(goMemLimit)
+	goGC = strings.TrimSpace(goGC)
+	if goMemLimit == "" && goGC == "" {
+		return nil
+	}
+	caseInsensitive := runtime.GOOS == "windows"
+	addMemLimit := goMemLimit != "" && !hasEnvKey(base, "GOMEMLIMIT", caseInsensitive)
+	addGC := goGC != "" && !hasEnvKey(base, "GOGC", caseInsensitive)
+	if !addMemLimit && !addGC {
+		return nil
+	}
+	out := make([]string, len(base), len(base)+2)
+	copy(out, base)
+	if addMemLimit {
+		out = append(out, "GOMEMLIMIT="+goMemLimit)
+	}
+	if addGC {
+		out = append(out, "GOGC="+goGC)
+	}
+	return out
+}
+
+func hasEnvKey(env []string, key string, caseInsensitive bool) bool {
+	prefix := key + "="
+	for _, entry := range env {
+		if len(entry) < len(prefix) {
+			continue
+		}
+		if caseInsensitive {
+			if strings.EqualFold(entry[:len(prefix)], prefix) {
+				return true
+			}
+		} else if strings.HasPrefix(entry, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *ManagedMihomoAdapter) logf(level, format string, args ...any) {
@@ -1198,6 +1331,11 @@ func writeTempFile(dir, pattern string, data []byte) (string, error) {
 	if err := f.Chmod(0o600); err != nil {
 		// On Windows Chmod may be limited, ignore non-fatal errors after write.
 		_ = err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)

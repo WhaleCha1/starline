@@ -360,6 +360,16 @@ func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration) 
 	return nil
 }
 
+const defaultRecoveryResetPeriod uint32 = 86400
+
+func defaultRecoveryActions() []mgr.RecoveryAction {
+	return []mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
+	}
+}
+
 func installService(cfg installConfig) error {
 	srcExePath, err := os.Executable()
 	if err != nil {
@@ -402,7 +412,8 @@ func installService(cfg installConfig) error {
 		}
 	}
 
-	// Validate source files before touching any existing SCM registration.
+	// Validate source files (including parent directory reparse-point checks)
+	// before touching any existing SCM registration.
 	srcExePath, err = validateRegularSourceFile(srcExePath, "service executable")
 	if err != nil {
 		return err
@@ -421,26 +432,44 @@ func installService(cfg installConfig) error {
 	}
 	defer func() { _ = m.Disconnect() }()
 
-	if existing, openErr := m.OpenService(ServiceName); openErr == nil {
+	var existing *mgr.Service
+	if s, openErr := m.OpenService(ServiceName); openErr == nil {
 		if !cfg.Reinstall {
-			_ = existing.Close()
+			_ = s.Close()
 			return fmt.Errorf("service %q already exists (use --reinstall or run uninstall first)", ServiceName)
 		}
-		// Stop and delete first so Windows releases mapped handles inside %ProgramData%\starline\bin.
+		existing = s
+	}
+
+	// Harden %ProgramData%\starline parent, binDir, and runDir with SY/BA protected DACL
+	// and stage/validate ".new" files BEFORE stopping or deleting any working service.
+	if err := ensureExclusiveDir(baseDir); err != nil {
+		if existing != nil {
+			_ = existing.Close()
+		}
+		return fmt.Errorf("secure base dir %q: %w", baseDir, err)
+	}
+	pending, err := stageServiceAssetsToPending(srcExePath, srcKernelExe, binDir, runDir, ensureExclusiveDir)
+	if err != nil {
+		if existing != nil {
+			_ = existing.Close()
+		}
+		return fmt.Errorf("stage privileged binaries: %w", err)
+	}
+
+	if existing != nil {
+		// Stop and delete only after new assets are staged and validated so failures
+		// leave the previously working service intact.
 		if err := stopAndDeleteService(m, existing, 10*time.Second); err != nil {
+			pending.cleanup()
 			return fmt.Errorf("reinstall cleanup failed: %w", err)
 		}
 	}
 
-	// Harden %ProgramData%\starline parent, binDir, and runDir with SY/BA protected DACL
-	// before staging any binaries so SYSTEM never runs from user-writable directories.
-	if err := ensureExclusiveDir(baseDir); err != nil {
-		return fmt.Errorf("secure base dir %q: %w", baseDir, err)
+	if err := pending.promote(); err != nil {
+		return fmt.Errorf("promote staged binaries: %w", err)
 	}
-	staged, err := stageServiceAssets(srcExePath, srcKernelExe, binDir, runDir, ensureExclusiveDir)
-	if err != nil {
-		return fmt.Errorf("stage privileged binaries: %w", err)
-	}
+	staged := pending.stagedAssets
 
 	args := []string{
 		"run",
@@ -469,6 +498,10 @@ func installService(cfg installConfig) error {
 		time.Sleep(300 * time.Millisecond)
 	}
 	defer func() { _ = s.Close() }()
+
+	if err := s.SetRecoveryActions(defaultRecoveryActions(), defaultRecoveryResetPeriod); err != nil {
+		return fmt.Errorf("configure service recovery actions for %q: %w", ServiceName, err)
+	}
 
 	if !cfg.NoStart {
 		if err := s.Start(); err != nil {

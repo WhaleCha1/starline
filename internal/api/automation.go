@@ -27,9 +27,12 @@ const (
 	// DefaultAutomationUpdateIntervalMin is the default subscription auto-update interval (12h).
 	DefaultAutomationUpdateIntervalMin = 720
 
-	maxAutomationUpdateIntervalMin = 7 * 24 * 60
-	defaultServicePollTimeout      = 8 * time.Second
-	defaultServicePollInterval     = 250 * time.Millisecond
+	maxAutomationUpdateIntervalMin     = 7 * 24 * 60
+	defaultServicePollTimeout          = 15 * time.Second
+	defaultServiceConnectTimeout       = 10 * time.Second
+	defaultServicePollInterval         = 250 * time.Millisecond
+	defaultServiceUninstallTUNTimeout  = 8 * time.Second
+	defaultServiceUninstallStopTimeout = 10 * time.Second
 )
 
 // AutomationConfig represents the persisted automatic strategy settings.
@@ -358,6 +361,13 @@ func (s *Server) handleKernelRestorePreferredPort(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func serviceConnectAttemptTimeout(remaining time.Duration) time.Duration {
+	if remaining > 0 && remaining < defaultServiceConnectTimeout {
+		return remaining
+	}
+	return defaultServiceConnectTimeout
+}
+
 func (s *Server) pollServiceConnect(ctx context.Context) bool {
 	if s.serviceConnectFn == nil {
 		return false
@@ -373,7 +383,11 @@ func (s *Server) pollServiceConnect(ctx context.Context) bool {
 
 	deadline := time.Now().Add(timeout)
 	for {
-		cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		cctx, cancel := context.WithTimeout(ctx, serviceConnectAttemptTimeout(remaining))
 		connected, err := s.serviceConnectFn(cctx)
 		cancel()
 		if err == nil && connected {
@@ -762,12 +776,14 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 
 	// Safely disable TUN and stop the service-managed kernel before elevating uninstall.
 	if s.kernel != nil && s.kernel.Mode() == "service" {
-		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if s.kernelTUNEnabled() {
-			_ = s.kernel.SetTUN(sctx, false)
+			tunCtx, tunCancel := context.WithTimeout(ctx, defaultServiceUninstallTUNTimeout)
+			_ = s.kernel.SetTUN(tunCtx, false)
+			tunCancel()
 		}
-		_ = s.kernel.Stop(sctx)
-		cancel()
+		stopCtx, stopCancel := context.WithTimeout(ctx, defaultServiceUninstallStopTimeout)
+		_ = s.kernel.Stop(stopCtx)
+		stopCancel()
 	}
 
 	if err := s.serviceInstaller.Uninstall(ctx); err != nil {
@@ -825,7 +841,7 @@ func (s *Server) handleServiceReconnect(w http.ResponseWriter, r *http.Request) 
 	var connected bool
 	var connectErr error
 	if s.serviceConnectFn != nil {
-		cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, defaultServiceConnectTimeout)
 		connected, connectErr = s.serviceConnectFn(cctx)
 		cancel()
 		if connected {

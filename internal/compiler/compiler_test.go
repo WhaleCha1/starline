@@ -466,3 +466,82 @@ rules:
 		t.Fatalf("expected dns_no_loop failure for fallback -> dialer-proxy, got %+v", badRes.Invariants)
 	}
 }
+
+func TestNonIntegerGRPCPingIntervalWarningPreservesValue(t *testing.T) {
+	baseYAML := `proxies:
+  - name: "GRPC-BadStr"
+    type: vless
+    network: grpc
+    server: 198.51.100.1
+    port: 443
+    grpc-opts:
+      ping-interval: "30s"
+  - name: "GRPC-IntStr"
+    type: vless
+    network: grpc
+    server: 198.51.100.2
+    port: 443
+    grpc-opts:
+      ping-interval: "30"
+  - name: "GRPC-Int"
+    type: vless
+    network: grpc
+    server: 198.51.100.3
+    port: 443
+    grpc-opts:
+      ping-interval: 20
+`
+	customYAML := `proxies:
+  - name: "GRPC-CustomBad"
+    type: vless
+    network: grpc
+    server: 198.51.100.4
+    port: 443
+    grpc-opts:
+      ping-interval: "1m"
+`
+	for _, preset := range []string{PresetBalanced, PresetLongConn} {
+		res, err := Compile([]byte(baseYAML), Options{
+			Preset:     preset,
+			CustomYAML: []byte(customYAML),
+		})
+		if err != nil {
+			t.Fatalf("Compile(%s): %v", preset, err)
+		}
+
+		var doc map[string]any
+		if err := yaml.Unmarshal(res.YAML, &doc); err != nil {
+			t.Fatalf("unmarshal(%s): %v", preset, err)
+		}
+		gotVals := make(map[string]any)
+		for _, raw := range doc["proxies"].([]any) {
+			p := raw.(map[string]any)
+			opts := p["grpc-opts"].(map[string]any)
+			gotVals[asString(p["name"])] = opts["ping-interval"]
+		}
+		if got, ok := gotVals["GRPC-BadStr"].(string); !ok || got != "30s" {
+			t.Errorf("%s: GRPC-BadStr ping-interval want untouched \"30s\", got %#v", preset, gotVals["GRPC-BadStr"])
+		}
+		if got, ok := gotVals["GRPC-CustomBad"].(string); !ok || got != "1m" {
+			t.Errorf("%s: GRPC-CustomBad ping-interval want untouched \"1m\", got %#v", preset, gotVals["GRPC-CustomBad"])
+		}
+
+		wantBad := `proxy "GRPC-BadStr" has non-integer grpc-opts.ping-interval "30s"; Mihomo requires integer seconds`
+		wantCustom := `proxy "GRPC-CustomBad" has non-integer grpc-opts.ping-interval "1m"; Mihomo requires integer seconds`
+		foundBad, foundCustom := false, false
+		for _, w := range res.Warnings {
+			if w == wantBad {
+				foundBad = true
+			}
+			if w == wantCustom {
+				foundCustom = true
+			}
+			if strings.Contains(w, "GRPC-IntStr") || strings.Contains(w, "GRPC-Int") {
+				t.Errorf("%s: unexpected ping-interval warning for valid value: %q", preset, w)
+			}
+		}
+		if !foundBad || !foundCustom {
+			t.Errorf("%s: missing expected warnings (bad=%v custom=%v), got %+v", preset, foundBad, foundCustom, res.Warnings)
+		}
+	}
+}

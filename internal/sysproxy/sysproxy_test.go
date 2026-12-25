@@ -272,14 +272,25 @@ func TestEnableWritesStateBeforeBackendWriteFailure(t *testing.T) {
 		t.Fatalf("Notify should not run after Write failure")
 	}
 
-	// Once registry recovers, RecoverIfDirty restores original cleanly.
+	// Once registry recovers, RecoverIfDirty sees current != applied and clears dirty
+	// without needlessly overwriting the untouched original settings.
 	backend.writeErr = nil
 	recovered, rerr := mgr.RecoverIfDirty()
-	if rerr != nil || !recovered {
-		t.Fatalf("RecoverIfDirty got (%v, %v), want (true, nil)", recovered, rerr)
+	if rerr != nil || recovered {
+		t.Fatalf("RecoverIfDirty got (%v, %v), want (false, nil)", recovered, rerr)
 	}
 	if backend.current != orig {
 		t.Fatalf("got %+v, want %+v", backend.current, orig)
+	}
+	if backend.writeCalls != 1 {
+		t.Fatalf("expected no overwrite write during RecoverIfDirty, got writeCalls=%d", backend.writeCalls)
+	}
+	st, serr = mgr.Status()
+	if serr != nil {
+		t.Fatalf("Status after recovery failed: %v", serr)
+	}
+	if st.Dirty {
+		t.Fatalf("expected dirty=false after RecoverIfDirty")
 	}
 }
 
@@ -306,5 +317,287 @@ func TestInvalidServerRejected(t *testing.T) {
 		if err := mgr.Enable(bad, ""); err == nil {
 			t.Errorf("expected error for server %q", bad)
 		}
+	}
+}
+
+func TestDisableSkipsExternalProxyModification(t *testing.T) {
+	runDir := t.TempDir()
+	orig := ProxySettings{Enabled: false}
+	backend := newMockBackend(orig)
+	mgr := NewManager(runDir, backend)
+
+	if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+
+	// Simulate another client (e.g., Clash Verge Rev) taking over system proxy.
+	external := ProxySettings{Enabled: true, Server: "127.0.0.1:7890", Bypass: "localhost"}
+	backend.current = external
+	writesBefore := backend.writeCalls
+	notifiesBefore := backend.notifyCalls
+
+	if err := mgr.Disable(); err != nil {
+		t.Fatalf("Disable failed: %v", err)
+	}
+	if backend.current != external {
+		t.Fatalf("Disable overwrote external proxy: got %+v, want %+v", backend.current, external)
+	}
+	if backend.writeCalls != writesBefore || backend.notifyCalls != notifiesBefore {
+		t.Fatalf("expected no Write/Notify when externally modified, got writes %d->%d notifies %d->%d",
+			writesBefore, backend.writeCalls, notifiesBefore, backend.notifyCalls)
+	}
+	st, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if st.Dirty {
+		t.Fatalf("expected dirty=false after skipping external proxy overwrite")
+	}
+}
+
+func TestRecoverIfDirtySkipsExternalProxyModification(t *testing.T) {
+	runDir := t.TempDir()
+	orig := ProxySettings{Enabled: false}
+	applied := ProxySettings{Enabled: true, Server: "127.0.0.1:7897", Bypass: DefaultBypass}
+	external := ProxySettings{Enabled: true, Server: "127.0.0.1:7890", Bypass: DefaultBypass}
+	backend := newMockBackend(external)
+
+	snap := stateSnapshot{
+		Dirty:     true,
+		Original:  orig,
+		Applied:   applied,
+		UpdatedAt: "2026-12-25T01:00:00Z",
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, StateFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(runDir, backend)
+	recovered, err := mgr.RecoverIfDirty()
+	if err != nil {
+		t.Fatalf("RecoverIfDirty failed: %v", err)
+	}
+	if recovered {
+		t.Fatalf("expected recovered=false when external proxy differs from applied")
+	}
+	if backend.current != external {
+		t.Fatalf("RecoverIfDirty overwrote external proxy: got %+v, want %+v", backend.current, external)
+	}
+	if backend.writeCalls != 0 || backend.notifyCalls != 0 {
+		t.Fatalf("expected 0 writes/notifies, got writes=%d notifies=%d", backend.writeCalls, backend.notifyCalls)
+	}
+	st, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if st.Dirty {
+		t.Fatalf("expected dirty=false after skipping external proxy recovery")
+	}
+	if st.RecoveredAt != "" {
+		t.Fatalf("expected RecoveredAt empty when restore was skipped, got %q", st.RecoveredAt)
+	}
+}
+
+func TestDisableAndRecoverClearDirtyOnNotifyError(t *testing.T) {
+	t.Run("Disable", func(t *testing.T) {
+		runDir := t.TempDir()
+		orig := ProxySettings{Enabled: false}
+		backend := newMockBackend(orig)
+		mgr := NewManager(runDir, backend)
+
+		if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+			t.Fatalf("Enable failed: %v", err)
+		}
+		backend.notifyErr = errors.New("simulated notify error")
+
+		err := mgr.Disable()
+		if err == nil || !errors.Is(err, backend.notifyErr) {
+			t.Fatalf("Disable err = %v, want wrapped %v", err, backend.notifyErr)
+		}
+		if backend.current != orig {
+			t.Fatalf("expected original restored despite notify error, got %+v", backend.current)
+		}
+		st, serr := mgr.Status()
+		if serr != nil {
+			t.Fatalf("Status failed: %v", serr)
+		}
+		if st.Dirty {
+			t.Fatalf("expected dirty=false even when Notify fails")
+		}
+	})
+
+	t.Run("RecoverIfDirty", func(t *testing.T) {
+		runDir := t.TempDir()
+		orig := ProxySettings{Enabled: false}
+		applied := ProxySettings{Enabled: true, Server: "127.0.0.1:7897", Bypass: DefaultBypass}
+		backend := newMockBackend(applied)
+		backend.notifyErr = errors.New("simulated notify error")
+
+		snap := stateSnapshot{
+			Dirty:     true,
+			Original:  orig,
+			Applied:   applied,
+			UpdatedAt: "2026-12-25T01:00:00Z",
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(runDir, StateFileName), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := NewManager(runDir, backend)
+		recovered, err := mgr.RecoverIfDirty()
+		if !recovered {
+			t.Fatalf("expected recovered=true when Write succeeded and only Notify failed")
+		}
+		if err == nil || !errors.Is(err, backend.notifyErr) {
+			t.Fatalf("RecoverIfDirty err = %v, want wrapped %v", err, backend.notifyErr)
+		}
+		if backend.current != orig {
+			t.Fatalf("expected original restored despite notify error, got %+v", backend.current)
+		}
+		st, serr := mgr.Status()
+		if serr != nil {
+			t.Fatalf("Status failed: %v", serr)
+		}
+		if st.Dirty {
+			t.Fatalf("expected dirty=false even when Notify fails")
+		}
+		if st.RecoveredAt == "" {
+			t.Fatalf("expected RecoveredAt set after recovery")
+		}
+	})
+}
+
+func TestCorruptStateFileQuarantined(t *testing.T) {
+	runDir := t.TempDir()
+	statePath := filepath.Join(runDir, StateFileName)
+	corruptPayload := []byte("{invalid json")
+	if err := os.WriteFile(statePath, corruptPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := newMockBackend(ProxySettings{Enabled: true, Server: "127.0.0.1:8888"})
+	mgr := NewManager(runDir, backend)
+	fixed := time.Date(2026, 12, 25, 2, 30, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return fixed }
+
+	st, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status should treat quarantined corrupt state as clean, got err: %v", err)
+	}
+	if st.Dirty {
+		t.Fatalf("expected dirty=false after quarantine")
+	}
+
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected original corrupt state file moved aside, stat err=%v", err)
+	}
+	quarantinePath := filepath.Join(runDir, "sysproxy-state.json.corrupt-1798165800")
+	got, err := os.ReadFile(quarantinePath)
+	if err != nil {
+		t.Fatalf("expected quarantined file at %s, read err=%v", quarantinePath, err)
+	}
+	if string(got) != string(corruptPayload) {
+		t.Fatalf("quarantined contents = %q, want %q", string(got), string(corruptPayload))
+	}
+
+	// Subsequent Enable/Disable/RecoverIfDirty must work cleanly.
+	if err := mgr.Disable(); err != nil {
+		t.Fatalf("Disable after quarantine failed: %v", err)
+	}
+	if recovered, err := mgr.RecoverIfDirty(); err != nil || recovered {
+		t.Fatalf("RecoverIfDirty after quarantine got (%v, %v), want (false, nil)", recovered, err)
+	}
+	if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+		t.Fatalf("Enable after quarantine failed: %v", err)
+	}
+}
+
+func TestAutoConfigURLSnapshotRestoreRoundTrip(t *testing.T) {
+	runDir := t.TempDir()
+	orig := ProxySettings{
+		Enabled:       false,
+		AutoConfigURL: "http://pac.internal.example/proxy.pac",
+	}
+	backend := newMockBackend(orig)
+	mgr := NewManager(runDir, backend)
+
+	if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+	if backend.current.AutoConfigURL != "" {
+		t.Fatalf("expected AutoConfigURL cleared on Enable, got %q", backend.current.AutoConfigURL)
+	}
+	st, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status after Enable failed: %v", err)
+	}
+	if st.AutoConfigURL != "" {
+		t.Fatalf("expected status AutoConfigURL empty after Enable, got %q", st.AutoConfigURL)
+	}
+
+	// External PAC change after Enable must prevent Disable from overwriting it.
+	t.Run("ExternalPACChangeProtected", func(t *testing.T) {
+		runDirPAC := t.TempDir()
+		b := newMockBackend(orig)
+		m := NewManager(runDirPAC, b)
+		if err := m.Enable("127.0.0.1:7897", ""); err != nil {
+			t.Fatalf("Enable failed: %v", err)
+		}
+		externalPAC := b.current
+		externalPAC.AutoConfigURL = "http://other.example/override.pac"
+		b.current = externalPAC
+
+		if err := m.Disable(); err != nil {
+			t.Fatalf("Disable failed: %v", err)
+		}
+		if b.current != externalPAC {
+			t.Fatalf("Disable overwrote external PAC: got %+v, want %+v", b.current, externalPAC)
+		}
+		st, err := m.Status()
+		if err != nil || st.Dirty {
+			t.Fatalf("expected clean state after skipping external PAC overwrite, got st=%+v err=%v", st, err)
+		}
+	})
+
+	if err := mgr.Disable(); err != nil {
+		t.Fatalf("Disable failed: %v", err)
+	}
+	if backend.current != orig {
+		t.Fatalf("expected AutoConfigURL restored to %+v, got %+v", orig, backend.current)
+	}
+	st, err = mgr.Status()
+	if err != nil {
+		t.Fatalf("Status after Disable failed: %v", err)
+	}
+	if st.AutoConfigURL != orig.AutoConfigURL {
+		t.Fatalf("expected status AutoConfigURL=%q, got %q", orig.AutoConfigURL, st.AutoConfigURL)
+	}
+
+	// Verify AutoConfigURL is omitted when empty (backwards compatibility).
+	legacyJSON := `{"dirty":true,"original":{"enabled":false,"server":"","bypass":""},"applied":{"enabled":true,"server":"127.0.0.1:7897","bypass":"localhost"}}`
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, StateFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyBackend := newMockBackend(ProxySettings{Enabled: true, Server: "127.0.0.1:7897", Bypass: "localhost"})
+	legacyMgr := NewManager(legacyDir, legacyBackend)
+	recovered, err := legacyMgr.RecoverIfDirty()
+	if err != nil || !recovered {
+		t.Fatalf("RecoverIfDirty legacy state got (%v, %v), want (true, nil)", recovered, err)
+	}
+	raw, err := os.ReadFile(legacyMgr.StatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "auto_config_url") {
+		t.Fatalf("expected auto_config_url omitted when empty, got: %s", string(raw))
 	}
 }

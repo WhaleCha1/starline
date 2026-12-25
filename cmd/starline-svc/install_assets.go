@@ -14,6 +14,10 @@ import (
 const (
 	stagedServiceExeName = "starline-svc.exe"
 	stagedKernelExeName  = "mihomo.exe"
+
+	// Mildly extended retry window to tolerate AV scanning or freshly stopped exe handles.
+	stageRenameAttempts = 12
+	stageRenameDelay    = 300 * time.Millisecond
 )
 
 var geoAssetNames = []string{
@@ -28,6 +32,71 @@ type stagedAssets struct {
 	GeoAssets  []string
 }
 
+type pendingAssetPair struct {
+	pending string
+	final   string
+}
+
+type pendingStagedAssets struct {
+	stagedAssets
+	pairs []pendingAssetPair
+}
+
+func (p *pendingStagedAssets) cleanup() {
+	if p == nil {
+		return
+	}
+	for _, pair := range p.pairs {
+		if pair.pending != "" {
+			_ = os.Remove(pair.pending)
+		}
+	}
+}
+
+func (p *pendingStagedAssets) promote() error {
+	if p == nil {
+		return nil
+	}
+	for i, pair := range p.pairs {
+		if err := renameWithRetry(pair.pending, pair.final, stageRenameAttempts, stageRenameDelay); err != nil {
+			// Clean up remaining pending files so stale .new artifacts are not left behind.
+			for _, rem := range p.pairs[i:] {
+				if rem.pending != "" {
+					_ = os.Remove(rem.pending)
+				}
+			}
+			return fmt.Errorf("replace %q: %w", pair.final, err)
+		}
+	}
+	return nil
+}
+
+func checkParentDirsNoReparse(absPath string) error {
+	dir := filepath.Dir(absPath)
+	for {
+		reparse, err := isReparsePoint(dir)
+		if err != nil {
+			return fmt.Errorf("inspect parent dir %q: %w", dir, err)
+		}
+		if reparse {
+			return fmt.Errorf("parent directory %q must not be a symlink or reparse point", dir)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("stat parent dir %q: %w", dir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("parent directory %q must not be a symlink", dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return nil
+}
+
 func validateRegularSourceFile(path, label string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
@@ -36,6 +105,9 @@ func validateRegularSourceFile(path, label string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", fmt.Errorf("resolve %s path %q: %w", label, p, err)
+	}
+	if err := checkParentDirsNoReparse(abs); err != nil {
+		return "", fmt.Errorf("%s path %q rejected: %w", label, abs, err)
 	}
 	reparse, err := isReparsePoint(abs)
 	if err != nil {
@@ -57,72 +129,109 @@ func validateRegularSourceFile(path, label string) (string, error) {
 	return abs, nil
 }
 
-// stageServiceAssets atomically copies starline-svc.exe, optional mihomo.exe, and
-// any Geo assets found alongside mihomo.exe into SY/BA-protected directories so
-// the SYSTEM service never executes binaries from user-writable locations.
-func stageServiceAssets(srcSvcExe, srcKernelExe, binDir, runDir string, restrictDir func(string) error) (stagedAssets, error) {
+// stageServiceAssetsToPending copies and validates starline-svc.exe, optional mihomo.exe,
+// and adjacent Geo assets to ".new" staging files inside SY/BA-protected directories
+// without disturbing any currently running binaries. Call promote() only after stopping
+// the existing service, or cleanup() on error.
+func stageServiceAssetsToPending(srcSvcExe, srcKernelExe, binDir, runDir string, restrictDir func(string) error) (*pendingStagedAssets, error) {
 	absSvc, err := validateRegularSourceFile(srcSvcExe, "service executable")
 	if err != nil {
-		return stagedAssets{}, err
+		return nil, err
 	}
 
 	var absKernel string
 	if strings.TrimSpace(srcKernelExe) != "" {
 		absKernel, err = validateRegularSourceFile(srcKernelExe, "kernel executable")
 		if err != nil {
-			return stagedAssets{}, err
+			return nil, err
 		}
 	}
 
 	absBinDir, err := filepath.Abs(binDir)
 	if err != nil {
-		return stagedAssets{}, fmt.Errorf("resolve bin dir: %w", err)
+		return nil, fmt.Errorf("resolve bin dir: %w", err)
 	}
 	absRunDir, err := filepath.Abs(runDir)
 	if err != nil {
-		return stagedAssets{}, fmt.Errorf("resolve run dir: %w", err)
+		return nil, fmt.Errorf("resolve run dir: %w", err)
 	}
 
 	if restrictDir != nil {
 		if err := restrictDir(absBinDir); err != nil {
-			return stagedAssets{}, fmt.Errorf("secure bin dir %q: %w", absBinDir, err)
+			return nil, fmt.Errorf("secure bin dir %q: %w", absBinDir, err)
 		}
 		if err := restrictDir(absRunDir); err != nil {
-			return stagedAssets{}, fmt.Errorf("secure run dir %q: %w", absRunDir, err)
+			return nil, fmt.Errorf("secure run dir %q: %w", absRunDir, err)
 		}
 	} else {
 		if err := os.MkdirAll(absBinDir, 0o700); err != nil {
-			return stagedAssets{}, fmt.Errorf("create bin dir %q: %w", absBinDir, err)
+			return nil, fmt.Errorf("create bin dir %q: %w", absBinDir, err)
 		}
 		if err := os.MkdirAll(absRunDir, 0o700); err != nil {
-			return stagedAssets{}, fmt.Errorf("create run dir %q: %w", absRunDir, err)
+			return nil, fmt.Errorf("create run dir %q: %w", absRunDir, err)
 		}
 	}
 
-	dstSvc := filepath.Join(absBinDir, stagedServiceExeName)
-	if err := atomicCopyFile(absSvc, dstSvc, 0o700); err != nil {
-		return stagedAssets{}, fmt.Errorf("stage service executable: %w", err)
+	res := &pendingStagedAssets{
+		stagedAssets: stagedAssets{
+			ServiceExe: filepath.Join(absBinDir, stagedServiceExeName),
+		},
 	}
 
-	out := stagedAssets{ServiceExe: dstSvc}
+	if err := stageOnePending(absSvc, res.ServiceExe, 0o700, res); err != nil {
+		res.cleanup()
+		return nil, fmt.Errorf("stage service executable: %w", err)
+	}
+
 	if absKernel != "" {
 		dstKernel := filepath.Join(absBinDir, stagedKernelExeName)
-		if err := atomicCopyFile(absKernel, dstKernel, 0o700); err != nil {
-			return stagedAssets{}, fmt.Errorf("stage kernel executable: %w", err)
+		if err := stageOnePending(absKernel, dstKernel, 0o700, res); err != nil {
+			res.cleanup()
+			return nil, fmt.Errorf("stage kernel executable: %w", err)
 		}
-		out.KernelExe = dstKernel
+		res.KernelExe = dstKernel
 
-		copiedGeo, err := stageGeoAssets(filepath.Dir(absKernel), absRunDir)
+		copiedGeo, err := stageGeoAssetsPending(filepath.Dir(absKernel), absRunDir, res)
 		if err != nil {
-			return stagedAssets{}, err
+			res.cleanup()
+			return nil, err
 		}
-		out.GeoAssets = copiedGeo
+		res.GeoAssets = copiedGeo
 	}
 
-	return out, nil
+	return res, nil
 }
 
-func stageGeoAssets(srcDir, runDir string) ([]string, error) {
+func stageOnePending(src, dst string, perm os.FileMode, res *pendingStagedAssets) error {
+	if sameFilePath(src, dst) {
+		return nil
+	}
+	pendingPath := dst + ".new"
+	if err := copyAndValidateFile(src, dst, pendingPath, perm); err != nil {
+		return err
+	}
+	res.pairs = append(res.pairs, pendingAssetPair{
+		pending: pendingPath,
+		final:   dst,
+	})
+	return nil
+}
+
+// stageServiceAssets atomically copies starline-svc.exe, optional mihomo.exe, and
+// any Geo assets found alongside mihomo.exe into SY/BA-protected directories so
+// the SYSTEM service never executes binaries from user-writable locations.
+func stageServiceAssets(srcSvcExe, srcKernelExe, binDir, runDir string, restrictDir func(string) error) (stagedAssets, error) {
+	pending, err := stageServiceAssetsToPending(srcSvcExe, srcKernelExe, binDir, runDir, restrictDir)
+	if err != nil {
+		return stagedAssets{}, err
+	}
+	if err := pending.promote(); err != nil {
+		return stagedAssets{}, err
+	}
+	return pending.stagedAssets, nil
+}
+
+func stageGeoAssetsPending(srcDir, runDir string, res *pendingStagedAssets) ([]string, error) {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return nil, fmt.Errorf("read kernel dir %q for geo assets: %w", srcDir, err)
@@ -152,7 +261,7 @@ func stageGeoAssets(srcDir, runDir string) ([]string, error) {
 			continue
 		}
 		dstPath := filepath.Join(runDir, canonical)
-		if err := atomicCopyFile(srcPath, dstPath, 0o600); err != nil {
+		if err := stageOnePending(srcPath, dstPath, 0o600, res); err != nil {
 			return nil, fmt.Errorf("stage geo asset %q: %w", canonical, err)
 		}
 		copied = append(copied, dstPath)
@@ -160,26 +269,29 @@ func stageGeoAssets(srcDir, runDir string) ([]string, error) {
 	return copied, nil
 }
 
-func atomicCopyFile(src, dst string, perm os.FileMode) error {
-	if sameFilePath(src, dst) {
-		return nil
-	}
-	reparse, err := isReparsePoint(dst)
-	if err != nil {
-		return err
-	}
-	if reparse {
-		return fmt.Errorf("destination %q must not be a symlink or reparse point", dst)
-	}
-	if info, statErr := os.Lstat(dst); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("destination %q must not be a symlink", dst)
+func copyAndValidateFile(src, dst, pendingPath string, perm os.FileMode) error {
+	for _, check := range []string{dst, pendingPath} {
+		reparse, err := isReparsePoint(check)
+		if err != nil {
+			return err
 		}
-		if info.IsDir() {
-			return fmt.Errorf("destination %q is a directory", dst)
+		if reparse {
+			return fmt.Errorf("destination %q must not be a symlink or reparse point", check)
+		}
+		if info, statErr := os.Lstat(check); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("destination %q must not be a symlink", check)
+			}
+			if info.IsDir() {
+				return fmt.Errorf("destination %q is a directory", check)
+			}
 		}
 	}
 
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("stat source %q: %w", src, err)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("open source %q: %w", src, err)
@@ -193,7 +305,8 @@ func atomicCopyFile(src, dst string, perm os.FileMode) error {
 	tmpName := tmp.Name()
 	cleanupTmp := func() { _ = os.Remove(tmpName) }
 
-	if _, err := io.Copy(tmp, in); err != nil {
+	written, err := io.Copy(tmp, in)
+	if err != nil {
 		_ = tmp.Close()
 		cleanupTmp()
 		return fmt.Errorf("copy %q: %w", src, err)
@@ -213,19 +326,39 @@ func atomicCopyFile(src, dst string, perm os.FileMode) error {
 		return fmt.Errorf("close staging file: %w", err)
 	}
 
-	// Retry briefly in case Windows takes a moment to release a freshly stopped exe image.
+	// Validate staged file is regular and complete before promoting to .new.
+	if written != srcInfo.Size() {
+		cleanupTmp()
+		return fmt.Errorf("staged size mismatch for %q: wrote %d want %d", src, written, srcInfo.Size())
+	}
+	stInfo, err := os.Lstat(tmpName)
+	if err != nil || !stInfo.Mode().IsRegular() || stInfo.Size() != srcInfo.Size() {
+		cleanupTmp()
+		return fmt.Errorf("staged file validation failed for %q", dst)
+	}
+
+	if err := renameWithRetry(tmpName, pendingPath, stageRenameAttempts, stageRenameDelay); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("finalize pending file %q: %w", pendingPath, err)
+	}
+	return nil
+}
+
+func renameWithRetry(src, dst string, attempts int, delay time.Duration) error {
+	if attempts <= 0 {
+		attempts = 1
+	}
 	var renameErr error
-	for attempt := 0; attempt < 6; attempt++ {
-		renameErr = os.Rename(tmpName, dst)
+	for attempt := 0; attempt < attempts; attempt++ {
+		renameErr = os.Rename(src, dst)
 		if renameErr == nil {
 			return nil
 		}
-		if attempt < 5 {
-			time.Sleep(250 * time.Millisecond)
+		if attempt < attempts-1 {
+			time.Sleep(delay)
 		}
 	}
-	cleanupTmp()
-	return fmt.Errorf("replace %q: %w", dst, renameErr)
+	return renameErr
 }
 
 func sameFilePath(a, b string) bool {

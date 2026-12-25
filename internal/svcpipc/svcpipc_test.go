@@ -230,3 +230,211 @@ func TestWindowsNamedPipeLoopback(t *testing.T) {
 	_ = srv.Close()
 	<-done
 }
+
+func TestServerCloseTerminatesActiveConnAndCancelsReqCtx(t *testing.T) {
+	tr := NewInMemoryTransport(PeerInfo{PID: 1001, ImagePath: `C:\Starline\starline.exe`, Verified: true})
+	started := make(chan struct{})
+	ctxDone := make(chan error, 1)
+
+	srv, err := NewServer(ServerOptions{
+		PipeName:  "close-cancel-pipe",
+		Transport: tr,
+		Handler: func(ctx context.Context, req svcproto.Request, _ PeerInfo) svcproto.Response {
+			close(started)
+			<-ctx.Done()
+			ctxDone <- ctx.Err()
+			return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, ctx.Err().Error())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cliConn, err := tr.Dial(context.Background(), "close-cancel-pipe")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+
+	if err := svcproto.WriteFrame(cliConn, svcproto.Request{ID: "slow-1", Method: svcproto.MethodStatus}); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
+	select {
+	case cerr := <-ctxDone:
+		if !errors.Is(cerr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on Server.Close, got %v", cerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler reqCtx was not canceled promptly on Server.Close")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit promptly after Server.Close")
+	}
+}
+
+func TestServerCancelsReqCtxOnClientDisconnect(t *testing.T) {
+	tr := NewInMemoryTransport(PeerInfo{PID: 1002, ImagePath: `C:\Starline\starline.exe`, Verified: true})
+	started := make(chan struct{})
+	ctxDone := make(chan error, 1)
+
+	srv, err := NewServer(ServerOptions{
+		PipeName:       "drop-cancel-pipe",
+		Transport:      tr,
+		RequestTimeout: 30 * time.Second,
+		Handler: func(ctx context.Context, req svcproto.Request, _ PeerInfo) svcproto.Response {
+			close(started)
+			<-ctx.Done()
+			ctxDone <- ctx.Err()
+			return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, ctx.Err().Error())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cliConn, err := tr.Dial(context.Background(), "drop-cancel-pipe")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if err := svcproto.WriteFrame(cliConn, svcproto.Request{ID: "drop-1", Method: svcproto.MethodStatus}); err != nil {
+		_ = cliConn.Close()
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		_ = cliConn.Close()
+		t.Fatal("handler did not start")
+	}
+	_ = cliConn.Close()
+
+	select {
+	case cerr := <-ctxDone:
+		if !errors.Is(cerr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on client disconnect, got %v", cerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler reqCtx was not canceled promptly on client disconnect")
+	}
+
+	_ = srv.Close()
+	<-serveDone
+}
+
+func TestServerRequestTimeoutCancelsHandler(t *testing.T) {
+	tr := NewInMemoryTransport(PeerInfo{PID: 1003, ImagePath: `C:\Starline\starline.exe`, Verified: true})
+	ctxDone := make(chan error, 1)
+
+	srv, err := NewServer(ServerOptions{
+		PipeName:       "timeout-pipe",
+		Transport:      tr,
+		RequestTimeout: 80 * time.Millisecond,
+		Handler: func(ctx context.Context, req svcproto.Request, _ PeerInfo) svcproto.Response {
+			<-ctx.Done()
+			ctxDone <- ctx.Err()
+			return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, ctx.Err().Error())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cli := NewClient(ClientOptions{PipeName: "timeout-pipe", Transport: tr, Timeout: 2 * time.Second})
+	if _, err := cli.Status(context.Background()); err == nil {
+		t.Fatal("expected timeout error response")
+	}
+	select {
+	case cerr := <-ctxDone:
+		if !errors.Is(cerr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", cerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected handler context deadline exceeded")
+	}
+
+	_ = srv.Close()
+	<-serveDone
+}
+
+func TestServerUnauthEchoFrameCappedAt4KiB(t *testing.T) {
+	allowedDir := t.TempDir()
+	rogueDir := t.TempDir()
+	tr := NewInMemoryTransport(PeerInfo{
+		PID:       2001,
+		ImagePath: filepath.Join(rogueDir, "rogue.exe"),
+		Verified:  true,
+	})
+
+	srv, err := NewServer(ServerOptions{
+		PipeName:         "unauth-cap-pipe",
+		AllowedCallerDir: allowedDir,
+		MaxFrameBytes:    64 << 10,
+		Transport:        tr,
+		Handler: func(_ context.Context, req svcproto.Request, _ PeerInfo) svcproto.Response {
+			t.Fatalf("unauthenticated caller must never reach handler: %+v", req)
+			return svcproto.Response{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cliConn, err := tr.Dial(context.Background(), "unauth-cap-pipe")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+
+	// Write asynchronously because net.Pipe is unbuffered and the server stops reading at 4 KiB.
+	bigReq := `{"id":"big-id","method":"status","pad":"` + strings.Repeat("x", 10*1024) + `"}` + "\n"
+	go func() {
+		_, _ = cliConn.Write([]byte(bigReq))
+	}()
+
+	line, err := svcproto.ReadFrame(cliConn, maxUnauthEchoFrameBytes)
+	if err != nil {
+		t.Fatalf("expected bounded rejection response <= %d bytes, got err=%v", maxUnauthEchoFrameBytes, err)
+	}
+	if !strings.Contains(string(line), svcproto.CodeAccessDenied) {
+		t.Fatalf("expected access_denied response, got %s", string(line))
+	}
+	if strings.Contains(string(line), `"id":"big-id"`) {
+		t.Fatalf("oversized unauth frame ID must not be echoed: %s", string(line))
+	}
+
+	_ = srv.Close()
+	<-serveDone
+}

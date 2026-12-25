@@ -132,3 +132,98 @@ func TestCleanupStagedDirsToleratesMissing(t *testing.T) {
 		t.Fatalf("expected %q to be deleted", existing)
 	}
 }
+
+func TestStageServiceAssetsToPendingAndRollback(t *testing.T) {
+	srcDir := t.TempDir()
+	srcSvc := filepath.Join(srcDir, "starline-svc.exe")
+	srcKernel := filepath.Join(srcDir, "mihomo.exe")
+	if err := os.WriteFile(srcSvc, []byte("svc-v2"), 0o600); err != nil {
+		t.Fatalf("write svc-v2: %v", err)
+	}
+	if err := os.WriteFile(srcKernel, []byte("kernel-v2"), 0o600); err != nil {
+		t.Fatalf("write kernel-v2: %v", err)
+	}
+
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	runDir := filepath.Join(base, "run")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir run: %v", err)
+	}
+
+	dstSvc := filepath.Join(binDir, stagedServiceExeName)
+	dstKernel := filepath.Join(binDir, stagedKernelExeName)
+	if err := os.WriteFile(dstSvc, []byte("svc-v1"), 0o600); err != nil {
+		t.Fatalf("write svc-v1: %v", err)
+	}
+	if err := os.WriteFile(dstKernel, []byte("kernel-v1"), 0o600); err != nil {
+		t.Fatalf("write kernel-v1: %v", err)
+	}
+
+	// Stage to .new and abort via cleanup(): v1 binaries must remain untouched.
+	pending, err := stageServiceAssetsToPending(srcSvc, srcKernel, binDir, runDir, nil)
+	if err != nil {
+		t.Fatalf("stageServiceAssetsToPending: %v", err)
+	}
+	if got, _ := os.ReadFile(dstSvc); string(got) != "svc-v1" {
+		t.Fatalf("existing service exe modified before promote: %q", got)
+	}
+	if got, _ := os.ReadFile(dstKernel); string(got) != "kernel-v1" {
+		t.Fatalf("existing kernel exe modified before promote: %q", got)
+	}
+	if got, _ := os.ReadFile(dstSvc + ".new"); string(got) != "svc-v2" {
+		t.Fatalf("expected pending .new service binary, got %q", got)
+	}
+	pending.cleanup()
+	if _, err := os.Stat(dstSvc + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("expected .new service binary removed by cleanup")
+	}
+	if got, _ := os.ReadFile(dstSvc); string(got) != "svc-v1" {
+		t.Fatalf("existing service exe altered after cleanup: %q", got)
+	}
+
+	// Stage again and promote: v2 binaries replace v1 atomically.
+	pending2, err := stageServiceAssetsToPending(srcSvc, srcKernel, binDir, runDir, nil)
+	if err != nil {
+		t.Fatalf("stageServiceAssetsToPending 2: %v", err)
+	}
+	if err := pending2.promote(); err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if got, _ := os.ReadFile(dstSvc); string(got) != "svc-v2" {
+		t.Fatalf("expected svc-v2 after promote, got %q", got)
+	}
+	if got, _ := os.ReadFile(dstKernel); string(got) != "kernel-v2" {
+		t.Fatalf("expected kernel-v2 after promote, got %q", got)
+	}
+	if _, err := os.Stat(dstSvc + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("expected .new file removed after promote")
+	}
+}
+
+func TestValidateRegularSourceFileRejectsParentSymlink(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	realExe := filepath.Join(realDir, "starline-svc.exe")
+	if err := os.WriteFile(realExe, []byte("bin"), 0o600); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+	linkDir := filepath.Join(base, "linkdir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink creation not permitted: %v", err)
+	}
+	viaLink := filepath.Join(linkDir, "starline-svc.exe")
+	if _, err := validateRegularSourceFile(viaLink, "service executable"); err == nil {
+		t.Fatalf("expected parent symlink path %q to be rejected", viaLink)
+	}
+	// Direct real path must still pass.
+	if _, err := validateRegularSourceFile(realExe, "service executable"); err != nil {
+		t.Fatalf("expected regular path %q to pass, got %v", realExe, err)
+	}
+}

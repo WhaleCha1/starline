@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -458,5 +459,259 @@ rule-providers:
 	badProvider := []byte("rule-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n")
 	if _, _, err := SanitizeYAML(badProvider, SanitizeOptions{RunDir: runDir}); err == nil {
 		t.Fatal("expected absolute path in rule-providers to be rejected")
+	}
+}
+
+func TestSanitizeYAMLRejectsAliasBombsAndExcessiveStructure(t *testing.T) {
+	runDir := t.TempDir()
+
+	// 1. Exponential billion-laughs alias bomb (< 1 KiB).
+	var bomb strings.Builder
+	bomb.WriteString("a0: &a0 [x, x]\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&bomb, "a%d: &a%d [*a%d, *a%d]\n", i, i, i-1, i-1)
+	}
+	if _, _, err := SanitizeYAML([]byte(bomb.String()), SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for exponential alias bomb, got: %v", err)
+	}
+
+	// 2. Recursive/cyclic alias.
+	cyclic := []byte("a: &a [*a]\n")
+	if _, _, err := SanitizeYAML(cyclic, SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for recursive alias, got: %v", err)
+	}
+
+	// 3. Merge-key exponential bomb.
+	var mergeBomb strings.Builder
+	mergeBomb.WriteString("m0: &m0\n  x: 1\n  y: 2\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&mergeBomb, "m%d: &m%d\n  <<: [*m%d, *m%d]\n", i, i, i-1, i-1)
+	}
+	if _, _, err := SanitizeYAML([]byte(mergeBomb.String()), SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for merge-key alias bomb, got: %v", err)
+	}
+
+	// 4. Excessive alias count (> maxYAMLAliases).
+	var manyAliases strings.Builder
+	manyAliases.WriteString("base: &base 1\nitems:\n")
+	for i := 0; i <= maxYAMLAliases; i++ {
+		manyAliases.WriteString("  - *base\n")
+	}
+	if _, _, err := SanitizeYAML([]byte(manyAliases.String()), SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for excessive alias count, got: %v", err)
+	}
+
+	// 5. Deep nesting (> maxYAMLDepth).
+	deep := strings.Repeat("[", maxYAMLDepth+1) + "1" + strings.Repeat("]", maxYAMLDepth+1)
+	deepYAML := []byte("root: " + deep + "\n")
+	if _, _, err := SanitizeYAML(deepYAML, SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for deep nesting, got: %v", err)
+	}
+
+	// 6. Excessive raw AST node count (> maxYAMLNodes).
+	var hugeAST strings.Builder
+	hugeAST.WriteString("items:\n")
+	for i := 0; i < maxYAMLNodes+1; i++ {
+		hugeAST.WriteString("  - 1\n")
+	}
+	if _, _, err := SanitizeYAML([]byte(hugeAST.String()), SanitizeOptions{RunDir: runDir}); err == nil || !strings.Contains(err.Error(), CodeSanitizeRejected) {
+		t.Fatalf("expected sanitize_rejected for excessive AST node count, got: %v", err)
+	}
+
+	// 7. Legitimate anchor reuse still passes.
+	validAnchored := []byte(`
+proxy-groups:
+  - name: G1
+    type: select
+    proxies: &shared
+      - DIRECT
+      - REJECT
+  - name: G2
+    type: select
+    proxies: *shared
+`)
+	if _, _, err := SanitizeYAML(validAnchored, SanitizeOptions{RunDir: runDir}); err != nil {
+		t.Fatalf("expected legitimate anchored YAML to pass, got: %v", err)
+	}
+}
+
+func TestSanitizeYAMLWindowsInterfaceNames(t *testing.T) {
+	runDir := t.TempDir()
+
+	validIfaces := []string{
+		"Ethernet 2",
+		"Local Area Connection",
+		"本地连接",
+		"WLAN",
+		"以太网 2",
+		"eth_0-1.test",
+		strings.Repeat("网", 64),
+	}
+	for _, name := range validIfaces {
+		t.Run("accept/"+name, func(t *testing.T) {
+			raw := fmt.Sprintf("tun:\n  enable: true\n  device: %q\n  include-interface:\n    - %q\n  exclude-interface:\n    - %q\n", name, name, name)
+			if _, _, err := SanitizeYAML([]byte(raw), SanitizeOptions{RunDir: runDir, AllowTUN: true}); err != nil {
+				t.Fatalf("expected interface name %q to be accepted, got: %v", name, err)
+			}
+		})
+	}
+
+	invalidIfaces := []struct {
+		label string
+		name  string
+	}{
+		{"empty", ""},
+		{"leading space", " Ethernet 2"},
+		{"trailing space", "Ethernet 2 "},
+		{"semicolon", "eth;id"},
+		{"pipe", "eth|cat"},
+		{"ampersand", "eth&whoami"},
+		{"backtick", "eth`id`"},
+		{"dollar", "eth$PATH"},
+		{"angle lt", "eth<in"},
+		{"angle gt", "eth>out"},
+		{"tab", "eth\t0"},
+		{"newline", "eth\n0"},
+		{"null byte", "eth\x000"},
+		{"too long ascii", strings.Repeat("a", 65)},
+		{"too long unicode", strings.Repeat("网", 65)},
+	}
+	for _, tc := range invalidIfaces {
+		t.Run("reject/"+tc.label, func(t *testing.T) {
+			rawDev := fmt.Sprintf("tun:\n  enable: true\n  device: %q\n", tc.name)
+			if _, _, err := SanitizeYAML([]byte(rawDev), SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+				t.Fatalf("expected tun.device %q to be rejected", tc.name)
+			}
+			rawInc := fmt.Sprintf("tun:\n  enable: true\n  include-interface:\n    - %q\n", tc.name)
+			if _, _, err := SanitizeYAML([]byte(rawInc), SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+				t.Fatalf("expected tun.include-interface %q to be rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestSanitizeYAMLExtraTransportPathsAndFileProviderEmptyURL(t *testing.T) {
+	runDir := t.TempDir()
+	raw := []byte(`
+proxies:
+  - name: httpupgrade-node
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000004
+    httpupgrade-opts:
+      path: "/upgrade"
+  - name: splithttp-node
+    type: vless
+    server: 198.51.100.11
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000005
+    splithttp-opts:
+      path: "/split"
+  - name: meek-node
+    type: vmess
+    server: 198.51.100.12
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000006
+    meek-opts:
+      path: "/meek"
+rule-providers:
+  local_rules:
+    type: file
+    behavior: classical
+    url: ""
+    path: ./rules/local.yaml
+proxy-providers:
+  local_proxies:
+    type: file
+    url: ""
+    path: ./providers/local.yaml
+`)
+	if _, _, err := SanitizeYAML(raw, SanitizeOptions{RunDir: runDir}); err != nil {
+		t.Fatalf("expected httpupgrade/splithttp/meek paths and file provider empty url to pass, got: %v", err)
+	}
+
+	// Control char in newly added transport path must still be rejected.
+	badCtrl := []byte("proxies:\n  - name: bad\n    type: vless\n    splithttp-opts:\n      path: \"/s\\nidx\"\n")
+	if _, _, err := SanitizeYAML(badCtrl, SanitizeOptions{RunDir: runDir}); err == nil {
+		t.Fatal("expected control character in splithttp-opts.path to be rejected")
+	}
+
+	// type: http with empty url must still be rejected.
+	badHTTP := []byte("rule-providers:\n  r:\n    type: http\n    url: \"\"\n    path: rules/r.yaml\n")
+	if _, _, err := SanitizeYAML(badHTTP, SanitizeOptions{RunDir: runDir}); err == nil {
+		t.Fatal("expected empty url on type: http provider to be rejected")
+	}
+
+	// type: file with disallowed file:// url must still be rejected.
+	badFileScheme := []byte("rule-providers:\n  r:\n    type: file\n    url: file:///etc/passwd\n    path: rules/r.yaml\n")
+	if _, _, err := SanitizeYAML(badFileScheme, SanitizeOptions{RunDir: runDir}); err == nil {
+		t.Fatal("expected file:// url on type: file provider to be rejected")
+	}
+}
+
+func TestSanitizeYAMLMetaTUNRoutingFields(t *testing.T) {
+	runDir := t.TempDir()
+	raw := []byte(`
+tun:
+  enable: true
+  stack: mixed
+  route-address:
+    - 0.0.0.0/1
+    - 128.0.0.0/1
+  inet4-route-address:
+    - 10.0.0.0/8
+  inet6-route-address:
+    - "::/1"
+  route-address-set:
+    - cn_ip
+  route-exclude-address-set:
+    - lan_cidr
+  disable-icmp-forwarding: true
+`)
+	if _, _, err := SanitizeYAML(raw, SanitizeOptions{RunDir: runDir, AllowTUN: true}); err != nil {
+		t.Fatalf("expected Mihomo Meta tun routing fields to pass, got: %v", err)
+	}
+
+	// Invalid CIDR in route-address must be rejected.
+	badCIDR := []byte("tun:\n  enable: true\n  route-address:\n    - not-a-cidr\n")
+	if _, _, err := SanitizeYAML(badCIDR, SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+		t.Fatal("expected invalid CIDR in tun.route-address to be rejected")
+	}
+
+	// Non-bool disable-icmp-forwarding must be rejected.
+	badICMP := []byte("tun:\n  enable: true\n  disable-icmp-forwarding: 'yes'\n")
+	if _, _, err := SanitizeYAML(badICMP, SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+		t.Fatal("expected non-bool tun.disable-icmp-forwarding to be rejected")
+	}
+
+	// Empty / control-char entry in route-address-set must be rejected.
+	badSet := []byte("tun:\n  enable: true\n  route-address-set:\n    - ' '\n")
+	if _, _, err := SanitizeYAML(badSet, SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+		t.Fatal("expected empty entry in tun.route-address-set to be rejected")
+	}
+
+	// file-descriptor must remain strictly rejected.
+	badFD := []byte("tun:\n  enable: true\n  file-descriptor: 42\n")
+	if _, _, err := SanitizeYAML(badFD, SanitizeOptions{RunDir: runDir, AllowTUN: true}); err == nil {
+		t.Fatal("expected tun.file-descriptor to remain rejected")
+	}
+}
+
+func TestSanitizeYAMLReservedWinDeviceTrailingSpacesAndDots(t *testing.T) {
+	runDir := t.TempDir()
+	for _, p := range []string{"CON ", "NUL.", "providers/CON .yaml", "providers/COM1   .txt", "providers/NUL..yaml"} {
+		t.Run(p, func(t *testing.T) {
+			raw := fmt.Sprintf("rule-providers:\n  bad:\n    type: file\n    path: %q\n", p)
+			if _, _, err := SanitizeYAML([]byte(raw), SanitizeOptions{RunDir: runDir}); err == nil {
+				t.Fatalf("expected reserved DOS device path %q to be rejected", p)
+			}
+		})
+	}
+
+	// Non-reserved similar filename remains allowed.
+	okRaw := []byte("rule-providers:\n  ok:\n    type: file\n    path: providers/console.yaml\n")
+	if _, _, err := SanitizeYAML(okRaw, SanitizeOptions{RunDir: runDir}); err != nil {
+		t.Fatalf("expected providers/console.yaml to be allowed, got: %v", err)
 	}
 }

@@ -56,6 +56,12 @@ type Transport interface {
 // HandlerFunc processes a validated, whitelisted IPC request.
 type HandlerFunc func(ctx context.Context, req svcproto.Request, peer PeerInfo) svcproto.Response
 
+// DefaultRequestTimeout bounds how long a single IPC request handler may run.
+const DefaultRequestTimeout = 60 * time.Second
+
+// maxUnauthEchoFrameBytes caps the read/write frame size when rejecting an unauthorized caller.
+const maxUnauthEchoFrameBytes = 4 << 10
+
 // ServerOptions configures an IPC Server.
 type ServerOptions struct {
 	PipeName         string
@@ -63,6 +69,7 @@ type ServerOptions struct {
 	AllowedCallerDir string // Optional directory prefix restricting caller executable path
 	Transport        Transport
 	MaxFrameBytes    int
+	RequestTimeout   time.Duration
 	Logger           func(level, msg string)
 	Handler          HandlerFunc
 }
@@ -72,8 +79,10 @@ type Server struct {
 	opts     ServerOptions
 	listener Listener
 
-	mu     sync.Mutex
-	closed bool
+	mu          sync.Mutex
+	closed      bool
+	activeConns map[Conn]struct{}
+	cancelAll   context.CancelFunc
 }
 
 // NewServer constructs a Server with safe defaults.
@@ -84,13 +93,19 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if opts.MaxFrameBytes <= 0 {
 		opts.MaxFrameBytes = svcproto.MaxFrameBytes
 	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = DefaultRequestTimeout
+	}
 	if opts.Handler == nil {
 		return nil, errors.New("ipc server handler is required")
 	}
 	if opts.Transport == nil {
 		opts.Transport = newDefaultTransport(opts.AllowedUserSID)
 	}
-	return &Server{opts: opts}, nil
+	return &Server{
+		opts:        opts,
+		activeConns: make(map[Conn]struct{}),
+	}, nil
 }
 
 // Serve binds the listener and handles requests until ctx is canceled or Close is called.
@@ -104,17 +119,21 @@ func (s *Server) Serve(ctx context.Context) error {
 
 // ServeListener serves requests on an already-bound Listener.
 func (s *Server) ServeListener(ctx context.Context, ln Listener) error {
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+
 	s.mu.Lock()
-	s.listener = ln
 	if s.closed {
 		s.mu.Unlock()
 		_ = ln.Close()
 		return nil
 	}
+	s.listener = ln
+	s.cancelAll = serveCancel
 	s.mu.Unlock()
 
 	go func() {
-		<-ctx.Done()
+		<-serveCtx.Done()
 		_ = s.Close()
 	}()
 
@@ -127,22 +146,49 @@ func (s *Server) ServeListener(ctx context.Context, ln Listener) error {
 			s.mu.Lock()
 			closed := s.closed
 			s.mu.Unlock()
-			if closed || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+			if closed || errors.Is(err, net.ErrClosed) || serveCtx.Err() != nil {
 				return nil
 			}
 			s.logf("warn", "ipc accept error: %v", err)
 			continue
 		}
+		if !s.trackConn(conn) {
+			_ = conn.Close()
+			return nil
+		}
 		wg.Add(1)
 		go func(c Conn) {
 			defer wg.Done()
-			defer func() { _ = c.Close() }()
-			s.handleConn(ctx, c)
+			defer func() {
+				s.untrackConn(c)
+				_ = c.Close()
+			}()
+			s.handleConn(serveCtx, c)
 		}(conn)
 	}
 }
 
-// Close shuts down the underlying listener immediately.
+func (s *Server) trackConn(c Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.activeConns == nil {
+		s.activeConns = make(map[Conn]struct{})
+	}
+	s.activeConns[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(c Conn) {
+	s.mu.Lock()
+	delete(s.activeConns, c)
+	s.mu.Unlock()
+}
+
+// Close shuts down the underlying listener and all active connections immediately,
+// canceling any in-flight request contexts.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -151,11 +197,28 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ln := s.listener
-	s.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
+	cancelAll := s.cancelAll
+	s.cancelAll = nil
+	conns := make([]Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
 	}
-	return nil
+	s.activeConns = nil
+	s.mu.Unlock()
+
+	if cancelAll != nil {
+		cancelAll()
+	}
+	var firstErr error
+	if ln != nil {
+		firstErr = ln.Close()
+	}
+	for _, c := range conns {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Addr returns the listening pipe address once Serve/ServeListener starts.
@@ -174,17 +237,24 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 	peer := conn.Peer()
 	if err := ValidateCallerDir(peer, s.opts.AllowedCallerDir); err != nil {
 		s.logf("warn", "ipc caller rejected pid=%d image=%q reason=%v", peer.PID, peer.ImagePath, err)
-		// Best-effort read of one request to echo its ID, then reject.
+		echoLimit := s.opts.MaxFrameBytes
+		if echoLimit > maxUnauthEchoFrameBytes {
+			echoLimit = maxUnauthEchoFrameBytes
+		}
+		// Best-effort read of one capped request to echo its ID, then reject.
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		id := ""
-		if line, rerr := svcproto.ReadFrameBuffered(br, s.opts.MaxFrameBytes); rerr == nil {
+		if line, rerr := svcproto.ReadFrameBuffered(br, echoLimit); rerr == nil {
 			var req svcproto.Request
 			if json.Unmarshal(line, &req) == nil {
 				id = req.ID
 			}
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = svcproto.WriteFrameLimit(conn, svcproto.NewErrorResponse(id, svcproto.CodeAccessDenied, err.Error()), s.opts.MaxFrameBytes)
+		errResp := svcproto.NewErrorResponse(id, svcproto.CodeAccessDenied, err.Error())
+		if werr := svcproto.WriteFrameLimit(conn, errResp, echoLimit); errors.Is(werr, svcproto.ErrFrameTooLarge) {
+			_ = svcproto.WriteFrameLimit(conn, svcproto.NewErrorResponse(id, svcproto.CodeAccessDenied, "caller is outside allowed directory"), echoLimit)
+		}
 		return
 	}
 
@@ -227,8 +297,17 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			continue
 		}
 
+		reqCtx, reqCancel := context.WithTimeout(ctx, s.opts.RequestTimeout)
+		stopWatch := watchConnDrop(ctx, conn, br, reqCancel)
+
 		// Never log request YAML payload or response ephemeral secret!
-		resp := s.opts.Handler(ctx, req, peer)
+		resp := s.opts.Handler(reqCtx, req, peer)
+		stopWatch()
+		reqCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
 		if resp.ID == "" {
 			resp.ID = req.ID
 		}
@@ -240,6 +319,46 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			}
 			return
 		}
+	}
+}
+
+// watchConnDrop monitors br with non-destructive Peek(1) calls while a request handler
+// runs so a disconnected peer cancels reqCtx instead of wedging handler locks.
+func watchConnDrop(parentCtx context.Context, conn Conn, br *bufio.Reader, reqCancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			select {
+			case <-done:
+				return
+			case <-parentCtx.Done():
+				reqCancel()
+				return
+			default:
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_, err := br.Peek(1)
+			if err == nil {
+				// Client has queued bytes (pipelined request); leave them intact and stop watching.
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			// Any non-timeout error (EOF, broken pipe, ErrClosed) indicates caller disconnect.
+			reqCancel()
+			return
+		}
+	}()
+	return func() {
+		close(done)
+		// Wake any blocked Peek immediately rather than waiting for the 200ms poll interval.
+		_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+		<-finished
+		_ = conn.SetReadDeadline(time.Time{})
 	}
 }
 

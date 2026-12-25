@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 
+	"gopkg.in/yaml.v3"
+
 	"starline/internal/mihomo"
 )
 
@@ -190,21 +192,33 @@ func (a *ServiceMihomoAdapter) Status(ctx context.Context) (Status, error) {
 
 	svcSt, err := a.svc.Status(ctx)
 	if err != nil {
-		a.mu.RLock()
+		a.mu.Lock()
 		sec := a.secret
-		st := Status{
-			Mode:      "service",
-			State:     a.state,
-			URL:       a.baseURL,
-			MixedPort: a.mixedPort,
-			Version:   a.kernelVersion,
-			Meta:      a.meta,
-		}
-		a.mu.RUnlock()
+		oldState := a.state
 		msg := sanitizeKernelText(err.Error(), sec)
-		a.setLastError(msg, sec)
-		st.LastError = msg
-		st.Error = msg
+		a.lastError = msg
+		if oldState == StateRunning || oldState == StateStarting || oldState == "" {
+			a.state = StateDegraded
+		}
+		newState := a.state
+		st := Status{
+			Mode:             "service",
+			State:            newState,
+			Connected:        false,
+			URL:              a.baseURL,
+			MixedPort:        a.mixedPort,
+			Version:          a.kernelVersion,
+			Meta:             a.meta,
+			ActiveConfigPath: a.activeConfigPath,
+			LastError:        msg,
+			Error:            msg,
+		}
+		changed := oldState != newState
+		cb := a.opts.OnStateChange
+		a.mu.Unlock()
+		if changed && cb != nil {
+			cb(newState)
+		}
 		return st, errors.New(msg)
 	}
 
@@ -426,7 +440,10 @@ func (a *ServiceMihomoAdapter) Rollback(ctx context.Context) error {
 	return nil
 }
 
-// SwitchMixedPort patches mixed-port on the running controller client if available.
+// SwitchMixedPort persists a new mixed-port through the privileged service so the port
+// survives subsequent reloads and restarts. Because starline-svc preserves its existing
+// mixed-port during hot reloads, running kernels are restarted via svc.Start with the
+// updated port and preserved TUN state.
 func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) error {
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("invalid mixed-port: %d (must be 1..65535)", port)
@@ -435,20 +452,128 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	defer a.opMu.Unlock()
 
 	a.mu.RLock()
-	client := a.client
+	oldPort := a.mixedPort
+	running := a.state == StateRunning || a.client != nil
+	tunCur := a.tunEnabled
 	sec := a.secret
+	cachedYAML := cloneBytes(a.lastConfigYAML)
+	activePath := a.activeConfigPath
 	a.mu.RUnlock()
 
-	if client == nil {
-		return ErrUnsupported
+	if port == oldPort {
+		return nil
 	}
-	if err := client.PatchMixedPort(ctx, port); err != nil {
-		return errors.New(sanitizeKernelText(err.Error(), sec))
+	if err := checkTCPPortAvailable(port); err != nil {
+		return ErrPortInUse{Port: port}
+	}
+
+	baseYAML := cachedYAML
+	if len(baseYAML) == 0 && activePath != "" && isRegularFile(activePath) {
+		raw, err := os.ReadFile(activePath)
+		if err != nil {
+			return fmt.Errorf("read active config: %w", err)
+		}
+		baseYAML = raw
+	}
+
+	var patched []byte
+	if len(baseYAML) > 0 {
+		var err error
+		patched, err = patchMixedPortYAML(baseYAML, port)
+		if err != nil {
+			return fmt.Errorf("patch mixed-port YAML: %w", err)
+		}
+	}
+
+	if running {
+		if a.svc == nil {
+			return ErrUnsupported
+		}
+		svcSt, err := a.svc.Start(ctx, patched, port, &tunCur)
+		if err != nil {
+			msg := sanitizeKernelText(err.Error(), sec)
+			a.setLastError(msg, sec)
+			return errors.New(msg)
+		}
+		if svcSt.MixedPort > 0 && svcSt.MixedPort != port {
+			msg := fmt.Sprintf("service reported mixed-port %d after switching to %d", svcSt.MixedPort, port)
+			a.setLastError(msg, svcSt.Secret)
+			return errors.New(msg)
+		}
+		if activePath != "" && isRegularFile(activePath) && len(patched) > 0 {
+			if err := atomicWriteFile(activePath, patched, 0o600); err != nil {
+				msg := fmt.Sprintf("service switched mixed-port to %d, but failed to persist active.yaml: %s", port, sanitizeKernelText(err.Error(), svcSt.Secret))
+				a.setLastError(msg, svcSt.Secret)
+				return errors.New(msg)
+			}
+		}
+		a.mu.Lock()
+		if len(cachedYAML) > 0 {
+			a.lastGoodYAML = cachedYAML
+		}
+		if len(patched) > 0 {
+			a.lastConfigYAML = cloneBytes(patched)
+		}
+		a.mixedPort = port
+		a.mu.Unlock()
+		_, changed, newState := a.applyServiceStatus(svcSt)
+		if changed && a.opts.OnStateChange != nil {
+			a.opts.OnStateChange(newState)
+		}
+		a.logf("info", "service kernel switched mixed-port from %d to %d", oldPort, port)
+		return nil
+	}
+
+	if activePath != "" && isRegularFile(activePath) && len(patched) > 0 {
+		if err := atomicWriteFile(activePath, patched, 0o600); err != nil {
+			return fmt.Errorf("write active config: %w", err)
+		}
 	}
 	a.mu.Lock()
+	if len(cachedYAML) > 0 {
+		a.lastGoodYAML = cachedYAML
+	}
+	if len(patched) > 0 {
+		a.lastConfigYAML = cloneBytes(patched)
+	}
 	a.mixedPort = port
 	a.mu.Unlock()
+	a.logf("info", "service kernel mixed-port updated offline from %d to %d", oldPort, port)
 	return nil
+}
+
+func patchMixedPortYAML(raw []byte, port int) ([]byte, error) {
+	var doc yaml.Node
+	if len(bytes.TrimSpace(raw)) == 0 {
+		doc = yaml.Node{
+			Kind:    yaml.DocumentNode,
+			Content: []*yaml.Node{{Kind: yaml.MappingNode}},
+		}
+	} else {
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("parse YAML: %w", err)
+		}
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		doc = yaml.Node{
+			Kind:    yaml.DocumentNode,
+			Content: []*yaml.Node{{Kind: yaml.MappingNode}},
+		}
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, errors.New("config root must be a YAML mapping")
+	}
+	setMappingScalar(root, "mixed-port", "!!int", fmt.Sprintf("%d", port))
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, fmt.Errorf("encode YAML: %w", err)
+	}
+	_ = enc.Close()
+	return buf.Bytes(), nil
 }
 
 // UpgradeKernel forwards a version-pinned kernel upgrade request to the privileged service.

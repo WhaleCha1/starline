@@ -271,6 +271,14 @@ var catalogModules = []ModuleSpec{
 	},
 }
 
+var coreProviderIDs = []string{
+	"sl-private-domain",
+	"sl-private-ip",
+	"sl-cn-domain",
+	"sl-cn-ip",
+	"sl-gfw",
+}
+
 var (
 	managedProviderIDs   = buildProviderIDSet()
 	managedPatchDomainID = buildPatchDomainSet()
@@ -306,6 +314,14 @@ func NormalizeMirror(raw string) string {
 	}
 }
 
+// AlternateMirror returns the fallback mirror paired with mirror (jsdelivr <-> github).
+func AlternateMirror(mirror string) string {
+	if NormalizeMirror(mirror) == MirrorGitHub {
+		return MirrorJSDelivr
+	}
+	return MirrorGitHub
+}
+
 // MetaRulesURL constructs the upstream URL for a MetaCubeX meta-rules-dat geo asset.
 func MetaRulesURL(mirror, relPath string) string {
 	rel := strings.TrimPrefix(strings.TrimSpace(relPath), "/")
@@ -313,6 +329,19 @@ func MetaRulesURL(mirror, relPath string) string {
 		return githubBaseURL + rel
 	}
 	return jsdelivrBaseURL + rel
+}
+
+// MetaRulesFallbackURL constructs the alternate mirror URL for a MetaCubeX meta-rules-dat geo asset.
+func MetaRulesFallbackURL(mirror, relPath string) string {
+	return MetaRulesURL(AlternateMirror(mirror), relPath)
+}
+
+// CoreProviderIDs returns a copy of the critical core rule-provider IDs used for
+// offline pre-seeding and UI fallback.
+func CoreProviderIDs() []string {
+	out := make([]string, len(coreProviderIDs))
+	copy(out, coreProviderIDs)
+	return out
 }
 
 // Providers returns a copy of all managed rule-provider specifications.

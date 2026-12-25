@@ -229,3 +229,96 @@ func TestWinPipeConnReusesEventsAndLargeFrame(t *testing.T) {
 		t.Fatalf("expected server events cleared on Close, got readEv=%v writeEv=%v", srvReadEv, srvWriteEv)
 	}
 }
+
+func TestWinPipeListenerPrecreatesNextInstance(t *testing.T) {
+	sid, err := CurrentProcessUserSID()
+	if err != nil {
+		t.Fatalf("CurrentProcessUserSID: %v", err)
+	}
+	pipeName := testUniquePipeName(t)
+	tr := newDefaultTransport(sid)
+	ln, err := tr.Listen(pipeName)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	wl := ln.(*winPipeListener)
+
+	srv1Ch := make(chan Conn, 1)
+	srv1ErrCh := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			srv1ErrCh <- aerr
+			return
+		}
+		srv1Ch <- c
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli1, err := tr.Dial(ctx, pipeName)
+	if err != nil {
+		t.Fatalf("Dial 1: %v", err)
+	}
+	defer func() { _ = cli1.Close() }()
+
+	var srv1 Conn
+	select {
+	case srv1 = <-srv1Ch:
+	case aerr := <-srv1ErrCh:
+		t.Fatalf("Accept 1: %v", aerr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Accept 1")
+	}
+	defer func() { _ = srv1.Close() }()
+
+	// Without calling Accept() a second time, a standby listening instance must already exist.
+	wl.mu.Lock()
+	standby := wl.first
+	wl.mu.Unlock()
+	if standby == 0 {
+		_, cerr := createNamedPipeInstance(pipeName, wl.sa, false)
+		t.Fatalf("expected pre-created standby pipe instance after Accept 1 returned (createNamedPipeInstance err=%v)", cerr)
+	}
+
+	// Second client must connect immediately without hitting ERROR_FILE_NOT_FOUND.
+	cli2, err := tr.Dial(ctx, pipeName)
+	if err != nil {
+		t.Fatalf("Dial 2 failed during zero-Accept gap: %v", err)
+	}
+	defer func() { _ = cli2.Close() }()
+
+	srv2, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("Accept 2: %v", err)
+	}
+	defer func() { _ = srv2.Close() }()
+
+	if _, err := cli2.Write([]byte("ping\n")); err != nil {
+		t.Fatalf("cli2 write: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := srv2.Read(buf)
+	if err != nil || string(buf[:n]) != "ping\n" {
+		t.Fatalf("srv2 read got %q err=%v", string(buf[:n]), err)
+	}
+}
+
+func TestWinPipeBuildPipeSDDL(t *testing.T) {
+	sid, err := CurrentProcessUserSID()
+	if err != nil {
+		t.Fatalf("CurrentProcessUserSID: %v", err)
+	}
+	sddl, err := BuildPipeSDDL(sid)
+	if err != nil {
+		t.Fatalf("BuildPipeSDDL: %v", err)
+	}
+	want := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%s)", sid)
+	if sddl != want {
+		t.Fatalf("SDDL=%q want=%q", sddl, want)
+	}
+	if _, err := BuildPipeSDDL("not-a-sid"); err == nil {
+		t.Fatal("expected invalid SID to be rejected")
+	}
+}

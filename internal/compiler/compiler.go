@@ -218,6 +218,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	// Layer 5: Safety Guardrails
 	guardWarns := applySafetyGuardrails(doc, preset, opts)
 	warnings = append(warnings, guardWarns...)
+	warnings = append(warnings, warnNonIntegerGRPCPingIntervals(doc)...)
 
 	// Audit global prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
 	for _, d := range AuditDanglingRules(doc, opts.GlobalPrependRules) {
