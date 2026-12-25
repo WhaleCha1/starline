@@ -274,6 +274,13 @@ export interface RuleTemplateConfig {
   ruleset_mirror: 'jsdelivr' | 'github';
 }
 
+export interface DanglingRule {
+  index: number;
+  rule: string;
+  missing_target: string;
+  suggested_group: string;
+}
+
 export interface RuleStackResponse {
   active_profile_id: string;
   active_profile_name: string;
@@ -281,8 +288,25 @@ export interface RuleStackResponse {
   template_config: RuleTemplateConfig;
   profile_shape?: ProfileShape;
   global_rules: string[];
+  dangling_global_rules?: DanglingRule[];
   profile_prepend_rules: string[];
   managed_modules: ManagedModuleInfo[];
+}
+
+export interface RepairGlobalRulesRequest {
+  target_group?: string;
+  dry_run?: boolean;
+}
+
+export interface RepairGlobalRulesResponse {
+  ok: boolean;
+  repaired_count: number;
+  target_group: string;
+  global_rules: string[];
+  dangling_before: DanglingRule[];
+  stack?: RuleStackResponse;
+  reloaded?: boolean;
+  reload_error?: string;
 }
 
 export interface UpdateGlobalRulesRequest {

@@ -59,6 +59,9 @@ var (
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
 	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 
+	procGetCurrentProcess    = modKernel32.NewProc("GetCurrentProcess")
+	procSetProcessWorkingSet = modKernel32.NewProc("SetProcessWorkingSetSize")
+
 	procCreateSolidBrush = modGdi32.NewProc("CreateSolidBrush")
 	procDeleteObject     = modGdi32.NewProc("DeleteObject")
 
@@ -84,6 +87,7 @@ const (
 	wmAppDestroy  = wmApp + 11
 	wmAppNavigate = wmApp + 12
 	wmAppNCAction = wmApp + 13
+	wmAppRecreate = wmApp + 14
 
 	sizeMinimized = 1
 
@@ -476,6 +480,7 @@ type wvControllerCompletedVtbl struct {
 type wvControllerCompletedHandler struct {
 	vtbl *wvControllerCompletedVtbl
 	win  *nativeWindow
+	gen  uintptr
 }
 
 type wvMessageHandlerVtbl struct {
@@ -500,16 +505,20 @@ type wvNewWindowHandler struct {
 
 type wvEnvHandler struct {
 	win *nativeWindow
+	gen uintptr
 }
 
 func (h *wvEnvHandler) EnvironmentCompleted(errorCode webviewloader.HRESULT, createdEnvironment *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
+	h.win.mu.Lock()
+	delete(h.win.inFlightEnvHandlers, h)
+	h.win.mu.Unlock()
 	if errorCode < 0 || createdEnvironment == nil {
-		h.win.failInit(fmt.Errorf("webview2 environment creation failed: 0x%08x", uint32(errorCode)))
+		h.win.onEnvironmentFailed(h.gen, fmt.Errorf("webview2 environment creation failed: 0x%08x", uint32(errorCode)))
 		return 0
 	}
 	env := (*wvEnvironment)(unsafe.Pointer(createdEnvironment))
 	env.addRef()
-	h.win.onEnvironmentReady(env)
+	h.win.onEnvironmentReady(h.gen, env)
 	return 0
 }
 
@@ -535,7 +544,10 @@ func initComCallbacks() {
 			comUnknownVtbl: comUnknownVtbl{queryNoInterface, refOne, refOne},
 			invoke: edge.NewComProc(func(this *wvControllerCompletedHandler, hr uintptr, ctrl *wvController) uintptr {
 				if this != nil && this.win != nil {
-					this.win.onControllerReady(hr, ctrl)
+					this.win.mu.Lock()
+					delete(this.win.inFlightCtrlHandlers, this)
+					this.win.mu.Unlock()
+					this.win.onControllerReady(this.gen, hr, ctrl)
 				}
 				return 0
 			}),
@@ -648,6 +660,15 @@ func scaleDPI(px int32, dpi uint32) int32 {
 
 // --- Native Window Lifecycle ---
 
+type wvLifecycleState uint8
+
+const (
+	wvStateIdle wvLifecycleState = iota
+	wvStateCreating
+	wvStateReady
+	wvStateSuspended
+)
+
 type nativeWindow struct {
 	hwnd       uintptr
 	bgBrush    uintptr
@@ -655,19 +676,29 @@ type nativeWindow struct {
 	controller *wvController
 	webview    *wvWebView2
 
-	// Keep COM handlers strongly referenced for the entire window lifetime.
-	envHandler        *wvEnvHandler
-	controllerHandler *wvControllerCompletedHandler
-	messageHandler    *wvMessageHandler
-	newWindowHandler  *wvNewWindowHandler
+	// Keep COM handlers strongly referenced while registered or in flight.
+	envHandler           *wvEnvHandler
+	controllerHandler    *wvControllerCompletedHandler
+	inFlightEnvHandlers  map[*wvEnvHandler]struct{}
+	inFlightCtrlHandlers map[*wvControllerCompletedHandler]struct{}
+	messageHandler       *wvMessageHandler
+	newWindowHandler     *wvNewWindowHandler
 
-	mu            sync.Mutex
-	currentURL    string
-	pendingURL    string
-	destroying    bool
-	initDone      bool
-	lastMaximized bool
-	hasSentState  bool
+	mu                sync.Mutex
+	userDataDir       string
+	baseURL           string
+	currentURL        string
+	pendingURL        string
+	wvState           wvLifecycleState
+	wvGen             uintptr
+	wvHidden          bool
+	recreateScheduled bool
+	lastDestroy       time.Time
+	lastTrimAt        time.Time
+	destroying        bool
+	initDone          bool
+	lastMaximized     bool
+	hasSentState      bool
 
 	readyCh chan error
 	doneCh  chan struct{}
@@ -712,10 +743,11 @@ func OpenNativeWindow(targetURL, dataDir string) error {
 	nativeWinMu.Lock()
 	if w := activeWin; w != nil && w.hwnd != 0 {
 		w.mu.Lock()
-		changed := w.currentURL != targetURL
+		changed := w.baseURL != targetURL
 		if changed {
-			w.pendingURL = targetURL
+			w.baseURL = targetURL
 			w.currentURL = targetURL
+			w.pendingURL = targetURL
 		}
 		w.mu.Unlock()
 		hwnd := w.hwnd
@@ -727,6 +759,8 @@ func OpenNativeWindow(targetURL, dataDir string) error {
 		return nil
 	}
 	nativeWinMu.Unlock()
+
+	ensureWebView2BrowserArgsEnv()
 
 	ver, verErr := webviewloader.GetAvailableCoreWebView2BrowserVersionString("")
 	if verErr != nil || strings.TrimSpace(ver) == "" {
@@ -743,12 +777,14 @@ func OpenNativeWindow(targetURL, dataDir string) error {
 	initComCallbacks()
 
 	win := &nativeWindow{
-		currentURL: targetURL,
-		readyCh:    make(chan error, 1),
-		doneCh:     make(chan struct{}),
+		userDataDir:          userDataDir,
+		baseURL:              targetURL,
+		currentURL:           targetURL,
+		inFlightEnvHandlers:  map[*wvEnvHandler]struct{}{},
+		inFlightCtrlHandlers: map[*wvControllerCompletedHandler]struct{}{},
+		readyCh:              make(chan error, 1),
+		doneCh:               make(chan struct{}),
 	}
-	win.envHandler = &wvEnvHandler{win: win}
-	win.controllerHandler = &wvControllerCompletedHandler{vtbl: &wvControllerCompletedFn, win: win}
 	win.messageHandler = &wvMessageHandler{vtbl: &wvMessageHandlerFn, win: win}
 	win.newWindowHandler = &wvNewWindowHandler{vtbl: &wvNewWindowHandlerFn, win: win}
 
@@ -815,6 +851,13 @@ func clearActiveWin(w *nativeWindow) {
 		activeWin = nil
 	}
 	nativeWinMu.Unlock()
+}
+
+func ensureWebView2BrowserArgsEnv() {
+	existing := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+	if strings.TrimSpace(existing) == "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", ResolveWebView2BrowserArgs(existing))
+	}
 }
 
 func resolveWebView2DataDir(dataDir string) string {
@@ -936,16 +979,12 @@ func (w *nativeWindow) runLoop(userDataDir, initialURL string) {
 	centerAndSizeWindow(hwnd)
 
 	w.mu.Lock()
+	w.userDataDir = userDataDir
+	w.baseURL = initialURL
 	w.currentURL = initialURL
 	w.mu.Unlock()
 
-	envErr := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
-		w.envHandler,
-		webviewloader.WithUserDataFolder(userDataDir),
-	)
-	if envErr != nil {
-		w.failInit(fmt.Errorf("CreateCoreWebView2EnvironmentWithOptions failed: %w", envErr))
-	}
+	w.startWebViewCreation()
 
 	var msg winMsg
 	for {
@@ -961,35 +1000,103 @@ func (w *nativeWindow) runLoop(userDataDir, initialURL string) {
 	w.cleanupWebView()
 }
 
-func (w *nativeWindow) onEnvironmentReady(env *wvEnvironment) {
+func (w *nativeWindow) startWebViewCreation() {
 	w.mu.Lock()
-	if w.destroying || w.hwnd == 0 {
+	if w.destroying || w.hwnd == 0 || w.wvHidden || w.wvState == wvStateCreating || w.wvState == wvStateReady {
+		w.mu.Unlock()
+		return
+	}
+	w.wvGen++
+	gen := w.wvGen
+	w.wvState = wvStateCreating
+	w.recreateScheduled = false
+	userDataDir := w.userDataDir
+	alreadyInit := w.initDone
+	envHandler := &wvEnvHandler{win: w, gen: gen}
+	w.envHandler = envHandler
+	if w.inFlightEnvHandlers == nil {
+		w.inFlightEnvHandlers = map[*wvEnvHandler]struct{}{}
+	}
+	w.inFlightEnvHandlers[envHandler] = struct{}{}
+	w.mu.Unlock()
+
+	ensureWebView2BrowserArgsEnv()
+
+	envErr := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
+		envHandler,
+		webviewloader.WithUserDataFolder(userDataDir),
+	)
+	if envErr != nil {
+		w.mu.Lock()
+		delete(w.inFlightEnvHandlers, envHandler)
+		w.mu.Unlock()
+		w.handleCreateFailure(fmt.Errorf("CreateCoreWebView2EnvironmentWithOptions failed: %w", envErr), alreadyInit)
+	}
+}
+
+func (w *nativeWindow) onEnvironmentFailed(gen uintptr, err error) {
+	w.mu.Lock()
+	if w.destroying || w.wvHidden || gen != w.wvGen || w.wvState != wvStateCreating {
+		w.mu.Unlock()
+		return
+	}
+	alreadyInit := w.initDone
+	w.mu.Unlock()
+	w.handleCreateFailure(err, alreadyInit)
+}
+
+func (w *nativeWindow) onEnvironmentReady(gen uintptr, env *wvEnvironment) {
+	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 || w.wvHidden || gen != w.wvGen || w.wvState != wvStateCreating {
 		w.mu.Unlock()
 		env.release()
 		return
 	}
 	w.env = env
 	hwnd := w.hwnd
+	alreadyInit := w.initDone
+	ctrlHandler := &wvControllerCompletedHandler{vtbl: &wvControllerCompletedFn, win: w, gen: gen}
+	w.controllerHandler = ctrlHandler
+	if w.inFlightCtrlHandlers == nil {
+		w.inFlightCtrlHandlers = map[*wvControllerCompletedHandler]struct{}{}
+	}
+	w.inFlightCtrlHandlers[ctrlHandler] = struct{}{}
 	w.mu.Unlock()
 
-	if err := env.createController(hwnd, w.controllerHandler); err != nil {
-		w.failInit(fmt.Errorf("CreateCoreWebView2Controller failed: %w", err))
+	if err := env.createController(hwnd, ctrlHandler); err != nil {
+		w.mu.Lock()
+		delete(w.inFlightCtrlHandlers, ctrlHandler)
+		w.mu.Unlock()
+		w.handleCreateFailure(fmt.Errorf("CreateCoreWebView2Controller failed: %w", err), alreadyInit)
 	}
 }
 
-func (w *nativeWindow) onControllerReady(hr uintptr, ctrl *wvController) {
+func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvController) {
+	w.mu.Lock()
+	stale := w.destroying || w.hwnd == 0 || w.wvHidden || gen != w.wvGen || w.wvState != wvStateCreating
+	alreadyInit := w.initDone
+	w.mu.Unlock()
+
 	if int32(hr) < 0 || ctrl == nil {
-		w.failInit(fmt.Errorf("controller creation failed: 0x%08x", uint32(hr)))
+		if !stale {
+			w.handleCreateFailure(fmt.Errorf("controller creation failed: 0x%08x", uint32(hr)), alreadyInit)
+		}
 		return
 	}
-	w.mu.Lock()
-	if w.destroying || w.hwnd == 0 {
-		w.mu.Unlock()
+	if stale {
 		ctrl.close()
 		return
 	}
+
+	ctrl.vtbl.addRef.Call(uintptr(unsafe.Pointer(ctrl)))
+	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 || w.wvHidden || gen != w.wvGen || w.wvState != wvStateCreating {
+		w.mu.Unlock()
+		ctrl.close()
+		ctrl.release()
+		return
+	}
 	w.controller = ctrl
-	w.controller.vtbl.addRef.Call(uintptr(unsafe.Pointer(ctrl)))
 	hwnd := w.hwnd
 	initialURL := w.currentURL
 	w.mu.Unlock()
@@ -1012,11 +1119,16 @@ func (w *nativeWindow) onControllerReady(hr uintptr, ctrl *wvController) {
 
 	edgeWV, err := edgeCtrl.GetCoreWebView2()
 	if err != nil || edgeWV == nil {
-		w.failInit(fmt.Errorf("GetCoreWebView2 failed: %v", err))
+		w.handleCreateFailure(fmt.Errorf("GetCoreWebView2 failed: %v", err), alreadyInit)
 		return
 	}
 	wv := (*wvWebView2)(unsafe.Pointer(edgeWV))
 	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 || w.wvHidden || gen != w.wvGen || w.wvState != wvStateCreating {
+		w.mu.Unlock()
+		wv.release()
+		return
+	}
 	w.webview = wv
 	w.mu.Unlock()
 
@@ -1039,15 +1151,20 @@ func (w *nativeWindow) onControllerReady(hr uintptr, ctrl *wvController) {
 	_ = edgeWV.Navigate(initialURL)
 
 	w.mu.Lock()
-	alreadyInit := w.initDone
+	if gen != w.wvGen || w.wvState != wvStateCreating {
+		w.mu.Unlock()
+		return
+	}
+	w.wvState = wvStateReady
+	alreadyInit = w.initDone
 	w.initDone = true
-	aborted := w.destroying
+	aborted := w.destroying || w.wvHidden
 	w.mu.Unlock()
 
 	if !aborted {
 		procShowWindow.Call(hwnd, swShow)
 		procSetForegroundWindow.Call(hwnd)
-		w.pushWindowState(false)
+		w.pushWindowState(true)
 	}
 
 	if !alreadyInit {
@@ -1055,6 +1172,35 @@ func (w *nativeWindow) onControllerReady(hr uintptr, ctrl *wvController) {
 		case w.readyCh <- nil:
 		default:
 		}
+	}
+}
+
+func (w *nativeWindow) handleCreateFailure(err error, alreadyInit bool) {
+	if !alreadyInit {
+		w.failInit(err)
+		return
+	}
+	log.Printf("starline: WebView2 recreate failed (will retry on next open): %v", err)
+	w.mu.Lock()
+	ctrl := w.controller
+	wv := w.webview
+	env := w.env
+	w.controller = nil
+	w.webview = nil
+	w.env = nil
+	w.envHandler = nil
+	w.controllerHandler = nil
+	w.recreateScheduled = false
+	if !w.destroying {
+		w.wvState = wvStateSuspended
+		w.lastDestroy = time.Now()
+	}
+	w.mu.Unlock()
+	releaseWebViewCOM(wv, ctrl, env)
+	if wv != nil || ctrl != nil || env != nil {
+		w.mu.Lock()
+		w.lastDestroy = time.Now()
+		w.mu.Unlock()
 	}
 }
 
@@ -1067,7 +1213,10 @@ func (w *nativeWindow) onWebMessage(args *wvWebMessageArgs) {
 		return
 	}
 	w.mu.Lock()
-	allowedURL := w.currentURL
+	allowedURL := w.baseURL
+	if allowedURL == "" {
+		allowedURL = w.currentURL
+	}
 	hwnd := w.hwnd
 	w.mu.Unlock()
 
@@ -1106,7 +1255,8 @@ func (w *nativeWindow) onWebMessage(args *wvWebMessageArgs) {
 		}
 		w.pushWindowState(true)
 	case "close":
-		procShowWindow.Call(hwnd, swHide)
+		// Route through WM_CLOSE outside the COM callback so WebView2 teardown is safe.
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	case "query_state":
 		w.pushWindowState(true)
 	}
@@ -1165,16 +1315,7 @@ func (w *nativeWindow) pushWindowState(force bool) {
 	_ = wv.asEdge().ExecuteScript(script, nil)
 }
 
-func (w *nativeWindow) cleanupWebView() {
-	w.mu.Lock()
-	ctrl := w.controller
-	wv := w.webview
-	env := w.env
-	w.controller = nil
-	w.webview = nil
-	w.env = nil
-	w.mu.Unlock()
-
+func releaseWebViewCOM(wv *wvWebView2, ctrl *wvController, env *wvEnvironment) {
 	if wv != nil {
 		wv.release()
 	}
@@ -1185,6 +1326,170 @@ func (w *nativeWindow) cleanupWebView() {
 	if env != nil {
 		env.release()
 	}
+}
+
+func (w *nativeWindow) trimProcessWorkingSet() {
+	now := time.Now()
+	w.mu.Lock()
+	if !ShouldTrimWorkingSet(w.lastTrimAt, now) {
+		w.mu.Unlock()
+		return
+	}
+	w.lastTrimAt = now
+	w.mu.Unlock()
+
+	if procSetProcessWorkingSet.Find() != nil {
+		return
+	}
+	hProc, _, _ := procGetCurrentProcess.Call()
+	if hProc == 0 {
+		return
+	}
+	const trimSize = ^uintptr(0)
+	procSetProcessWorkingSet.Call(hProc, trimSize, trimSize)
+}
+
+func (w *nativeWindow) suspendWebView() {
+	w.mu.Lock()
+	if w.destroying {
+		w.mu.Unlock()
+		return
+	}
+	w.wvHidden = true
+	w.recreateScheduled = false
+	alreadySuspended := w.wvState == wvStateSuspended && w.controller == nil && w.webview == nil && w.env == nil
+	if alreadySuspended {
+		w.mu.Unlock()
+		return
+	}
+	w.wvGen++
+	w.wvState = wvStateSuspended
+	ctrl := w.controller
+	wv := w.webview
+	env := w.env
+	w.controller = nil
+	w.webview = nil
+	w.env = nil
+	w.envHandler = nil
+	w.controllerHandler = nil
+	w.hasSentState = false
+	baseURL := w.baseURL
+	needInitialReady := !w.initDone
+	if needInitialReady {
+		w.initDone = true
+	}
+	w.lastDestroy = time.Now()
+	w.mu.Unlock()
+
+	if wv != nil {
+		if src, err := wv.asEdge().GetSource(); err == nil && isAllowedBridgeOrigin(src, baseURL) {
+			w.mu.Lock()
+			if w.baseURL == baseURL {
+				w.currentURL = src
+			}
+			w.mu.Unlock()
+		}
+	}
+
+	releaseWebViewCOM(wv, ctrl, env)
+	if wv != nil || ctrl != nil || env != nil {
+		w.mu.Lock()
+		w.lastDestroy = time.Now()
+		w.mu.Unlock()
+	}
+
+	w.trimProcessWorkingSet()
+
+	if needInitialReady {
+		select {
+		case w.readyCh <- nil:
+		default:
+		}
+	}
+}
+
+func (w *nativeWindow) ensureWebViewActive() {
+	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 {
+		w.mu.Unlock()
+		return
+	}
+	w.wvHidden = false
+	if w.wvState == wvStateReady && w.controller != nil {
+		w.mu.Unlock()
+		w.syncBounds()
+		w.pushWindowState(true)
+		return
+	}
+	if w.wvState == wvStateCreating {
+		w.mu.Unlock()
+		w.syncBounds()
+		return
+	}
+	if w.recreateScheduled {
+		w.mu.Unlock()
+		return
+	}
+	remaining := RemainingRebuildCooldown(w.lastDestroy, time.Now())
+	if remaining <= 0 {
+		w.mu.Unlock()
+		w.startWebViewCreation()
+		return
+	}
+	w.recreateScheduled = true
+	gen := w.wvGen
+	hwnd := w.hwnd
+	w.mu.Unlock()
+
+	w.scheduleRecreate(hwnd, gen, remaining)
+}
+
+func (w *nativeWindow) scheduleRecreate(hwnd, gen uintptr, delay time.Duration) {
+	go func() {
+		time.Sleep(delay)
+		procPostMessageW.Call(hwnd, wmAppRecreate, gen, 0)
+	}()
+}
+
+func (w *nativeWindow) handleRecreateMessage(gen uintptr) {
+	w.mu.Lock()
+	if w.destroying || w.hwnd == 0 || w.wvHidden || w.wvState != wvStateSuspended || gen != w.wvGen {
+		if gen == w.wvGen {
+			w.recreateScheduled = false
+		}
+		w.mu.Unlock()
+		return
+	}
+	remaining := RemainingRebuildCooldown(w.lastDestroy, time.Now())
+	if remaining > 0 {
+		hwnd := w.hwnd
+		w.recreateScheduled = true
+		w.mu.Unlock()
+		w.scheduleRecreate(hwnd, gen, remaining)
+		return
+	}
+	w.recreateScheduled = false
+	w.mu.Unlock()
+
+	w.startWebViewCreation()
+}
+
+func (w *nativeWindow) cleanupWebView() {
+	w.mu.Lock()
+	w.wvGen++
+	w.recreateScheduled = false
+	w.wvState = wvStateIdle
+	ctrl := w.controller
+	wv := w.webview
+	env := w.env
+	w.controller = nil
+	w.webview = nil
+	w.env = nil
+	w.envHandler = nil
+	w.controllerHandler = nil
+	w.mu.Unlock()
+
+	releaseWebViewCOM(wv, ctrl, env)
 }
 
 // osLParamPointer converts a Win32 lParam that is documented to hold a pointer
@@ -1256,6 +1561,9 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	case wmClose:
 		procShowWindow.Call(hwnd, swHide)
+		if w != nil {
+			w.suspendWebView()
+		}
 		return 0
 
 	case wmAppShow:
@@ -1266,8 +1574,13 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		procSetForegroundWindow.Call(hwnd)
 		if w != nil {
-			w.syncBounds()
-			w.pushWindowState(true)
+			w.ensureWebViewActive()
+		}
+		return 0
+
+	case wmAppRecreate:
+		if w != nil {
+			w.handleRecreateMessage(wParam)
 		}
 		return 0
 

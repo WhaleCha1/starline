@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"gopkg.in/yaml.v3"
+
 	"starline/internal/compiler"
 	"starline/internal/kernel"
 	"starline/internal/nodes"
@@ -319,10 +321,185 @@ func (s *Server) buildRuleStack(ctx context.Context) (RuleStackResponse, error) 
 				}
 			}
 		}
+		if len(globalRules) > 0 && len(active.ContentYAMLEnc) > 0 {
+			if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
+				ov = store.ProfileOverrideRecord{}
+			}
+			if _, _, dangling, aerr := s.auditGlobalRulesForProfile(ctx, active, ov, globalRules); aerr == nil && len(dangling) > 0 {
+				resp.DanglingGlobalRules = dangling
+			}
+		}
 	}
 
 	resp.ManagedModules = buildManagedModules(resp.TemplateConfig)
 	return resp, nil
+}
+
+func (s *Server) auditGlobalRulesForProfile(ctx context.Context, active store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, map[string]any, []compiler.DanglingRule, error) {
+	compiled, err := s.compileProfileWithGlobalRules(ctx, active, ov, globalRules)
+	if err != nil {
+		return compiler.CompileResult{}, nil, nil, err
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(compiled.YAML, &doc); err != nil {
+		return compiler.CompileResult{}, nil, nil, fmt.Errorf("parse compiled YAML: %w", err)
+	}
+	dangling := compiler.AuditDanglingRules(doc, globalRules)
+	return compiled, doc, dangling, nil
+}
+
+// POST /api/rules/global/repair
+func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not configured")
+		return
+	}
+	var req RepairGlobalRulesRequest
+	if err := decodeJSONBody(w, r, maxGlobalRulesBodyBytes, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	active, hasActive, err := s.findActiveProfile(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !hasActive {
+		writeError(w, http.StatusNotFound, "no active profile found; activate a profile first")
+		return
+	}
+
+	prevGlobal, err := s.store.GetGlobalRules(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if prevGlobal == nil {
+		prevGlobal = []string{}
+	}
+
+	ov, ovErr := s.store.GetProfileOverride(ctx, active.ID)
+	if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, ovErr.Error())
+		return
+	}
+
+	compiled, doc, dangling, err := s.auditGlobalRulesForProfile(ctx, active, ov, prevGlobal)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
+		return
+	}
+	if dangling == nil {
+		dangling = []compiler.DanglingRule{}
+	}
+
+	overrideTarget := strings.TrimSpace(req.TargetGroup)
+	if overrideTarget != "" && !compiler.IsValidRuleTarget(doc, overrideTarget) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("target_group %q does not exist in active profile", overrideTarget))
+		return
+	}
+
+	effectiveTarget := overrideTarget
+	if effectiveTarget == "" && len(dangling) > 0 {
+		effectiveTarget = dangling[0].SuggestedGroup
+	}
+
+	repairedRules, repairedCount := compiler.RepairDanglingRules(prevGlobal, dangling, overrideTarget)
+	if repairedRules == nil {
+		repairedRules = []string{}
+	}
+
+	if req.DryRun {
+		resp := RepairGlobalRulesResponse{
+			OK:             true,
+			RepairedCount:  repairedCount,
+			TargetGroup:    effectiveTarget,
+			GlobalRules:    repairedRules,
+			DanglingBefore: dangling,
+			Reloaded:       false,
+			Warnings:       compiled.Warnings,
+			Invariants:     compiled.Invariants,
+		}
+		if repairedCount > 0 {
+			if previewCompiled, cerr := s.compileProfileWithGlobalRules(ctx, active, ov, repairedRules); cerr == nil {
+				resp.Warnings = previewCompiled.Warnings
+				resp.Invariants = previewCompiled.Invariants
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	if repairedCount == 0 {
+		resp := RepairGlobalRulesResponse{
+			OK:             true,
+			RepairedCount:  0,
+			TargetGroup:    effectiveTarget,
+			GlobalRules:    prevGlobal,
+			DanglingBefore: dangling,
+			Reloaded:       false,
+			Warnings:       compiled.Warnings,
+			Invariants:     compiled.Invariants,
+		}
+		if stack, serr := s.buildRuleStack(ctx); serr == nil {
+			resp.Stack = &stack
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	newCompiled, err := s.compileProfileWithGlobalRules(ctx, active, ov, repairedRules)
+	if err != nil {
+		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget}, "err", started, err.Error())
+		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
+		return
+	}
+
+	saved, err := s.store.SetGlobalRules(ctx, repairedRules)
+	if err != nil {
+		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget}, "err", started, err.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	reloaded, status, applyErr := s.applyCompiledYAML(ctx, newCompiled.YAML, ".globalrepair-*.yaml")
+	if applyErr != nil {
+		_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+		errMsg := redact.Text(applyErr.Error())
+		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": false}, "err", started, errMsg)
+		writeJSON(w, status, RepairGlobalRulesResponse{
+			OK:             false,
+			RepairedCount:  0,
+			TargetGroup:    effectiveTarget,
+			GlobalRules:    prevGlobal,
+			DanglingBefore: dangling,
+			Reloaded:       false,
+			ReloadError:    errMsg,
+			Warnings:       newCompiled.Warnings,
+			Invariants:     newCompiled.Invariants,
+		})
+		return
+	}
+
+	resp := RepairGlobalRulesResponse{
+		OK:             true,
+		RepairedCount:  repairedCount,
+		TargetGroup:    effectiveTarget,
+		GlobalRules:    saved,
+		DanglingBefore: dangling,
+		Reloaded:       reloaded,
+		Warnings:       newCompiled.Warnings,
+		Invariants:     newCompiled.Invariants,
+	}
+	if stack, serr := s.buildRuleStack(ctx); serr == nil {
+		resp.Stack = &stack
+	}
+
+	s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": reloaded}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // GET /api/rules/stack

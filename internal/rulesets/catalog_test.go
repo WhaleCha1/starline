@@ -146,8 +146,23 @@ func TestModulesIntegrity(t *testing.T) {
 func TestPatchDomainsAndLookups(t *testing.T) {
 	ai := AIPatchDomains()
 	dev := DevPatchDomains()
-	if len(ai) != 24 {
-		t.Errorf("expected 24 AI patch domains, got %d", len(ai))
+	if len(ai) != 27 {
+		t.Errorf("expected 27 AI patch domains, got %d", len(ai))
+	}
+	wantAI := map[string]bool{
+		"ab.chatgpt.com":      false,
+		"ios.chat.openai.com": false,
+		"api.openai.com":      false,
+	}
+	for _, d := range ai {
+		if _, ok := wantAI[d]; ok {
+			wantAI[d] = true
+		}
+	}
+	for d, found := range wantAI {
+		if !found {
+			t.Errorf("missing expected AI patch domain %q", d)
+		}
 	}
 	if len(dev) != 7 {
 		t.Errorf("expected 7 Dev patch domains, got %d", len(dev))

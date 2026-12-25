@@ -283,6 +283,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/rules", s.handleRules)
 	s.mux.HandleFunc("GET /api/rules/stack", s.handleGetRuleStack)
 	s.mux.HandleFunc("PUT /api/rules/global", s.handlePutGlobalRules)
+	s.mux.HandleFunc("POST /api/rules/global/repair", s.handleRepairGlobalRules)
 	s.mux.HandleFunc("PUT /api/rules/template", s.handlePutRuleTemplate)
 	s.mux.HandleFunc("GET /api/rules/match", s.handleRulesMatch)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogs)

@@ -573,14 +573,33 @@ type RuleTemplateConfig struct {
 }
 
 type RuleStackResponse struct {
-	ActiveProfileID     string              `json:"active_profile_id"`
-	ActiveProfileName   string              `json:"active_profile_name"`
-	RuleTemplate        string              `json:"rule_template"`
-	TemplateConfig      RuleTemplateConfig  `json:"template_config"`
-	ProfileShape        *nodes.ProfileShape `json:"profile_shape,omitempty"`
-	GlobalRules         []string            `json:"global_rules"`
-	ProfilePrependRules []string            `json:"profile_prepend_rules"`
-	ManagedModules      []ManagedModuleInfo `json:"managed_modules"`
+	ActiveProfileID     string                  `json:"active_profile_id"`
+	ActiveProfileName   string                  `json:"active_profile_name"`
+	RuleTemplate        string                  `json:"rule_template"`
+	TemplateConfig      RuleTemplateConfig      `json:"template_config"`
+	ProfileShape        *nodes.ProfileShape     `json:"profile_shape,omitempty"`
+	GlobalRules         []string                `json:"global_rules"`
+	ProfilePrependRules []string                `json:"profile_prepend_rules"`
+	ManagedModules      []ManagedModuleInfo     `json:"managed_modules"`
+	DanglingGlobalRules []compiler.DanglingRule `json:"dangling_global_rules,omitempty"`
+}
+
+type RepairGlobalRulesRequest struct {
+	TargetGroup string `json:"target_group,omitempty"`
+	DryRun      bool   `json:"dry_run,omitempty"`
+}
+
+type RepairGlobalRulesResponse struct {
+	OK             bool                    `json:"ok"`
+	RepairedCount  int                     `json:"repaired_count"`
+	TargetGroup    string                  `json:"target_group"`
+	GlobalRules    []string                `json:"global_rules"`
+	DanglingBefore []compiler.DanglingRule `json:"dangling_before"`
+	Stack          *RuleStackResponse      `json:"stack,omitempty"`
+	Reloaded       bool                    `json:"reloaded"`
+	ReloadError    string                  `json:"reload_error,omitempty"`
+	Warnings       []string                `json:"warnings,omitempty"`
+	Invariants     *cfgcheck.CheckResult   `json:"invariants,omitempty"`
 }
 
 type UpdateGlobalRulesRequest struct {

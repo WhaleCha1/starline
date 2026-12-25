@@ -3,7 +3,9 @@
 package winapp
 
 import (
+	"os"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -141,5 +143,74 @@ func TestNCCalcSizeAndMinMaxInfo(t *testing.T) {
 	}
 	if mmi.PtMinTrackSize.X < windowMinWidth || mmi.PtMinTrackSize.Y < windowMinHeight {
 		t.Errorf("unexpected min track size: %+v", mmi.PtMinTrackSize)
+	}
+}
+
+func TestEnsureWebView2BrowserArgsEnv(t *testing.T) {
+	t.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
+	ensureWebView2BrowserArgsEnv()
+	if got := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); got != DefaultWebView2BrowserArgs {
+		t.Errorf("env after default = %q, want %q", got, DefaultWebView2BrowserArgs)
+	}
+
+	const custom = "--disable-gpu"
+	t.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", custom)
+	ensureWebView2BrowserArgsEnv()
+	if got := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); got != custom {
+		t.Errorf("env after custom override = %q, want %q", got, custom)
+	}
+}
+
+func TestSuspendIdempotentAndStaleRecreate(t *testing.T) {
+	w := &nativeWindow{
+		hwnd:    0x1234,
+		baseURL: "http://127.0.0.1:9099",
+		wvState: wvStateCreating,
+		wvGen:   1,
+		readyCh: make(chan error, 1),
+	}
+
+	// Suspend before initial ready must unblock readyCh and advance generation.
+	w.suspendWebView()
+	select {
+	case err := <-w.readyCh:
+		if err != nil {
+			t.Fatalf("readyCh err = %v, want nil", err)
+		}
+	default:
+		t.Fatalf("expected readyCh to be signaled on early suspend")
+	}
+
+	genAfterFirst := w.wvGen
+	lastDestroyFirst := w.lastDestroy
+	if w.wvState != wvStateSuspended || !w.wvHidden {
+		t.Fatalf("unexpected state after suspend: state=%d hidden=%v", w.wvState, w.wvHidden)
+	}
+	if genAfterFirst != 2 {
+		t.Fatalf("wvGen = %d, want 2", genAfterFirst)
+	}
+
+	// Second suspend must be a no-op (no double bump or lastDestroy overwrite).
+	time.Sleep(5 * time.Millisecond)
+	w.suspendWebView()
+	if w.wvGen != genAfterFirst {
+		t.Errorf("idempotent suspend bumped wvGen: got %d, want %d", w.wvGen, genAfterFirst)
+	}
+	if !w.lastDestroy.Equal(lastDestroyFirst) {
+		t.Errorf("idempotent suspend changed lastDestroy: got %v, want %v", w.lastDestroy, lastDestroyFirst)
+	}
+
+	// Stale recreate message while hidden or with old generation must be ignored.
+	w.recreateScheduled = true
+	w.handleRecreateMessage(genAfterFirst - 1)
+	if !w.recreateScheduled {
+		t.Errorf("stale generation cleared recreateScheduled")
+	}
+	w.handleRecreateMessage(genAfterFirst)
+	if w.recreateScheduled {
+		t.Errorf("current generation while hidden should clear recreateScheduled")
+	}
+	if w.wvState != wvStateSuspended {
+		t.Errorf("expected wvStateSuspended, got %d", w.wvState)
 	}
 }

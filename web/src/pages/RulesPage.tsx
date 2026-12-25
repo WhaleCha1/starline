@@ -33,6 +33,7 @@ import { api } from '../api';
 import { useI18n, type TranslationKey } from '../i18n';
 import type {
   ActiveConnection,
+  DanglingRule,
   ManagedModuleInfo,
   ProxyGroup,
   RuleDiff,
@@ -308,6 +309,7 @@ export function RulesPage({
   const [newRuleTarget, setNewRuleTarget] = useState('');
   const [newRuleAction, setNewRuleAction] = useState('DIRECT');
   const [globalSaving, setGlobalSaving] = useState(false);
+  const [repairingGlobal, setRepairingGlobal] = useState(false);
 
   // Managed template draft state
   const [draftTemplate, setDraftTemplate] = useState<'preserve' | 'starline_standard'>('preserve');
@@ -409,6 +411,36 @@ export function RulesPage({
     return map;
   }, [stack?.managed_modules]);
 
+  const danglingGlobalRules = useMemo<DanglingRule[]>(
+    () => stack?.dangling_global_rules ?? [],
+    [stack?.dangling_global_rules],
+  );
+
+  const danglingRuleMap = useMemo(() => {
+    const map = new Map<number, DanglingRule>();
+    for (const item of danglingGlobalRules) {
+      map.set(item.index, item);
+    }
+    return map;
+  }, [danglingGlobalRules]);
+
+  const missingGroupsSummary = useMemo(() => {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const item of danglingGlobalRules) {
+      const target = item.missing_target?.trim();
+      if (!target || seen.has(target)) continue;
+      seen.add(target);
+      unique.push(target);
+    }
+    const shown = unique.slice(0, 3);
+    const sep = locale === 'en-US' ? ', ' : '、';
+    if (unique.length > 3) {
+      return `${shown.join(sep)} ${t('rules.global.danglingMore', { count: unique.length - 3 })}`;
+    }
+    return shown.join(sep);
+  }, [danglingGlobalRules, locale, t]);
+
   const templateDirty = useMemo(() => {
     if (!stack) return false;
     const baseCfg: RuleTemplateConfig = {
@@ -479,6 +511,50 @@ export function RulesPage({
     const next = (stack.global_rules ?? []).filter((_, idx) => idx !== index);
     void saveGlobalRules(next);
   };
+
+  const handleRepairGlobalRules = useCallback(async () => {
+    setRepairingGlobal(true);
+    try {
+      const res = await api.repairGlobalRules({});
+      if (res.stack) {
+        setStack(res.stack);
+        syncDraftFromStack(res.stack);
+      } else {
+        void loadStack();
+      }
+      if (res.repaired_count <= 0) {
+        toast.info(t('rules.global.repairedNone'), { duration: 4000 });
+      } else if (res.reload_error) {
+        toast.warning(
+          t('rules.global.repairedNoReload', {
+            count: res.repaired_count,
+            target: res.target_group,
+            error: res.reload_error,
+          }),
+          { duration: 6000 },
+        );
+      } else {
+        toast.success(
+          t('rules.global.repaired', {
+            count: res.repaired_count,
+            target: res.target_group,
+          }),
+          { duration: 4500 },
+        );
+      }
+      void loadRules();
+      onRefresh?.();
+    } catch (err) {
+      toast.error(
+        t('rules.global.repairFailed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        { duration: 6000 },
+      );
+    } finally {
+      setRepairingGlobal(false);
+    }
+  }, [loadRules, loadStack, onRefresh, syncDraftFromStack, t]);
 
   const saveRuleTemplate = useCallback(
     async (nextTemplate: 'preserve' | 'starline_standard', nextConfig: RuleTemplateConfig) => {
@@ -850,6 +926,28 @@ export function RulesPage({
               }
             />
 
+            {danglingGlobalRules.length > 0 && (
+              <StatusBanner
+                tone="warn"
+                icon={<AlertTriangle className="h-5 w-5" />}
+                title={t('rules.global.danglingTitle', { count: danglingGlobalRules.length })}
+                summary={t('rules.global.danglingSummary', {
+                  groups: missingGroupsSummary || '—',
+                })}
+                actions={
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    loading={repairingGlobal}
+                    disabled={globalSaving}
+                    onClick={() => void handleRepairGlobalRules()}
+                  >
+                    {t('rules.global.danglingRepair')}
+                  </Button>
+                }
+              />
+            )}
+
             {/* Inline Quick-Add Bar */}
             <form
               onSubmit={(e) => {
@@ -886,7 +984,7 @@ export function RulesPage({
                 variant="primary"
                 size="sm"
                 loading={globalSaving}
-                disabled={!stack || !newRuleTarget.trim()}
+                disabled={!stack || repairingGlobal || !newRuleTarget.trim()}
               >
                 <Plus className="h-3.5 w-3.5" />
                 {t('rules.global.addBtn')}
@@ -909,10 +1007,14 @@ export function RulesPage({
                 {(stack?.global_rules ?? []).map((rawRule, idx) => {
                   const parsed = parseRuleLine(rawRule);
                   const total = stack?.global_rules?.length ?? 0;
+                  const dangling = danglingRuleMap.get(idx);
                   return (
                     <li
                       key={`${rawRule}-${idx}`}
-                      className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs hover:bg-hover/35 transition-colors"
+                      className={cn(
+                        'flex flex-wrap items-center gap-2 px-3 py-2 text-xs hover:bg-hover/35 transition-colors',
+                        dangling && 'bg-warn-soft/20',
+                      )}
                     >
                       <span className="w-6 shrink-0 font-mono text-micro text-text-faint tabular-nums">
                         {idx + 1}
@@ -926,8 +1028,21 @@ export function RulesPage({
                       {parsed.extra && (
                         <span className="font-mono text-micro text-text-3">{parsed.extra}</span>
                       )}
+                      {dangling && (
+                        <Badge
+                          tone="warn"
+                          size="xs"
+                          title={t('rules.global.danglingBadgeTitle', {
+                            missing: dangling.missing_target,
+                            suggested: dangling.suggested_group,
+                          })}
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          {t('rules.global.danglingBadge')}
+                        </Badge>
+                      )}
                       {parsed.action && (
-                        <Badge tone={actionBadgeTone(parsed.action)} size="xs" mono>
+                        <Badge tone={dangling ? 'warn' : actionBadgeTone(parsed.action)} size="xs" mono>
                           {parsed.action}
                         </Badge>
                       )}
@@ -935,7 +1050,7 @@ export function RulesPage({
                         <Button
                           variant="ghost"
                           size="xs"
-                          disabled={globalSaving || idx === 0}
+                          disabled={globalSaving || repairingGlobal || idx === 0}
                           onClick={() => handleMoveGlobalRule(idx, -1)}
                           aria-label={t('rules.global.moveUp')}
                           title={t('rules.global.moveUp')}
@@ -946,7 +1061,7 @@ export function RulesPage({
                         <Button
                           variant="ghost"
                           size="xs"
-                          disabled={globalSaving || idx === total - 1}
+                          disabled={globalSaving || repairingGlobal || idx === total - 1}
                           onClick={() => handleMoveGlobalRule(idx, 1)}
                           aria-label={t('rules.global.moveDown')}
                           title={t('rules.global.moveDown')}
@@ -957,7 +1072,7 @@ export function RulesPage({
                         <Button
                           variant="ghost"
                           size="xs"
-                          disabled={globalSaving}
+                          disabled={globalSaving || repairingGlobal}
                           onClick={() => handleRemoveGlobalRule(idx)}
                           aria-label={t('rules.global.remove')}
                           title={t('rules.global.remove')}

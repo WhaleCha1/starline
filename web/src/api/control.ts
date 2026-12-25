@@ -3,6 +3,8 @@ import type {
   CloseConnectionsResponse,
   DelayTestRequest,
   DelayTestResponse,
+  RepairGlobalRulesRequest,
+  RepairGlobalRulesResponse,
   RoutingResponse,
   RuleMatchResult,
   RuleStackResponse,
@@ -79,6 +81,11 @@ export const controlApi = {
     fetchJson<UpdateGlobalRulesResponse>('/api/rules/global', {
       method: 'PUT',
       body: JSON.stringify(body),
+    }),
+  repairGlobalRules: (body?: RepairGlobalRulesRequest) =>
+    fetchJson<RepairGlobalRulesResponse>('/api/rules/global/repair', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
     }),
   updateRuleTemplate: (body: UpdateRuleTemplateRequest) =>
     fetchJson<UpdateRuleTemplateResponse>('/api/rules/template', {

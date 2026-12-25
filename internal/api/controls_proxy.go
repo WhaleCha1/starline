@@ -16,9 +16,177 @@ import (
 )
 
 const (
-	maxDelayConcurrency = 8
-	defaultDelayPreset  = "gstatic_204"
+	maxDelayConcurrency     = 8
+	defaultDelayPreset      = "gstatic_204"
+	maxFrozenConns          = 256
+	teardownMaxWorkers      = 8
+	teardownSnapshotTimeout = 1200 * time.Millisecond
+	teardownCloseTimeout    = 650 * time.Millisecond
+	teardownPassTimeout     = 1500 * time.Millisecond
+	teardownFollowUpDelay   = 80 * time.Millisecond
 )
+
+type frozenConnEvidence struct {
+	ID      string
+	Start   string
+	Host    string
+	DstIP   string
+	DstPort string
+}
+
+func matchesFrozenEvidence(ev frozenConnEvidence, live mihomo.Connection) bool {
+	return ev.ID != "" &&
+		ev.ID == live.ID &&
+		ev.Start == live.Start &&
+		ev.Host == live.Metadata.Host &&
+		ev.DstIP == live.Metadata.DestinationIP &&
+		ev.DstPort == live.Metadata.DestinationPort
+}
+
+func (s *Server) freezeAffectedConnections(ctx context.Context, mc *mihomo.Client, group, previous string) map[string]frozenConnEvidence {
+	if group == "" {
+		return nil
+	}
+	snapCtx, cancel := context.WithTimeout(ctx, teardownSnapshotTimeout)
+	defer cancel()
+
+	snap, err := mc.Connections(snapCtx)
+	if err != nil {
+		if s.logs != nil {
+			s.logs.Warn("proxy", "freeze connections before switch failed: "+redact.Text(err.Error()))
+		}
+		return nil
+	}
+	if len(snap.Connections) == 0 {
+		return nil
+	}
+
+	// Only match connections whose chain traverses `group`. Even when `previous`
+	// is non-empty, `previous` alone is never sufficient so unrelated groups
+	// sharing the same relay or exit node are never torn down.
+	_ = previous
+	frozen := make(map[string]frozenConnEvidence)
+	for _, c := range snap.Connections {
+		if len(frozen) >= maxFrozenConns {
+			break
+		}
+		if c.ID == "" || !chainContains(c.Chains, group) {
+			continue
+		}
+		frozen[c.ID] = frozenConnEvidence{
+			ID:      c.ID,
+			Start:   c.Start,
+			Host:    c.Metadata.Host,
+			DstIP:   c.Metadata.DestinationIP,
+			DstPort: c.Metadata.DestinationPort,
+		}
+	}
+	return frozen
+}
+
+func (s *Server) teardownFrozenConnections(ctx context.Context, mc *mihomo.Client, frozen map[string]frozenConnEvidence) int {
+	if len(frozen) == 0 {
+		return 0
+	}
+
+	overallCtx, overallCancel := context.WithTimeout(ctx, teardownPassTimeout)
+	defer overallCancel()
+
+	pending := make(map[string]frozenConnEvidence, len(frozen))
+	for id, ev := range frozen {
+		pending[id] = ev
+	}
+
+	closedTotal := 0
+	runPass := func() int {
+		snapCtx, snapCancel := context.WithTimeout(overallCtx, teardownSnapshotTimeout)
+		snap, err := mc.Connections(snapCtx)
+		snapCancel()
+		if err != nil {
+			if s.logs != nil {
+				s.logs.Warn("proxy", "verify connections after switch failed: "+redact.Text(err.Error()))
+			}
+			return 0
+		}
+
+		toClose := make([]string, 0)
+		liveMatched := make(map[string]frozenConnEvidence)
+		for _, live := range snap.Connections {
+			ev, ok := pending[live.ID]
+			if !ok {
+				continue
+			}
+			if !matchesFrozenEvidence(ev, live) {
+				continue
+			}
+			toClose = append(toClose, live.ID)
+			liveMatched[live.ID] = ev
+		}
+		if len(toClose) == 0 {
+			return 0
+		}
+
+		workers := teardownMaxWorkers
+		if len(toClose) < workers {
+			workers = len(toClose)
+		}
+		jobs := make(chan string, len(toClose))
+		for _, id := range toClose {
+			jobs <- id
+		}
+		close(jobs)
+
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		succeeded := make(map[string]struct{}, len(toClose))
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for id := range jobs {
+					if overallCtx.Err() != nil {
+						return
+					}
+					cctx, cancel := context.WithTimeout(overallCtx, teardownCloseTimeout)
+					err := mc.CloseConnection(cctx, id)
+					cancel()
+					if err == nil {
+						mu.Lock()
+						succeeded[id] = struct{}{}
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		nextPending := make(map[string]frozenConnEvidence, len(liveMatched)-len(succeeded))
+		for id, ev := range liveMatched {
+			if _, ok := succeeded[id]; ok {
+				closedTotal++
+				continue
+			}
+			nextPending[id] = ev
+		}
+		pending = nextPending
+		return len(pending)
+	}
+
+	retries := runPass()
+	if retries == 0 || overallCtx.Err() != nil {
+		return closedTotal
+	}
+
+	// Single quick follow-up check for stragglers that failed to close on pass 1.
+	timer := time.NewTimer(teardownFollowUpDelay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		runPass()
+	case <-overallCtx.Done():
+	}
+	return closedTotal
+}
 
 // Preset whitelist for latency tests — arbitrary URLs are strictly forbidden (SSRF defense).
 var delayPresetURLs = map[string]string{
@@ -276,6 +444,11 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 		previous = info.Now
 	}
 
+	var frozen map[string]frozenConnEvidence
+	if req.CloseConns {
+		frozen = s.freezeAffectedConnections(ctx, mc, group, previous)
+	}
+
 	if err := mc.SwitchProxy(ctx, group, target); err != nil {
 		s.writeAudit(ctx, r, "proxy.switch", group, map[string]string{"now": previous}, map[string]string{"target": target}, "err", started, err.Error())
 		writeError(w, http.StatusBadGateway, redact.Text(err.Error()))
@@ -311,18 +484,8 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	closedConns := 0
-	if req.CloseConns && s.tracker != nil {
-		active := s.tracker.Active(time.Now().UTC())
-		for _, c := range active {
-			for _, hop := range c.Chain {
-				if hop == group {
-					if err := mc.CloseConnection(ctx, c.ID); err == nil {
-						closedConns++
-					}
-					break
-				}
-			}
-		}
+	if req.CloseConns {
+		closedConns = s.teardownFrozenConnections(ctx, mc, frozen)
 	}
 
 	storeSelected := false

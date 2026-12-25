@@ -182,6 +182,20 @@ dns:
 	if rules[len(rules)-1] != "MATCH,"+rulesets.GroupFallback {
 		t.Fatalf("last rule want MATCH,%s, got %q", rulesets.GroupFallback, rules[len(rules)-1])
 	}
+	// New OpenAI/ChatGPT patch domains must be emitted under starline_standard (ai module).
+	for _, d := range []string{"ab.chatgpt.com", "ios.chat.openai.com", "api.openai.com"} {
+		want := "DOMAIN-SUFFIX," + d + "," + rulesets.GroupAI
+		found := false
+		for _, r := range rules {
+			if r == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("starline_standard missing AI patch rule %q", want)
+		}
+	}
 }
 
 func TestCompileStarlineStandardAllHKAndDisabledModules(t *testing.T) {

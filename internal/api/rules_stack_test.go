@@ -239,6 +239,145 @@ func TestRuleStackEndpointsTemplateGlobalAndRollback(t *testing.T) {
 	}
 }
 
+func TestDanglingGlobalRulesAuditAndRepairEndpoint(t *testing.T) {
+	_, ts, fk, _, token := newP2ATestEnv(t)
+
+	resp, raw := doAuthJSON(t, ts, token, http.MethodPost, "/api/profiles", map[string]any{
+		"name":         "Repair Test",
+		"kind":         "local",
+		"content_yaml": rawNodesYAML,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", resp.StatusCode, raw)
+	}
+	var prof ProfileDTO
+	_ = json.Unmarshal(raw, &prof)
+
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPost, "/api/profiles/"+prof.ID+"/activate", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("activate profile: %d %s", resp.StatusCode, raw)
+	}
+
+	// Enable starline_standard so managed group rulesets.GroupAI exists and is NOT flagged as dangling.
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPut, "/api/rules/template", map[string]any{
+		"rule_template": compiler.RuleTemplateStarlineStandard,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT template: %d %s", resp.StatusCode, raw)
+	}
+
+	initialRules := []string{
+		"DOMAIN-SUFFIX,ai.example," + rulesets.GroupAI,
+		"DOMAIN-SUFFIX,old-a.example,OldRemovedGroup",
+		"IP-CIDR,203.0.113.0/24,OldRemovedGroup,no-resolve",
+		"DOMAIN-SUFFIX,ok.example,DIRECT",
+	}
+	fk.state = kernel.StateRunning
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPut, "/api/rules/global", map[string]any{
+		"rules": initialRules,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT global: %d %s", resp.StatusCode, raw)
+	}
+
+	// GET /api/rules/stack reports the 2 dangling rules, NOT the managed GroupAI rule.
+	resp, raw = doAuthJSON(t, ts, token, http.MethodGet, "/api/rules/stack", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/rules/stack: %d %s", resp.StatusCode, raw)
+	}
+	var stack RuleStackResponse
+	if err := json.Unmarshal(raw, &stack); err != nil {
+		t.Fatalf("decode stack: %v", err)
+	}
+	if len(stack.DanglingGlobalRules) != 2 {
+		t.Fatalf("expected 2 dangling global rules, got %+v", stack.DanglingGlobalRules)
+	}
+	if stack.DanglingGlobalRules[0].SuggestedGroup != rulesets.GroupFallback {
+		t.Fatalf("expected suggested group %q, got %q", rulesets.GroupFallback, stack.DanglingGlobalRules[0].SuggestedGroup)
+	}
+
+	// Invalid target_group rejected with 400.
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPost, "/api/rules/global/repair", map[string]any{
+		"target_group": "DoesNotExistGroup",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid target_group: want 400, got %d (%s)", resp.StatusCode, raw)
+	}
+
+	// Dry run previews repair without persisting or reloading.
+	reloadsBefore := fk.reloadedCount
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPost, "/api/rules/global/repair", map[string]any{
+		"dry_run": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dry run repair: %d %s", resp.StatusCode, raw)
+	}
+	var dryResp RepairGlobalRulesResponse
+	if err := json.Unmarshal(raw, &dryResp); err != nil {
+		t.Fatalf("decode dryResp: %v", err)
+	}
+	if !dryResp.OK || dryResp.RepairedCount != 2 || dryResp.Reloaded || len(dryResp.DanglingBefore) != 2 || dryResp.TargetGroup != rulesets.GroupFallback {
+		t.Fatalf("unexpected dry run response: %+v", dryResp)
+	}
+	if fk.reloadedCount != reloadsBefore {
+		t.Fatalf("dry run must not reload kernel")
+	}
+	if dryResp.GlobalRules[2] != "IP-CIDR,203.0.113.0/24,"+rulesets.GroupFallback+",no-resolve" {
+		t.Fatalf("dry run did not preserve no-resolve flag: %q", dryResp.GlobalRules[2])
+	}
+
+	// Verify DB still has dangling rules after dry_run.
+	resp, raw = doAuthJSON(t, ts, token, http.MethodGet, "/api/rules/stack", nil)
+	_ = json.Unmarshal(raw, &stack)
+	if len(stack.DanglingGlobalRules) != 2 {
+		t.Fatalf("dry run mutated stored global rules: %+v", stack.DanglingGlobalRules)
+	}
+
+	// Reload failure rolls back DB.
+	fk.reloadErr = errors.New("repair reload boom")
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPost, "/api/rules/global/repair", map[string]any{
+		"target_group": rulesets.GroupProxy,
+	})
+	fk.reloadErr = nil
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("repair reload fail: want 422, got %d (%s)", resp.StatusCode, raw)
+	}
+	resp, raw = doAuthJSON(t, ts, token, http.MethodGet, "/api/rules/stack", nil)
+	_ = json.Unmarshal(raw, &stack)
+	if len(stack.DanglingGlobalRules) != 2 {
+		t.Fatalf("reload failure did not roll back global rules: %+v", stack.DanglingGlobalRules)
+	}
+
+	// Successful repair with explicit target_group persists, reloads, and clears dangling list.
+	resp, raw = doAuthJSON(t, ts, token, http.MethodPost, "/api/rules/global/repair", map[string]any{
+		"target_group": rulesets.GroupProxy,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repair: %d %s", resp.StatusCode, raw)
+	}
+	var repResp RepairGlobalRulesResponse
+	if err := json.Unmarshal(raw, &repResp); err != nil {
+		t.Fatalf("decode repResp: %v", err)
+	}
+	if !repResp.OK || repResp.RepairedCount != 2 || !repResp.Reloaded || repResp.TargetGroup != rulesets.GroupProxy {
+		t.Fatalf("unexpected repair response: %+v", repResp)
+	}
+	if repResp.Stack == nil || len(repResp.Stack.DanglingGlobalRules) != 0 {
+		t.Fatalf("expected 0 dangling rules after repair, got %+v", repResp.Stack)
+	}
+	wantRepaired := []string{
+		"DOMAIN-SUFFIX,ai.example," + rulesets.GroupAI,
+		"DOMAIN-SUFFIX,old-a.example," + rulesets.GroupProxy,
+		"IP-CIDR,203.0.113.0/24," + rulesets.GroupProxy + ",no-resolve",
+		"DOMAIN-SUFFIX,ok.example,DIRECT",
+	}
+	for i, w := range wantRepaired {
+		if repResp.GlobalRules[i] != w {
+			t.Errorf("repaired global rule[%d] = %q, want %q", i, repResp.GlobalRules[i], w)
+		}
+	}
+}
+
 func TestHandleRulesSourceLayerClassification(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "layers.db"))
 	if err != nil {

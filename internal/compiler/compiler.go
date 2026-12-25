@@ -219,6 +219,11 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	guardWarns := applySafetyGuardrails(doc, preset, opts)
 	warnings = append(warnings, guardWarns...)
 
+	// Audit global prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
+	for _, d := range AuditDanglingRules(doc, opts.GlobalPrependRules) {
+		warnings = append(warnings, fmt.Sprintf("global rule #%d references missing target %q (suggested: %s): %s", d.Index+1, d.MissingTarget, d.SuggestedGroup, d.Rule))
+	}
+
 	// Encode final YAML
 	outBytes, err := yaml.Marshal(doc)
 	if err != nil {
