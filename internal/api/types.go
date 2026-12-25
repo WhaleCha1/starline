@@ -567,6 +567,24 @@ type RefreshRuleProviderResponse struct {
 	Name string `json:"name"`
 }
 
+type ProxyProviderInfo struct {
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	VehicleType string `json:"vehicle_type,omitempty"`
+	ProxyCount  int    `json:"proxy_count"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	TestURL     string `json:"test_url,omitempty"`
+}
+
+type ProxyProvidersResponse struct {
+	Providers []ProxyProviderInfo `json:"providers"`
+}
+
+type RefreshProxyProviderResponse struct {
+	OK   bool   `json:"ok"`
+	Name string `json:"name"`
+}
+
 type FlushCacheRequest struct {
 	Target string `json:"target"` // "dns" | "fakeip" | "all" (default)
 }
@@ -882,6 +900,24 @@ type ProfileOverrideDTO struct {
 	Patch      compiler.TypedPatch `json:"patch"`
 	CustomYAML string              `json:"custom_yaml"`
 	UpdatedAt  string              `json:"updated_at,omitempty"`
+	ETag       string              `json:"etag,omitempty"`
+}
+
+type CompilePreviewRequest struct {
+	Preset     *string `json:"preset,omitempty"`
+	PatchJSON  *string `json:"patch_json,omitempty"`
+	CustomYAML *string `json:"custom_yaml,omitempty"`
+}
+
+type CompilePreviewResponse struct {
+	Warnings        []string              `json:"warnings"`
+	Invariants      *cfgcheck.CheckResult `json:"invariants,omitempty"`
+	FilteredCount   int                   `json:"filtered_count"`
+	RuleCount       int                   `json:"rule_count"`
+	ProxyGroupCount int                   `json:"proxy_group_count"`
+	DNSEnabled      bool                  `json:"dns_enabled"`
+	SnifferEnabled  bool                  `json:"sniffer_enabled"`
+	RulesPreview    []string              `json:"rules_preview"`
 }
 
 type UpdateProfileOverrideRequest struct {

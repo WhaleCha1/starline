@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"starline/internal/sysproxy"
 )
 
@@ -76,6 +78,18 @@ type detectCache struct {
 	status    Status
 	expiresAt time.Time
 	valid     bool
+	sf        singleflight.Group
+}
+
+func (k detectCacheKey) flightKey() string {
+	return fmt.Sprintf("%d|%d|%d|%d|%d:%s|%d:%s",
+		k.defaultPort,
+		k.ownPID,
+		k.managedPID,
+		k.maxPortProbe,
+		len(k.expectedProxyServer), k.expectedProxyServer,
+		len(k.ownAdapters), k.ownAdapters,
+	)
 }
 
 var defaultDetectCache detectCache
@@ -178,14 +192,23 @@ func detectWithCache(opts DetectOptions, cache *detectCache, ttl time.Duration, 
 		maxProbe = defaultMaxPortProbe
 	}
 
+	if cache == nil {
+		return detectUncached(opts)
+	}
 	ts := now()
 	key := makeDetectCacheKey(opts, defaultPort, ownPID, maxProbe)
 	if cached, ok := cache.get(key, ts); ok {
 		return cached
 	}
-	st := detectUncached(opts)
-	cache.set(key, st, ttl, ts)
-	return cloneStatus(st)
+	v, _, _ := cache.sf.Do(key.flightKey(), func() (any, error) {
+		if cached, ok := cache.get(key, now()); ok {
+			return cached, nil
+		}
+		st := detectUncached(opts)
+		cache.set(key, st, ttl, now())
+		return st, nil
+	})
+	return cloneStatus(v.(Status))
 }
 
 func detectUncached(opts DetectOptions) Status {

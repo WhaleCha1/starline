@@ -132,6 +132,17 @@ function StatusBadge({ status }: { status: ProbeRecord['status'] }) {
   }
 }
 
+const WATERFALL_PHASE_KEYS: ReadonlyArray<Exclude<PhaseMeta['key'], 'silent'>> = [
+  'tcp',
+  'connect',
+  'tls',
+  'resp',
+];
+
+function isMeasuredMs(v: number | null | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
 function ProbePhaseBar({
   phases,
   proxyDisplay,
@@ -141,79 +152,229 @@ function ProbePhaseBar({
 }) {
   if (!phases) return null;
 
-  const resolveValue = (key: PhaseMeta['key']): { value: string; measured: boolean } => {
-    switch (key) {
-      case 'tcp':
-        return {
-          value: formatMsOrMissing(phases.tcp_dial_ms),
-          measured: phases.tcp_dial_ms !== null && phases.tcp_dial_ms !== undefined,
-        };
-      case 'connect':
-        return {
-          value: formatMsOrMissing(phases.connect_ms),
-          measured: phases.connect_ms !== null && phases.connect_ms !== undefined,
-        };
-      case 'tls':
-        return {
-          value: formatMsOrMissing(phases.tls_ms),
-          measured: phases.tls_ms !== null && phases.tls_ms !== undefined,
-        };
-      case 'resp':
-        return {
-          value: formatMsOrMissing(phases.first_resp_ms),
-          measured: phases.first_resp_ms !== null && phases.first_resp_ms !== undefined,
-        };
-      case 'silent':
-      default: {
-        const measured =
-          phases.silent_elapsed_s !== null && phases.silent_elapsed_s !== undefined;
-        return {
-          value:
-            measured &&
-            phases.silent_target_s !== null &&
-            phases.silent_target_s !== undefined
-              ? `${formatSeconds(phases.silent_elapsed_s)}/${phases.silent_target_s}s`
-              : '未采集',
-          measured,
-        };
-      }
-    }
+  const rawByKey: Record<Exclude<PhaseMeta['key'], 'silent'>, number | null | undefined> = {
+    tcp: phases.tcp_dial_ms,
+    connect: phases.connect_ms,
+    tls: phases.tls_ms,
+    resp: phases.first_resp_ms,
   };
 
+  let totalMs = 0;
+  let measuredCount = 0;
+  let bottleneckKey: Exclude<PhaseMeta['key'], 'silent'> | null = null;
+  let maxMs = 0;
+
+  for (const key of WATERFALL_PHASE_KEYS) {
+    const val = rawByKey[key];
+    if (isMeasuredMs(val)) {
+      totalMs += val;
+      measuredCount += 1;
+      if (val > maxMs) {
+        maxMs = val;
+        bottleneckKey = key;
+      }
+    }
+  }
+
+  const showBottleneck = measuredCount >= 2 && maxMs > 0;
+  let cumulativeMs = 0;
+
+  const rows = WATERFALL_PHASE_KEYS.map((key) => {
+    const meta = PHASE_METAS.find((m) => m.key === key)!;
+    const raw = rawByKey[key];
+    const measured = isMeasuredMs(raw);
+    const startMs = cumulativeMs;
+    if (measured) cumulativeMs += raw;
+
+    const leftPct = measured && totalMs > 0 ? (startMs / totalMs) * 100 : 0;
+    const widthPct = measured && totalMs > 0 ? (raw / totalMs) * 100 : 0;
+    const sharePct = measured && totalMs > 0 ? Math.round((raw / totalMs) * 100) : 0;
+
+    return {
+      meta,
+      raw,
+      measured,
+      leftPct,
+      widthPct,
+      sharePct,
+      isBottleneck: showBottleneck && key === bottleneckKey,
+    };
+  });
+
+  const silentMeasured =
+    typeof phases.silent_elapsed_s === 'number' &&
+    Number.isFinite(phases.silent_elapsed_s) &&
+    phases.silent_elapsed_s >= 0;
+  const silentTarget =
+    typeof phases.silent_target_s === 'number' &&
+    Number.isFinite(phases.silent_target_s) &&
+    phases.silent_target_s > 0
+      ? phases.silent_target_s
+      : null;
+  const silentPct =
+    silentMeasured && silentTarget
+      ? Math.min(100, (phases.silent_elapsed_s! / silentTarget) * 100)
+      : 0;
+  const silentMeta = PHASE_METAS.find((m) => m.key === 'silent')!;
+
   return (
-    <div className="mt-2 space-y-1.5 rounded-md bg-canvas/70 px-2.5 py-2">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro font-mono">
-        {PHASE_METAS.map((meta) => {
-          const { value, measured } = resolveValue(meta.key);
-          return (
-            <Tooltip.Root key={meta.key} delayDuration={120}>
-              <Tooltip.Trigger asChild>
-                <span className="inline-flex items-center gap-1 cursor-help">
+    <div className="mt-2 space-y-2 rounded-md border border-line-subtle bg-canvas/70 px-2.5 py-2">
+      {/* Header with total scale readout */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-micro">
+        <span className="text-text-3 cjk-label">分阶段耗时瀑布图</span>
+        <span className="font-mono tabular-nums text-text-2">
+          总计{' '}
+          <span className={measuredCount > 0 ? 'font-medium text-text' : 'text-text-faint'}>
+            {measuredCount > 0 ? formatMsOrMissing(totalMs) : '未采集'}
+          </span>
+        </span>
+      </div>
+
+      {/* Shared-scale horizontal waterfall rows */}
+      <div className="space-y-1.5">
+        {rows.map(({ meta, raw, measured, leftPct, widthPct, sharePct, isBottleneck }) => (
+          <Tooltip.Root key={meta.key} delayDuration={120}>
+            <Tooltip.Trigger asChild>
+              <div className="grid grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 text-micro cursor-help">
+                {/* Phase label */}
+                <div className="flex items-center gap-1.5 min-w-0">
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full shrink-0',
                       measured ? meta.toneClass : 'bg-line-strong',
                     )}
                   />
-                  <span className="text-text-3">{meta.label}</span>
-                  <span className={measured ? 'text-text tabular-nums' : 'text-text-faint'}>
-                    {value}
+                  <span className="font-mono text-text-2 cjk-truncate" title={meta.label}>
+                    {meta.shortDesc}
                   </span>
-                </span>
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Content
-                  sideOffset={4}
-                  className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
-                >
-                  {meta.tooltip(proxyDisplay)}
-                  <Tooltip.Arrow className="fill-line" />
-                </Tooltip.Content>
-              </Tooltip.Portal>
-            </Tooltip.Root>
-          );
-        })}
+                  {isBottleneck && (
+                    <span className="rounded-sm bg-warn-soft px-1 text-micro font-medium text-warn shrink-0">
+                      慢
+                    </span>
+                  )}
+                </div>
+
+                {/* Proportional waterfall track */}
+                <div className="relative h-2.5 w-full overflow-hidden rounded-sm bg-line-subtle/60">
+                  {/* Subtle 50% scale guide line */}
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-line/70"
+                  />
+                  {measured ? (
+                    raw! > 0 && totalMs > 0 ? (
+                      <div
+                        className={cn(
+                          'absolute inset-y-0.5 rounded-sm transition-all duration-300',
+                          meta.toneClass,
+                          isBottleneck ? 'opacity-100' : 'opacity-85',
+                        )}
+                        style={{
+                          left: `${Math.min(leftPct, 99)}%`,
+                          width: `${Math.max(widthPct, 1)}%`,
+                          minWidth: '3px',
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className={cn(
+                          'absolute inset-y-0.5 w-0.5 rounded-full opacity-70',
+                          meta.toneClass,
+                        )}
+                        style={{ left: `${Math.min(leftPct, 99)}%` }}
+                      />
+                    )
+                  ) : (
+                    <div className="absolute inset-0 border border-dashed border-line-strong/60 rounded-sm" />
+                  )}
+                </div>
+
+                {/* Exact tabular-nums value & share */}
+                <div className="flex items-center justify-end gap-1.5 font-mono tabular-nums whitespace-nowrap min-w-[78px]">
+                  <span className={measured ? (isBottleneck ? 'text-text font-medium' : 'text-text-2') : 'text-text-faint'}>
+                    {formatMsOrMissing(raw)}
+                  </span>
+                  {measured && totalMs > 0 && (
+                    <span className="w-[30px] text-right text-text-faint">{sharePct}%</span>
+                  )}
+                </div>
+              </div>
+            </Tooltip.Trigger>
+            <Tooltip.Portal>
+              <Tooltip.Content
+                sideOffset={4}
+                className="z-popover max-w-[300px] rounded-md border border-line bg-overlay px-2.5 py-1.5 text-micro text-text shadow-float"
+              >
+                <div className="font-mono font-medium text-text">
+                  {meta.label} · {formatMsOrMissing(raw)}
+                  {measured && totalMs > 0 ? ` (${sharePct}%)` : ''}
+                </div>
+                <div className="mt-0.5 text-text-2">{meta.tooltip(proxyDisplay)}</div>
+                <Tooltip.Arrow className="fill-line" />
+              </Tooltip.Content>
+            </Tooltip.Portal>
+          </Tooltip.Root>
+        ))}
+
+        {/* Shared scale axis ticks */}
+        {measuredCount > 0 && totalMs > 0 && (
+          <div className="grid grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 text-micro font-mono tabular-nums text-text-faint">
+            <span />
+            <div className="flex items-center justify-between">
+              <span>0 ms</span>
+              <span>{Math.round(totalMs / 2)} ms</span>
+              <span>{Math.round(totalMs)} ms</span>
+            </div>
+            <span className="min-w-[78px]" />
+          </div>
+        )}
       </div>
+
+      {/* Silent keep-alive duration kept separate (seconds scale) */}
+      <Tooltip.Root delayDuration={120}>
+        <Tooltip.Trigger asChild>
+          <div className="grid grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 border-t border-line-subtle pt-1.5 text-micro cursor-help">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={cn(
+                  'h-1.5 w-1.5 rounded-full shrink-0',
+                  silentMeasured ? silentMeta.toneClass : 'bg-line-strong',
+                )}
+              />
+              <span className="font-mono text-text-3 cjk-truncate">{silentMeta.shortDesc}</span>
+            </div>
+            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-line-subtle/60">
+              {silentMeasured && silentTarget && (
+                <div
+                  className={cn('h-full rounded-full transition-all duration-300', silentMeta.toneClass)}
+                  style={{ width: `${silentPct}%` }}
+                />
+              )}
+            </div>
+            <span
+              className={cn(
+                'font-mono tabular-nums whitespace-nowrap min-w-[78px] text-right',
+                silentMeasured ? 'text-text-2' : 'text-text-faint',
+              )}
+            >
+              {silentMeasured && silentTarget
+                ? `${formatSeconds(phases.silent_elapsed_s)}/${silentTarget}s`
+                : silentMeasured
+                  ? formatSeconds(phases.silent_elapsed_s)
+                  : '未采集'}
+            </span>
+          </div>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            sideOffset={4}
+            className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
+          >
+            {silentMeta.tooltip(proxyDisplay)}
+            <Tooltip.Arrow className="fill-line" />
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
     </div>
   );
 }

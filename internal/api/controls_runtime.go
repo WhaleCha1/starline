@@ -441,6 +441,62 @@ func isValidProviderName(name string) bool {
 	return true
 }
 
+// GET /api/providers/proxies
+func (s *Server) handleProxyProviders(w http.ResponseWriter, r *http.Request) {
+	mc := s.mihomoClient()
+	if mc == nil {
+		writeError(w, http.StatusServiceUnavailable, "mihomo controller client not configured")
+		return
+	}
+	liveProviders, err := mc.GetProxyProviders(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, redact.Text(err.Error()))
+		return
+	}
+	names := make([]string, 0, len(liveProviders))
+	for name := range liveProviders {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	providers := make([]ProxyProviderInfo, 0, len(names))
+	for _, name := range names {
+		lp := liveProviders[name]
+		providers = append(providers, ProxyProviderInfo{
+			Name:        name,
+			Type:        lp.Type,
+			VehicleType: lp.VehicleType,
+			ProxyCount:  len(lp.Proxies),
+			UpdatedAt:   lp.UpdatedAt,
+			TestURL:     redact.Text(lp.TestURL),
+		})
+	}
+	writeJSON(w, http.StatusOK, ProxyProvidersResponse{Providers: providers})
+}
+
+// POST /api/providers/proxies/{name}/refresh
+func (s *Server) handleRefreshProxyProvider(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	name := strings.TrimSpace(r.PathValue("name"))
+	if !isValidProviderName(name) {
+		writeError(w, http.StatusBadRequest, "invalid or empty proxy provider name")
+		return
+	}
+	mc := s.mihomoClient()
+	if mc == nil {
+		writeError(w, http.StatusServiceUnavailable, "mihomo controller client not configured")
+		return
+	}
+	ctx := r.Context()
+	if err := mc.UpdateProxyProvider(ctx, name); err != nil {
+		s.writeAudit(ctx, r, "provider.proxy.refresh", name, nil, nil, "err", started, err.Error())
+		writeError(w, http.StatusBadGateway, redact.Text(err.Error()))
+		return
+	}
+	resp := RefreshProxyProviderResponse{OK: true, Name: name}
+	s.writeAudit(ctx, r, "provider.proxy.refresh", name, nil, resp, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // POST /api/providers/rules/{name}/refresh
 func (s *Server) handleRefreshRuleProvider(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()

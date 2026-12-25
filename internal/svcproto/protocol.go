@@ -15,6 +15,12 @@ const (
 	// DefaultPipeName is the default Windows Named Pipe path for starline-svc.
 	DefaultPipeName = `\\.\pipe\starline-svc`
 
+	// DefaultControllerPort is the default preferred loopback port for Mihomo's external-controller.
+	DefaultControllerPort = 9097
+
+	// ProtocolVersion identifies the current starline-svc IPC protocol revision.
+	ProtocolVersion = 1
+
 	// MaxFrameBytes bounds a single JSON-line IPC request or response frame (4 MiB).
 	MaxFrameBytes = 4 << 20
 
@@ -137,18 +143,20 @@ type UWPExemptParams struct {
 // Secret is an ephemeral per-start credential returned exclusively over the
 // authenticated Named Pipe and MUST NEVER be written to logs.
 type StatusResult struct {
-	Running        bool     `json:"running"`
-	State          string   `json:"state"`
-	PID            int      `json:"pid,omitempty"`
-	ControllerURL  string   `json:"controller_url,omitempty"`
-	Secret         string   `json:"secret,omitempty"`
-	MixedPort      int      `json:"mixed_port,omitempty"`
-	TUNEnabled     bool     `json:"tun_enabled"`
-	KernelVersion  string   `json:"kernel_version,omitempty"`
-	Meta           bool     `json:"meta,omitempty"`
-	LastError      string   `json:"last_error,omitempty"`
-	ServiceVersion string   `json:"service_version,omitempty"`
-	Warnings       []string `json:"warnings,omitempty"`
+	Running         bool     `json:"running"`
+	State           string   `json:"state"`
+	PID             int      `json:"pid,omitempty"`
+	ControllerURL   string   `json:"controller_url,omitempty"`
+	Secret          string   `json:"secret,omitempty"`
+	MixedPort       int      `json:"mixed_port,omitempty"`
+	TUNEnabled      bool     `json:"tun_enabled"`
+	KernelVersion   string   `json:"kernel_version,omitempty"`
+	Meta            bool     `json:"meta,omitempty"`
+	LastError       string   `json:"last_error,omitempty"`
+	ServiceVersion  string   `json:"service_version,omitempty"`
+	ProtocolVersion int      `json:"protocol_version,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // UpgradeKernelResult reports the outcome of a signed kernel upgrade request.

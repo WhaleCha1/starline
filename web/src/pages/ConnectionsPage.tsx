@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { RefreshCw, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -7,6 +7,7 @@ import { useI18n } from '../i18n';
 import type {
   ActiveConnection,
   CloseConnectionsScope,
+  ConnSession,
   ProxyGroup,
   TimeWindow,
 } from '../types';
@@ -18,6 +19,10 @@ import {
   type GroupedBy,
   type RouteScope,
 } from '../features/diagnostics/connectionShared';
+import {
+  ConnectionDetailDrawer,
+  type ConnectionDetailSelection,
+} from '../features/diagnostics/ConnectionDetailDrawer';
 import { useRuleStackMatcher } from '../features/diagnostics/useRuleStackMatcher';
 import { ActiveConnectionsTab } from '../features/diagnostics/ActiveConnectionsTab';
 import {
@@ -69,6 +74,13 @@ export function ConnectionsPage({
   const [quickRulePendingRow, setQuickRulePendingRow] = useState<string | null>(null);
   const [bulkScope, setBulkScope] = useState<CloseConnectionsScope>('host');
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [selectedRef, setSelectedRef] = useState<
+    | { kind: 'active'; id: string; snapshot: ActiveConnection }
+    | { kind: 'session'; id: string; snapshot: ConnSession }
+    | null
+  >(null);
+  const [drawerClosing, setDrawerClosing] = useState(false);
+  const latestActiveSnapshotRef = useRef<ActiveConnection | null>(null);
 
   const { resolveLayer, refreshRuleStack } = useRuleStackMatcher();
   const { sessions, sessionsTotalCount, sessionsLoading, sessionsError } = useSessionsData(
@@ -113,6 +125,58 @@ export function ConnectionsPage({
     refreshRuleStack();
     onRefresh();
   }, [onRefresh, refreshRuleStack]);
+
+  const drawerSelection = useMemo<ConnectionDetailSelection | null>(() => {
+    if (!selectedRef) return null;
+    if (selectedRef.kind === 'session') {
+      return { kind: 'session', session: selectedRef.snapshot };
+    }
+    const live = activeConns.find((c) => c.id === selectedRef.id);
+    if (live) {
+      return { kind: 'active', conn: live, closedSnapshot: false };
+    }
+    const fallback =
+      latestActiveSnapshotRef.current?.id === selectedRef.id
+        ? latestActiveSnapshotRef.current
+        : selectedRef.snapshot;
+    return { kind: 'active', conn: fallback, closedSnapshot: true };
+  }, [activeConns, selectedRef]);
+
+  useEffect(() => {
+    if (drawerSelection?.kind === 'active' && !drawerSelection.closedSnapshot) {
+      latestActiveSnapshotRef.current = drawerSelection.conn;
+    } else if (!selectedRef) {
+      latestActiveSnapshotRef.current = null;
+    }
+  }, [drawerSelection, selectedRef]);
+
+  const handleCloseFromDrawer = useCallback(
+    async (connId: string) => {
+      setDrawerClosing(true);
+      try {
+        await api.closeConnection(connId);
+        toast.success(pick('已中断该连接', 'Connection closed'));
+        setSelectedRef(null);
+        handleManualRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(pick(`中断失败：${msg}`, `Failed to close: ${msg}`), {
+          duration: 8000,
+        });
+      } finally {
+        setDrawerClosing(false);
+      }
+    },
+    [handleManualRefresh, pick],
+  );
+
+  const handleOpenInRouting = useCallback(
+    (connId: string) => {
+      setSelectedRef(null);
+      navigate(`/routing?conn_id=${encodeURIComponent(connId)}`);
+    },
+    [navigate],
+  );
 
   const elapsedMs =
     lastActiveFetchMs > 0 ? Math.max(0, Math.min(5000, nowMs - lastActiveFetchMs)) : 0;
@@ -357,9 +421,13 @@ export function ConnectionsPage({
           query={query}
           proxyTarget={effectiveProxyTarget}
           quickRulePendingRow={quickRulePendingRow}
+          selectedRowId={selectedRef?.kind === 'active' ? selectedRef.id : undefined}
           resolveLayer={resolveLayer}
           onAddQuickRule={(k, d, a) => void handleAddQuickRule(k, d, a)}
-          onRowClick={(r) => navigate(`/routing?conn_id=${encodeURIComponent(r.id)}`)}
+          onRowClick={(r) => {
+            latestActiveSnapshotRef.current = r;
+            setSelectedRef({ kind: 'active', id: r.id, snapshot: r });
+          }}
           onRefresh={handleManualRefresh}
           bulkScope={bulkScope}
           bulkOpen={bulkOpen}
@@ -386,12 +454,31 @@ export function ConnectionsPage({
           windowRange={windowRange}
           proxyTarget={effectiveProxyTarget}
           quickRulePendingRow={quickRulePendingRow}
+          selectedRowId={selectedRef?.kind === 'session' ? selectedRef.id : undefined}
           resolveLayer={resolveLayer}
           onAddQuickRule={(k, d, a) => void handleAddQuickRule(k, d, a)}
-          onRowClick={(s) => navigate(`/routing?conn_id=${encodeURIComponent(s.conn_id || s.id)}`)}
+          onRowClick={(s) =>
+            setSelectedRef({ kind: 'session', id: `${s.id}-${s.close_ts}`, snapshot: s })
+          }
           onRefresh={handleManualRefresh}
         />
       )}
+
+      <ConnectionDetailDrawer
+        open={selectedRef !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedRef(null);
+        }}
+        selection={drawerSelection}
+        elapsedMs={elapsedMs}
+        closing={drawerClosing}
+        proxyTarget={effectiveProxyTarget}
+        quickRulePendingRow={quickRulePendingRow}
+        resolveLayer={resolveLayer}
+        onAddQuickRule={(k, d, a) => void handleAddQuickRule(k, d, a)}
+        onCloseConnection={(connId) => void handleCloseFromDrawer(connId)}
+        onOpenInRouting={handleOpenInRouting}
+      />
     </div>
   );
 }

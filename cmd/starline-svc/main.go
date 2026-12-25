@@ -27,7 +27,7 @@ func main() {
 		kernelExe := fs.String("kernel-exe", defaultKernelExePath(), "Local Mihomo kernel binary path")
 		allowedSID := fs.String("allowed-user-sid", "", "Interactive user SID permitted on the Named Pipe DACL")
 		allowedCallerDir := fs.String("allowed-caller-dir", "", "Optional directory prefix restricting caller executable")
-		ctrlPort := fs.Int("controller-port", defaultControllerPort, "Preferred loopback controller port")
+		ctrlPort := fs.Int("controller-port", svcproto.DefaultControllerPort, "Preferred loopback controller port")
 		allowTUN := fs.Bool("allow-tun", true, "Allow TUN mode inside the privileged service")
 		_ = fs.Parse(args)
 		err = runService(runConfig{

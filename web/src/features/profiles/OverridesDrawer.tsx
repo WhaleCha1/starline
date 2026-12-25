@@ -2,7 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { ArrowRight, ChevronDown, ChevronRight, Layers, Loader2, Plus, Save, Trash2, X } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Layers,
+  Loader2,
+  Plus,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
 import { useI18n } from '../../i18n';
@@ -39,19 +50,26 @@ const PROTOCOL_CHIPS = [
   { id: 'anytls', label: 'AnyTLS' },
 ] as const;
 
+interface ExtendedTypedPatch extends ProfileTypedPatch {
+  filter_target_groups?: string[];
+}
+
 interface OverrideSnapshot {
   preset: OverridePreset;
-  patch: ProfileTypedPatch;
+  patch: ExtendedTypedPatch;
   prependRules: string[];
   customYaml: string;
 }
 
-function clonePatch(patch: ProfileTypedPatch): ProfileTypedPatch {
+function clonePatch(patch: ExtendedTypedPatch): ExtendedTypedPatch {
   return {
     ...patch,
     exclude_regions: patch.exclude_regions ? [...patch.exclude_regions] : undefined,
     exclude_protocols: patch.exclude_protocols ? [...patch.exclude_protocols] : undefined,
     extra_exclude: patch.extra_exclude ? [...patch.extra_exclude] : undefined,
+    filter_target_groups: patch.filter_target_groups
+      ? [...patch.filter_target_groups]
+      : undefined,
   };
 }
 
@@ -80,6 +98,14 @@ function countOverrideChanges(curr: OverrideSnapshot, base: OverrideSnapshot): n
   if (Boolean(curr.patch.exclude_low_rate) !== Boolean(base.patch.exclude_low_rate)) n += 1;
   if (!sameSortedList(curr.patch.exclude_regions, base.patch.exclude_regions)) n += 1;
   if (!sameSortedList(curr.patch.exclude_protocols, base.patch.exclude_protocols)) n += 1;
+  if (!sameSortedList(curr.patch.extra_exclude, base.patch.extra_exclude)) n += 1;
+  if (!sameSortedList(curr.patch.filter_target_groups, base.patch.filter_target_groups)) n += 1;
+  if (
+    Boolean(curr.patch.disable_default_info_exclude) !==
+    Boolean(base.patch.disable_default_info_exclude)
+  ) {
+    n += 1;
+  }
   if ((curr.patch.mixed_port ?? undefined) !== (base.patch.mixed_port ?? undefined)) n += 1;
   if ((curr.patch.log_level || undefined) !== (base.patch.log_level || undefined)) n += 1;
   if (Boolean(curr.patch.allow_lan) !== Boolean(base.patch.allow_lan)) n += 1;
@@ -111,10 +137,13 @@ export function OverridesDrawer({
   const saving = savingAction !== null;
   const [error, setError] = useState<string | null>(null);
   const [preset, setPreset] = useState<OverridePreset>('balanced');
-  const [patch, setPatch] = useState<ProfileTypedPatch>({});
+  const [patch, setPatch] = useState<ExtendedTypedPatch>({});
   const [prependRules, setPrependRules] = useState<string[]>([]);
   const [newRuleInput, setNewRuleInput] = useState('');
   const [newRuleError, setNewRuleError] = useState<string | null>(null);
+  const [newExtraExcludeInput, setNewExtraExcludeInput] = useState('');
+  const [newTargetGroupInput, setNewTargetGroupInput] = useState('');
+  const [advancedFilterExpanded, setAdvancedFilterExpanded] = useState(false);
   const [customYaml, setCustomYaml] = useState('');
   const [baseline, setBaseline] = useState<OverrideSnapshot | null>(null);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
@@ -139,6 +168,8 @@ export function OverridesDrawer({
       setConfirmDiscardOpen(false);
       setNewRuleInput('');
       setNewRuleError(null);
+      setNewExtraExcludeInput('');
+      setNewTargetGroupInput('');
       return;
     }
     let cancelled = false;
@@ -149,15 +180,18 @@ export function OverridesDrawer({
     setError(null);
     setConfirmDiscardOpen(false);
     setYamlExpanded(false);
+    setAdvancedFilterExpanded(false);
     setNewRuleInput('');
     setNewRuleError(null);
+    setNewExtraExcludeInput('');
+    setNewTargetGroupInput('');
 
     const load = async () => {
       try {
         const res = await api.profileOverrides(profileId, ctrl.signal);
         if (cancelled) return;
         const nextPreset: OverridePreset = res.preset || 'balanced';
-        const nextPatch = res.patch ?? {};
+        const nextPatch = (res.patch ?? {}) as ExtendedTypedPatch;
         const nextPrepend = Array.isArray(nextPatch.prepend_rules)
           ? [...nextPatch.prepend_rules]
           : [];
@@ -172,6 +206,13 @@ export function OverridesDrawer({
           prependRules: [...nextPrepend],
           customYaml: nextYaml,
         });
+        if (
+          (nextPatch.extra_exclude?.length ?? 0) > 0 ||
+          (nextPatch.filter_target_groups?.length ?? 0) > 0 ||
+          Boolean(nextPatch.disable_default_info_exclude)
+        ) {
+          setAdvancedFilterExpanded(true);
+        }
         if (nextYaml.trim() !== '') {
           setYamlExpanded(true);
         }
@@ -217,6 +258,8 @@ export function OverridesDrawer({
     setCustomYaml(baseline.customYaml);
     setNewRuleInput('');
     setNewRuleError(null);
+    setNewExtraExcludeInput('');
+    setNewTargetGroupInput('');
     setError(null);
     setConfirmDiscardOpen(false);
   };
@@ -246,9 +289,51 @@ export function OverridesDrawer({
     setNewRuleError(null);
   };
 
-  const handleRemovePrependRule = (rule: string) => {
-    setPrependRules((prev) => prev.filter((item) => item !== rule));
+  const handleRemovePrependRule = (index: number) => {
+    setPrependRules((prev) => prev.filter((_, i) => i !== index));
   };
+
+  const handleMovePrependRule = (index: number, direction: -1 | 1) => {
+    setPrependRules((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const item = next[index];
+      next[index] = next[target];
+      next[target] = item;
+      return next;
+    });
+  };
+
+  const handleAddPatchListItem = (
+    field: 'extra_exclude' | 'filter_target_groups',
+    rawValue: string,
+    clear: () => void,
+  ) => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
+    setPatch((prev) => {
+      const cur = prev[field] ?? [];
+      if (cur.includes(trimmed)) return prev;
+      return { ...prev, [field]: [...cur, trimmed] };
+    });
+    clear();
+  };
+
+  const handleRemovePatchListItem = (
+    field: 'extra_exclude' | 'filter_target_groups',
+    value: string,
+  ) => {
+    setPatch((prev) => ({
+      ...prev,
+      [field]: (prev[field] ?? []).filter((item) => item !== value),
+    }));
+  };
+
+  const advancedFilterCount =
+    (patch.extra_exclude?.length ?? 0) +
+    (patch.filter_target_groups?.length ?? 0) +
+    (patch.disable_default_info_exclude ? 1 : 0);
 
   const requestClose = () => {
     if (saving) return;
@@ -277,7 +362,7 @@ export function OverridesDrawer({
       }
       if (src.ruleset_mirror !== undefined) templateFields.ruleset_mirror = src.ruleset_mirror;
 
-      const nextPatch: ProfileTypedPatch = {
+      const nextPatch: ExtendedTypedPatch = {
         ...baseline?.patch,
         ...patch,
         ...templateFields,
@@ -285,7 +370,7 @@ export function OverridesDrawer({
       };
       const res = await api.updateProfileOverrides(profile.id, {
         preset,
-        patch: nextPatch,
+        patch: nextPatch as ProfileTypedPatch,
         custom_yaml: customYaml,
         apply: applyNow,
       });
@@ -503,18 +588,43 @@ export function OverridesDrawer({
                           key={`${rule}-${idx}`}
                           className="flex items-center justify-between gap-2 px-3 py-2"
                         >
+                          <span className="font-mono text-micro text-text-faint tabular-nums shrink-0 w-5">
+                            {idx + 1}
+                          </span>
                           <code className="font-mono text-xs text-text break-all min-w-0 flex-1">
                             {rule}
                           </code>
-                          <button
-                            type="button"
-                            aria-label={t('profiles.overridesDrawer.removeRule')}
-                            title={t('profiles.overridesDrawer.removeRule')}
-                            onClick={() => handleRemovePrependRule(rule)}
-                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-3 hover:bg-err-soft/70 hover:text-err transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              aria-label={tr('上移规则', 'Move rule up')}
+                              title={tr('上移', 'Move up')}
+                              onClick={() => handleMovePrependRule(idx, -1)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-text-3"
+                            >
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === prependRules.length - 1}
+                              aria-label={tr('下移规则', 'Move rule down')}
+                              title={tr('下移', 'Move down')}
+                              onClick={() => handleMovePrependRule(idx, 1)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-text-3"
+                            >
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t('profiles.overridesDrawer.removeRule')}
+                              title={t('profiles.overridesDrawer.removeRule')}
+                              onClick={() => handleRemovePrependRule(idx)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-err-soft/70 hover:text-err transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </li>
                       ))}
                     </ul>
@@ -617,6 +727,219 @@ export function OverridesDrawer({
                         );
                       })}
                     </div>
+                  </div>
+
+                  {/* Collapsible Advanced Node Filter */}
+                  <div className="rounded-lg border border-line-subtle bg-sunken/40 p-3 space-y-3">
+                    <button
+                      type="button"
+                      aria-expanded={advancedFilterExpanded}
+                      onClick={() => setAdvancedFilterExpanded((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 text-xs font-semibold text-text-2 hover:text-text cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {advancedFilterExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-text-3" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-text-3" />
+                        )}
+                        {tr('高级节点过滤', 'Advanced node filters')}
+                      </span>
+                      {advancedFilterCount > 0 && (
+                        <Badge tone="accent" mono size="xs">
+                          {advancedFilterCount}
+                        </Badge>
+                      )}
+                    </button>
+
+                    {advancedFilterExpanded && (
+                      <div className="space-y-3 pt-1 border-t border-line-subtle">
+                        {/* extra_exclude */}
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-medium text-text">
+                            {tr('额外排除关键词', 'Extra exclude keywords')}
+                          </div>
+                          <p className="text-micro text-text-faint">
+                            {tr(
+                              '按字面关键词匹配节点名称（非正则），命中即从策略组排除。',
+                              'Literal substring match against node names (not regex).',
+                            )}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={newExtraExcludeInput}
+                              onChange={(e) => setNewExtraExcludeInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === 'Enter' &&
+                                  !e.nativeEvent.isComposing &&
+                                  e.keyCode !== 229
+                                ) {
+                                  e.preventDefault();
+                                  handleAddPatchListItem(
+                                    'extra_exclude',
+                                    newExtraExcludeInput,
+                                    () => setNewExtraExcludeInput(''),
+                                  );
+                                }
+                              }}
+                              placeholder={tr('例如：测试、备用、剩余', 'e.g. trial, backup, quota')}
+                              aria-label={tr('额外排除关键词', 'Extra exclude keywords')}
+                              className="h-8 flex-1 min-w-0 rounded-md border border-line bg-sunken px-2.5 text-xs text-text placeholder:text-text-faint"
+                            />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={!newExtraExcludeInput.trim()}
+                              onClick={() =>
+                                handleAddPatchListItem(
+                                  'extra_exclude',
+                                  newExtraExcludeInput,
+                                  () => setNewExtraExcludeInput(''),
+                                )
+                              }
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              {tr('添加', 'Add')}
+                            </Button>
+                          </div>
+                          {(patch.extra_exclude?.length ?? 0) > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {(patch.extra_exclude ?? []).map((kw) => (
+                                <span
+                                  key={kw}
+                                  className="inline-flex items-center gap-1 rounded-md border border-line bg-raised px-2 py-0.5 font-mono text-micro text-text"
+                                >
+                                  <span>{kw}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={tr(`移除 ${kw}`, `Remove ${kw}`)}
+                                    onClick={() => handleRemovePatchListItem('extra_exclude', kw)}
+                                    className="text-text-3 hover:text-err cursor-pointer"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* filter_target_groups */}
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-medium text-text">
+                            {tr('限定生效策略组', 'Target proxy groups')}
+                          </div>
+                          <p className="text-micro text-text-faint">
+                            {tr(
+                              '留空时默认仅作用于自动测速类策略组；填写后仅过滤指定名称的策略组。',
+                              'Leave blank to apply to auto groups only; add names to restrict filtering to specific groups.',
+                            )}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={newTargetGroupInput}
+                              onChange={(e) => setNewTargetGroupInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === 'Enter' &&
+                                  !e.nativeEvent.isComposing &&
+                                  e.keyCode !== 229
+                                ) {
+                                  e.preventDefault();
+                                  handleAddPatchListItem(
+                                    'filter_target_groups',
+                                    newTargetGroupInput,
+                                    () => setNewTargetGroupInput(''),
+                                  );
+                                }
+                              }}
+                              placeholder={tr('输入策略组精确名称，如 Auto', 'Exact group name, e.g. Auto')}
+                              aria-label={tr('限定生效策略组', 'Target proxy groups')}
+                              className="h-8 flex-1 min-w-0 rounded-md border border-line bg-sunken px-2.5 text-xs text-text placeholder:text-text-faint"
+                            />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={!newTargetGroupInput.trim()}
+                              onClick={() =>
+                                handleAddPatchListItem(
+                                  'filter_target_groups',
+                                  newTargetGroupInput,
+                                  () => setNewTargetGroupInput(''),
+                                )
+                              }
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              {tr('添加', 'Add')}
+                            </Button>
+                          </div>
+                          {(patch.filter_target_groups?.length ?? 0) > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {(patch.filter_target_groups ?? []).map((group) => (
+                                <span
+                                  key={group}
+                                  className="inline-flex items-center gap-1 rounded-md border border-accent-border bg-accent-soft px-2 py-0.5 font-mono text-micro text-accent"
+                                >
+                                  <span>{group}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={tr(`移除策略组 ${group}`, `Remove group ${group}`)}
+                                    onClick={() =>
+                                      handleRemovePatchListItem('filter_target_groups', group)
+                                    }
+                                    className="text-accent/80 hover:text-err cursor-pointer"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* disable_default_info_exclude */}
+                        <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
+                          <div>
+                            <div className="text-xs font-medium text-text">
+                              {tr('保留默认信息节点', 'Keep default info nodes')}
+                            </div>
+                            <div className="text-micro text-text-faint">
+                              {tr(
+                                '开启后不再自动排除剩余流量、到期时间、官网等提示类占位节点。',
+                                'Disables automatic exclusion of quota, expiry, and banner placeholder nodes.',
+                              )}
+                            </div>
+                          </div>
+                          <Switch.Root
+                            checked={Boolean(patch.disable_default_info_exclude)}
+                            onCheckedChange={(v) =>
+                              setPatch((p) => ({ ...p, disable_default_info_exclude: v }))
+                            }
+                            aria-label={tr('保留默认信息节点', 'Keep default info nodes')}
+                            className={cn(
+                              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
+                              patch.disable_default_info_exclude
+                                ? 'bg-accent border-accent-border'
+                                : 'bg-raised border-line-strong',
+                            )}
+                          >
+                            <Switch.Thumb
+                              className={cn(
+                                'block h-3.5 w-3.5 rounded-full shadow-card transition-transform',
+                                patch.disable_default_info_exclude
+                                  ? 'translate-x-[18px] bg-on-accent'
+                                  : 'translate-x-[2px] bg-text-3',
+                              )}
+                            />
+                          </Switch.Root>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </section>
 

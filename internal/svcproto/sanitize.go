@@ -19,10 +19,9 @@ import (
 )
 
 const (
-	defaultControllerPort = 9097
-	maxYAMLDepth          = 32
-	maxYAMLNodes          = 50000
-	maxYAMLAliases        = 100
+	maxYAMLDepth   = 32
+	maxYAMLNodes   = 50000
+	maxYAMLAliases = 100
 )
 
 // randRead is replaceable in unit tests to verify fail-closed CSPRNG secret generation.
@@ -187,7 +186,7 @@ func SanitizeYAMLWithSecret(raw []byte, opts SanitizeOptions) ([]byte, string, [
 	// 5. Force loopback external-controller.
 	ctrlPort := opts.ControllerPort
 	if ctrlPort <= 0 {
-		ctrlPort = defaultControllerPort
+		ctrlPort = DefaultControllerPort
 	}
 	if ctrlPort > 65535 {
 		return nil, "", nil, fmt.Errorf("invalid controller port %d", ctrlPort)

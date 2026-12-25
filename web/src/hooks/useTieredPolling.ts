@@ -28,6 +28,8 @@ const POLL_INTERVAL_MS: Record<PollTier, number> = {
   slow: 25_000,
 };
 
+const TRAFFIC_HISTORY_POINTS = 60;
+
 const EVENT_DEBOUNCE_MS = 150;
 
 const EVENT_TIER_MAP: Record<DomainEvent['type'], readonly PollTier[]> = {
@@ -169,7 +171,7 @@ export function useTieredPolling(): TieredPollingState {
           ? Math.max(0, Number(hRes.value.current_down_bps))
           : 0;
         setTrafficRate((prev) => {
-          const nextSamples = [...(prev?.samples ?? []), { up: upBps, down: downBps }].slice(-20);
+          const nextSamples = [...(prev?.samples ?? []), { up: upBps, down: downBps }].slice(-TRAFFIC_HISTORY_POINTS);
           return { upBps, downBps, samples: nextSamples };
         });
         setDaemonOffline(null);

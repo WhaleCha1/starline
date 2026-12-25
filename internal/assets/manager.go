@@ -23,6 +23,8 @@ const (
 	DefaultMaxAssetBytes int64 = 100 * 1024 * 1024
 	// DefaultTimeout is the per-request HTTP timeout for asset downloads.
 	DefaultTimeout = 60 * time.Second
+	// DefaultMirrorTimeout caps a single mirror attempt when multiple mirrors are configured.
+	DefaultMirrorTimeout = 20 * time.Second
 )
 
 // Asset states reported in AssetStatus.State.
@@ -66,6 +68,7 @@ type Options struct {
 	HTTPClient *http.Client // Optional; defaults to netguard.NewSafeHTTPClient
 	MaxBytes   int64
 	Timeout    time.Duration
+	OnUpdated  func(name string) // Optional; invoked outside locks when an asset file is freshly downloaded/replaced
 }
 
 // DefaultSpecs returns the standard Mihomo Geo database assets with primary and mirror URLs.
@@ -104,16 +107,33 @@ func DefaultSpecs() []AssetSpec {
 	}
 }
 
+type assetValidator struct {
+	etag         string
+	lastModified string
+}
+
+type downloadResult struct {
+	sha256       string
+	size         int64
+	notModified  bool
+	etag         string
+	lastModified string
+}
+
 // Manager manages Geo data assets stored in <DataDir>/core/.
 type Manager struct {
-	coreDir  string
-	specs    []AssetSpec
-	client   *http.Client
-	maxBytes int64
+	coreDir       string
+	specs         []AssetSpec
+	client        *http.Client
+	maxBytes      int64
+	timeout       time.Duration
+	mirrorTimeout time.Duration
+	onUpdated     func(name string)
 
-	syncMu sync.Mutex
-	mu     sync.RWMutex
-	states map[string]AssetStatus
+	syncMu     sync.Mutex
+	mu         sync.RWMutex
+	states     map[string]AssetStatus
+	validators map[string]assetValidator
 }
 
 // NewManager creates an assets Manager backed by netguard.NewSafeHTTPClient by default.
@@ -142,11 +162,15 @@ func NewManager(opts Options) *Manager {
 		client = netguard.NewSafeHTTPClient(netguard.Options{Timeout: timeout})
 	}
 	return &Manager{
-		coreDir:  opts.CoreDir,
-		specs:    specs,
-		client:   client,
-		maxBytes: maxBytes,
-		states:   make(map[string]AssetStatus, len(specs)),
+		coreDir:       opts.CoreDir,
+		specs:         specs,
+		client:        client,
+		maxBytes:      maxBytes,
+		timeout:       timeout,
+		mirrorTimeout: DefaultMirrorTimeout,
+		onUpdated:     opts.OnUpdated,
+		states:        make(map[string]AssetStatus, len(specs)),
+		validators:    make(map[string]assetValidator, len(specs)),
 	}
 }
 
@@ -248,7 +272,14 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 		return err
 	}
 
-	m.updateState(sp, target, StateDownloading, 0, "", "", onProgress)
+	m.mu.RLock()
+	prevSHA := m.states[sp.FileName].SHA256
+	val := m.validators[sp.FileName]
+	m.mu.RUnlock()
+
+	m.updateState(sp, target, StateDownloading, 0, prevSHA, "", onProgress)
+
+	attemptTimeout := m.mirrorAttemptTimeout(len(sp.URLs))
 
 	var lastErr error
 	for _, rawURL := range sp.URLs {
@@ -256,12 +287,49 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 			lastErr = ctx.Err()
 			break
 		}
-		sumHex, size, err := m.downloadAndVerify(ctx, rawURL, target, expectedSHA, maxBytes, func(pct int) {
-			m.updateState(sp, target, StateDownloading, pct, "", "", onProgress)
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if attemptTimeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		res, err := m.downloadAndVerify(attemptCtx, rawURL, target, expectedSHA, maxBytes, val, func(pct int) {
+			m.updateState(sp, target, StateDownloading, pct, prevSHA, "", onProgress)
 		})
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
-			m.updateState(sp, target, StateReady, 100, sumHex, "", onProgress)
-			_ = size
+			if res.notModified {
+				m.mu.Lock()
+				cur := m.validators[sp.FileName]
+				if res.etag != "" {
+					cur.etag = res.etag
+				}
+				if res.lastModified != "" {
+					cur.lastModified = res.lastModified
+				}
+				if cur.etag != "" || cur.lastModified != "" {
+					m.validators[sp.FileName] = cur
+				}
+				m.mu.Unlock()
+				m.updateState(sp, target, StateReady, 100, prevSHA, "", onProgress)
+				return nil
+			}
+			m.mu.Lock()
+			if res.etag != "" || res.lastModified != "" {
+				m.validators[sp.FileName] = assetValidator{
+					etag:         res.etag,
+					lastModified: res.lastModified,
+				}
+			} else {
+				delete(m.validators, sp.FileName)
+			}
+			m.mu.Unlock()
+			m.updateState(sp, target, StateReady, 100, res.sha256, "", onProgress)
+			if m.onUpdated != nil {
+				m.onUpdated(sp.Name)
+			}
+			_ = res.size
 			return nil
 		}
 		lastErr = err
@@ -275,32 +343,66 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 	return errors.New(msg)
 }
 
+func (m *Manager) mirrorAttemptTimeout(urlCount int) time.Duration {
+	if urlCount <= 1 {
+		return 0
+	}
+	limit := m.mirrorTimeout
+	if limit <= 0 {
+		limit = DefaultMirrorTimeout
+	}
+	if m.timeout > 0 && m.timeout < limit {
+		limit = m.timeout
+	}
+	return limit
+}
+
 func (m *Manager) downloadAndVerify(
 	ctx context.Context,
 	rawURL, target, expectedSHA string,
 	maxBytes int64,
+	val assetValidator,
 	onPct func(int),
-) (string, int64, error) {
+) (downloadResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", 0, err
+		return downloadResult{}, err
+	}
+	exists := assetFileExists(target)
+	if exists {
+		if val.etag != "" {
+			req.Header.Set("If-None-Match", val.etag)
+		}
+		if val.lastModified != "" {
+			req.Header.Set("If-Modified-Since", val.lastModified)
+		}
 	}
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return downloadResult{}, err
 	}
 	defer resp.Body.Close()
 
+	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	respLastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+
+	if resp.StatusCode == http.StatusNotModified && exists {
+		return downloadResult{
+			notModified:  true,
+			etag:         respETag,
+			lastModified: respLastMod,
+		}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("HTTP %d from mirror", resp.StatusCode)
+		return downloadResult{}, fmt.Errorf("HTTP %d from mirror", resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
-		return "", 0, fmt.Errorf("asset exceeds size limit (%d > %d bytes)", resp.ContentLength, maxBytes)
+		return downloadResult{}, fmt.Errorf("asset exceeds size limit (%d > %d bytes)", resp.ContentLength, maxBytes)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".asset-*.tmp")
 	if err != nil {
-		return "", 0, err
+		return downloadResult{}, err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -322,11 +424,11 @@ func (m *Manager) downloadAndVerify(
 			written += int64(n)
 			if written > maxBytes {
 				_ = tmp.Close()
-				return "", 0, fmt.Errorf("asset exceeds size limit of %d bytes", maxBytes)
+				return downloadResult{}, fmt.Errorf("asset exceeds size limit of %d bytes", maxBytes)
 			}
 			if _, wErr := tmp.Write(buf[:n]); wErr != nil {
 				_ = tmp.Close()
-				return "", 0, wErr
+				return downloadResult{}, wErr
 			}
 			_, _ = hasher.Write(buf[:n])
 			if onPct != nil && resp.ContentLength > 0 {
@@ -345,31 +447,41 @@ func (m *Manager) downloadAndVerify(
 		}
 		if readErr != nil {
 			_ = tmp.Close()
-			return "", 0, readErr
+			return downloadResult{}, readErr
 		}
 	}
 
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", 0, fmt.Errorf("sync temp asset: %w", err)
+		return downloadResult{}, fmt.Errorf("sync temp asset: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", 0, err
+		return downloadResult{}, err
 	}
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
 	if expectedSHA != "" && actualSHA != expectedSHA {
-		return "", 0, fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedSHA, actualSHA)
+		return downloadResult{}, fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedSHA, actualSHA)
 	}
 
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		_ = err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
-		return "", 0, fmt.Errorf("atomic rename: %w", err)
+		return downloadResult{}, fmt.Errorf("atomic rename: %w", err)
 	}
 	cleanup = false
-	return actualSHA, written, nil
+	return downloadResult{
+		sha256:       actualSHA,
+		size:         written,
+		etag:         respETag,
+		lastModified: respLastMod,
+	}, nil
+}
+
+func assetFileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
 }
 
 func (m *Manager) updateState(sp AssetSpec, path, state string, progress int, sha, errMsg string, onProgress func(AssetStatus)) {

@@ -197,3 +197,82 @@ func TestDetectMetaKeywordTightenedAndOwnAdapters(t *testing.T) {
 		t.Fatalf("expected external Meta Tunnel still detected, got %+v", stOther)
 	}
 }
+
+func TestDetectCacheSingleflightDedup(t *testing.T) {
+	var cache detectCache
+	now := time.Unix(1_700_000_100, 0)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	var listCalls atomic.Int32
+	started := make(chan struct{})
+	var startOnce sync.Once
+	release := make(chan struct{})
+
+	opts := DetectOptions{
+		DefaultPort:         7897,
+		OwnPID:              100,
+		ManagedPID:          200,
+		ExpectedProxyServer: "127.0.0.1:7890",
+		PortChecker:         func(int) bool { return false },
+		ProcessLister: func() ([]ProcessInfo, error) {
+			listCalls.Add(1)
+			startOnce.Do(func() { close(started) })
+			<-release
+			return []ProcessInfo{{PID: 500, Name: "verge-mihomo.exe"}}, nil
+		},
+		AdapterLister:  func() ([]string, error) { return nil, nil },
+		SysProxyReader: func() (bool, string, error) { return false, "", nil },
+	}
+
+	const callers = 12
+	results := make([]Status, callers)
+	var readyWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	readyWG.Add(callers)
+	doneWG.Add(callers)
+
+	for i := 0; i < callers; i++ {
+		i := i
+		go func() {
+			defer doneWG.Done()
+			readyWG.Done()
+			st := detectWithCache(opts, &cache, defaultDetectCacheTTL, nowFn)
+			results[i] = st
+			// Mutating caller-owned slice must not affect other callers or cache.
+			if len(st.ExternalKernels) > 0 {
+				cp := append([]string(nil), st.ExternalKernels...)
+				results[i].ExternalKernels = cp
+				st.ExternalKernels[0] = "CALLER-MUTATED"
+			}
+		}()
+	}
+
+	readyWG.Wait()
+	<-started
+	time.Sleep(40 * time.Millisecond)
+	close(release)
+	doneWG.Wait()
+
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to deduplicate %d concurrent callers into 1 probe, got %d", callers, got)
+	}
+	for i, st := range results {
+		if len(st.ExternalKernels) != 1 || st.ExternalKernels[0] != "verge-mihomo.exe" {
+			t.Fatalf("caller %d got unexpected ExternalKernels: %v", i, st.ExternalKernels)
+		}
+	}
+
+	// Expire cache and verify a subsequent call probes again.
+	nowMu.Lock()
+	now = now.Add(defaultDetectCacheTTL + time.Millisecond)
+	nowMu.Unlock()
+	_ = detectWithCache(opts, &cache, defaultDetectCacheTTL, nowFn)
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("expected re-probe after TTL expiry, got %d calls", got)
+	}
+}

@@ -75,6 +75,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		clicmds.NewTimelineCmd(env),
 		clicmds.NewActiveCmd(env),
 		clicmds.NewLogsCmd(env),
+		newEventsCmd(opts),
 		// Traffic & probe control
 		clicmds.NewSwitchCmd(env),
 		clicmds.NewUnpinCmd(env),
@@ -82,6 +83,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		clicmds.NewKillCmd(env),
 		clicmds.NewProbeCmd(env),
 		newModeCmd(opts),
+		newCacheCmd(opts),
 		// P2-A control plane
 		newProfileCmd(opts),
 		newOverrideCmd(opts),

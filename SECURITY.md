@@ -25,6 +25,10 @@ We aim to acknowledge reports within **72 hours** and coordinate disclosure once
   - Requests with `Sec-Fetch-Site: cross-site` or disallowed `Origin` headers are rejected. Empty `Origin` is **not** exempt from auth/CSRF.
   - Unauthenticated `GET /api/health` returns only `{"ok": true}` without exposing version, database path, or metrics.
   - Development CORS (`localhost:5173`) is **disabled by default** and enabled only with explicit `--allow-dev-cors`.
+- **SSE Domain Event Stream (`GET /api/events`)**:
+  - Protected by the same `withSecurity` middleware (requires `Authorization: Bearer <token>` or same-origin `starline_sid` cookie, plus strict `Host`, `Origin`, and `Sec-Fetch-Site` validation). Returns `503` if the event bus is not configured.
+  - Subscribes before taking the control-plane `snapshot` and replaying from `since_id` / `Last-Event-ID`, deduplicating by monotonic event ID.
+  - Bounded memory (`DefaultRingCapacity = 256` retained events; `DefaultSubscriberBufSize = 64` per client). Replay gaps (`replay_gap`), post-restart cursors beyond current `snapID` (`stale_cursor`), and slow-client overflows (`overflow`) emit an `event: dropped` frame instead of blocking or leaking memory. Keepalives are written every 15s with a 5s write deadline.
 
 ### 2. Credential & Subscription Encryption
 - Subscription URLs and stored YAML payloads are encrypted using **Windows `CurrentUser` DPAPI** (`CryptProtectData` / `CryptUnprotectData` via pure syscall, zero CGO) and persisted as SQLite `BLOB` columns.
@@ -42,8 +46,11 @@ We aim to acknowledge reports within **72 hours** and coordinate disclosure once
   - Protected SDDL DACL: `D:P(A;;GA;;;SY)(A;;GA;;;BA)` plus `(A;;GRGW;;;<allowedUserSID>)` for the recorded install user. (Note: `GRGW` includes `FILE_CREATE_PIPE_INSTANCE` for non-elevated listener/test compatibility; see the pre-signing boundary below.)
   - Uses `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent pipe squatting.
   - Verifies client process identity via `GetNamedPipeClientProcessId` and caller directory checks (without OS-verified Authenticode signature checks until code signing is enabled).
-- **`%ProgramData%\starline\run` exclusive directory**:
-  - Takes ownership (`BUILTIN\Administrators`) and enforces protected DACL `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` to defeat pre-created directory LPE.
+- **`%ProgramData%\starline` exclusive directories & Session 0 logs**:
+  - Base (`%ProgramData%\starline`), `bin`, and `run` directories take ownership (`BUILTIN\Administrators`) and enforce protected DACL `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` to defeat pre-created directory LPE, rejecting symlinks/reparse points.
+  - Rotating Session 0 service logs (`%ProgramData%\starline\logs\starline-svc.log`, 5 MB max × 2 backups, uncompressed) create the log directory with `0o700` and verify `isReparsePoint` both before and after `MkdirAll` (falling back to `io.Discard` in service mode if validation fails).
+- **Atomic Job Object binding**:
+  - `startSuspendedKernelProcess` spawns `mihomo.exe` with `CREATE_NO_WINDOW | CREATE_SUSPENDED`, attaches it to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object before `ResumeThread`, and terminates it on attach/resume failure so child kernels cannot escape service supervision.
 - **YAML byte-stream sanitization (`internal/svcproto`)**:
   - Clients push compiled YAML bytes over IPC instead of file paths (eliminating TOCTOU/symlink privilege escalation).
   - Strips `script`, `scripts`, `external-ui*`, `external-controller-*`, and `secret`; forces a loopback controller with a fresh 32-byte CSPRNG secret; blocks path traversal (`..`), UNC paths, drive prefixes, and reserved Windows device names; validates `tun` strictly against an allowlist.
@@ -66,8 +73,14 @@ We aim to acknowledge reports within **72 hours** and coordinate disclosure once
 - `internal/diagbundle` exports strictly allowlisted metadata JSON files plus redacted `*.jsonl` logs (skipping symlinks and subdirectories, stripping sensitive keys such as `url`, `token`, `secret`, `password`, `uuid`, `cookie`, `dpapi`, `content_yaml`).
 - `internal/redact` scrubs URL userinfo, Basic/Bearer tokens, common subscription path/query parameters, and sensitive headers across logs and API responses.
 
-### 8. Quick-Rule Injection Prevention
+### 8. Quick-Rule, Provider Refresh & Cache Flush Controls
 - `POST /api/profiles/active/quick-rule` validates hostnames (strips port/whitespace, rejects commas, newlines, spaces, and control characters) and policy actions before atomically updating `prepend_rules`, rolling back if recompilation or reload fails.
+- `POST /api/providers/rules/{name}/refresh` requires auth + CSRF and validates provider names via `isValidProviderName` (non-empty, ≤128 bytes, rejects `..`, `/`, `\`, and control characters `<0x20` or `0x7f`). Errors are redacted and all calls are audit-logged.
+- `POST /api/cache/flush` requires auth + CSRF, decodes strictly capped JSON bodies (1024 bytes), and restricts `target` to the allowlist `dns`, `fakeip`, or `all` (default `all`). Errors are redacted and all calls are audit-logged.
+
+### 9. Secret-Redacted `compile-preview` Endpoint
+- `POST /api/profiles/{id}/compile-preview` runs in-memory compilation without writing disk or reloading the kernel and returns only structural summaries (warnings, invariants, counts, and the first 200 redacted rule previews via `redact.Text`)—never raw base YAML, passwords, UUIDs, or subscription URLs.
+- `GET/PUT /api/profiles/{id}/overrides` support weak `ETag` / `If-Match` optimistic concurrency (`412 Precondition Failed` with `code: "etag_mismatch"` on mismatch).
 
 ## Known Pre-Signing Boundary
 

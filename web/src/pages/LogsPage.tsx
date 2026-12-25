@@ -6,6 +6,7 @@ import { useI18n } from '../i18n';
 import type { LogEnvelope, LogLevel } from '../types';
 import { Badge, Button, Panel, Select } from '../components/ui';
 import { LogStream } from '../components/LogStream';
+import { cn } from '../lib/format';
 
 const REJECT_NOISE_RE = /\[REJECT\]|\bREJECT\b/i;
 
@@ -80,7 +81,9 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
 
   const [sourceFilter, setSourceFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | LogLevel>('');
+  const [levelMatchMode, setLevelMatchMode] = useState<'gte' | 'exact'>('gte');
   const [keyword, setKeyword] = useState('');
+  const [useRegex, setUseRegex] = useState(false);
   const [hideRejectNoise, setHideRejectNoise] = useState(true);
 
   useEffect(() => {
@@ -161,22 +164,48 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
     [noiseHosts],
   );
 
+  const { searchMatcher, regexError } = useMemo(() => {
+    const raw = keyword.trim();
+    if (!raw) return { searchMatcher: null as ((e: LogEnvelope) => boolean) | null, regexError: null as string | null };
+    if (!useRegex) {
+      const kw = raw.toLowerCase();
+      return {
+        searchMatcher: (e: LogEnvelope) =>
+          e.message.toLowerCase().includes(kw) ||
+          e.source.toLowerCase().includes(kw) ||
+          (e.group ?? '').toLowerCase().includes(kw),
+        regexError: null as string | null,
+      };
+    }
+    try {
+      const re = new RegExp(raw, 'i');
+      return {
+        searchMatcher: (e: LogEnvelope) =>
+          re.test(e.message) || re.test(e.source) || re.test(e.group ?? ''),
+        regexError: null as string | null,
+      };
+    } catch (err) {
+      return {
+        searchMatcher: null as ((e: LogEnvelope) => boolean) | null,
+        regexError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }, [keyword, useRegex]);
+
   const { filteredEntries, foldedNoiseCount } = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
     const minRank = levelFilter ? LEVEL_RANK[levelFilter] : -1;
     let folded = 0;
     const out: LogEnvelope[] = [];
     for (const e of entries) {
       if (sourceFilter && e.source !== sourceFilter) continue;
-      if (minRank >= 0 && (LEVEL_RANK[e.level] ?? 1) < minRank) continue;
-      if (
-        kw &&
-        !(
-          e.message.toLowerCase().includes(kw) ||
-          e.source.toLowerCase().includes(kw) ||
-          (e.group ?? '').toLowerCase().includes(kw)
-        )
-      ) {
+      if (levelFilter) {
+        if (levelMatchMode === 'exact') {
+          if (e.level !== levelFilter) continue;
+        } else if (minRank >= 0 && (LEVEL_RANK[e.level] ?? 1) < minRank) {
+          continue;
+        }
+      }
+      if (searchMatcher && !searchMatcher(e)) {
         continue;
       }
       if (
@@ -193,7 +222,8 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
     entries,
     sourceFilter,
     levelFilter,
-    keyword,
+    levelMatchMode,
+    searchMatcher,
     hideRejectNoise,
     normalizedNoiseGroups,
     normalizedNoiseHosts,
@@ -215,14 +245,42 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
           className="min-w-[120px] font-mono"
         />
 
-        <Select
-          value={levelFilter}
-          onValueChange={(v) => setLevelFilter(v as '' | LogLevel)}
-          options={levelOptions}
-          ariaLabel={pick('级别筛选', 'Filter by level')}
-          size="md"
-          className="min-w-[116px] font-mono"
-        />
+        <div className="inline-flex items-center gap-1">
+          <Select
+            value={levelFilter}
+            onValueChange={(v) => setLevelFilter(v as '' | LogLevel)}
+            options={levelOptions}
+            ariaLabel={pick('级别筛选', 'Filter by level')}
+            size="md"
+            className="min-w-[116px] font-mono"
+          />
+          <button
+            type="button"
+            onClick={() => setLevelMatchMode((m) => (m === 'gte' ? 'exact' : 'gte'))}
+            aria-pressed={levelMatchMode === 'exact'}
+            aria-label={
+              levelMatchMode === 'exact'
+                ? t('logs.levelMode.exactHint')
+                : t('logs.levelMode.gteHint')
+            }
+            title={
+              levelMatchMode === 'exact'
+                ? t('logs.levelMode.exactHint')
+                : t('logs.levelMode.gteHint')
+            }
+            className={cn(
+              'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-medium transition-colors cursor-pointer',
+              levelMatchMode === 'exact'
+                ? 'border-accent-border bg-selected text-accent'
+                : 'border-line bg-sunken text-text-2 hover:text-text hover:border-line-strong',
+              !levelFilter && 'opacity-65',
+            )}
+          >
+            {levelMatchMode === 'exact'
+              ? t('logs.levelMode.exact')
+              : t('logs.levelMode.gte')}
+          </button>
+        </div>
 
         <div className="relative flex-1 min-w-[200px] max-w-[380px]">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
@@ -231,8 +289,27 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t('logs.searchPlaceholder')}
-            className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-2.5 font-mono text-xs text-text placeholder:text-text-faint"
+            aria-invalid={Boolean(regexError)}
+            className={cn(
+              'h-8 w-full rounded-md border bg-sunken pl-8 pr-10 font-mono text-xs text-text placeholder:text-text-faint',
+              regexError ? 'border-err-border focus:border-err' : 'border-line',
+            )}
           />
+          <button
+            type="button"
+            onClick={() => setUseRegex((v) => !v)}
+            aria-pressed={useRegex}
+            aria-label={t('logs.regexToggle')}
+            title={t('logs.regexToggleHint')}
+            className={cn(
+              'absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-6 items-center justify-center rounded px-1.5 font-mono text-micro font-medium border transition-colors cursor-pointer',
+              useRegex
+                ? 'border-accent-border bg-selected text-accent'
+                : 'border-transparent text-text-3 hover:text-text hover:bg-hover/60',
+            )}
+          >
+            .*
+          </button>
         </div>
 
         <Button
@@ -250,6 +327,12 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
             </Badge>
           )}
         </Button>
+
+        {regexError && (
+          <div role="alert" className="w-full text-micro font-mono text-err leading-snug">
+            {t('logs.regexInvalid', { error: regexError })}
+          </div>
+        )}
       </Panel>
 
       {/* Solid Virtualized SSE Log Stream (no backdrop-filter) */}

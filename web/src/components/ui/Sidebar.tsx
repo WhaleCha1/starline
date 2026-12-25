@@ -112,18 +112,27 @@ function TrafficRateStrip({ rate }: { rate: SidebarTrafficRate }) {
   const { t } = useI18n();
   const width = 160;
   const height = 18;
-  const maxVal = Math.max(
-    1024,
-    rate.upBps,
-    rate.downBps,
-    ...rate.samples.map((s) => Math.max(s.up, s.down)),
-  );
+  let peakUp = Math.max(0, rate.upBps);
+  let peakDown = Math.max(0, rate.downBps);
+  for (const s of rate.samples) {
+    if (s.up > peakUp) peakUp = s.up;
+    if (s.down > peakDown) peakDown = s.down;
+  }
+  const maxVal = Math.max(1024, peakUp, peakDown);
   const upPoints = buildSparklinePoints(rate.samples, 'up', maxVal, width, height);
   const downPoints = buildSparklinePoints(rate.samples, 'down', maxVal, width, height);
+  const tooltipSummary = t('sidebar.trafficRateTooltip', {
+    up: `${formatBytes(rate.upBps)}/s`,
+    down: `${formatBytes(rate.downBps)}/s`,
+    peakUp: `${formatBytes(peakUp)}/s`,
+    peakDown: `${formatBytes(peakDown)}/s`,
+    points: Math.max(1, rate.samples.length),
+  });
 
   return (
     <div
       aria-label={t('sidebar.trafficRateAria')}
+      title={tooltipSummary}
       className="px-1.5 pt-0.5 pb-1 space-y-1 select-none"
     >
       <div className="flex items-center justify-between gap-2 font-mono text-micro tabular-nums leading-none">

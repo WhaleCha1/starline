@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,10 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"starline/internal/apply"
+	"starline/internal/cfgcheck"
 	"starline/internal/compiler"
 	"starline/internal/events"
 	"starline/internal/kernel"
@@ -28,8 +32,9 @@ import (
 )
 
 const (
-	maxProfileYAMLBytes = 10 << 20
-	maxCustomYAMLBytes  = 512 << 10
+	maxProfileYAMLBytes    = 10 << 20
+	maxCustomYAMLBytes     = 512 << 10
+	maxCompilePreviewRules = 200
 )
 
 func defaultFetcherOptions() netguard.Options {
@@ -184,6 +189,85 @@ func (s *Server) toProfileDTOWithCtx(ctx context.Context, rec store.ProfileRecor
 	return dto
 }
 
+func computeOverrideETag(ov store.ProfileOverrideRecord) string {
+	preset := strings.ToLower(strings.TrimSpace(ov.Preset))
+	if preset == "" {
+		preset = compiler.PresetBalanced
+	}
+	patch := strings.TrimSpace(ov.PatchJSON)
+	if patch == "" {
+		patch = "{}"
+	}
+	updatedAt := ""
+	if !ov.UpdatedAt.IsZero() {
+		updatedAt = store.FormatTime(ov.UpdatedAt)
+	}
+	h := sha256.New()
+	writePart := func(s string) {
+		fmt.Fprintf(h, "%d:", len(s))
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	writePart(preset)
+	writePart(patch)
+	writePart(ov.CustomYAML)
+	writePart(updatedAt)
+	sum := h.Sum(nil)
+	return fmt.Sprintf(`W/"%x"`, sum[:16])
+}
+
+func normalizeETagValue(tag string) string {
+	t := strings.TrimSpace(tag)
+	if strings.HasPrefix(t, "W/") {
+		t = strings.TrimSpace(t[2:])
+	}
+	return t
+}
+
+func ifMatchMatches(header, currentETag string) bool {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return true
+	}
+	cur := normalizeETagValue(currentETag)
+	for _, part := range strings.Split(trimmed, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		if cand != "" && normalizeETagValue(cand) == cur {
+			return true
+		}
+	}
+	return false
+}
+
+func redactCheckResult(in *cfgcheck.CheckResult) *cfgcheck.CheckResult {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.ErrorSummary = redact.Text(cp.ErrorSummary)
+	if len(in.Invariants) > 0 {
+		cp.Invariants = make([]cfgcheck.InvariantResult, len(in.Invariants))
+		for i, iv := range in.Invariants {
+			iv.Message = redact.Text(iv.Message)
+			cp.Invariants[i] = iv
+		}
+	}
+	if in.DiffSummary != nil {
+		ds := *in.DiffSummary
+		if len(ds.CacheDivergences) > 0 {
+			ds.CacheDivergences = make([]string, len(in.DiffSummary.CacheDivergences))
+			for i, msg := range in.DiffSummary.CacheDivergences {
+				ds.CacheDivergences[i] = redact.Text(msg)
+			}
+		}
+		cp.DiffSummary = &ds
+	}
+	return &cp
+}
+
 func (s *Server) toOverrideDTO(rec store.ProfileOverrideRecord) ProfileOverrideDTO {
 	preset := strings.ToLower(strings.TrimSpace(rec.Preset))
 	if preset == "" {
@@ -198,6 +282,7 @@ func (s *Server) toOverrideDTO(rec store.ProfileOverrideRecord) ProfileOverrideD
 		Preset:     preset,
 		Patch:      patch,
 		CustomYAML: rec.CustomYAML,
+		ETag:       computeOverrideETag(rec),
 	}
 	if !rec.UpdatedAt.IsZero() {
 		dto.UpdatedAt = store.FormatTime(rec.UpdatedAt)
@@ -1010,7 +1095,117 @@ func (s *Server) handleGetProfileOverrides(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	ov.ProfileID = rec.ID
-	writeJSON(w, http.StatusOK, s.toOverrideDTO(ov))
+	dto := s.toOverrideDTO(ov)
+	w.Header().Set("ETag", dto.ETag)
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// POST /api/profiles/{id}/compile-preview
+func (s *Server) handleCompilePreview(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	var req CompilePreviewRequest
+	if err := decodeJSONBody(w, r, maxCustomYAMLBytes+64<<10, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	ctx := r.Context()
+	ov, err := s.store.GetProfileOverride(ctx, rec.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		ov = store.ProfileOverrideRecord{
+			ProfileID: rec.ID,
+			Preset:    compiler.PresetBalanced,
+			PatchJSON: "{}",
+		}
+	}
+	ov.ProfileID = rec.ID
+	if req.Preset != nil {
+		if !isValidPreset(*req.Preset) {
+			writeError(w, http.StatusBadRequest, "preset must be balanced or long_conn")
+			return
+		}
+		p := strings.ToLower(strings.TrimSpace(*req.Preset))
+		if p == "" {
+			p = compiler.PresetBalanced
+		}
+		ov.Preset = p
+	}
+	if req.PatchJSON != nil {
+		pj := strings.TrimSpace(*req.PatchJSON)
+		if pj == "" {
+			pj = "{}"
+		}
+		var patch compiler.TypedPatch
+		if err := json.Unmarshal([]byte(pj), &patch); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid patch_json: "+redact.Text(err.Error()))
+			return
+		}
+		ov.PatchJSON = pj
+	}
+	if req.CustomYAML != nil {
+		if len(*req.CustomYAML) > maxCustomYAMLBytes {
+			writeError(w, http.StatusBadRequest, "custom_yaml exceeds 512 KiB limit")
+			return
+		}
+		ov.CustomYAML = *req.CustomYAML
+	}
+
+	compiled, err := s.compileProfile(ctx, rec, ov)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
+		return
+	}
+
+	var parsed struct {
+		ProxyGroups []any `yaml:"proxy-groups"`
+		Rules       []any `yaml:"rules"`
+		DNS         struct {
+			Enable bool `yaml:"enable"`
+		} `yaml:"dns"`
+		Sniffer struct {
+			Enable bool `yaml:"enable"`
+		} `yaml:"sniffer"`
+	}
+	if err := yaml.Unmarshal(compiled.YAML, &parsed); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to inspect compiled output")
+		return
+	}
+
+	warnings := make([]string, len(compiled.Warnings))
+	for i, msg := range compiled.Warnings {
+		warnings[i] = redact.Text(msg)
+	}
+	previewLimit := len(parsed.Rules)
+	if previewLimit > maxCompilePreviewRules {
+		previewLimit = maxCompilePreviewRules
+	}
+	rulesPreview := make([]string, 0, previewLimit)
+	for i := 0; i < previewLimit; i++ {
+		var ruleStr string
+		if s, ok := parsed.Rules[i].(string); ok {
+			ruleStr = s
+		} else {
+			ruleStr = fmt.Sprint(parsed.Rules[i])
+		}
+		rulesPreview = append(rulesPreview, redact.Text(ruleStr))
+	}
+
+	writeJSON(w, http.StatusOK, CompilePreviewResponse{
+		Warnings:        warnings,
+		Invariants:      redactCheckResult(compiled.Invariants),
+		FilteredCount:   compiled.FilteredCount,
+		RuleCount:       len(parsed.Rules),
+		ProxyGroupCount: len(parsed.ProxyGroups),
+		DNSEnabled:      parsed.DNS.Enable,
+		SnifferEnabled:  parsed.Sniffer.Enable,
+		RulesPreview:    rulesPreview,
+	})
 }
 
 // PUT /api/profiles/{id}/overrides
@@ -1042,6 +1237,16 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 			Preset:    compiler.PresetBalanced,
 			PatchJSON: "{}",
 		}
+	}
+	currentETag := computeOverrideETag(rollbackOV)
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && !ifMatchMatches(ifMatch, currentETag) {
+		w.Header().Set("ETag", currentETag)
+		s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"code": "etag_mismatch"}, "err", started, "etag_mismatch")
+		writeJSON(w, http.StatusPreconditionFailed, map[string]string{
+			"error": "profile overrides were modified concurrently; reload and retry",
+			"code":  "etag_mismatch",
+		})
+		return
 	}
 	ov := rollbackOV
 	ov.ProfileID = rec.ID
@@ -1082,6 +1287,7 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	ov.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1124,6 +1330,7 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 		}
 		resp.Applied = actResp.Reloaded
 	}
+	w.Header().Set("ETag", resp.Override.ETag)
 	s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "applied": resp.Applied}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -24,7 +24,7 @@ const (
 	DefaultControllerPort   = 9097
 	DefaultMaxRestarts      = 5
 	DefaultReadyTimeout     = 5 * time.Second
-	DefaultPreflightTimeout = 10 * time.Second
+	DefaultPreflightTimeout = 15 * time.Second
 	maxStderrCaptureBytes   = 4096
 )
 

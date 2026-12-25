@@ -1,6 +1,6 @@
 # Starline 打包、安装与签名发布指南
 
-本文档说明 Starline Windows 桌面版本的交付产物、NSIS 安装与干净卸载、便携版使用、SmartScreen 未签名阶段提示、Ed25519 自签更新清单发布流程、`mihomo` GPL-3.0 合规边界，以及未来 Wails v2 原生壳的无痛替换路径。
+本文档说明 Starline Windows 桌面版本（当前基线 `0.2.0`，与 [`internal/config/config.go`](../internal/config/config.go) `const Version` 一致）的交付产物、NSIS 安装与干净卸载、便携版使用、Windows 资源文件复现、SmartScreen 未签名阶段提示、Ed25519 自签更新清单发布流程、`mihomo` GPL-3.0 合规边界，以及当前原生桌面宿主分层。
 
 ## 1. 交付产物矩阵
 
@@ -11,6 +11,7 @@
 | `starline-svc.exe` | Windows Service | — | `%ProgramData%\starline\run\` | 仅 TUN 增强模式与受控内核升级提权 |
 | `starline-v<ver>-windows-amd64-setup.exe` | NSIS 安装包 | 是 | `%LOCALAPPDATA%\starline\` | 完整桌面安装，注册 `StarlineService` 支持免 UAC 开关 TUN |
 | `starline-v<ver>-windows-amd64-portable.zip` | 便携压缩包（含 `portable.flag`） | 否 | `.\data\` 与 `.\logs\` | 免安装、零 UAC 纯代理模式 |
+| `THIRD_PARTY_NOTICES.txt` | 第三方许可声明 | — | — | 随 `build-release.ps1` 生成，说明 MIT 主仓与 GPL-3.0 外部内核/Geo 数据边界 |
 | `SHA256SUMS.txt` | 校验清单 | — | — | 标准 `sha256sum -c` / `Get-FileHash` 完整性校验 |
 | `manifest.json`（可选） | Ed25519 自签更新清单 | — | — | 配合 `internal/updater` 执行验签内核升级 |
 
@@ -21,9 +22,10 @@
 脚本位于 [`packaging/nsis/starline.nsi`](../packaging/nsis/starline.nsi)。
 
 ### 安装内容与行为
+- 覆盖安装前先尝试停止已有 `StarlineService` 并终止运行中的 `starline.exe`。
 - 安装 `starline.exe`、`starlinectl.exe`、`starline-svc.exe`、`LICENSE`、`web\dist\` 及 `core\` 占位说明（`core\README-core.txt`）至 `$PROGRAMFILES64\Starline`。
-- 调用 `starline-svc.exe install` 注册 `StarlineService` 并尝试启动。
-- 创建开始菜单快捷方式（`Starline` / `卸载 Starline`），可选桌面快捷方式与默认不勾选的「开机自动启动」。
+- 调用 `starline-svc.exe install --reinstall` 注册（或升级）`StarlineService` 并尝试启动；重装流程会先暂存并校验新二进制至 `.new`，再停止/删除旧服务后原子替换。
+- 创建开始菜单快捷方式（`Starline` / `卸载 Starline`），可选桌面快捷方式与默认不勾选的「开机自动启动」（勾选时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Starline` = `"$INSTDIR\starline.exe" --silent`，登录后静默驻留托盘）。
 - 写入标准 64 位 `Add/Remove Programs` 注册表项（`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Starline`）。
 
 ### 干净卸载顺序
@@ -59,7 +61,26 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/re
 
 当 `makensis` 不在 `PATH` 或标准 Program Files 目录时，脚本会发出提示并优雅跳过安装包生成，不会中断二进制、便携 zip 与校验文件产出。
 
+脚本还会自动在输出目录生成 `THIRD_PARTY_NOTICES.txt`（声明 Starline MIT 许可、外部 `mihomo` GPL-3.0 独立进程边界及可选 Geo 数据库/MaxMind GeoLite2 EULA 说明），并一并打入便携 zip 与打包暂存目录（`packaging/nsis/starline.nsi` 当前仅将 `LICENSE` 复制进 `$INSTDIR`）。
+
 CI 发布工作流见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，推送 `v*` tag 自动构建 3 二进制、便携 zip、NSIS 安装包、`THIRD_PARTY_NOTICES.txt` 与可选 Ed25519 自签 `manifest.json`，校验 `SHA256SUMS.txt` 后发布 GitHub Release。
+
+### 复现 `cmd/starline/resource_windows_amd64.syso`
+
+`starline.exe` 的图标、清单与版本资源已预编译提交为 `cmd/starline/resource_windows_amd64.syso`，常规 `go build` 无需额外工具链。当更新以下任一源文件时，请重新生成：
+
+- [`packaging/windows/starline.rc`](../packaging/windows/starline.rc)
+- [`packaging/windows/starline.manifest`](../packaging/windows/starline.manifest)
+- [`assets/starline.ico`](../assets/starline.ico)
+
+使用 MinGW-w64 `windres`（或 LLVM `llvm-windres`）生成：
+
+```powershell
+# 在仓库根目录执行（需安装 windres / mingw-w64）
+windres -i packaging/windows/starline.rc -O coff -o cmd/starline/resource_windows_amd64.syso
+```
+
+> 同步更新版本时，请确保 `internal/config/config.go`（`const Version`）、`cmd/starline-svc/handler.go`（默认 `ServiceVersion`）、`packaging/windows/starline.rc`、`packaging/windows/starline.manifest` 与 `packaging/nsis/starline.nsi` 默认值保持一致（当前均为 `0.2.0`）。
 
 ## 5. Windows SmartScreen 提示与代码签名路线
 
@@ -119,11 +140,10 @@ go run ./scripts/sign-manifest.go -verify -in .\dist\release\manifest.json -pubk
   2. 仅通过操作系统进程边界（`os/exec` 启动独立 `mihomo.exe`）与本地回环 HTTP / YAML 配置文件交互。
   3. 默认构建脚本与安装包**不内置** `mihomo.exe` 二进制，仅放置 `core\README-core.txt` 与上游来源说明；如后续发布渠道随包附带独立 `mihomo.exe`，必须同时附带 GPL-3.0 许可证全文、精确版本与对应源码获取地址（详见 `THIRD_PARTY_NOTICES.txt`）。
 
-## 8. Wails v2 未来无痛替换路径
+## 8. 原生桌面宿主分层（`internal/winapp`）
 
-当前桌面壳采用「Go 守护进程 + `web/dist` 内嵌托管 + 系统浏览器/独立窗口 + `internal/winapp` 隐藏顶层 `HWND` 托盘」的轻量化方案。未来升级为 **Wails v2 原生 WebView2 窗口** 时，得益于严格分层，无需推倒重写核心逻辑：
+当前 `starline.exe` 已内置纯 Go Win32 原生窗口宿主与按需 WebView2 容器（`internal/winapp`，基于 `github.com/wailsapp/go-webview2` 精简 COM vtbl 绑定，不依赖 Wails v2 应用框架）：
 
-1. **零改动复用层**：`internal/*`（编译管线、订阅引擎、DPAPI、SQLite 迁移、`netguard`、`redact`、`updater`、`svcproto`、`svcpipc`、`kernel`）、`cmd/starlinectl` 与 `cmd/starline-svc` 完全保持不变。
-2. **薄壳替换点**：仅新增 `cmd/starline` 的 Wails v2 窗口宿主入口，将 `web/dist` 交由 `embed.FS` 提供给 WebView2（保留同源会话 Cookie / CSRF 或通过 Wails 绑定传递启动期 ephemeral token，延续 Fail-Closed 安全模型）。
-3. **前端零/微改动**：React 19 界面继续通过现有 `web/src/api.ts` 通信，仅需可选封装窗口标题栏/最小化到托盘事件。
-4. **打包管线延续**：`scripts/build-release.ps1`、`packaging/nsis/starline.nsi`、`packaging/portable/README-portable.txt` 与 `.github/workflows/release.yml` 仅需把 `starline.exe` 的构建命令切换为 `wails build`（或在 `CGO_ENABLED=0` 约束下沿用官方纯 Go WebView2loader 参数），并随安装说明补充 WebView2 Runtime 检查（Windows 10/11 默认已预装）。
+1. **核心与宿主解耦**：`internal/*`（编译管线、事件总线、事务管线、DPAPI、SQLite 迁移、`netguard`、`redact`、`updater`、`svcproto`、`svcpipc`、`kernel`）、`cmd/starlinectl` 与 `cmd/starline-svc` 均不依赖窗口宿主。
+2. **按需创建与低内存常驻**：托盘隐藏时释放 WebView2 COM 实例并收缩工作集内存，重新唤醒时重建；具备 `ProcessFailed` 自动恢复（60s 内最多 3 次）与 `window-state.json` 多显示器位置恢复；缺少 WebView2 Runtime 时自动回退至 `OpenBrowserAppWindow`。
+3. **单一前端与打包管线**：React 19 界面经 `embed.FS` 同源托管（保留 Cookie + CSRF 鉴权边界），`scripts/build-release.ps1`、`packaging/nsis/starline.nsi` 与 `.github/workflows/release.yml` 均以标准 `CGO_ENABLED=0 go build` 出包。

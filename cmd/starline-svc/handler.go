@@ -25,9 +25,8 @@ const (
 	// ServiceName is the Windows SCM service identifier.
 	ServiceName = "StarlineService"
 
-	defaultControllerPort = 9097
-	defaultMixedPort      = 7897
-	defaultReadyTimeout   = 5 * time.Second
+	defaultMixedPort    = 7897
+	defaultReadyTimeout = 5 * time.Second
 
 	maxAutoRestarts = 3
 	restartWindow   = 60 * time.Second
@@ -116,7 +115,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		cfg.RunDir = defaultRunDir()
 	}
 	if cfg.ControllerPort <= 0 {
-		cfg.ControllerPort = defaultControllerPort
+		cfg.ControllerPort = svcproto.DefaultControllerPort
 	}
 	if cfg.Runner == nil {
 		cfg.Runner = &execProcessRunner{}
@@ -165,7 +164,10 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 }
 
 func (h *Handler) handleStatus(req svcproto.Request) svcproto.Response {
-	resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
+	st := h.statusSnapshot()
+	st.ProtocolVersion = svcproto.ProtocolVersion
+	st.Capabilities = svcproto.AllowedMethods()
+	resp, err := svcproto.NewOKResponse(req.ID, st)
 	if err != nil {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
 	}
@@ -340,41 +342,73 @@ func (h *Handler) handleSetTUN(ctx context.Context, req svcproto.Request) svcpro
 	secret := h.secret
 	raw := append([]byte(nil), h.lastRawYAML...)
 	running := h.running
+	prevTUN := h.tunEnabled
 	h.mu.RUnlock()
 
 	if !running || proc == nil {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeNotRunning, "kernel must be running before toggling TUN")
 	}
 
+	restoreTUN := func() {
+		if ctrlClient == nil || prevTUN == p.Enabled {
+			return
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := ctrlClient.PatchTUN(rbCtx, prevTUN); err != nil {
+			h.logf("warn", "tun rollback hot-patch to %t failed: %s", prevTUN, sanitizeSecret(err.Error(), secret))
+		}
+		restored := prevTUN
+		if rc, cfgErr := ctrlClient.GetConfigs(rbCtx); cfgErr == nil {
+			restored = rc.TUNEnabled
+			if restored != prevTUN {
+				h.logf("warn", "tun rollback readback mismatch (want=%t got=%t)", prevTUN, restored)
+			}
+		} else {
+			h.logf("warn", "tun rollback readback failed: %s", sanitizeSecret(cfgErr.Error(), secret))
+		}
+		h.mu.Lock()
+		h.tunEnabled = restored
+		h.mu.Unlock()
+	}
+
+	patchAccepted := false
 	if ctrlClient != nil {
 		if err := ctrlClient.PatchTUN(ctx, p.Enabled); err != nil {
 			h.logf("warn", "tun hot-patch failed, falling back to full reload: %s", sanitizeSecret(err.Error(), secret))
 		} else {
-			tunNow := p.Enabled
-			if rc, cfgErr := ctrlClient.GetConfigs(ctx); cfgErr == nil {
-				tunNow = rc.TUNEnabled
-			}
-			if tunNow == p.Enabled {
-				h.persistActiveTUNEnabled(tunNow)
+			patchAccepted = true
+			if rc, cfgErr := ctrlClient.GetConfigs(ctx); cfgErr != nil {
+				h.logf("warn", "tun hot-patch readback failed, falling back to full reload: %s", sanitizeSecret(cfgErr.Error(), secret))
+			} else if rc.TUNEnabled == p.Enabled {
+				h.persistActiveTUNEnabled(rc.TUNEnabled)
 				h.mu.Lock()
-				h.tunEnabled = tunNow
+				h.tunEnabled = rc.TUNEnabled
 				h.lastError = ""
 				h.mu.Unlock()
-				h.logf("info", "kernel tun hot-patched tun=%t", tunNow)
+				h.logf("info", "kernel tun hot-patched tun=%t", rc.TUNEnabled)
 				resp, err := svcproto.NewOKResponse(req.ID, h.statusSnapshot())
 				if err != nil {
 					return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())
 				}
 				return resp
+			} else {
+				h.logf("warn", "tun hot-patch readback mismatch (want=%t got=%t), falling back to full reload", p.Enabled, rc.TUNEnabled)
 			}
-			h.logf("warn", "tun hot-patch readback mismatch (want=%t got=%t), falling back to full reload", p.Enabled, tunNow)
 		}
 	}
 
 	if len(raw) == 0 {
+		if patchAccepted {
+			restoreTUN()
+		}
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeNotRunning, "kernel must be running before toggling TUN")
 	}
-	return h.applyConfigLocked(ctx, req.ID, raw, &p.Enabled)
+	resp := h.applyConfigLocked(ctx, req.ID, raw, &p.Enabled)
+	if !resp.OK && patchAccepted {
+		restoreTUN()
+	}
+	return resp
 }
 
 func (h *Handler) applyConfigLocked(ctx context.Context, reqID string, rawYAML []byte, forceTUN *bool) svcproto.Response {
@@ -425,7 +459,9 @@ func (h *Handler) applyConfigLocked(ctx context.Context, reqID string, rawYAML [
 	}
 	if err := proc.Reload(ctx, h.activeCfgPath); err != nil {
 		if readErr == nil && len(prevActive) > 0 {
-			_ = atomicWriteFile(h.activeCfgPath, prevActive, 0o600)
+			if restoreErr := atomicWriteFile(h.activeCfgPath, prevActive, 0o600); restoreErr != nil {
+				h.logf("warn", "restore active.yaml after failed reload: %s", sanitizeSecret(restoreErr.Error(), secret))
+			}
 		}
 		msg := sanitizeSecret(err.Error(), secret)
 		h.setLastError(msg)

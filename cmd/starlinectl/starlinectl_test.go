@@ -35,7 +35,7 @@ func TestStarlinectlHelpListsCommands(t *testing.T) {
 	}
 	for _, sub := range []string{
 		"status", "health", "route", "routing", "drops", "timeline",
-		"active", "logs", "switch", "unpin", "delay", "kill", "probe", "mode",
+		"active", "logs", "events", "switch", "unpin", "delay", "kill", "probe", "mode", "cache",
 		"profile", "override", "kernel", "sysproxy", "rollback", "export-diag", "assets",
 		"service", "tun",
 	} {
@@ -291,5 +291,113 @@ func TestStarlinectlP2BServiceTunAndUpgrade(t *testing.T) {
 	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "kernel", "upgrade", "v1.19.5", "--yes")
 	if code != apiclient.ExitOK || lastMethod != http.MethodPost || lastPath != "/api/kernel/upgrade" || lastBody["version"] != "v1.19.5" || lastBody["confirm"] != true || !strings.Contains(out, `"version": "v1.19.5"`) {
 		t.Fatalf("kernel upgrade failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
+	}
+}
+
+func TestStarlinectlEventsAndCacheFlush(t *testing.T) {
+	var lastMethod, lastPath, lastTypes, lastSinceID string
+	var lastBody map[string]any
+	flushCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastMethod = r.Method
+		lastPath = r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/events":
+			lastTypes = r.URL.Query().Get("types")
+			lastSinceID = r.URL.Query().Get("since_id")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			_, _ = w.Write([]byte("id: 6\nevent: snapshot\ndata: {\"id\":6,\"type\":\"snapshot\",\"ts\":\"2026-12-25T10:00:00.000Z\",\"data\":{\"mode\":\"rule\"}}\n\n"))
+			_, _ = w.Write([]byte("event: dropped\ndata: {\"reason\":\"replay_gap\",\"since_id\":5}\n\n"))
+			_, _ = w.Write([]byte("id: 7\nevent: mode.changed\ndata: {\"id\":7,\"type\":\"mode.changed\",\"ts\":\"2026-12-25T10:00:01.000Z\",\"data\":{\"mode\":\"global\"}}\n\n"))
+			_, _ = w.Write([]byte("id: 8\nevent: mode.changed\ndata: {\"id\":8,\"type\":\"mode.changed\",\"ts\":\"2026-12-25T10:00:02.000Z\",\"data\":{\"mode\":\"direct\"}}\n\n"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache/flush":
+			flushCalls++
+			lastBody = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastBody)
+			target, _ := lastBody["target"].(string)
+			flushed := []string{"dns", "fakeip"}
+			if target == "dns" || target == "fakeip" {
+				flushed = []string{target}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      true,
+				"target":  target,
+				"flushed": flushed,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "not found"})
+		}
+	}))
+	defer srv.Close()
+
+	tokPath := filepath.Join(t.TempDir(), "control.token")
+	if err := os.WriteFile(tokPath, []byte("w3-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STARLINE_AUTH_TOKEN", "")
+
+	// events text mode: dropped goes to stderr and does not count toward --limit 2.
+	out, errOut, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "events", "--types", "mode.changed,kernel.state", "--since-id", "5", "--limit", "2")
+	if code != apiclient.ExitOK {
+		t.Fatalf("events text failed: code=%d err=%q", code, errOut)
+	}
+	if lastTypes != "mode.changed,kernel.state" || lastSinceID != "5" {
+		t.Errorf("events query = types:%q since_id:%q", lastTypes, lastSinceID)
+	}
+	if !strings.Contains(errOut, "warning: events dropped") || !strings.Contains(errOut, "replay_gap") {
+		t.Errorf("expected dropped notice on stderr, got %q", errOut)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "#6") || !strings.Contains(lines[1], "#7") {
+		t.Errorf("unexpected events text lines: %q", out)
+	}
+
+	// events --json NDJSON mode: dropped emitted as compact JSON line with type=dropped.
+	out, errOut, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "events", "--limit", "2")
+	if code != apiclient.ExitOK {
+		t.Fatalf("events --json failed: code=%d err=%q", code, errOut)
+	}
+	if errOut != "" {
+		t.Errorf("expected empty stderr in --json mode, got %q", errOut)
+	}
+	jsonLines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(jsonLines) != 3 {
+		t.Fatalf("got %d NDJSON lines (want snapshot + dropped + event 7): %q", len(jsonLines), out)
+	}
+	if !strings.Contains(jsonLines[1], `"type":"dropped"`) || !strings.Contains(jsonLines[1], `"replay_gap"`) {
+		t.Errorf("expected dropped NDJSON frame on line 1, got %q", jsonLines[1])
+	}
+
+	// events negative --limit exits 2.
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "events", "--limit", "-1"); code != apiclient.ExitBadArgs {
+		t.Fatalf("events --limit -1 = %d, want %d", code, apiclient.ExitBadArgs)
+	}
+
+	// cache flush defaults to all.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "cache", "flush")
+	if code != apiclient.ExitOK || lastMethod != http.MethodPost || lastPath != "/api/cache/flush" || lastBody["target"] != "all" || !strings.Contains(out, "dns, fakeip") {
+		t.Fatalf("cache flush default failed: code=%d method=%s path=%s body=%v out=%q", code, lastMethod, lastPath, lastBody, out)
+	}
+
+	// cache flush dns --json.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "cache", "flush", "dns")
+	if code != apiclient.ExitOK || lastBody["target"] != "dns" || !strings.Contains(out, `"target": "dns"`) {
+		t.Fatalf("cache flush dns --json failed: code=%d body=%v out=%q", code, lastBody, out)
+	}
+
+	// cache flush invalid target exits 2 without HTTP call.
+	prevCalls := flushCalls
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "cache", "flush", "invalid"); code != apiclient.ExitBadArgs || flushCalls != prevCalls {
+		t.Fatalf("cache flush invalid = code:%d calls:%d (want 2, %d)", code, flushCalls, prevCalls)
+	}
+
+	// cache flush --dry-run does not hit server.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--dry-run", "cache", "flush", "fakeip")
+	if code != apiclient.ExitOK || flushCalls != prevCalls || !strings.Contains(out, "[dry-run]") {
+		t.Fatalf("cache flush --dry-run unexpected: code=%d calls=%d out=%q", code, flushCalls, out)
 	}
 }

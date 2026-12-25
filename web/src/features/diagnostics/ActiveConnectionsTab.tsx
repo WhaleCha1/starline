@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ColumnDef } from '@tanstack/react-table';
-import { Pause, Play, XCircle } from 'lucide-react';
+import { Download, Pause, Play, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
@@ -14,6 +14,7 @@ import {
   QuickRuleButtons,
   RuleLayerCell,
 } from './connectionShared';
+import { exportConnections } from './connectionExport';
 
 export interface ActiveConnectionsTabProps {
   connections: ActiveConnection[];
@@ -23,6 +24,7 @@ export interface ActiveConnectionsTabProps {
   query: string;
   proxyTarget: string;
   quickRulePendingRow: string | null;
+  selectedRowId?: string;
   resolveLayer: (rule: string | undefined | null, rulePayload: string | undefined | null) => RuleSourceLayer | null;
   onAddQuickRule: (rowKey: string, domain: string, action: string) => void;
   onRowClick: (conn: ActiveConnection) => void;
@@ -40,6 +42,7 @@ export function ActiveConnectionsTab({
   query,
   proxyTarget,
   quickRulePendingRow,
+  selectedRowId,
   resolveLayer,
   onAddQuickRule,
   onRowClick,
@@ -171,6 +174,25 @@ export function ActiveConnectionsTab({
       setBulkPending(false);
     }
   };
+
+  const handleExport = useCallback(
+    (format: 'csv' | 'json') => {
+      if (displayedConnections.length === 0) return;
+      try {
+        const count = exportConnections(displayedConnections, displayedElapsedMs, format);
+        toast.success(
+          pick(
+            `已导出 ${count} 条可见连接（${format.toUpperCase()}）`,
+            `Exported ${count} visible connection(s) as ${format.toUpperCase()}`,
+          ),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(pick(`导出失败：${msg}`, `Export failed: ${msg}`));
+      }
+    },
+    [displayedConnections, displayedElapsedMs, pick],
+  );
 
   const columns = useMemo<ColumnDef<ActiveConnection, unknown>[]>(
     () => [
@@ -353,12 +375,48 @@ export function ActiveConnectionsTab({
             </span>
           )}
         </div>
+
+        <div
+          className="inline-flex items-center gap-1 shrink-0"
+          role="group"
+          aria-label={pick('导出当前可见连接', 'Export visible connections')}
+        >
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={displayedConnections.length === 0}
+            onClick={() => handleExport('csv')}
+            title={pick(
+              `导出当前筛选结果（${displayedConnections.length} 条）为 CSV（已转义公式注入）`,
+              `Export ${displayedConnections.length} visible row(s) to CSV (formula-safe)`,
+            )}
+            className="h-7 px-2"
+          >
+            <Download className="h-3 w-3" />
+            <span>{pick('导出 CSV', 'CSV')}</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={displayedConnections.length === 0}
+            onClick={() => handleExport('json')}
+            title={pick(
+              `导出当前筛选结果（${displayedConnections.length} 条）为 JSON`,
+              `Export ${displayedConnections.length} visible row(s) to JSON`,
+            )}
+            className="h-7 px-2"
+          >
+            <Download className="h-3 w-3" />
+            <span>{pick('导出 JSON', 'JSON')}</span>
+          </Button>
+        </div>
       </div>
 
       <DataTable<ActiveConnection>
         data={displayedConnections}
         columns={columns}
         getRowId={(r) => r.id}
+        selectedRowId={selectedRowId}
         initialSorting={[{ id: 'duration_ms', desc: true }]}
         onRowClick={onRowClick}
         loading={loading}

@@ -233,3 +233,186 @@ func TestAssetsSyncInProgressGuard(t *testing.T) {
 		t.Fatalf("expected ErrSyncInProgress, got %v", err)
 	}
 }
+
+func TestAssetsConditionalGET304AndOnUpdated(t *testing.T) {
+	const (
+		etagV1    = `"geoip-v1"`
+		etagV2    = `"geoip-v2"`
+		lastModV1 = "Mon, 01 Dec 2026 00:00:00 GMT"
+		lastModV2 = "Tue, 02 Dec 2026 00:00:00 GMT"
+	)
+	payloadV1 := []byte("geoip-payload-v1")
+	payloadV2 := []byte("geoip-payload-v2")
+
+	var mu sync.Mutex
+	round := 1
+	var gotIfNoneMatch, gotIfModSince string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		curRound := round
+		gotIfNoneMatch = r.Header.Get("If-None-Match")
+		gotIfModSince = r.Header.Get("If-Modified-Since")
+		mu.Unlock()
+
+		switch curRound {
+		case 1:
+			w.Header().Set("ETag", etagV1)
+			w.Header().Set("Last-Modified", lastModV1)
+			_, _ = w.Write(payloadV1)
+		case 2:
+			if r.Header.Get("If-None-Match") == etagV1 && r.Header.Get("If-Modified-Since") == lastModV1 {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			http.Error(w, "expected conditional headers for 304", http.StatusBadRequest)
+		case 3:
+			w.Header().Set("ETag", etagV2)
+			w.Header().Set("Last-Modified", lastModV2)
+			_, _ = w.Write(payloadV2)
+		}
+	}))
+	defer srv.Close()
+
+	coreDir := t.TempDir()
+	var mgr *Manager
+	var updated []string
+	var callbackSawReady bool
+
+	mgr = NewManager(Options{
+		CoreDir:    coreDir,
+		HTTPClient: netguard.NewSafeHTTPClient(netguard.Options{AllowLoopbackForTest: true, Timeout: 5 * time.Second}),
+		Specs: []AssetSpec{
+			{Name: "geoip", FileName: "geoip.metadb", URLs: []string{srv.URL + "/geoip.metadb"}},
+		},
+		OnUpdated: func(name string) {
+			// Must be callable without deadlocking on mgr locks.
+			statuses := mgr.Status()
+			if len(statuses) == 1 && statuses[0].State == StateReady {
+				callbackSawReady = true
+			}
+			updated = append(updated, name)
+		},
+	})
+
+	// Round 1: initial download returns 200 and stores validators + fires OnUpdated.
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("round 1 Sync: %v", err)
+	}
+	if len(updated) != 1 || updated[0] != "geoip" {
+		t.Fatalf("expected OnUpdated([geoip]) after round 1, got %v", updated)
+	}
+	if !callbackSawReady {
+		t.Fatalf("expected OnUpdated to observe StateReady without deadlock")
+	}
+	st1 := mgr.Status()
+	if st1[0].SHA256 != sha256Hex(payloadV1) {
+		t.Fatalf("round 1 SHA256 = %q, want %q", st1[0].SHA256, sha256Hex(payloadV1))
+	}
+
+	// Round 2: file exists on disk -> conditional headers sent, 304 treated as success, OnUpdated NOT fired.
+	mu.Lock()
+	round = 2
+	mu.Unlock()
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("round 2 Sync (304): %v", err)
+	}
+	mu.Lock()
+	inm2, ims2 := gotIfNoneMatch, gotIfModSince
+	mu.Unlock()
+	if inm2 != etagV1 || ims2 != lastModV1 {
+		t.Fatalf("round 2 headers: If-None-Match=%q If-Modified-Since=%q", inm2, ims2)
+	}
+	if len(updated) != 1 {
+		t.Fatalf("expected OnUpdated NOT called on 304, got %v", updated)
+	}
+	st2 := mgr.Status()
+	if st2[0].State != StateReady || st2[0].Progress != 100 || st2[0].SHA256 != sha256Hex(payloadV1) {
+		t.Fatalf("unexpected status after 304: %+v", st2[0])
+	}
+
+	// Round 3: file removed from disk -> conditional headers MUST be omitted, downloads fresh copy & fires OnUpdated.
+	target := filepath.Join(coreDir, "geoip.metadb")
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+	mu.Lock()
+	round = 3
+	mu.Unlock()
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("round 3 Sync: %v", err)
+	}
+	mu.Lock()
+	inm3, ims3 := gotIfNoneMatch, gotIfModSince
+	mu.Unlock()
+	if inm3 != "" || ims3 != "" {
+		t.Fatalf("expected no conditional headers when file missing, got If-None-Match=%q If-Modified-Since=%q", inm3, ims3)
+	}
+	if len(updated) != 2 || updated[1] != "geoip" {
+		t.Fatalf("expected OnUpdated called again on fresh download, got %v", updated)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, payloadV2) {
+		t.Fatalf("round 3 payload mismatch: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestAssetsMultiMirrorTimeoutFallback(t *testing.T) {
+	payload := []byte("mirror-fallback-ok")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			<-r.Context().Done()
+		case "/fast":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	coreDir := t.TempDir()
+	var updated []string
+	mgr := NewManager(Options{
+		CoreDir:    coreDir,
+		HTTPClient: netguard.NewSafeHTTPClient(netguard.Options{AllowLoopbackForTest: true, Timeout: 10 * time.Second}),
+		Timeout:    10 * time.Second,
+		Specs: []AssetSpec{
+			{
+				Name:     "geoip",
+				FileName: "geoip.metadb",
+				URLs:     []string{srv.URL + "/slow", srv.URL + "/fast"},
+			},
+		},
+		OnUpdated: func(name string) {
+			updated = append(updated, name)
+		},
+	})
+
+	if DefaultMirrorTimeout != 20*time.Second {
+		t.Fatalf("DefaultMirrorTimeout = %v, want 20s", DefaultMirrorTimeout)
+	}
+	if got := mgr.mirrorAttemptTimeout(1); got != 0 {
+		t.Fatalf("expected no extra mirror cap for single URL, got %v", got)
+	}
+	if got := mgr.mirrorAttemptTimeout(2); got != 10*time.Second {
+		t.Fatalf("expected mirrorTimeout capped by shorter Options.Timeout (10s), got %v", got)
+	}
+	// Tighten mirrorTimeout for a fast test.
+	mgr.mirrorTimeout = 80 * time.Millisecond
+
+	start := time.Now()
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("Sync with slow primary mirror failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("mirror fallback took too long: %v", elapsed)
+	}
+	if len(updated) != 1 || updated[0] != "geoip" {
+		t.Fatalf("expected OnUpdated([geoip]), got %v", updated)
+	}
+	got, err := os.ReadFile(filepath.Join(coreDir, "geoip.metadb"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch: err=%v got=%q", err, string(got))
+	}
+}

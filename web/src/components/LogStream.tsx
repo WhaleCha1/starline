@@ -4,6 +4,7 @@ import { ArrowDown, ChevronDown, ChevronRight, Copy, Download, Pause, Play, Tras
 import { toast } from 'sonner';
 import type { LogEnvelope, LogLevel } from '../types';
 import type { LogStreamStatus } from '../api';
+import { useI18n, type TranslateFn } from '../i18n';
 import {
   cn,
   formatInlineDurationTokens,
@@ -49,6 +50,7 @@ const SKIP_EXTENSIONS = new Set([
 
 function renderInteractiveMessage(
   rawText: string,
+  t: TranslateFn,
   onClickHost?: (host: string) => void,
 ): ReactNode {
   const formatted = formatInlineDurationTokens(sanitizeHint(rawText));
@@ -73,7 +75,7 @@ function renderInteractiveMessage(
           e.stopPropagation();
           onClickHost(token);
         }}
-        title={`在连接页筛选 ${token}`}
+        title={t('logStream.filterHostTitle', { host: token })}
         className="font-mono text-text underline decoration-line-strong underline-offset-2 hover:text-accent hover:decoration-accent-border cursor-pointer"
       >
         {token}
@@ -93,17 +95,17 @@ const LEVEL_BADGE: Record<LogLevel, string> = {
   error: 'bg-err-soft text-err border-err-border',
 };
 
-function statusText(status: LogStreamStatus): string {
+function statusText(status: LogStreamStatus, t: TranslateFn): string {
   switch (status) {
     case 'open':
-      return 'SSE 已连接';
+      return t('logStream.status.open');
     case 'connecting':
-      return '连接中…';
+      return t('logStream.status.connecting');
     case 'reconnecting':
-      return '重连中…';
+      return t('logStream.status.reconnecting');
     case 'closed':
     default:
-      return '已断开';
+      return t('logStream.status.closed');
   }
 }
 
@@ -116,9 +118,10 @@ export function LogStream({
   onClear,
   onClickHost,
   onClickGroup,
-  emptyHint = '当前筛选条件下暂无日志输出',
+  emptyHint,
   className,
 }: LogStreamProps) {
+  const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
@@ -172,9 +175,9 @@ export function LogStream({
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(toText());
-      toast.success(`已复制 ${entries.length} 条日志`);
+      toast.success(t('logStream.copiedCount', { count: entries.length }));
     } catch {
-      toast.error('复制失败，请检查剪贴板权限');
+      toast.error(t('logStream.copyFailed'));
     }
   };
 
@@ -187,7 +190,7 @@ export function LogStream({
     a.download = `starline-logs-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`;
     a.click();
     URL.revokeObjectURL(url);
-    toast.success(`已导出 ${entries.length} 条日志`);
+    toast.success(t('logStream.exportedCount', { count: entries.length }));
   };
 
   return (
@@ -220,18 +223,18 @@ export function LogStream({
                     : 'bg-warn',
               )}
             />
-            {statusText(streamStatus)}
+            {statusText(streamStatus, t)}
           </span>
           <span className="font-mono text-text-3 tabular-nums">
-            共 {entries.length} 条
+            {t('logStream.totalCount', { count: entries.length })}
           </span>
           {droppedCount > 0 && (
             <span className="rounded-sm border border-warn-border bg-warn-soft px-1.5 py-0 font-mono text-warn tabular-nums">
-              已丢弃 {droppedCount} 条旧帧
+              {t('logStream.droppedFrames', { count: droppedCount })}
             </span>
           )}
           {!pinnedToBottom && !paused && (
-            <span className="text-text-faint">已停止自动滚动（上滚保护中）</span>
+            <span className="text-text-faint">{t('logStream.autoScrollPaused')}</span>
           )}
         </div>
 
@@ -247,7 +250,7 @@ export function LogStream({
             )}
           >
             {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-            {paused ? '继续跟随' : '暂停'}
+            {paused ? t('logStream.resume') : t('logStream.pause')}
           </button>
           <button
             type="button"
@@ -256,7 +259,7 @@ export function LogStream({
             className="inline-flex items-center gap-1 h-7 rounded-md border border-line bg-sunken px-2.5 text-micro text-text-2 hover:text-text cursor-pointer disabled:opacity-45"
           >
             <Copy className="h-3 w-3" />
-            复制
+            {t('common.copy')}
           </button>
           <button
             type="button"
@@ -265,7 +268,7 @@ export function LogStream({
             className="inline-flex items-center gap-1 h-7 rounded-md border border-line bg-sunken px-2.5 text-micro text-text-2 hover:text-text cursor-pointer disabled:opacity-45"
           >
             <Download className="h-3 w-3" />
-            导出 JSONL
+            {t('logStream.exportJsonl')}
           </button>
           {onClear && (
             <button
@@ -273,7 +276,8 @@ export function LogStream({
               onClick={onClear}
               disabled={entries.length === 0}
               className="inline-flex items-center gap-1 h-7 rounded-md border border-line bg-sunken px-2 text-micro text-text-2 hover:text-err hover:border-err-border cursor-pointer disabled:opacity-45"
-              title="清空当前视图"
+              title={t('logStream.clearTitle')}
+              aria-label={t('logStream.clearTitle')}
             >
               <Trash2 className="h-3 w-3" />
             </button>
@@ -289,7 +293,7 @@ export function LogStream({
       >
         {entries.length === 0 ? (
           <div className="flex h-full items-center justify-center text-xs text-text-3 font-sans">
-            {emptyHint}
+            {emptyHint ?? t('logStream.empty')}
           </div>
         ) : (
           <div
@@ -331,7 +335,11 @@ export function LogStream({
                     <button
                       type="button"
                       aria-expanded={isExpanded}
-                      aria-label={isExpanded ? '收起日志详情' : '展开日志详情'}
+                      aria-label={
+                        isExpanded
+                          ? t('logStream.collapseDetail')
+                          : t('logStream.expandDetail')
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleExpanded(entry.id);
@@ -359,7 +367,7 @@ export function LogStream({
                       {entry.source}
                     </span>
                     <span className="min-w-0 flex-1 break-all text-text-2 leading-relaxed">
-                      {renderInteractiveMessage(entry.message, onClickHost)}
+                      {renderInteractiveMessage(entry.message, t, onClickHost)}
                       {entry.group &&
                         (onClickGroup ? (
                           <button
@@ -368,7 +376,7 @@ export function LogStream({
                               e.stopPropagation();
                               onClickGroup(entry.group!);
                             }}
-                            title={`在路由页查看策略组 ${entry.group}`}
+                            title={t('logStream.viewGroupTitle', { group: entry.group })}
                             className="ml-2 text-accent hover:underline underline-offset-2 cursor-pointer"
                           >
                             [{entry.group}]
@@ -381,11 +389,15 @@ export function LogStream({
                   {isExpanded && (
                     <div className="mt-1.5 ml-5 rounded-md bg-canvas/80 px-2.5 py-2 space-y-1 text-micro text-text-3">
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <span className="tabular-nums">时间：{entry.ts}</span>
-                        <span>来源：{entry.source}</span>
-                        {entry.trace_id && <span>trace_id：{entry.trace_id}</span>}
-                        {entry.conn_id && <span>conn_id：{entry.conn_id}</span>}
-                        {entry.group && <span>策略组：{entry.group}</span>}
+                        <span className="tabular-nums">
+                          {t('logStream.detail.time', { value: entry.ts })}
+                        </span>
+                        <span>{t('logStream.detail.source', { value: entry.source })}</span>
+                        {entry.trace_id && <span>trace_id: {entry.trace_id}</span>}
+                        {entry.conn_id && <span>conn_id: {entry.conn_id}</span>}
+                        {entry.group && (
+                          <span>{t('logStream.detail.group', { value: entry.group })}</span>
+                        )}
                       </div>
                       {entry.fields && Object.keys(entry.fields).length > 0 && (
                         <pre className="whitespace-pre-wrap break-all font-mono text-text-2 leading-relaxed">
@@ -409,7 +421,7 @@ export function LogStream({
           className="absolute bottom-4 right-4 z-popover inline-flex items-center gap-1.5 h-8 rounded-full border border-accent-border bg-overlay px-3 text-xs font-medium text-accent shadow-float hover:bg-selected cursor-pointer"
         >
           <ArrowDown className="h-3.5 w-3.5" />
-          回到底部
+          {t('logStream.scrollToBottom')}
         </button>
       )}
     </div>

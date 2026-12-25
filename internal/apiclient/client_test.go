@@ -117,8 +117,9 @@ func TestClientStreamSSE(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		_, _ = w.Write([]byte(": ping\n\n"))
-		_, _ = w.Write([]byte("data: {\"id\":1,\"message\":\"hello\"}\n\n"))
-		_, _ = w.Write([]byte("data: {\"id\":2,\"message\":\"world\"}\n\n"))
+		_, _ = w.Write([]byte("id: 1\ndata: {\"id\":1,\"message\":\"hello\"}\n\n"))
+		_, _ = w.Write([]byte("event: dropped\ndata: {\"reason\":\"overflow\",\"dropped_count\":3}\n\n"))
+		_, _ = w.Write([]byte("id: 2\nevent: log\ndata: {\"id\":2,\ndata: \"message\":\"world\"}\n\n"))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -135,7 +136,90 @@ func TestClientStreamSSE(t *testing.T) {
 		t.Fatalf("StreamSSE: %v", err)
 	}
 	if len(got) != 2 {
-		t.Fatalf("got %d events, want 2: %v", len(got), got)
+		t.Fatalf("got %d events, want 2 (dropped must be skipped): %v", len(got), got)
+	}
+	if !strings.Contains(got[1], "\n") {
+		t.Errorf("expected multi-line data joined by newline, got %q", got[1])
+	}
+}
+
+func TestClientStreamSSEEventsFullFrames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(": keepalive\n\n"))
+		_, _ = w.Write([]byte("id: 10\nevent: snapshot\ndata: {\"id\":10,\"type\":\"snapshot\"}\n\n"))
+		_, _ = w.Write([]byte("event: dropped\ndata: {\"reason\":\"replay_gap\",\"since_id\":5}\n\n"))
+		_, _ = w.Write([]byte("id: 11\nevent: mode.changed\ndata: line1\ndata: line2\n\n"))
+	}))
+	defer srv.Close()
+
+	c, _ := New(srv.URL, 5*time.Second)
+	var events []SSEEvent
+	err := c.StreamSSEEvents(context.Background(), "/api/events", nil, func(ev SSEEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamSSEEvents: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("got %d frames, want 3: %+v", len(events), events)
+	}
+	if events[0].ID != "10" || events[0].Event != "snapshot" || string(events[0].Data) != `{"id":10,"type":"snapshot"}` {
+		t.Errorf("frame 0 = %+v", events[0])
+	}
+	if events[1].ID != "" || events[1].Event != "dropped" || !strings.Contains(string(events[1].Data), `"replay_gap"`) {
+		t.Errorf("frame 1 = %+v", events[1])
+	}
+	if events[2].ID != "11" || events[2].Event != "mode.changed" || string(events[2].Data) != "line1\nline2" {
+		t.Errorf("frame 2 = %+v", events[2])
+	}
+}
+
+func TestClientRateLimitRetryAfter(t *testing.T) {
+	cases := []struct {
+		name       string
+		sse        bool
+		retryAfter string
+		wantSubstr string
+	}{
+		{"numeric seconds", false, "42", "retry after 42s"},
+		{"zero seconds", false, "0", "retry immediately"},
+		{"missing header", false, "", "rate limited / cooldown"},
+		{"non-numeric header", false, "Wed, 21 Oct 2015 07:28:00 GMT", "rate limited / cooldown"},
+		{"sse numeric seconds", true, "15", "retry after 15s"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"too many requests"}`))
+			}))
+			defer srv.Close()
+
+			c, _ := New(srv.URL, 5*time.Second)
+			var err error
+			if tc.sse {
+				err = c.StreamSSEEvents(context.Background(), "/api/events", nil, nil)
+			} else {
+				_, _, err = c.DoJSON(context.Background(), http.MethodPost, "/api/cache/flush", nil, map[string]any{}, nil)
+			}
+			var ce *CLIError
+			if !errors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %v", err)
+			}
+			if ce.Code != ExitRuntimeErr {
+				t.Errorf("exit code = %d, want %d", ce.Code, ExitRuntimeErr)
+			}
+			if !strings.Contains(ce.Msg, tc.wantSubstr) {
+				t.Errorf("error msg = %q, want substring %q", ce.Msg, tc.wantSubstr)
+			}
+		})
 	}
 }
 

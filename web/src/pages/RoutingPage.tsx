@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Calendar, History, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, type DelayPreset, type RoutingResponse } from '../api';
+import { useI18n } from '../i18n';
 import type { ActiveConnection, ProxyGroup, TimeWindow } from '../types';
 import {
   delayHealthKpiTone,
@@ -55,6 +56,7 @@ export function RoutingPage({
   sidebarCollapsed,
   defaultGroup,
 }: RoutingPageProps) {
+  const { t } = useI18n();
   const [searchParams] = useSearchParams();
   const initialConnId = searchParams.get('conn_id')?.trim() ?? '';
   const initialGroupParam = searchParams.get('group')?.trim() ?? '';
@@ -96,7 +98,7 @@ export function RoutingPage({
 
   // Track rationale announcement only when selection or chain changes (avoid 1s polling noise)
   const lastRationaleRef = useRef<string>('');
-  const [liveRationale, setLiveRationale] = useState<string>('正在加载路由状态…');
+  const [liveRationale, setLiveRationale] = useState<string>('');
 
   // Auto-pick default group (prefer profile ui.default_group, else first visible business group)
   useEffect(() => {
@@ -150,7 +152,7 @@ export function RoutingPage({
         const key = `${selectionMode}:${selectedGroup}:${selectedConnId}:${res.group?.now ?? ''}:${res.rationale}`;
         if (lastRationaleRef.current !== key) {
           lastRationaleRef.current = key;
-          setLiveRationale(res.rationale || '当前路径已更新。');
+          setLiveRationale(res.rationale || '');
         }
       } catch (err) {
         if (cancelled || ctrl.signal.aborted) return;
@@ -183,18 +185,22 @@ export function RoutingPage({
       setSwitchError(null);
       try {
         const res = await api.switchProxy(group, { target, close_conns: false });
-        toast.success(`已切换 ${res.group} → ${res.now}${res.fixed ? '（已手动固定，自动切换暂停）' : ''}`);
+        toast.success(
+          `${t('routing.switched', { group: res.group, target: res.now })}${
+            res.fixed ? t('routing.switchedFixedSuffix') : ''
+          }`,
+        );
         setConfirmSwitch(null);
         onRefreshGlobal();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setSwitchError(msg);
-        toast.error(`切换失败：${msg}`, { duration: 8000 });
+        toast.error(t('routing.switchFailed', { error: msg }), { duration: 8000 });
       } finally {
         setSwitchPending(false);
       }
     },
-    [onRefreshGlobal],
+    [onRefreshGlobal, t],
   );
 
   const handleRequestSwitch = useCallback(
@@ -216,16 +222,16 @@ export function RoutingPage({
       setUnpinPending(true);
       try {
         await api.unpinProxy(group);
-        toast.success(`已解除 ${group} 的手动固定，恢复自动切换`);
+        toast.success(t('routing.unpinned', { group }));
         onRefreshGlobal();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`解除锁定失败：${msg}`, { duration: 8000 });
+        toast.error(t('routing.unpinFailed', { error: msg }), { duration: 8000 });
       } finally {
         setUnpinPending(false);
       }
     },
-    [onRefreshGlobal],
+    [onRefreshGlobal, t],
   );
 
   const handleTestDelay = useCallback(
@@ -241,16 +247,22 @@ export function RoutingPage({
           timeout_ms: 5000,
         });
         const okCount = res.results.filter((r) => r.alive).length;
-        toast.success(`测速完成：${okCount}/${res.results.length} 可用 (${res.elapsed_ms} ms)`);
+        toast.success(
+          t('routing.delayDone', {
+            ok: okCount,
+            total: res.results.length,
+            elapsed: res.elapsed_ms,
+          }),
+        );
         onRefreshGlobal();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        toast.error(`测速失败：${msg}`, { duration: 8000 });
+        toast.error(t('routing.delayFailed', { error: msg }), { duration: 8000 });
       } finally {
         setDelayPendingTarget(null);
       }
     },
-    [onRefreshGlobal],
+    [onRefreshGlobal, t],
   );
 
   const chainForCrumb = useMemo(() => {
@@ -359,9 +371,11 @@ export function RoutingPage({
       {isReplay && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-info-border bg-info-soft px-3.5 py-2 text-xs text-info">
           <div className="inline-flex items-center gap-2">
-            <StatusPill state="replay" label="历史回放" />
+            <StatusPill state="replay" label={t('routing.replay.badge')} />
             <span>
-              当前查看日期 <span className="font-mono font-medium">{queryDate}</span> 的聚合快照（60s 分桶）。
+              {t('routing.replay.prefix')}{' '}
+              <span className="font-mono font-medium">{queryDate}</span>{' '}
+              {t('routing.replay.suffix')}
             </span>
           </div>
           <Button
@@ -371,7 +385,7 @@ export function RoutingPage({
             className="h-7 border-info-border bg-raised px-2.5 text-text"
           >
             <RotateCcw className="h-3 w-3" />
-            回到实时
+            {t('routing.replay.backToLive')}
           </Button>
         </div>
       )}
@@ -382,13 +396,18 @@ export function RoutingPage({
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1 min-w-0">
               <div className="text-micro font-medium text-text-3 cjk-label">
-                当前路由判定
+                {t('routing.rationale.heading')}
               </div>
               <p
                 aria-live="polite"
                 className="text-sm text-text leading-relaxed break-words"
               >
-                {error ? `路由接口异常：${error}` : liveRationale}
+                {error
+                  ? t('routing.apiError', { error })
+                  : liveRationale ||
+                    (loading && !routing
+                      ? t('routing.loadingRationale')
+                      : t('routing.rationaleUpdated'))}
               </p>
             </div>
           </div>
@@ -408,42 +427,52 @@ export function RoutingPage({
             className="h-full"
             items={[
               {
-                label: '当前延迟',
+                label: t('routing.kpi.delay'),
                 value: kpis && kpis.current_delay_ms > 0 ? Math.round(kpis.current_delay_ms) : '—',
                 unit: kpis && kpis.current_delay_ms > 0 ? 'ms' : undefined,
                 tone: delayHealthKpiTone(kpiDelayHealth),
                 meta: hasReliableMedian
                   ? Math.round(medianDiff) === 0
-                    ? '持平中位'
-                    : `${medianDiff > 0 ? '+' : ''}${Math.round(medianDiff)} ms vs 中位`
+                    ? t('routing.kpi.delayMedianEven')
+                    : t('routing.kpi.delayMedianDiff', {
+                        diff: `${medianDiff > 0 ? '+' : ''}${Math.round(medianDiff)}`,
+                      })
                   : undefined,
                 hint: hasReliableMedian && kpis?.median_delay_ms
-                  ? `中位 ${Math.round(kpis.median_delay_ms)} ms · n=${medianSamples}`
-                  : '中位样本不足',
+                  ? t('routing.kpi.delayMedianHint', {
+                      ms: Math.round(kpis.median_delay_ms),
+                      count: medianSamples,
+                    })
+                  : t('routing.kpi.delayMedianInsufficient'),
               },
               {
-                label: '活跃 / 最大静默',
+                label: t('routing.kpi.activeIdle'),
                 value: kpis ? kpis.active_count : '—',
-                unit: kpis ? '条' : undefined,
+                unit: kpis ? t('routing.unit.conn') : undefined,
                 tone:
                   (kpis?.max_idle_ms ?? 0) >= 50_000
                     ? 'drift'
                     : (kpis?.max_idle_ms ?? 0) >= 30_000
                       ? 'warn'
                       : 'default',
-                hint: kpis ? `静默峰值 ${formatDuration(kpis.max_idle_ms)}` : '等待采样',
+                hint: kpis
+                  ? t('routing.kpi.idlePeakHint', { duration: formatDuration(kpis.max_idle_ms) })
+                  : t('routing.kpi.waitingSamples'),
               },
               {
                 label: (
                   <span className="inline-flex items-center gap-1">
-                    <span>异常中断</span>
-                    <HelpTip text={GLOSSARY.cliff_drop.summary} label="异常中断与空闲回收的区别" />
+                    <span>{t('routing.kpi.anomalyDrops')}</span>
+                    <HelpTip
+                      text={GLOSSARY.cliff_drop.summary}
+                      label={t('routing.kpi.anomalyHelpLabel')}
+                    />
                   </span>
                 ),
                 value: kpis
                   ? (kpis.anomaly_drop_count ?? kpis.cliff_drop_count ?? kpis.cliff_count)
                   : '—',
-                unit: kpis ? '次' : undefined,
+                unit: kpis ? t('routing.unit.times') : undefined,
                 failMark:
                   (kpis?.anomaly_drop_count ?? kpis?.cliff_drop_count ?? kpis?.cliff_count ?? 0) > 0,
                 tone:
@@ -451,12 +480,12 @@ export function RoutingPage({
                     ? 'drift'
                     : 'default',
                 hint: kpis
-                  ? `窗口总断开 ${kpis.closed_count ?? kpis.drop_count} 次${
+                  ? `${t('routing.kpi.dropHint', { total: kpis.closed_count ?? kpis.drop_count })}${
                       (kpis.idle_recycle_count ?? 0) > 0
-                        ? ` · 另含 ${kpis.idle_recycle_count} 次空闲回收`
+                        ? t('routing.kpi.dropIdleSuffix', { count: kpis.idle_recycle_count })
                         : ''
                     }`
-                  : '统计窗口',
+                  : t('routing.kpi.statsWindow'),
               },
             ]}
           />
@@ -492,23 +521,23 @@ export function RoutingPage({
           <div className="flex flex-wrap items-center gap-2">
             <History className="h-4 w-4 text-accent shrink-0" />
             <span className="text-micro font-medium text-text-3 cjk-label">
-              事件分布 · <span className="font-mono text-text-2">{windowRange}</span>
+              {t('routing.scrubber.title')} · <span className="font-mono text-text-2">{windowRange}</span>
             </span>
             <SegmentedSwitch<ScrubberMode>
               value={scrubberMode}
               onChange={setScrubberMode}
               size="sm"
-              ariaLabel="时间轴模式"
+              ariaLabel={t('routing.scrubber.modeAria')}
               options={[
-                { value: 'live', label: '实时' },
-                { value: 'today', label: '今天' },
-                { value: 'yesterday', label: '昨天' },
+                { value: 'live', label: t('routing.scrubber.live') },
+                { value: 'today', label: t('routing.scrubber.today') },
+                { value: 'yesterday', label: t('routing.scrubber.yesterday') },
                 {
                   value: 'date',
                   label: (
                     <span className="inline-flex items-center gap-1">
                       <Calendar className="h-3 w-3" />
-                      指定日期
+                      {t('routing.scrubber.date')}
                     </span>
                   ),
                 },
@@ -520,7 +549,7 @@ export function RoutingPage({
                 value={customDate}
                 max={isoDateOffset(0)}
                 onChange={(e) => setCustomDate(e.target.value)}
-                aria-label="选择回放日期"
+                aria-label={t('routing.scrubber.pickDateAria')}
                 className="h-7 rounded-md border border-line bg-sunken px-2 font-mono text-micro text-text"
               />
             )}
@@ -529,20 +558,20 @@ export function RoutingPage({
           <div className="flex items-center gap-3 text-micro text-text-3">
             <span className="inline-flex items-center gap-1 text-drift">
               <span className="fail-cross scale-75 text-drift" aria-hidden="true" />
-              断连
+              {t('routing.scrubber.legendDrop')}
             </span>
             <span className="inline-flex items-center gap-1 text-info">
               <span className="inline-block h-2 w-2 rotate-45 bg-info" aria-hidden="true" />
-              切换
+              {t('routing.scrubber.legendSwitch')}
             </span>
             <span className="inline-flex items-center gap-1 text-warn">
               <span className="inline-block h-2.5 w-[2px] bg-warn" aria-hidden="true" />
-              重试
+              {t('routing.scrubber.legendRetry')}
             </span>
             {isReplay && (
               <Button variant="primary" size="xs" onClick={() => setScrubberMode('live')}>
                 <RotateCcw className="h-3 w-3" />
-                回到实时
+                {t('routing.replay.backToLive')}
               </Button>
             )}
           </div>
@@ -554,7 +583,7 @@ export function RoutingPage({
             <div className="h-[1px] w-full bg-line" />
             {clusteredMarks.length === 0 ? (
               <span className="absolute inset-0 flex items-center justify-center text-micro text-text-faint">
-                当前时段暂无断连、切换或重试事件标记
+                {t('routing.scrubber.empty')}
               </span>
             ) : (
               clusteredMarks.map((c, idx) => {
@@ -562,7 +591,9 @@ export function RoutingPage({
                 return (
                 <span
                   key={`${c.ts}-${c.kind}-${idx}`}
-                  title={`${formatDateTimeShort(c.ts)} · ${c.labels.join('；')}${c.count > 1 ? `（共 ${c.count} 条）` : ''}`}
+                  title={`${formatDateTimeShort(c.ts)} · ${c.labels.join('；')}${
+                    c.count > 1 ? t('routing.scrubber.clusterCount', { count: c.count }) : ''
+                  }`}
                   style={{ left: `${c.leftPct}%` }}
                   className="absolute -translate-x-1/2 flex items-center justify-center cursor-default"
                 >
@@ -587,7 +618,9 @@ export function RoutingPage({
             <span className="flex items-center gap-2">
               <span>{axisMidLabel}</span>
               {outOfWindowCount > 0 && (
-                <span className="font-sans text-text-faint">（已过滤 {outOfWindowCount} 条窗外事件）</span>
+                <span className="font-sans text-text-faint">
+                  {t('routing.scrubber.filteredOut', { count: outOfWindowCount })}
+                </span>
               )}
             </span>
             <span>{axisEndLabel}</span>
@@ -601,21 +634,24 @@ export function RoutingPage({
         onOpenChange={(open) => {
           if (!open) setConfirmSwitch(null);
         }}
-        title="手动切换自动策略组"
+        title={t('routing.confirmPin.title')}
         tone="warn"
         pending={switchPending}
         error={switchError}
-        confirmLabel="确认切换并固定"
+        confirmLabel={t('routing.confirmPin.confirm')}
         description={
           confirmSwitch && (
             <span>
-              即将把 <span className="font-mono font-medium text-text">{confirmSwitch.group}</span>（
-              <span className="font-mono">{confirmSwitch.groupType}</span>）切换至{' '}
-              <span className="font-mono font-medium text-accent">{confirmSwitch.target}</span>。
+              {t('routing.confirmPin.prefix')}
+              <span className="font-mono font-medium text-text">{confirmSwitch.group}</span> (
+              <span className="font-mono">{confirmSwitch.groupType}</span>)
+              {t('routing.confirmPin.middle')}
+              <span className="font-mono font-medium text-accent">{confirmSwitch.target}</span>
+              {t('routing.confirmPin.suffix')}
             </span>
           )
         }
-        impact="该操作会设为已手动固定（自动切换暂停），同时受 store-selected: true 影响，选择结果将写入运行态缓存。"
+        impact={t('routing.confirmPin.impact')}
         onConfirm={() => {
           if (confirmSwitch) {
             return executeSwitch(confirmSwitch.group, confirmSwitch.target);

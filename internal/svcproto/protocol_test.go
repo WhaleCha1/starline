@@ -205,6 +205,49 @@ func TestReadFrameUnbufferedPreservesConsecutiveFrames(t *testing.T) {
 	}
 }
 
+func TestStatusResultHandshakeFieldsAndOmitEmpty(t *testing.T) {
+	if DefaultControllerPort != 9097 {
+		t.Fatalf("expected DefaultControllerPort=9097, got %d", DefaultControllerPort)
+	}
+	if ProtocolVersion < 1 {
+		t.Fatalf("expected ProtocolVersion>=1, got %d", ProtocolVersion)
+	}
+
+	legacyJSON, err := json.Marshal(StatusResult{Running: false, State: "stopped"})
+	if err != nil {
+		t.Fatalf("marshal legacy StatusResult: %v", err)
+	}
+	if strings.Contains(string(legacyJSON), "protocol_version") || strings.Contains(string(legacyJSON), "capabilities") {
+		t.Fatalf("expected empty handshake fields omitted, got %s", string(legacyJSON))
+	}
+
+	fullJSON, err := json.Marshal(StatusResult{
+		Running:         true,
+		State:           "running",
+		ProtocolVersion: ProtocolVersion,
+		Capabilities:    AllowedMethods(),
+	})
+	if err != nil {
+		t.Fatalf("marshal full StatusResult: %v", err)
+	}
+	var decoded StatusResult
+	if err := json.Unmarshal(fullJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal full StatusResult: %v", err)
+	}
+	if decoded.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("expected ProtocolVersion=%d, got %d", ProtocolVersion, decoded.ProtocolVersion)
+	}
+	wantCaps := AllowedMethods()
+	if len(decoded.Capabilities) != len(wantCaps) {
+		t.Fatalf("expected %d capabilities, got %v", len(wantCaps), decoded.Capabilities)
+	}
+	for i := range wantCaps {
+		if decoded.Capabilities[i] != wantCaps[i] {
+			t.Fatalf("capability[%d]: want %q got %q", i, wantCaps[i], decoded.Capabilities[i])
+		}
+	}
+}
+
 func BenchmarkReadFrameBuffered512K(b *testing.B) {
 	payload := append(bytes.Repeat([]byte("a"), 512*1024), '\n')
 	src := bytes.NewReader(payload)

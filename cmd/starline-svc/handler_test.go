@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -412,6 +414,131 @@ func TestBuildKernelEnvOnlyPassesThroughWhenSet(t *testing.T) {
 	}
 	if strings.Contains(joined, "256MiB") {
 		t.Fatalf("must never hardcode 256MiB, got:\n%s", joined)
+	}
+}
+
+func TestHandleStatusReportsProtocolVersionAndCapabilities(t *testing.T) {
+	runDir := t.TempDir()
+	h := NewHandler(HandlerConfig{
+		RunDir:         runDir,
+		KernelExe:      filepath.Join(runDir, "mihomo.exe"),
+		ControllerPort: 0, // confirm default fallback resolves cleanly
+		AllowTUN:       true,
+		Runner:         &fakeRunner{},
+		RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
+	})
+	if h.cfg.ControllerPort != svcproto.DefaultControllerPort {
+		t.Fatalf("expected default ControllerPort=%d, got %d", svcproto.DefaultControllerPort, h.cfg.ControllerPort)
+	}
+
+	st := mustDecodeStatus(t, h.Handle(context.Background(), svcproto.Request{
+		ID:     "st-1",
+		Method: svcproto.MethodStatus,
+	}, svcpipc.PeerInfo{}))
+	if st.ProtocolVersion != svcproto.ProtocolVersion {
+		t.Fatalf("expected ProtocolVersion=%d, got %d", svcproto.ProtocolVersion, st.ProtocolVersion)
+	}
+	if want := svcproto.AllowedMethods(); !reflect.DeepEqual(st.Capabilities, want) {
+		t.Fatalf("expected Capabilities=%v, got %v", want, st.Capabilities)
+	}
+}
+
+func TestSetTUNRestoresPreviousStateWhenFallbackReloadFails(t *testing.T) {
+	runDir := t.TempDir()
+	runner := &fakeRunner{}
+	h := NewHandler(HandlerConfig{
+		RunDir:         runDir,
+		KernelExe:      filepath.Join(runDir, "mihomo.exe"),
+		ControllerPort: 19597,
+		AllowTUN:       true,
+		Runner:         runner,
+		RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
+	})
+
+	startYAML := []byte("mixed-port: 7897\ntun:\n  enable: false\n  stack: mixed\nproxies: []\n")
+	stStart := mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
+		YAML:      startYAML,
+		MixedPort: 17897,
+	}), svcpipc.PeerInfo{}))
+
+	var mu sync.Mutex
+	tunState := false
+	failFirstGet := true
+	var patchHistory []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+stStart.Secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodPatch && r.URL.Path == "/configs" {
+			var body struct {
+				TUN struct {
+					Enable bool `json:"enable"`
+				} `json:"tun"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			tunState = body.TUN.Enable
+			patchHistory = append(patchHistory, body.TUN.Enable)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/configs" {
+			mu.Lock()
+			if failFirstGet {
+				failFirstGet = false
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			cur := tunState
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tun": map[string]bool{"enable": cur},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	h.mu.Lock()
+	h.ctrlClient = mihomo.NewClient(srv.URL, stStart.Secret)
+	h.mu.Unlock()
+
+	runner.mu.Lock()
+	runner.preflightErr = errors.New("preflight failure")
+	runner.mu.Unlock()
+
+	resp := h.Handle(context.Background(), mustNewSetTUNReq(t, "t-fail", true), svcpipc.PeerInfo{})
+	if resp.OK {
+		t.Fatalf("expected SetTUN to fail when readback fails and fallback preflight fails, got %+v", resp)
+	}
+
+	mu.Lock()
+	gotHistory := append([]bool(nil), patchHistory...)
+	gotKernelTUN := tunState
+	mu.Unlock()
+	if !reflect.DeepEqual(gotHistory, []bool{true, false}) {
+		t.Fatalf("expected PatchTUN sequence [true false] (apply then rollback), got %v", gotHistory)
+	}
+	if gotKernelTUN {
+		t.Fatal("expected kernel TUN state rolled back to false")
+	}
+
+	stAfter := mustDecodeStatus(t, h.Handle(context.Background(), svcproto.Request{
+		ID:     "st-after",
+		Method: svcproto.MethodStatus,
+	}, svcpipc.PeerInfo{}))
+	if stAfter.TUNEnabled {
+		t.Fatalf("expected handler TUNEnabled=false after rollback, got %+v", stAfter)
+	}
+	if !strings.Contains(stAfter.LastError, "preflight failure") {
+		t.Fatalf("expected LastError preserved from failed fallback, got %q", stAfter.LastError)
 	}
 }
 

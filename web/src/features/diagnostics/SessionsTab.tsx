@@ -115,6 +115,7 @@ export interface SessionsTabProps {
   windowRange: TimeWindow;
   proxyTarget: string;
   quickRulePendingRow: string | null;
+  selectedRowId?: string;
   resolveLayer: (rule: string | undefined | null, rulePayload: string | undefined | null) => RuleSourceLayer | null;
   onAddQuickRule: (rowKey: string, domain: string, action: string) => void;
   onRowClick: (session: ConnSession) => void;
@@ -128,6 +129,7 @@ export function SessionsTab({
   windowRange,
   proxyTarget,
   quickRulePendingRow,
+  selectedRowId,
   resolveLayer,
   onAddQuickRule,
   onRowClick,
@@ -302,6 +304,7 @@ export function SessionsTab({
       data={sessions}
       columns={columns}
       getRowId={(s) => `${s.id}-${s.close_ts}`}
+      selectedRowId={selectedRowId}
       initialSorting={[{ id: 'close_ts', desc: true }]}
       onRowClick={onRowClick}
       loading={loading}

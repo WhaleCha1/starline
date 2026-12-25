@@ -509,3 +509,38 @@ export class EventStream {
     }, base + jitter);
   }
 }
+
+/* --------------------------------------------------------------------------
+   Additive Runtime Control Helpers (Wave 2/3)
+   -------------------------------------------------------------------------- */
+
+export interface RefreshRuleProviderResponse {
+  ok: boolean;
+  name: string;
+}
+
+export type CacheFlushTarget = 'dns' | 'fakeip' | 'all';
+
+export interface FlushCacheResponse {
+  ok: boolean;
+  target: CacheFlushTarget | string;
+  flushed: string[];
+  error?: string;
+}
+
+export function refreshRuleProvider(name: string): Promise<RefreshRuleProviderResponse> {
+  return fetchJson<RefreshRuleProviderResponse>(
+    `/api/providers/rules/${encodeURIComponent(name)}/refresh`,
+    {
+      method: 'POST',
+      body: '{}',
+    },
+  );
+}
+
+export function flushCache(target: CacheFlushTarget = 'all'): Promise<FlushCacheResponse> {
+  return fetchJson<FlushCacheResponse>('/api/cache/flush', {
+    method: 'POST',
+    body: JSON.stringify({ target }),
+  });
+}

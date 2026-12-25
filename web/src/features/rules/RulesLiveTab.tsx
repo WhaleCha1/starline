@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  ArrowUpDown,
   ArrowUpRight,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,8 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
+import { refreshRuleProvider } from '../../api/client';
 import { useI18n } from '../../i18n';
 import type {
   ActiveConnection,
@@ -31,6 +34,15 @@ import {
   getRuleTypeHint,
   ruleMatchesProvider,
 } from './ruleMeta';
+
+interface LiveRuleEntry extends RuleEntry {
+  native_hit_count?: number;
+  native_miss_count?: number;
+  hit_at?: string;
+  miss_at?: string;
+}
+
+type RulesSortMode = 'default' | 'hits';
 
 export interface RulesLiveTabProps {
   rules: RuleEntry[];
@@ -59,9 +71,37 @@ export function RulesLiveTab({
   const [providerFilter, setProviderFilter] = useState('');
   const [onlyActive, setOnlyActive] = useState(false);
   const [keyword, setKeyword] = useState('');
+  const [regexMode, setRegexMode] = useState(false);
+  const [sortMode, setSortMode] = useState<RulesSortMode>('default');
   const [providersOpen, setProvidersOpen] = useState(false);
+  const [refreshingProviders, setRefreshingProviders] = useState<Record<string, boolean>>({});
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const handleRefreshProvider = useCallback(
+    async (name: string) => {
+      setRefreshingProviders((prev) => ({ ...prev, [name]: true }));
+      try {
+        await refreshRuleProvider(name);
+        toast.success(
+          pick(`已刷新规则集：${name}`, `Refreshed rule provider: ${name}`),
+        );
+        onReloadRules();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(
+          pick(`刷新规则集 ${name} 失败：${msg}`, `Failed to refresh ${name}: ${msg}`),
+        );
+      } finally {
+        setRefreshingProviders((prev) => {
+          const next = { ...prev };
+          delete next[name];
+          return next;
+        });
+      }
+    },
+    [onReloadRules, pick],
+  );
 
   // Lightweight live hit-count lookup from currently active connections
   const liveHitMap = useMemo(() => {
@@ -84,6 +124,23 @@ export function RulesLiveTab({
       return typeof r.hit_count === 'number' ? r.hit_count : 0;
     },
     [activeConns, liveHitMap],
+  );
+
+  const getNativeHitCount = useCallback((r: RuleEntry): number | null => {
+    const lr = r as LiveRuleEntry;
+    return typeof lr.native_hit_count === 'number' ? lr.native_hit_count : null;
+  }, []);
+
+  const hasNativeStats = useMemo(
+    () =>
+      rules.some((r) => {
+        const lr = r as LiveRuleEntry;
+        return (
+          typeof lr.native_hit_count === 'number' ||
+          typeof lr.native_miss_count === 'number'
+        );
+      }),
+    [rules],
   );
 
   const uniqueGroups = useMemo(() => {
@@ -142,27 +199,77 @@ export function RulesLiveTab({
     return n;
   }, [rules, getHitCount]);
 
+  const compiledRegex = useMemo<{ re: RegExp | null; error: string | null }>(() => {
+    const raw = keyword.trim();
+    if (!regexMode || !raw) return { re: null, error: null };
+    try {
+      return { re: new RegExp(raw, 'i'), error: null };
+    } catch (err) {
+      return { re: null, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [regexMode, keyword]);
+
   const filteredRules = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    return rules.filter((r) => {
+    const raw = keyword.trim();
+    const kw = raw.toLowerCase();
+    const list = rules.filter((r) => {
       if (groupFilter && r.proxy !== groupFilter) return false;
       if (typeFilter && r.type !== typeFilter) return false;
       if (layerFilter && (r.source_layer ?? 'profile_base') !== layerFilter) return false;
       if (providerFilter && !ruleMatchesProvider(r, providerFilter)) return false;
       if (onlyActive && getHitCount(r) <= 0) return false;
-      if (
-        kw &&
-        !(
-          r.payload.toLowerCase().includes(kw) ||
-          r.proxy.toLowerCase().includes(kw) ||
-          r.type.toLowerCase().includes(kw)
-        )
-      ) {
-        return false;
+      if (raw) {
+        if (regexMode) {
+          if (compiledRegex.re) {
+            if (
+              !compiledRegex.re.test(r.payload) &&
+              !compiledRegex.re.test(r.proxy) &&
+              !compiledRegex.re.test(r.type)
+            ) {
+              return false;
+            }
+          }
+        } else if (
+          !(
+            r.payload.toLowerCase().includes(kw) ||
+            r.proxy.toLowerCase().includes(kw) ||
+            r.type.toLowerCase().includes(kw)
+          )
+        ) {
+          return false;
+        }
       }
       return true;
     });
-  }, [rules, groupFilter, typeFilter, layerFilter, providerFilter, onlyActive, getHitCount, keyword]);
+    if (sortMode === 'hits') {
+      return [...list].sort((a, b) => {
+        if (hasNativeStats) {
+          const na = getNativeHitCount(a) ?? -1;
+          const nb = getNativeHitCount(b) ?? -1;
+          if (nb !== na) return nb - na;
+        }
+        const ha = getHitCount(a);
+        const hb = getHitCount(b);
+        if (hb !== ha) return hb - ha;
+        return a.index - b.index;
+      });
+    }
+    return list;
+  }, [
+    rules,
+    groupFilter,
+    typeFilter,
+    layerFilter,
+    providerFilter,
+    onlyActive,
+    getHitCount,
+    getNativeHitCount,
+    hasNativeStats,
+    keyword,
+    regexMode,
+    compiledRegex.re,
+    sortMode,
+  ]);
 
   const hasAnyFilter = Boolean(
     groupFilter || typeFilter || layerFilter || providerFilter || onlyActive || keyword.trim(),
@@ -186,8 +293,12 @@ export function RulesLiveTab({
   });
 
   const liveGridCols = hasSourceLayerData
-    ? 'grid-cols-[48px_100px_118px_minmax(0,1fr)_58px_152px]'
-    : 'grid-cols-[52px_124px_minmax(0,1fr)_64px_168px]';
+    ? hasNativeStats
+      ? 'grid-cols-[48px_100px_118px_minmax(0,1fr)_96px_152px]'
+      : 'grid-cols-[48px_100px_118px_minmax(0,1fr)_58px_152px]'
+    : hasNativeStats
+      ? 'grid-cols-[52px_124px_minmax(0,1fr)_102px_168px]'
+      : 'grid-cols-[52px_124px_minmax(0,1fr)_64px_168px]';
 
   return (
     <div className="space-y-4 min-w-0">
@@ -238,46 +349,71 @@ export function RulesLiveTab({
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2 pt-1 border-t border-line-subtle">
               {providers.map((p) => {
                 const active = providerFilter === p.name;
+                const isRefreshing = Boolean(refreshingProviders[p.name]);
                 return (
-                  <button
+                  <div
                     key={p.name}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setProviderFilter(active ? '' : p.name)}
-                    title={
-                      p.updated_at
-                        ? `${p.name} · ${pick('更新于', 'updated')} ${p.updated_at}${p.behavior ? ` · ${p.behavior}` : ''}`
-                        : `${p.name}${p.behavior ? ` · ${p.behavior}` : ''}`
-                    }
                     className={cn(
-                      'flex flex-col gap-1 rounded-md px-2.5 py-2 text-left transition-colors cursor-pointer border',
+                      'flex flex-col gap-1 rounded-md px-2.5 py-2 border transition-colors',
                       active
                         ? 'border-accent-border bg-accent-soft text-accent'
                         : 'border-line-subtle bg-sunken text-text hover:bg-hover/70',
                     )}
                   >
                     <div className="flex items-center justify-between gap-1.5 min-w-0">
-                      <span className="font-mono text-micro font-medium cjk-truncate">
-                        {p.name}
-                      </span>
-                      {typeof p.rule_count === 'number' && (
-                        <Badge
-                          tone={active ? 'accent' : 'neutral'}
-                          mono
-                          size="xs"
-                          className="shrink-0"
-                        >
-                          {p.rule_count}
-                        </Badge>
-                      )}
+                      <button
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setProviderFilter(active ? '' : p.name)}
+                        title={
+                          p.updated_at
+                            ? `${p.name} · ${pick('更新于', 'updated')} ${p.updated_at}${p.behavior ? ` · ${p.behavior}` : ''}`
+                            : `${p.name}${p.behavior ? ` · ${p.behavior}` : ''}`
+                        }
+                        className="flex-1 min-w-0 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                      >
+                        <span className="font-mono text-micro font-medium cjk-truncate">
+                          {p.name}
+                        </span>
+                        {typeof p.rule_count === 'number' && (
+                          <Badge
+                            tone={active ? 'accent' : 'neutral'}
+                            mono
+                            size="xs"
+                            className="shrink-0"
+                          >
+                            {p.rule_count}
+                          </Badge>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRefreshing}
+                        aria-label={pick(`刷新规则集 ${p.name}`, `Refresh provider ${p.name}`)}
+                        title={pick(`刷新规则集 ${p.name}`, `Refresh provider ${p.name}`)}
+                        onClick={() => void handleRefreshProvider(p.name)}
+                        className={cn(
+                          'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait',
+                          active
+                            ? 'text-accent hover:bg-selected'
+                            : 'text-text-3 hover:bg-hover hover:text-text',
+                        )}
+                      >
+                        <RefreshCw className={cn('h-3 w-3', isRefreshing && 'animate-spin')} />
+                      </button>
                     </div>
-                    <div className="flex items-center justify-between gap-1 text-micro text-text-faint font-mono">
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setProviderFilter(active ? '' : p.name)}
+                      className="flex items-center justify-between gap-1 text-micro text-text-faint font-mono cursor-pointer text-left"
+                    >
                       <span className="cjk-truncate">{p.behavior || p.format || '—'}</span>
                       <span className="shrink-0 tabular-nums">
                         {p.updated_at ? formatRelativeTime(p.updated_at) : '—'}
                       </span>
-                    </div>
-                  </button>
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -287,18 +423,42 @@ export function RulesLiveTab({
 
       {/* Virtualized Solid Rules Table (no backdrop-filter on scroll viewport) */}
       <Panel className="h-auto overflow-hidden" padding="none">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-            <div className="relative flex-1 min-w-[180px] max-w-[260px]">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
-              <input
-                type="text"
-                value={keyword}
-                onChange={(e) => setKeyword(e.target.value)}
-                placeholder={t('rules.searchPlaceholder')}
-                className="h-8 w-full rounded-md border border-line bg-sunken pl-8 pr-2.5 font-mono text-xs text-text placeholder:text-text-faint"
-              />
-            </div>
+        <div className="border-b border-line-subtle px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+              <div className="relative flex-1 min-w-[200px] max-w-[280px]">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
+                <input
+                  type="text"
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  placeholder={
+                    regexMode
+                      ? pick('正则匹配，如 ^DOMAIN|google', 'Regex, e.g. ^DOMAIN|google')
+                      : t('rules.searchPlaceholder')
+                  }
+                  aria-invalid={Boolean(compiledRegex.error)}
+                  className={cn(
+                    'h-8 w-full rounded-md border bg-sunken pl-8 pr-10 font-mono text-xs text-text placeholder:text-text-faint',
+                    compiledRegex.error ? 'border-err-border focus:outline-err' : 'border-line',
+                  )}
+                />
+                <button
+                  type="button"
+                  aria-pressed={regexMode}
+                  aria-label={pick('切换正则表达式搜索', 'Toggle regex search')}
+                  title={pick('切换正则表达式搜索 (.*)', 'Toggle regular expression search (.*)')}
+                  onClick={() => setRegexMode((v) => !v)}
+                  className={cn(
+                    'absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-5 items-center justify-center rounded-sm border px-1.5 font-mono text-micro transition-colors cursor-pointer',
+                    regexMode
+                      ? 'border-accent-border bg-accent-soft text-accent font-semibold'
+                      : 'border-transparent text-text-3 hover:bg-hover hover:text-text',
+                  )}
+                >
+                  .*
+                </button>
+              </div>
 
             {hasSourceLayerData && (
               <Select
@@ -363,6 +523,28 @@ export function RulesLiveTab({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              aria-pressed={sortMode === 'hits'}
+              onClick={() => {
+                setSortMode((prev) => (prev === 'default' ? 'hits' : 'default'));
+                scrollRef.current?.scrollTo({ top: 0 });
+              }}
+              title={pick('切换规则排序方式', 'Toggle rules sort order')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 rounded-md border px-2.5 text-xs transition-colors cursor-pointer whitespace-nowrap',
+                sortMode === 'hits'
+                  ? 'border-accent-border bg-accent-soft text-accent font-medium'
+                  : 'border-line bg-sunken text-text-2 hover:bg-hover hover:text-text',
+              )}
+            >
+              <ArrowUpDown className="h-3.5 w-3.5" />
+              <span>
+                {sortMode === 'hits'
+                  ? pick('命中最多', 'Most hits')
+                  : pick('默认顺序', 'Default order')}
+              </span>
+            </button>
             <span className="font-mono text-micro text-text-3 tabular-nums">
               {filteredRules.length} / {rules.length}
             </span>
@@ -376,6 +558,13 @@ export function RulesLiveTab({
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
           </div>
+          </div>
+
+          {compiledRegex.error && (
+            <p role="alert" className="text-micro text-err font-mono">
+              {pick(`无效正则：${compiledRegex.error}`, `Invalid regex: ${compiledRegex.error}`)}
+            </p>
+          )}
         </div>
 
         {/* Header row */}
@@ -389,7 +578,9 @@ export function RulesLiveTab({
           {hasSourceLayerData && <span>{t('rules.col.source')}</span>}
           <span>{t('rules.col.type')}</span>
           <span>{t('rules.col.payload')}</span>
-          <span className="text-right">{pick('活跃', 'Hits')}</span>
+          <span className="text-right">
+            {hasNativeStats ? pick('活跃 / 累计', 'Live / Total') : pick('活跃', 'Hits')}
+          </span>
           <span>{t('rules.col.proxy')}</span>
         </div>
 
@@ -426,7 +617,27 @@ export function RulesLiveTab({
             >
               {rowVirtualizer.getVirtualItems().map((vr) => {
                 const r = filteredRules[vr.index];
+                const lr = r as LiveRuleEntry;
                 const hits = getHitCount(r);
+                const nativeHits = getNativeHitCount(r);
+                const nativeMiss =
+                  typeof lr.native_miss_count === 'number' ? lr.native_miss_count : null;
+                const nativeTitleParts: string[] = [];
+                if (nativeHits !== null) {
+                  nativeTitleParts.push(pick(`累计命中：${nativeHits}`, `Hits: ${nativeHits}`));
+                }
+                if (nativeMiss !== null) {
+                  nativeTitleParts.push(pick(`累计未命中：${nativeMiss}`, `Misses: ${nativeMiss}`));
+                }
+                if (lr.hit_at) {
+                  nativeTitleParts.push(pick(`最近命中：${lr.hit_at}`, `Last hit: ${lr.hit_at}`));
+                }
+                if (lr.miss_at) {
+                  nativeTitleParts.push(
+                    pick(`最近未命中：${lr.miss_at}`, `Last miss: ${lr.miss_at}`),
+                  );
+                }
+                const nativeTitle = nativeTitleParts.length > 0 ? nativeTitleParts.join('\n') : undefined;
                 const terminal = isTerminalProxy(r.proxy);
                 const typeHint = getRuleTypeHint(r.type, locale);
                 const layer: RuleSourceLayer = r.source_layer ?? 'profile_base';
@@ -471,13 +682,21 @@ export function RulesLiveTab({
                         </Badge>
                       )}
                     </span>
-                    <span className="flex justify-end">
+                    <span
+                      className="flex items-center justify-end gap-1"
+                      title={nativeTitle}
+                    >
                       {hits > 0 ? (
                         <Badge tone="ok" size="xs" mono>
                           {hits}
                         </Badge>
                       ) : (
                         <span className="font-mono text-text-faint tabular-nums">0</span>
+                      )}
+                      {hasNativeStats && (
+                        <span className="font-mono text-text-3 tabular-nums">
+                          / {nativeHits !== null ? nativeHits : '—'}
+                        </span>
                       )}
                     </span>
                     {!terminal ? (

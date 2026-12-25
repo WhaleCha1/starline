@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,7 +133,7 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Valu
 
 	if resp.StatusCode >= 400 {
 		msg := extractAPIError(data, resp.Status)
-		return resp.StatusCode, data, classifyHTTPErr(resp.StatusCode, path, msg)
+		return resp.StatusCode, data, classifyHTTPResponseErr(resp.StatusCode, path, msg, resp.Header.Get("Retry-After"))
 	}
 
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
@@ -170,7 +171,7 @@ func (c *Client) DownloadZIP(ctx context.Context, method, path string, bodyObj a
 
 	if resp.StatusCode >= 400 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		return 0, "", classifyHTTPErr(resp.StatusCode, path, extractAPIError(data, resp.Status))
+		return 0, "", classifyHTTPResponseErr(resp.StatusCode, path, extractAPIError(data, resp.Status), resp.Header.Get("Retry-After"))
 	}
 
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, 128<<20))
@@ -180,8 +181,27 @@ func (c *Client) DownloadZIP(ctx context.Context, method, path string, bodyObj a
 	return n, resp.Header.Get("Content-Disposition"), nil
 }
 
-// StreamSSE connects to an SSE endpoint and invokes onData for each `data:` payload.
+// SSEEvent represents a parsed Server-Sent Events frame.
+type SSEEvent struct {
+	ID    string
+	Event string
+	Data  []byte
+}
+
+// StreamSSE connects to an SSE endpoint and invokes onData for each regular `data:` payload.
+// Frames with `event: dropped` are skipped so they are never mixed into regular data lines;
+// use StreamSSEEvents to inspect `id:`, `event:`, and `dropped` frames.
 func (c *Client) StreamSSE(ctx context.Context, path string, query url.Values, onData func([]byte) error) error {
+	return c.StreamSSEEvents(ctx, path, query, func(ev SSEEvent) error {
+		if ev.Event == "dropped" || len(ev.Data) == 0 {
+			return nil
+		}
+		return onData(ev.Data)
+	})
+}
+
+// StreamSSEEvents connects to an SSE endpoint and parses full SSE frames (`id:`, `event:`, multi-line `data:`).
+func (c *Client) StreamSSEEvents(ctx context.Context, path string, query url.Values, onEvent func(SSEEvent) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL(path, query), nil)
 	if err != nil {
 		return WrapExitErr(ExitBadArgs, "build SSE request", err)
@@ -200,19 +220,38 @@ func (c *Client) StreamSSE(ctx context.Context, path string, query url.Values, o
 
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return classifyHTTPErr(resp.StatusCode, path, extractAPIError(body, resp.Status))
+		return classifyHTTPResponseErr(resp.StatusCode, path, extractAPIError(body, resp.Status), resp.Header.Get("Retry-After"))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	var dataLines []string
+	var (
+		eventID   string
+		eventType string
+		dataLines []string
+	)
+	reset := func() {
+		eventID = ""
+		eventType = ""
+		dataLines = dataLines[:0]
+	}
 	flush := func() error {
-		if len(dataLines) == 0 {
+		if len(dataLines) == 0 && eventType == "" {
+			reset()
 			return nil
 		}
-		payload := []byte(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		return onData(payload)
+		ev := SSEEvent{
+			ID:    eventID,
+			Event: eventType,
+		}
+		if len(dataLines) > 0 {
+			ev.Data = []byte(strings.Join(dataLines, "\n"))
+		}
+		reset()
+		if onEvent == nil {
+			return nil
+		}
+		return onEvent(ev)
 	}
 
 	for scanner.Scan() {
@@ -227,10 +266,20 @@ func (c *Client) StreamSSE(ctx context.Context, path string, query url.Values, o
 			// SSE comment / keepalive ping.
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			part := strings.TrimPrefix(line, "data:")
-			part = strings.TrimPrefix(part, " ")
-			dataLines = append(dataLines, part)
+		field, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "id":
+			if !strings.ContainsRune(value, 0) {
+				eventID = value
+			}
+		case "event":
+			eventType = value
+		case "data":
+			dataLines = append(dataLines, value)
 		}
 	}
 	if err := flush(); err != nil {
@@ -257,6 +306,10 @@ func classifyTransportErr(err error, addr string) error {
 }
 
 func classifyHTTPErr(status int, path, msg string) error {
+	return classifyHTTPResponseErr(status, path, msg, "")
+}
+
+func classifyHTTPResponseErr(status int, path, msg, retryAfter string) error {
 	switch status {
 	case http.StatusBadRequest:
 		if IsConfirmMessage(msg) {
@@ -277,6 +330,12 @@ func classifyHTTPErr(status int, path, msg string) error {
 	case http.StatusUnprocessableEntity:
 		return ExitErr(ExitValidationFail, "%s", msg)
 	case http.StatusTooManyRequests:
+		if secs, ok := parseRetryAfterSeconds(retryAfter); ok {
+			if secs == 0 {
+				return ExitErr(ExitRuntimeErr, "%s (rate limited; retry immediately)", msg)
+			}
+			return ExitErr(ExitRuntimeErr, "%s (rate limited; retry after %ds)", msg, secs)
+		}
 		return ExitErr(ExitRuntimeErr, "%s (rate limited / cooldown)", msg)
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		return ExitErr(ExitUnreachable, "%s", msg)
@@ -285,6 +344,18 @@ func classifyHTTPErr(status int, path, msg string) error {
 	default:
 		return ExitErr(ExitRuntimeErr, "%s", msg)
 	}
+}
+
+func parseRetryAfterSeconds(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(trimmed)
+	if err != nil || secs < 0 {
+		return 0, false
+	}
+	return secs, true
 }
 
 func extractAPIError(body []byte, fallback string) string {

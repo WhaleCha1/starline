@@ -324,6 +324,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rules/global/repair", s.handleRepairGlobalRules)
 	s.mux.HandleFunc("PUT /api/rules/template", s.handlePutRuleTemplate)
 	s.mux.HandleFunc("GET /api/rules/match", s.handleRulesMatch)
+	s.mux.HandleFunc("GET /api/providers/proxies", s.handleProxyProviders)
+	s.mux.HandleFunc("POST /api/providers/proxies/{name}/refresh", s.handleRefreshProxyProvider)
 	s.mux.HandleFunc("POST /api/providers/rules/{name}/refresh", s.handleRefreshRuleProvider)
 	s.mux.HandleFunc("POST /api/cache/flush", s.handleFlushCache)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
@@ -348,6 +350,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/profiles/{id}/refresh", s.handleRefreshProfile)
 	s.mux.HandleFunc("GET /api/profiles/{id}/overrides", s.handleGetProfileOverrides)
 	s.mux.HandleFunc("PUT /api/profiles/{id}/overrides", s.handlePutProfileOverrides)
+	s.mux.HandleFunc("POST /api/profiles/{id}/compile-preview", s.handleCompilePreview)
 	s.mux.HandleFunc("POST /api/profiles/active/quick-rule", s.handleQuickRule)
 
 	// Custom theme CSS & local safe assets
