@@ -1,10 +1,10 @@
 import { useNavigate } from 'react-router-dom';
 import { BookOpen, Keyboard, RotateCcw, Sparkles, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
-import type { RuntimeConfigResponse } from '../types';
-import { Button, GLOSSARY, Panel, PanelHeader } from '../components/ui';
-import { writeOnboardingDismissed } from '../components/OnboardingCard';
-import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
+import type { RuntimeConfigResponse } from '../../types';
+import { Button, GLOSSARY, Panel, PanelHeader } from '../../components/ui';
+import { writeOnboardingDismissed } from '../../components/OnboardingCard';
+import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
 
 export interface GuidePageProps {
   runtimeConfig: RuntimeConfigResponse | null;

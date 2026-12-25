@@ -398,7 +398,7 @@ func applyTypedPatch(doc map[string]any, patch TypedPatch, globalPrependRules []
 				if _, targeted := targetSet[gName]; !targeted {
 					continue
 				}
-			} else if !isAutoGroupType(gType) {
+			} else if !cfgcheck.IsAutoGroupType(gType) {
 				continue
 			}
 
@@ -508,7 +508,7 @@ func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []st
 
 	// 4. Force lazy: false on transitive closure of DNS #<group> and dialer-proxy targets
 	//    (and all fallback groups; long_conn already forced all auto groups).
-	dnsGroups := extractDNSBoundGroups(extractDNSNameservers(doc))
+	dnsGroups := cfgcheck.ExtractDNSBoundGroups(extractDNSNameservers(doc))
 	dialerTargets := make(map[string]struct{})
 	if proxies, ok := doc["proxies"].([]any); ok {
 		for _, item := range proxies {
@@ -534,7 +534,7 @@ func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []st
 			if !ok {
 				continue
 			}
-			if isAutoGroupType(asString(g["type"])) {
+			if cfgcheck.IsAutoGroupType(asString(g["type"])) {
 				g["lazy"] = false
 			}
 			for _, m := range asStringSlice(g["proxies"]) {
@@ -553,7 +553,7 @@ func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []st
 	if groups, ok := doc["proxy-groups"].([]any); ok {
 		for _, item := range groups {
 			if g, ok := asStringMap(item); ok {
-				if strings.EqualFold(asString(g["type"]), "fallback") || (preset == PresetLongConn && isAutoGroupType(asString(g["type"]))) {
+				if strings.EqualFold(asString(g["type"]), "fallback") || (preset == PresetLongConn && cfgcheck.IsAutoGroupType(asString(g["type"]))) {
 					g["lazy"] = false
 				}
 			}
@@ -869,38 +869,8 @@ func extractDNSNameservers(doc map[string]any) []string {
 	return out
 }
 
-func extractDNSBoundGroups(nameservers []string) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, ns := range nameservers {
-		idx := strings.LastIndex(ns, "#")
-		if idx < 0 || idx+1 >= len(ns) {
-			continue
-		}
-		grp := strings.TrimSpace(ns[idx+1:])
-		if amp := strings.Index(grp, "&"); amp >= 0 {
-			grp = strings.TrimSpace(grp[:amp])
-		}
-		if grp == "" {
-			continue
-		}
-		if _, dup := seen[grp]; dup {
-			continue
-		}
-		seen[grp] = struct{}{}
-		out = append(out, grp)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func isAutoGroupType(t string) bool {
-	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "url-test", "fallback", "load-balance":
-		return true
-	default:
-		return false
-	}
+	return cfgcheck.IsAutoGroupType(t)
 }
 
 func asStringMap(v any) (map[string]any, bool) {

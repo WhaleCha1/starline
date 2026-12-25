@@ -31,6 +31,12 @@ export interface ProxyLabelMeta {
 
 const BUILTIN_NAMES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
 
+export const AUTO_GROUP_TYPES: ReadonlySet<string> = new Set([
+  'Fallback',
+  'URLTest',
+  'LoadBalance',
+]);
+
 const GROUP_TYPE_SET = new Set([
   'selector',
   'fallback',

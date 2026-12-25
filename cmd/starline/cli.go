@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"starline/internal/apiclient"
+	"starline/internal/clicmds"
 	"starline/internal/config"
 )
 
@@ -87,25 +88,39 @@ func newRootCmd(opts *cliOptions, serveFn func(*cobra.Command, *cliOptions) erro
 	}
 	bindServeFlags(serveCmd.Flags(), &opts.serveCfg)
 
+	env := opts.cmdEnv()
 	root.AddCommand(
 		serveCmd,
-		newStatusCmd(opts),
-		newRouteCmd(opts),
-		newRoutingCmd(opts),
-		newDropsCmd(opts),
-		newTimelineCmd(opts),
-		newActiveCmd(opts),
-		newLogsCmd(opts),
-		newSwitchCmd(opts),
-		newUnpinCmd(opts),
-		newDelayCmd(opts),
-		newKillCmd(opts),
-		newProbeCmd(opts),
+		clicmds.NewStatusCmd(env),
+		clicmds.NewRouteCmd(env),
+		clicmds.NewRoutingCmd(env),
+		clicmds.NewDropsCmd(env),
+		clicmds.NewTimelineCmd(env),
+		clicmds.NewActiveCmd(env),
+		clicmds.NewLogsCmd(env),
+		clicmds.NewSwitchCmd(env),
+		clicmds.NewUnpinCmd(env),
+		clicmds.NewDelayCmd(env),
+		clicmds.NewKillCmd(env),
+		clicmds.NewProbeCmd(env),
 		newValidateCmd(opts),
 		newConfigCmd(opts),
 	)
 
 	return root
+}
+
+func (o *cliOptions) cmdEnv() *clicmds.Env {
+	return &clicmds.Env{
+		Client:  o.client,
+		Window:  &o.window,
+		DryRun:  &o.dryRun,
+		Yes:     &o.yes,
+		JSONOut: &o.jsonOut,
+		Timeout: &o.timeout,
+		Out:     o.out,
+		Err:     o.err,
+	}
 }
 
 func (o *cliOptions) client() (*apiclient.Client, error) {

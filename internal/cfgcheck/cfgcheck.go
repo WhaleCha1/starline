@@ -345,7 +345,7 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 	allDNS := make([]string, 0, len(meta.DNSNameserver)+len(extraDNSUpstreams))
 	allDNS = append(allDNS, meta.DNSNameserver...)
 	allDNS = append(allDNS, extraDNSUpstreams...)
-	dnsBound := extractDNSBoundGroups(allDNS)
+	dnsBound := ExtractDNSBoundGroups(allDNS)
 
 	// Collect dialer-proxy target group names structurally.
 	dialerTargets := make(map[string]struct{})
@@ -415,7 +415,7 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 			if !ok {
 				continue
 			}
-			if isAutoGroupType(g.Type) {
+			if IsAutoGroupType(g.Type) {
 				critical[g.Name] = struct{}{}
 			}
 			for _, m := range g.Proxies {
@@ -440,7 +440,7 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 	var missingLazy []string
 	for name := range critical {
 		g := groups[name]
-		if !isAutoGroupType(g.Type) {
+		if !IsAutoGroupType(g.Type) {
 			continue
 		}
 		if g.Lazy == nil || *g.Lazy {
@@ -466,7 +466,7 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 	var badExclude []string
 	providerGroupCount := 0
 	for _, g := range meta.ProxyGroups {
-		if !isAutoGroupType(g.Type) || len(g.Use) == 0 {
+		if !IsAutoGroupType(g.Type) || len(g.Use) == 0 {
 			continue
 		}
 		providerGroupCount++
@@ -647,7 +647,9 @@ func loadExtraDNSUpstreams(path string) ([]string, error) {
 	return out, nil
 }
 
-func extractDNSBoundGroups(nameservers []string) []string {
+// ExtractDNSBoundGroups extracts unique, sorted policy/group names bound via
+// `#<group>` suffixes in DNS upstream entries.
+func ExtractDNSBoundGroups(nameservers []string) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	for _, ns := range nameservers {
@@ -656,12 +658,12 @@ func extractDNSBoundGroups(nameservers []string) []string {
 			continue
 		}
 		grp := strings.TrimSpace(ns[idx+1:])
-		if grp == "" {
-			continue
-		}
 		// Strip trailing query/option suffixes if any (e.g. `#group&h3=true`).
 		if amp := strings.Index(grp, "&"); amp >= 0 {
 			grp = strings.TrimSpace(grp[:amp])
+		}
+		if grp == "" {
+			continue
 		}
 		if _, dup := seen[grp]; dup {
 			continue
@@ -669,6 +671,7 @@ func extractDNSBoundGroups(nameservers []string) []string {
 		seen[grp] = struct{}{}
 		out = append(out, grp)
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -731,7 +734,8 @@ func findDialerProxyDep(start string, groups map[string]config.ProxyGroupMeta, n
 	return ""
 }
 
-func isAutoGroupType(t string) bool {
+// IsAutoGroupType reports whether a Clash/Mihomo proxy-group type selects nodes automatically.
+func IsAutoGroupType(t string) bool {
 	switch strings.ToLower(strings.TrimSpace(t)) {
 	case "url-test", "fallback", "load-balance":
 		return true

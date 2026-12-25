@@ -11,21 +11,10 @@ import { Toaster, toast } from 'sonner';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { AlertTriangle, ShieldCheck, WifiOff } from 'lucide-react';
 import { ApiError, api, extractPortInUse } from './api';
-import type {
-  ActiveConnection,
-  HealthResponse,
-  KernelStatusResponse,
-  ProbeRecord,
-  ProfileItem,
-  ProxyGroup,
-  ProxyMode,
-  RuntimeConfigResponse,
-  RuntimeUIConfig,
-  ServiceStatusResponse,
-  SysProxyStatusResponse,
-  TimeWindow,
-} from './types';
+import type { ProxyMode, TimeWindow } from './types';
 import { I18nProvider, useI18n, type TranslationKey } from './i18n';
+import { useCustomCss } from './hooks/useCustomCss';
+import { useTieredPolling } from './hooks/useTieredPolling';
 import { usePreferences } from './lib/preferences';
 import { formatTimeShort, formatUptime } from './lib/format';
 import {
@@ -131,21 +120,6 @@ function writeWizardDismissed(val: boolean): void {
   }
 }
 
-type PollTier = 'fast' | 'medium' | 'slow';
-
-const POLL_INTERVAL_MS: Record<PollTier, number> = {
-  fast: 3_000,
-  medium: 8_000,
-  slow: 25_000,
-};
-
-interface TierPollState {
-  timer: number | null;
-  inFlight: boolean;
-  gen: number;
-  ctrl: AbortController | null;
-}
-
 const RESIZE_HANDLES: ReadonlyArray<{ edge: WindowResizeEdge; className: string }> = [
   { edge: 'n', className: 'top-0 left-[6px] right-[6px] h-[6px] cursor-ns-resize' },
   { edge: 's', className: 'bottom-0 left-[6px] right-[6px] h-[6px] cursor-ns-resize' },
@@ -178,25 +152,11 @@ function WorkspaceShell() {
     resetAppearance,
   } = usePreferences();
 
-  // Dynamically mount / refresh custom CSS stylesheet (bypassed in ?safe-theme=1)
-  useEffect(() => {
-    const linkId = 'starline-custom-css';
-    const existing = document.getElementById(linkId) as HTMLLinkElement | null;
-    if (!customCssEnabled || safeTheme) {
-      if (existing) existing.remove();
-      return;
-    }
-    const href = `/api/theme/custom.css?v=${customCssVersion}`;
-    if (existing) {
-      existing.href = href;
-      return;
-    }
-    const link = document.createElement('link');
-    link.id = linkId;
-    link.rel = 'stylesheet';
-    link.href = href;
-    document.head.appendChild(link);
-  }, [customCssEnabled, customCssVersion, safeTheme]);
+  useCustomCss({
+    enabled: customCssEnabled,
+    version: customCssVersion,
+    safeTheme,
+  });
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [proMode, setProMode] = useState<boolean>(() =>
@@ -208,7 +168,6 @@ function WorkspaceShell() {
   const [windowRange, setWindowRange] = useState<TimeWindow>('24h');
   const [refreshTick, setRefreshTick] = useState(0);
   const [jumpCliffFlag, setJumpCliffFlag] = useState(false);
-  const [lastSyncMs, setLastSyncMs] = useState(0);
 
   // Port conflict confirmation dialog
   const [conflictPort, setConflictPort] = useState<number | null>(null);
@@ -216,45 +175,43 @@ function WorkspaceShell() {
   const [switchPortPending, setSwitchPortPending] = useState(false);
   const [switchPortError, setSwitchPortError] = useState<string | null>(null);
 
-  // Core shared slices polled quietly across routes
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [trafficRate, setTrafficRate] = useState<{
-    upBps: number;
-    downBps: number;
-    samples: Array<{ up: number; down: number }>;
-  } | null>(null);
-  const [daemonOffline, setDaemonOffline] = useState<string | null>(null);
-  const [mode, setMode] = useState<ProxyMode>('rule');
+  // Control action pending flags
   const [modePending, setModePending] = useState(false);
-  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigResponse | null>(null);
-  const [runtimeUi, setRuntimeUi] = useState<RuntimeUIConfig | undefined>(undefined);
-
-  // P2-A & P2-B slices
-  const [kernelStatus, setKernelStatus] = useState<KernelStatusResponse | null>(null);
-  const [serviceStatus, setServiceStatus] = useState<ServiceStatusResponse | null>(null);
   const [tunPending, setTunPending] = useState(false);
-  const [sysProxy, setSysProxy] = useState<SysProxyStatusResponse | null>(null);
   const [sysProxyPending, setSysProxyPending] = useState(false);
-  const [profiles, setProfiles] = useState<ProfileItem[]>([]);
-  const [profilesLoaded, setProfilesLoaded] = useState(false);
-  const [profilesLoading, setProfilesLoading] = useState(true);
-  const [profilesError, setProfilesError] = useState<string | null>(null);
 
-  const [proxyGroups, setProxyGroups] = useState<ProxyGroup[]>([]);
-  const [proxiesLoading, setProxiesLoading] = useState(true);
-  const [proxiesError, setProxiesError] = useState<string | null>(null);
-
-  const [activeConns, setActiveConns] = useState<ActiveConnection[]>([]);
-  const [activeLoading, setActiveLoading] = useState(true);
-  const [activeError, setActiveError] = useState<string | null>(null);
-  const [lastActiveFetchMs, setLastActiveFetchMs] = useState(0);
-
-  const [probes, setProbes] = useState<ProbeRecord[]>([]);
-  const [probesLoading, setProbesLoading] = useState(true);
-  const [probesError, setProbesError] = useState<string | null>(null);
+  const {
+    health,
+    trafficRate,
+    daemonOffline,
+    lastSyncMs,
+    mode,
+    setMode,
+    runtimeConfig,
+    runtimeUi,
+    kernelStatus,
+    serviceStatus,
+    setServiceStatus,
+    sysProxy,
+    setSysProxy,
+    profiles,
+    profilesLoaded,
+    profilesLoading,
+    profilesError,
+    proxyGroups,
+    proxiesLoading,
+    proxiesError,
+    activeConns,
+    activeLoading,
+    activeError,
+    lastActiveFetchMs,
+    probes,
+    probesLoading,
+    probesError,
+    refreshAll,
+  } = useTieredPolling();
 
   const mountedRef = useRef(true);
-  const refreshAllRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -294,201 +251,6 @@ function WorkspaceShell() {
     setTopbarScrolled(false);
   }, [location.pathname]);
 
-  // Tiered polling with per-tier in-flight guard, generation counter, recursive setTimeout,
-  // and visibilityState pause + single-flight catchup on resume.
-  useEffect(() => {
-    let cancelled = false;
-    const tiers: Record<PollTier, TierPollState> = {
-      fast: { timer: null, inFlight: false, gen: 0, ctrl: null },
-      medium: { timer: null, inFlight: false, gen: 0, ctrl: null },
-      slow: { timer: null, inFlight: false, gen: 0, ctrl: null },
-    };
-    const tierOrder: readonly PollTier[] = ['fast', 'medium', 'slow'];
-
-    const isHidden = () =>
-      typeof document !== 'undefined' && document.visibilityState === 'hidden';
-
-    const clearTimer = (tier: PollTier) => {
-      const state = tiers[tier];
-      if (state.timer !== null) {
-        window.clearTimeout(state.timer);
-        state.timer = null;
-      }
-    };
-
-    const scheduleNext = (tier: PollTier) => {
-      clearTimer(tier);
-      if (cancelled || isHidden()) return;
-      tiers[tier].timer = window.setTimeout(() => void runTier(tier), POLL_INTERVAL_MS[tier]);
-    };
-
-    const fetchFast = async (signal: AbortSignal, myGen: number) => {
-      const [hRes, aRes] = await Promise.allSettled([
-        api.health(signal),
-        api.active(signal),
-      ]);
-      if (cancelled || myGen !== tiers.fast.gen) return;
-
-      if (hRes.status === 'fulfilled') {
-        setHealth(hRes.value);
-        const upBps = Number.isFinite(hRes.value.current_up_bps)
-          ? Math.max(0, Number(hRes.value.current_up_bps))
-          : 0;
-        const downBps = Number.isFinite(hRes.value.current_down_bps)
-          ? Math.max(0, Number(hRes.value.current_down_bps))
-          : 0;
-        setTrafficRate((prev) => {
-          const nextSamples = [...(prev?.samples ?? []), { up: upBps, down: downBps }].slice(-20);
-          return { upBps, downBps, samples: nextSamples };
-        });
-        setDaemonOffline(null);
-        setLastSyncMs(Date.now());
-      } else {
-        setDaemonOffline(hRes.reason instanceof Error ? hRes.reason.message : String(hRes.reason));
-      }
-
-      if (aRes.status === 'fulfilled') {
-        setActiveConns(aRes.value.connections ?? []);
-        setActiveError(null);
-        setLastActiveFetchMs(Date.now());
-      } else {
-        setActiveError(aRes.reason instanceof Error ? aRes.reason.message : String(aRes.reason));
-      }
-      setActiveLoading(false);
-    };
-
-    const fetchMedium = async (signal: AbortSignal, myGen: number) => {
-      const [kRes, spRes, pRes] = await Promise.allSettled([
-        api.kernelStatus(signal),
-        api.sysProxy(signal),
-        api.proxies(signal),
-      ]);
-      if (cancelled || myGen !== tiers.medium.gen) return;
-
-      if (kRes.status === 'fulfilled') {
-        setKernelStatus(kRes.value);
-      }
-
-      if (spRes.status === 'fulfilled') {
-        setSysProxy(spRes.value);
-      }
-
-      if (pRes.status === 'fulfilled') {
-        setProxyGroups(pRes.value.groups ?? []);
-        setProxiesError(null);
-      } else {
-        setProxiesError(pRes.reason instanceof Error ? pRes.reason.message : String(pRes.reason));
-      }
-      setProxiesLoading(false);
-    };
-
-    const fetchSlow = async (signal: AbortSignal, myGen: number) => {
-      const [rRes, pfRes, svcRes, prRes] = await Promise.allSettled([
-        api.runtimeConfig(signal),
-        api.profiles(signal),
-        api.serviceStatus(signal),
-        api.probes(signal),
-      ]);
-      if (cancelled || myGen !== tiers.slow.gen) return;
-
-      if (rRes.status === 'fulfilled') {
-        setRuntimeConfig(rRes.value);
-        if (rRes.value.mode) setMode(rRes.value.mode);
-        if (rRes.value.ui) setRuntimeUi(rRes.value.ui);
-      }
-
-      if (pfRes.status === 'fulfilled') {
-        setProfiles(pfRes.value.profiles ?? []);
-        setProfilesError(null);
-        setProfilesLoaded(true);
-      } else {
-        setProfilesError(pfRes.reason instanceof Error ? pfRes.reason.message : String(pfRes.reason));
-      }
-      setProfilesLoading(false);
-
-      if (svcRes.status === 'fulfilled') {
-        setServiceStatus(svcRes.value);
-      } else {
-        setServiceStatus(null);
-      }
-
-      if (prRes.status === 'fulfilled') {
-        setProbes(prRes.value.probes ?? []);
-        setProbesError(null);
-      } else {
-        setProbesError(prRes.reason instanceof Error ? prRes.reason.message : String(prRes.reason));
-      }
-      setProbesLoading(false);
-    };
-
-    const runTier = async (tier: PollTier, force = false) => {
-      if (cancelled) return;
-      const state = tiers[tier];
-      if (state.inFlight && !force) return;
-      if (state.ctrl) {
-        state.ctrl.abort();
-      }
-      clearTimer(tier);
-      const myGen = ++state.gen;
-      const ctrl = new AbortController();
-      state.ctrl = ctrl;
-      state.inFlight = true;
-
-      try {
-        if (tier === 'fast') {
-          await fetchFast(ctrl.signal, myGen);
-        } else if (tier === 'medium') {
-          await fetchMedium(ctrl.signal, myGen);
-        } else {
-          await fetchSlow(ctrl.signal, myGen);
-        }
-      } finally {
-        if (myGen === state.gen) {
-          state.inFlight = false;
-          state.ctrl = null;
-          scheduleNext(tier);
-        }
-      }
-    };
-
-    const refreshAll = (force: boolean) => {
-      for (const tier of tierOrder) {
-        void runTier(tier, force);
-      }
-    };
-
-    refreshAllRef.current = () => refreshAll(true);
-
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (isHidden()) {
-        for (const tier of tierOrder) {
-          clearTimer(tier);
-        }
-      } else {
-        // Single-flight catchup refresh when returning to foreground
-        refreshAll(false);
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    refreshAll(false);
-
-    return () => {
-      cancelled = true;
-      refreshAllRef.current = null;
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      for (const tier of tierOrder) {
-        const state = tiers[tier];
-        state.gen += 1;
-        clearTimer(tier);
-        state.ctrl?.abort();
-        state.ctrl = null;
-        state.inFlight = false;
-      }
-    };
-  }, []);
-
   const daemonHealthy = Boolean(health?.ok && !daemonOffline);
   const mihomoConnected = Boolean(
     daemonHealthy && (health?.mihomo_connected || kernelStatus?.connected),
@@ -505,8 +267,8 @@ function WorkspaceShell() {
 
   const handleRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
-    refreshAllRef.current?.();
-  }, []);
+    refreshAll(true);
+  }, [refreshAll]);
 
   const handleOpenPortConflict = useCallback((port: number) => {
     setConflictPort(port);

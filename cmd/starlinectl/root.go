@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"starline/internal/apiclient"
+	"starline/internal/clicmds"
 	"starline/internal/config"
 )
 
@@ -63,22 +64,23 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	kernelCmd := newKernelCmd(opts)
 	kernelCmd.AddCommand(newKernelUpgradeCmd(opts))
 
+	env := opts.cmdEnv()
 	root.AddCommand(
 		// Core observability
-		newStatusCmd(opts),
+		clicmds.NewStatusCmd(env),
 		newHealthCmd(opts),
-		newRouteCmd(opts),
-		newRoutingCmd(opts),
-		newDropsCmd(opts),
-		newTimelineCmd(opts),
-		newActiveCmd(opts),
-		newLogsCmd(opts),
+		clicmds.NewRouteCmd(env),
+		clicmds.NewRoutingCmd(env),
+		clicmds.NewDropsCmd(env),
+		clicmds.NewTimelineCmd(env),
+		clicmds.NewActiveCmd(env),
+		clicmds.NewLogsCmd(env),
 		// Traffic & probe control
-		newSwitchCmd(opts),
-		newUnpinCmd(opts),
-		newDelayCmd(opts),
-		newKillCmd(opts),
-		newProbeCmd(opts),
+		clicmds.NewSwitchCmd(env),
+		clicmds.NewUnpinCmd(env),
+		clicmds.NewDelayCmd(env),
+		clicmds.NewKillCmd(env),
+		clicmds.NewProbeCmd(env),
 		newModeCmd(opts),
 		// P2-A control plane
 		newProfileCmd(opts),
@@ -95,6 +97,20 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	)
 
 	return root
+}
+
+func (o *cliOptions) cmdEnv() *clicmds.Env {
+	return &clicmds.Env{
+		Client:  o.client,
+		Window:  &o.window,
+		DryRun:  &o.dryRun,
+		Yes:     &o.yes,
+		JSONOut: &o.jsonOut,
+		Timeout: &o.timeout,
+		Out:     o.out,
+		Err:     o.err,
+		Compact: true,
+	}
 }
 
 func (o *cliOptions) client() (*apiclient.Client, error) {

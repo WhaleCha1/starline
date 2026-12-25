@@ -40,7 +40,7 @@ import {
 } from '../../lib/preferences';
 import { cn, formatBytes } from '../../lib/format';
 import { Badge, Button, Panel, PanelHeader, SegmentedSwitch } from '../../components/ui';
-import { GuidePage } from '../../pages/GuidePage';
+import { GuidePage } from './GuidePage';
 
 export interface AppearanceCardProps {
   theme: ThemeMode;
