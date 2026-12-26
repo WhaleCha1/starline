@@ -9,6 +9,8 @@ import (
 	"io"
 	"regexp"
 	"strings"
+
+	"starline/internal/semver"
 )
 
 const (
@@ -60,8 +62,7 @@ var (
 	// ErrUnauthorizedMethod indicates a method is outside the static whitelist.
 	ErrUnauthorizedMethod = errors.New("unauthorized ipc method")
 
-	semverPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	pfnPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	pfnPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
 // AllowedMethods returns the complete static whitelist of supported IPC methods.
@@ -189,17 +190,7 @@ func ValidateRequest(req Request) error {
 
 // ValidateSemver strictly validates a release version string (no URLs or paths).
 func ValidateSemver(v string) error {
-	s := strings.TrimSpace(v)
-	if s == "" {
-		return errors.New("version is required")
-	}
-	if len(s) > 64 {
-		return errors.New("version exceeds 64 characters")
-	}
-	if !semverPattern.MatchString(s) {
-		return fmt.Errorf("invalid semver version %q", s)
-	}
-	return nil
+	return semver.Validate(v)
 }
 
 // ValidatePackageFamilyName strictly validates a Windows UWP PackageFamilyName

@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/spf13/cobra v1.10.2
 	github.com/wailsapp/go-webview2 v1.0.23
+	golang.org/x/mod v0.19.0
 	golang.org/x/sync v0.19.0
 	golang.org/x/sys v0.31.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1

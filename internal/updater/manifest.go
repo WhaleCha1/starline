@@ -12,20 +12,18 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
-	"regexp"
 	"strings"
+
+	"starline/internal/semver"
 )
 
 var (
 	// ErrInvalidVersion indicates the supplied version string is empty or unsafe.
-	ErrInvalidVersion = errors.New("invalid version string")
+	ErrInvalidVersion = semver.ErrInvalidVersion
 	// ErrInvalidSignature indicates the manifest Ed25519 signature failed verification.
 	ErrInvalidSignature = errors.New("manifest signature verification failed")
 	// ErrInvalidManifest indicates the manifest payload failed structural validation.
 	ErrInvalidManifest = errors.New("invalid manifest")
-
-	// versionRegexp permits clean semver-like strings only (no paths, URLs, whitespace, or shell chars).
-	versionRegexp = regexp.MustCompile(`^[vV]?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z][0-9A-Za-z.-]*)?$`)
 )
 
 // ManifestAsset describes a single OS/Arch kernel binary published in a signed manifest.
@@ -52,16 +50,9 @@ type SignedManifest struct {
 	Signature string          `json:"signature"`
 }
 
-// ValidateVersion ensures version is a safe semver-like identifier without paths, URLs, or control characters.
+// ValidateVersion checks the same release version policy as service IPC.
 func ValidateVersion(version string) error {
-	if strings.ContainsAny(version, "\r\n\t\x00") {
-		return fmt.Errorf("%w: %q", ErrInvalidVersion, version)
-	}
-	v := strings.TrimSpace(version)
-	if v == "" || len(v) > 64 || strings.Contains(v, "..") || !versionRegexp.MatchString(v) {
-		return fmt.Errorf("%w: %q", ErrInvalidVersion, version)
-	}
-	return nil
+	return semver.Validate(version)
 }
 
 // ValidateManifest validates required fields, safe asset filenames, SHA-256 hex digests, and URL schemes.

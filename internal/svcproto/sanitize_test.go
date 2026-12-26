@@ -85,12 +85,12 @@ func TestFrameSizeLimit(t *testing.T) {
 }
 
 func TestValidateSemverAndPFN(t *testing.T) {
-	for _, ok := range []string{"1.19.3", "v1.19.35", "2.0.0-alpha.1", "1.2.3+build.4"} {
+	for _, ok := range []string{"1.19.3", "v1.19.35", "2.0.0-alpha.1", "1.2.3+build.4", "V1.2.3-alpha.01+build.42"} {
 		if err := ValidateSemver(ok); err != nil {
 			t.Fatalf("ValidateSemver(%q) unexpected error: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "https://example.com/1.0.0", "../1.0.0", "1.0.0;calc", "latest", "01.2.3"} {
+	for _, bad := range []string{"", "https://example.com/1.0.0", "../1.0.0", "1.0.0;calc", "latest", "01.2.3", "1.2", "1.2.3-alpha..1", "1.2.3\n", "18446744073709551616.2.3"} {
 		if err := ValidateSemver(bad); err == nil {
 			t.Fatalf("ValidateSemver(%q) expected error", bad)
 		}
@@ -768,4 +768,3 @@ tls:
 		}
 	}
 }
-

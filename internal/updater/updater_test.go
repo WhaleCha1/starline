@@ -107,7 +107,7 @@ func TestSignAndVerifyManifest(t *testing.T) {
 }
 
 func TestValidateVersionRejectsUnsafeInputs(t *testing.T) {
-	valid := []string{"1.19.35", "v1.19.35", "v2.0.0-alpha.1", "1.0.0+build.42"}
+	valid := []string{"1.19.35", "v1.19.35", "v2.0.0-alpha.1", "1.0.0+build.42", "V1.2.3-alpha.01+build.42", " 1.2.3 "}
 	for _, v := range valid {
 		if err := ValidateVersion(v); err != nil {
 			t.Fatalf("expected valid version %q, got error %v", v, err)
@@ -121,6 +121,13 @@ func TestValidateVersionRejectsUnsafeInputs(t *testing.T) {
 		"1.0.0;calc",
 		"1.0.0\n",
 		"latest",
+		"v1",
+		"1.2",
+		"1.2.3.",
+		"1.2.3-alpha.",
+		"01.2.3",
+		"18446744073709551616.2.3",
+		"1.2.3+" + strings.Repeat("a", 59),
 	}
 	for _, v := range invalid {
 		if err := ValidateVersion(v); !errors.Is(err, ErrInvalidVersion) {
@@ -482,6 +489,50 @@ func TestUpdaterMinVersionRejectsDowngrade(t *testing.T) {
 	}
 }
 
+func TestMinimumVersionMustBeComparable(t *testing.T) {
+	pub, _ := testKeyPair(t)
+	opts := Options{
+		ManifestURL: "https://example.invalid/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  filepath.Join(t.TempDir(), "mihomo"),
+	}
+	for _, invalid := range []string{"18446744073709551616.0.0", "1.2.3-rc.", "v1.2", "1.2.3\n", " "} {
+		opts.MinVersion = invalid
+		if _, err := New(opts); !errors.Is(err, ErrInvalidVersion) {
+			t.Errorf("minimum %q: got %v, want ErrInvalidVersion", invalid, err)
+		}
+	}
+}
+
+func TestUpgradeRequiresExactSignedVersionAfterMinimumCheck(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	payload := []byte("new")
+	_, url := newTestUpdaterServer(t, priv, "v1.2.3+build.1", payload, payload, false)
+	u, err := New(Options{
+		ManifestURL: url,
+		PublicKey:   pub,
+		TargetPath:  filepath.Join(t.TempDir(), "mihomo"),
+		MinVersion:  "1.2.3",
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		version string
+		want    error
+	}{
+		{"1.2.3-rc.01", ErrDowngradeRejected},
+		{"1.2.18446744073709551616", ErrInvalidVersion},
+		{"1.2.3+build.1", ErrVersionMismatch},
+		{"v1.2.3+build.2", ErrVersionMismatch},
+	} {
+		if _, err := u.Upgrade(context.Background(), tc.version); !errors.Is(err, tc.want) {
+			t.Errorf("upgrade %q: got %v, want %v", tc.version, err, tc.want)
+		}
+	}
+}
+
 func TestUpdaterRejectsSymlinkTargetAndBackup(t *testing.T) {
 	pub, priv := testKeyPair(t)
 	payload := []byte("binary-v2")
@@ -622,36 +673,3 @@ func TestUpdaterSurfacesRollbackRenameError(t *testing.T) {
 		t.Fatalf("expected both swap and rollback errors joined, got %v", err)
 	}
 }
-
-func TestCompareSemver200(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want int
-		ok   bool
-	}{
-		{"1.0.0", "1.0.0", 0, true},
-		{"v1.2.3+build.1", "1.2.3+build.9", 0, true},
-		{"1.0.0-alpha", "1.0.0-alpha.1", -1, true},
-		{"1.0.0-alpha.1", "1.0.0-alpha.beta", -1, true},
-		{"1.0.0-alpha.2", "1.0.0-alpha.10", -1, true},
-		{"1.0.0-1", "1.0.0-alpha", -1, true},
-		{"1.0.0-alpha.999999999999999999999999", "1.0.0-alpha.10", 1, true},
-		{"1.0.0-beta", "1.0.0-beta.2", -1, true},
-		{"1.0.0-beta.2", "1.0.0-beta.11", -1, true},
-		{"1.0.0-beta.11", "1.0.0-rc.1", -1, true},
-		{"1.0.0-rc.1", "1.0.0", -1, true},
-		{"1.2.0", "1.10.0", -1, true},
-		{"1.0.0-001", "1.0.0-1", 0, true},
-		{"9999999999999999999999999.0.0", "1.0.0", 0, false},
-		{"1.0.0-", "1.0.0", 0, false},
-		{"1.0.0-alpha..1", "1.0.0", 0, false},
-	}
-	for _, tc := range cases {
-		got, ok := compareSemver(tc.a, tc.b)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("compareSemver(%q, %q) = (%d, %v), want (%d, %v)", tc.a, tc.b, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-

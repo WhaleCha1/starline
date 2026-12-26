@@ -20,6 +20,7 @@ import (
 
 	"starline/internal/netguard"
 	"starline/internal/redact"
+	"starline/internal/semver"
 )
 
 const (
@@ -53,18 +54,18 @@ const (
 
 // Options configures a kernel Updater.
 type Options struct {
-	ManifestURL      string                                            // Fixed manifest URL (callers can only supply version, never URLs)
-	PublicKey        ed25519.PublicKey                                 // Trusted Ed25519 public key for manifest verification
-	TargetPath       string                                            // Current kernel binary path to replace atomically
-	StagingDir       string                                            // Optional staging directory; defaults to <dir(TargetPath)>/.staging
-	MinVersion       string                                            // Optional minimum allowed semver version to block signed downgrade replay
-	OS               string                                            // Target OS; defaults to runtime.GOOS
-	Arch             string                                            // Target arch; defaults to runtime.GOARCH
-	HTTPClient       *http.Client                                      // Optional; defaults to netguard.NewSafeHTTPClient
-	NetGuard         netguard.Options                                  // Options passed to netguard.NewSafeHTTPClient when HTTPClient is nil
-	MaxManifestBytes int64                                             // Defaults to DefaultMaxManifestBytes
-	MaxAssetBytes    int64                                             // Defaults to DefaultMaxAssetBytes
-	Timeout          time.Duration                                     // Defaults to DefaultTimeout
+	ManifestURL      string                                             // Fixed manifest URL (callers can only supply version, never URLs)
+	PublicKey        ed25519.PublicKey                                  // Trusted Ed25519 public key for manifest verification
+	TargetPath       string                                             // Current kernel binary path to replace atomically
+	StagingDir       string                                             // Optional staging directory; defaults to <dir(TargetPath)>/.staging
+	MinVersion       string                                             // Optional minimum allowed semver version to block signed downgrade replay
+	OS               string                                             // Target OS; defaults to runtime.GOOS
+	Arch             string                                             // Target arch; defaults to runtime.GOARCH
+	HTTPClient       *http.Client                                       // Optional; defaults to netguard.NewSafeHTTPClient
+	NetGuard         netguard.Options                                   // Options passed to netguard.NewSafeHTTPClient when HTTPClient is nil
+	MaxManifestBytes int64                                              // Defaults to DefaultMaxManifestBytes
+	MaxAssetBytes    int64                                              // Defaults to DefaultMaxAssetBytes
+	Timeout          time.Duration                                      // Defaults to DefaultTimeout
 	Preflight        func(ctx context.Context, stagedPath string) error // Optional validation hook (e.g. mihomo -v / -t)
 }
 
@@ -111,7 +112,7 @@ func New(opts Options) (*Updater, error) {
 	if targetPath == "" {
 		return nil, errors.New("updater requires a non-empty TargetPath")
 	}
-	minVersion := strings.TrimSpace(opts.MinVersion)
+	minVersion := opts.MinVersion
 	if minVersion != "" {
 		if err := ValidateVersion(minVersion); err != nil {
 			return nil, fmt.Errorf("invalid MinVersion: %w", err)
@@ -209,18 +210,27 @@ func (u *Updater) FetchManifest(ctx context.Context) (Manifest, error) {
 	return VerifyManifest(u.pubKey, sm)
 }
 
+func (u *Updater) checkRequestedVersion(version string) error {
+	if u.minVersion == "" {
+		return ValidateVersion(version)
+	}
+	cmp, err := semver.Compare(version, u.minVersion)
+	if err != nil {
+		return err
+	}
+	if cmp < 0 {
+		return fmt.Errorf("%w: requested %q < min %q", ErrDowngradeRejected, version, u.minVersion)
+	}
+	return nil
+}
+
 // Upgrade downloads, verifies, preflights, backs up, and atomically installs the requested version.
 // Callers may pass only a target version string; URLs and filesystem paths are forbidden.
 func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, error) {
-	if err := ValidateVersion(version); err != nil {
+	if err := u.checkRequestedVersion(version); err != nil {
 		return UpgradeResult{}, err
 	}
 	wantVersion := strings.TrimSpace(version)
-	if u.minVersion != "" {
-		if cmp, ok := compareSemver(wantVersion, u.minVersion); ok && cmp < 0 {
-			return UpgradeResult{}, fmt.Errorf("%w: requested %q < min %q", ErrDowngradeRejected, wantVersion, u.minVersion)
-		}
-	}
 
 	u.opMu.Lock()
 	defer u.opMu.Unlock()
@@ -229,13 +239,10 @@ func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, e
 	if err != nil {
 		return UpgradeResult{}, err
 	}
+	// Exact identity, including prefix and build metadata, binds the signed
+	// manifest to the version that already passed the minimum check.
 	if manifest.Version != wantVersion {
 		return UpgradeResult{}, fmt.Errorf("%w: requested %q, manifest has %q", ErrVersionMismatch, wantVersion, manifest.Version)
-	}
-	if u.minVersion != "" {
-		if cmp, ok := compareSemver(manifest.Version, u.minVersion); ok && cmp < 0 {
-			return UpgradeResult{}, fmt.Errorf("%w: manifest %q < min %q", ErrDowngradeRejected, manifest.Version, u.minVersion)
-		}
 	}
 
 	asset, ok := selectAsset(manifest.Assets, u.goos, u.goarch)
@@ -611,158 +618,4 @@ func verifyFileDigest(path string, expectedSize int64, expectedSHA string) error
 		return fmt.Errorf("%w: installed %s, expected %s", ErrSHA256Mismatch, got, expectedSHA)
 	}
 	return nil
-}
-
-type semverParts struct {
-	core   [3]uint64
-	preRel []string
-}
-
-func parseAllDigits(s string) (uint64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	var n uint64
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := uint64(c - '0')
-		if n > (^uint64(0)-d)/10 {
-			return 0, false
-		}
-		n = n*10 + d
-	}
-	return n, true
-}
-
-func parseSemverParts(v string) (semverParts, bool) {
-	s := strings.TrimSpace(v)
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
-	if idx := strings.IndexByte(s, '+'); idx >= 0 {
-		s = s[:idx]
-	}
-	var pre []string
-	if idx := strings.IndexByte(s, '-'); idx >= 0 {
-		rawPre := s[idx+1:]
-		if rawPre == "" {
-			return semverParts{}, false
-		}
-		pre = strings.Split(rawPre, ".")
-		for _, id := range pre {
-			if id == "" {
-				return semverParts{}, false
-			}
-		}
-		s = s[:idx]
-	}
-	segs := strings.Split(s, ".")
-	if len(segs) != 3 {
-		return semverParts{}, false
-	}
-	var out semverParts
-	out.preRel = pre
-	for i := 0; i < 3; i++ {
-		n, ok := parseAllDigits(segs[i])
-		if !ok {
-			return semverParts{}, false
-		}
-		out.core[i] = n
-	}
-	return out, true
-}
-
-func isASCIIAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func compareNumericString(a, b string) int {
-	na := strings.TrimLeft(a, "0")
-	nb := strings.TrimLeft(b, "0")
-	if na == "" {
-		na = "0"
-	}
-	if nb == "" {
-		nb = "0"
-	}
-	if len(na) != len(nb) {
-		if len(na) < len(nb) {
-			return -1
-		}
-		return 1
-	}
-	if na < nb {
-		return -1
-	}
-	if na > nb {
-		return 1
-	}
-	return 0
-}
-
-func compareSemver(a, b string) (int, bool) {
-	pa, okA := parseSemverParts(a)
-	pb, okB := parseSemverParts(b)
-	if !okA || !okB {
-		return 0, false
-	}
-	for i := 0; i < 3; i++ {
-		if pa.core[i] != pb.core[i] {
-			if pa.core[i] < pb.core[i] {
-				return -1, true
-			}
-			return 1, true
-		}
-	}
-	if len(pa.preRel) == 0 && len(pb.preRel) == 0 {
-		return 0, true
-	}
-	if len(pa.preRel) == 0 {
-		return 1, true
-	}
-	if len(pb.preRel) == 0 {
-		return -1, true
-	}
-	minLen := len(pa.preRel)
-	if len(pb.preRel) < minLen {
-		minLen = len(pb.preRel)
-	}
-	for i := 0; i < minLen; i++ {
-		ia, ib := pa.preRel[i], pb.preRel[i]
-		if ia == ib {
-			continue
-		}
-		aNum, bNum := isASCIIAllDigits(ia), isASCIIAllDigits(ib)
-		switch {
-		case aNum && bNum:
-			if cmp := compareNumericString(ia, ib); cmp != 0 {
-				return cmp, true
-			}
-		case aNum && !bNum:
-			return -1, true
-		case !aNum && bNum:
-			return 1, true
-		default:
-			if ia < ib {
-				return -1, true
-			}
-			return 1, true
-		}
-	}
-	if len(pa.preRel) < len(pb.preRel) {
-		return -1, true
-	}
-	if len(pa.preRel) > len(pb.preRel) {
-		return 1, true
-	}
-	return 0, true
 }
