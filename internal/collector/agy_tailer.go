@@ -30,8 +30,9 @@ var (
 )
 
 type fileCursor struct {
-	offset int64
-	lineNo int
+	offset      int64
+	lineNo      int
+	skipPartial bool // The initial backfill starts in the middle of this line.
 }
 
 // TailerConfig configures an optional read-only external log tailer.
@@ -191,7 +192,7 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 	idleCursors := make([]pendingCursor, 0, len(files))
 	eventCursors := make([]pendingCursor, 0, len(files))
 	for _, lf := range files {
-		evs, cur, truncated, err := a.readNewLines(lf.path, lf.name, lf.modTime)
+		evs, cur, truncated, err := a.readNewLines(ctx, lf.path, lf.name, lf.modTime)
 		if err != nil {
 			continue
 		}
@@ -212,7 +213,8 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 		for _, pc := range list {
 			prev, ok := a.cursors[pc.fileName]
 			if !ok || prev == nil || pc.truncated || pc.cur.offset > prev.offset || (pc.cur.offset == prev.offset && pc.cur.lineNo > prev.lineNo) {
-				a.cursors[pc.fileName] = &fileCursor{offset: pc.cur.offset, lineNo: pc.cur.lineNo}
+				cur := pc.cur
+				a.cursors[pc.fileName] = &cur
 			}
 		}
 		a.mu.Unlock()
@@ -243,7 +245,7 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 	}
 }
 
-func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) ([]store.AgyEvent, fileCursor, bool, error) {
+func (a *AgyTailer) readNewLines(ctx context.Context, fullPath, fileName string, modTime time.Time) ([]store.AgyEvent, fileCursor, bool, error) {
 	// Always open directly instead of trusting DirEntry size (Windows NTFS lags metadata on open logs).
 	f, err := os.Open(fullPath)
 	if err != nil {
@@ -264,37 +266,18 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 	}
 	a.mu.RUnlock()
 
-	const (
-		maxAgyLineBytes        = 256 * 1024       // 256 KiB cap prevents OOM on malformed lines
-		maxPrefixCountFileSize = 64 * 1024 * 1024 // Avoid full linear scans on multi-GB logs
-	)
-
-	if !seen {
-		// Bounded initial backfill for very large files.
-		if a.maxBackfillKB > 0 && size > a.maxBackfillKB*1024 {
-			seekTo := size - a.maxBackfillKB*1024
-			if _, err := f.Seek(seekTo, io.SeekStart); err == nil {
-				// Advance past partial line without unbounded buffering.
-				r := bufio.NewReader(f)
-				discarded, _ := discardLineBounded(r)
-				cur.offset = seekTo + discarded
-				// Estimate starting line number to keep unique key stable during session.
-				if cur.lineNo == 0 {
-					if cur.offset <= maxPrefixCountFileSize {
-						cur.lineNo = countLinesBefore(fullPath, cur.offset)
-					} else {
-						cur.lineNo = anchorLineNoFromOffset(cur.offset)
-					}
-				}
-			}
+	const maxAgyLineBytes = 256 * 1024
+	if !seen && a.maxBackfillKB > 0 && size > a.maxBackfillKB*1024 {
+		cur, err = backfillCursor(ctx, f, size-a.maxBackfillKB*1024)
+		if err != nil {
+			return nil, fileCursor{}, false, err
 		}
 	}
 
 	truncated := seen && size < cur.offset
 	if truncated {
 		// File truncated/rotated.
-		cur.offset = 0
-		cur.lineNo = 0
+		cur = fileCursor{}
 	}
 	if _, err := f.Seek(cur.offset, io.SeekStart); err != nil {
 		return nil, fileCursor{}, false, err
@@ -305,36 +288,53 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 	baseYear := yearFromLogFile(fileName, modTime)
 
 	for {
-		line, consumed, complete, err := readLineBounded(reader, maxAgyLineBytes)
-		if consumed > 0 {
-			// Only consume complete lines to avoid splitting an in-flight write.
-			if !complete && err == io.EOF {
-				break
-			}
-			cur.offset += consumed
-			cur.lineNo++
-			trimmed := string(bytes.TrimRight(line, "\r\n"))
-			if ev, ok := ParseAgyLineWithOptions(fileName, cur.lineNo, trimmed, baseYear, time.Local, a.skipHosts, a.defaultHost); ok {
-				events = append(events, ev)
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, fileCursor{}, false, err
 		}
-		if err != nil {
+		line, consumed, complete, err := readLineBounded(reader, maxAgyLineBytes)
+		if err != nil && err != io.EOF {
+			return nil, fileCursor{}, false, err
+		}
+		if !complete {
+			// Retry in-flight lines from their start. A skipped prefix can never
+			// produce an event, so its fragments need not be read again.
+			if cur.skipPartial {
+				cur.offset += consumed
+			}
 			break
+		}
+		cur.offset += consumed
+		cur.lineNo++
+		if cur.skipPartial {
+			cur.skipPartial = false
+			continue
+		}
+		trimmed := string(bytes.TrimRight(line, "\r\n"))
+		if ev, ok := ParseAgyLineWithOptions(fileName, cur.lineNo, trimmed, baseYear, time.Local, a.skipHosts, a.defaultHost); ok {
+			events = append(events, ev)
 		}
 	}
 	return events, cur, truncated, nil
 }
 
-func discardLineBounded(r *bufio.Reader) (int64, error) {
-	var total int64
-	for {
-		frag, err := r.ReadSlice('\n')
-		total += int64(len(frag))
-		if err == bufio.ErrBufferFull {
-			continue
+// The store deduplicates on (source_file, line_no). Count newlines on the same
+// open file so a shifted backfill window keeps the same IDs across restarts.
+func backfillCursor(ctx context.Context, f *os.File, offset int64) (fileCursor, error) {
+	var cur fileCursor
+	var buf [64 * 1024]byte
+	for cur.offset < offset {
+		if err := ctx.Err(); err != nil {
+			return fileCursor{}, err
 		}
-		return total, err
+		n, err := io.ReadFull(f, buf[:min(int64(len(buf)), offset-cur.offset)])
+		if err != nil {
+			return fileCursor{}, err
+		}
+		cur.lineNo += bytes.Count(buf[:n], []byte{'\n'})
+		cur.offset += int64(n)
+		cur.skipPartial = buf[n-1] != '\n'
 	}
+	return cur, nil
 }
 
 func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, consumed int64, complete bool, err error) {
@@ -355,18 +355,6 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, consumed int64
 		complete = len(frag) > 0 && frag[len(frag)-1] == '\n'
 		return line, consumed, complete, readErr
 	}
-}
-
-func anchorLineNoFromOffset(offset int64) int {
-	const maxAnchor = int64(1 << 30)
-	v := offset / 128
-	if v < 1 {
-		return 1
-	}
-	if v > maxAnchor {
-		return int(v%maxAnchor) + 1
-	}
-	return int(v)
 }
 
 // ParseAgyLine extracts relevant retry / network timeout events from a single CLI log line.
@@ -501,33 +489,4 @@ func yearFromLogFile(fileName string, modTime time.Time) int {
 		return modTime.Year()
 	}
 	return time.Now().Year()
-}
-
-func countLinesBefore(path string, offset int64) int {
-	if offset <= 0 {
-		return 0
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-	var buf [32 * 1024]byte
-	var remaining = offset
-	lines := 0
-	for remaining > 0 {
-		toRead := int64(len(buf))
-		if remaining < toRead {
-			toRead = remaining
-		}
-		n, err := f.Read(buf[:toRead])
-		if n > 0 {
-			lines += bytes.Count(buf[:n], []byte{'\n'})
-			remaining -= int64(n)
-		}
-		if err != nil {
-			break
-		}
-	}
-	return lines
 }

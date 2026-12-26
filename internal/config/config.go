@@ -317,7 +317,7 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&cfg.ProxyInterval, "proxy-interval", cfg.ProxyInterval, "Mihomo /proxies health snapshot interval")
 	fs.DurationVar(&cfg.AgyPollInterval, "agy-interval", cfg.AgyPollInterval, "External CLI log tail interval")
 	fs.IntVar(&cfg.AgyInitialFiles, "agy-files", cfg.AgyInitialFiles, "Number of most recent log files to tail")
-	fs.Int64Var(&cfg.AgyMaxBackfillKB, "agy-backfill-kb", cfg.AgyMaxBackfillKB, "Max KB read per file on initial backfill (0 = unlimited)")
+	fs.Int64Var(&cfg.AgyMaxBackfillKB, "agy-backfill-kb", cfg.AgyMaxBackfillKB, "Max KB parsed per file on initial backfill (0 = unlimited); earlier bytes are scanned to count lines")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err

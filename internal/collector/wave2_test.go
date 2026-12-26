@@ -70,8 +70,9 @@ func TestAgyTailerOversizedLineAndYearRollover(t *testing.T) {
 	if err != nil || len(evs) != 1 {
 		t.Fatalf("expected 1 event after oversized line, got len=%d err=%v", len(evs), err)
 	}
-	if evs[0].TS.Year() != 2027 || evs[0].TS.Month() != time.January {
-		t.Fatalf("expected Dec 31 -> Jan 1 rollover to year 2027, got %s", evs[0].TS.Format(time.RFC3339))
+	want := time.Date(2027, time.January, 1, 0, 1, 2, 0, time.Local)
+	if !evs[0].TS.Equal(want) {
+		t.Fatalf("expected Dec 31 -> Jan 1 rollover to %s, got %s", want, evs[0].TS)
 	}
 	// Verify reverse rollover (Jan 1 file with Dec 31 line).
 	evRev, ok := ParseAgyLineWithOptions("cli-20270101_000010.log", 1, `E1231 23:59:58.000000   100 client.go:1] unexpected EOF`, 2027, time.UTC, nil, "")

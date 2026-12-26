@@ -4,10 +4,85 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"starline/internal/store"
 )
+
+func TestAgyTailerBackfillAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "cli-20261224_010000.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// A sparse prefix takes the initial cursor past the old 64 MiB estimation cutoff.
+	if _, err := f.Seek((64<<20)+1, 0); err != nil {
+		t.Fatal(err)
+	}
+	first := "E1224 01:00:01.000000   100 client.go:1] unexpected EOF\n"
+	second := "E1224 01:00:02.000000   100 client.go:1] unexpected EOF\n"
+	tail := first + strings.Repeat("x", 1024-len(first)-len(second)-1) + "\n" + second
+	if _, err := f.WriteString("\n" + tail); err != nil {
+		t.Fatal(err)
+	}
+	// The initial window starts exactly at the first event, which must not be skipped.
+	NewAgyTailer(dir, st, time.Second, 1, 1).ScanOnce(ctx)
+	if _, err := f.WriteString("E1224 01:00:03.000000   100 client.go:1] read failed: unexpected EOF\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The shifted window starts within the filler line. The second event overlaps.
+	NewAgyTailer(dir, st, time.Second, 1, 1).ScanOnce(ctx)
+	events, err := st.QueryAgyEvents(ctx, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || events[0].LineNo != 5 || events[1].LineNo != 4 || events[2].LineNo != 2 {
+		t.Fatalf("expected exactly one event each at lines 5, 4, 2, got %+v", events)
+	}
+}
+
+func TestAgyTailerBackfillSkipsUnfinishedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	name := "cli-20261224_010000.log"
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(strings.Repeat("x", 1025)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tailer := NewAgyTailer(dir, nil, time.Second, 1, 1)
+	tailer.ScanOnce(ctx)
+	// Finish the omitted line, then leave a genuine new event in flight.
+	line := "E1224 01:00:01.000000   100 client.go:1] unexpected EOF"
+	if _, err := f.WriteString(line + "\n" + line); err != nil {
+		t.Fatal(err)
+	}
+	tailer.ScanOnce(ctx)
+	if cur := tailer.cursors[name]; cur == nil || cur.lineNo != 1 || cur.offset != int64(1025+len(line)+1) || cur.skipPartial {
+		t.Fatalf("expected cursor before the second line, got %+v", cur)
+	}
+	if _, err := f.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	events, _, _, err := tailer.readNewLines(ctx, f.Name(), name, time.Time{})
+	if err != nil || len(events) != 1 || events[0].LineNo != 2 {
+		t.Fatalf("expected only the completed second line, got %+v err=%v", events, err)
+	}
+}
 
 func TestParseAgyLine(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
