@@ -814,13 +814,15 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 // PUT /api/profiles/{id}
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
-	if !ok {
-		return
-	}
 	var req UpdateProfileRequest
 	if err := decodeJSONBody(w, r, maxProfileYAMLBytes+64<<10, &req, true); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	s.apply.Lock()
+	defer s.apply.Unlock()
+	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
+	if !ok {
 		return
 	}
 	if req.Name != nil {
@@ -832,7 +834,10 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		rec.Name = name
 	}
 	if req.UserAgent != nil {
-		rec.UserAgent = strings.TrimSpace(*req.UserAgent)
+		if ua := strings.TrimSpace(*req.UserAgent); ua != rec.UserAgent {
+			rec.UserAgent = ua
+			rec.ETag = ""
+		}
 	}
 	if req.UpdateIntervalMin != nil {
 		if *req.UpdateIntervalMin < 0 {
@@ -865,8 +870,8 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to encrypt profile content: "+err.Error())
 			return
 		}
-		rec.ContentYAMLEnc = encBody
-		rec.LastUpdatedAt = time.Now().UTC()
+		rec.SetRefreshedContent(encBody, time.Now().UTC())
+		rec.ETag = ""
 	}
 
 	ctx := r.Context()
@@ -885,6 +890,8 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/profiles/{id}
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	s.apply.Lock()
+	defer s.apply.Unlock()
 	rec, ok := s.getProfileOr404(w, r, r.PathValue("id"))
 	if !ok {
 		return
@@ -963,14 +970,28 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	fres, ferr := s.fetcher.Fetch(ctx, string(rawURLBytes), rec.ETag, rec.UserAgent)
-	if ferr != nil {
-		msg := redact.Text(ferr.Error())
-		s.apply.Lock()
-		if latest, lerr := s.store.GetProfile(ctx, rec.ID); lerr == nil {
-			latest.LastError = msg
-			_ = s.store.UpsertProfile(ctx, latest)
+	// Download without holding the coordinator. Revalidate the source before
+	// recording any result, including errors and 304 metadata.
+	s.apply.Lock()
+	defer s.apply.Unlock()
+	latest, ok := s.getProfileOr404(w, r, rec.ID)
+	if !ok {
+		return
+	}
+	if !latest.SameSubscriptionSource(rec) {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "subscription source changed during refresh",
+			"code":  "refresh_source_changed",
+		})
+		return
+	}
+	if ferr != nil || (!fres.NotModified && len(fres.Body) == 0) {
+		msg := "fetched subscription body is empty; keeping previous config"
+		if ferr != nil {
+			msg = redact.Text(ferr.Error())
 		}
-		s.apply.Unlock()
+		latest.LastError = msg
+		_ = s.store.UpsertProfile(ctx, latest)
 		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, msg)
 		writeError(w, http.StatusBadGateway, msg)
 		return
@@ -997,17 +1018,6 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		Warnings:    []string{},
 	}
 	if fres.NotModified {
-		s.apply.Lock()
-		latest, lerr := s.store.GetProfile(ctx, rec.ID)
-		if lerr != nil {
-			s.apply.Unlock()
-			if errors.Is(lerr, sql.ErrNoRows) {
-				writeError(w, http.StatusNotFound, "profile not found")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, lerr.Error())
-			return
-		}
 		if fres.ETag != "" {
 			latest.ETag = fres.ETag
 		}
@@ -1015,29 +1025,14 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		latest.LastError = ""
 		applyUserinfoToProfile(&latest, fres.Userinfo)
 		if err := s.store.UpsertProfile(ctx, latest); err != nil {
-			s.apply.Unlock()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		s.invalidateProfileMeta(latest.ID)
-		s.apply.Unlock()
 		rec = latest
 		resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": true, "reloaded": false}, "ok", started, "")
 		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
-	if len(fres.Body) == 0 {
-		msg := "fetched subscription body is empty; keeping previous config"
-		s.apply.Lock()
-		if latest, lerr := s.store.GetProfile(ctx, rec.ID); lerr == nil {
-			latest.LastError = msg
-			_ = s.store.UpsertProfile(ctx, latest)
-		}
-		s.apply.Unlock()
-		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, msg)
-		writeError(w, http.StatusBadGateway, msg)
 		return
 	}
 
@@ -1047,22 +1042,9 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.apply.Lock()
-	defer s.apply.Unlock()
-
-	latest, lerr := s.store.GetProfile(ctx, rec.ID)
-	if lerr != nil {
-		if errors.Is(lerr, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "profile not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, lerr.Error())
-		return
-	}
 	next := latest
-	next.ContentYAMLEnc = encBody
+	next.SetRefreshedContent(encBody, fetchedAt)
 	next.ETag = fres.ETag
-	next.LastUpdatedAt = fetchedAt
 	next.LastError = ""
 	applyUserinfoToProfile(&next, fres.Userinfo)
 

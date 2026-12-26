@@ -484,16 +484,14 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	autoUpdateEnabled := automationCfg.AutoUpdateProfiles
 	var srv *api.Server
 	profileScheduler := profile.NewScheduler(profile.SchedulerOptions{
-		Store:     st,
-		Fetcher:   subFetcher,
-		DecryptFn: secret.Unprotect,
-		EncryptFn: secret.Protect,
-		Enabled:   &autoUpdateEnabled,
+		Store:       st,
+		Fetcher:     subFetcher,
+		DecryptFn:   secret.Unprotect,
+		EncryptFn:   secret.Protect,
+		Enabled:     &autoUpdateEnabled,
+		ApplyLocker: coord.ApplyCoordinator(),
 		ValidateAndApplyActiveWithCommit: func(uCtx context.Context, profileID string, yamlBody []byte, commit func(context.Context) error) error {
-			return validateAndApplyActiveProfileWithCommit(uCtx, st, coord, cfg, configDir, profileID, yamlBody, commit)
-		},
-		ValidateAndApplyActive: func(uCtx context.Context, profileID string, yamlBody []byte) error {
-			return validateAndApplyActiveProfile(uCtx, st, coord, cfg, configDir, profileID, yamlBody)
+			return validateAndApplyActiveProfileLocked(uCtx, st, coord, cfg, configDir, profileID, yamlBody, commit)
 		},
 		Logger: func(level, msg string) {
 			logMgr.Emit("scheduler", level, msg)

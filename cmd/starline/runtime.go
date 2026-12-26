@@ -556,9 +556,7 @@ func controllerAddrFromURL(rawURL string) string {
 	return s
 }
 
-// validateAndApplyActiveProfile compiles and atomically applies a newly fetched active
-// profile YAML BEFORE profile.Scheduler persists it to SQLite.
-func validateAndApplyActiveProfile(
+func validateAndApplyActiveProfileWithCommit(
 	ctx context.Context,
 	st *store.Store,
 	coord *RuntimeCoordinator,
@@ -566,11 +564,16 @@ func validateAndApplyActiveProfile(
 	configDir string,
 	profileID string,
 	yamlBody []byte,
+	commit func(context.Context) error,
 ) error {
-	return validateAndApplyActiveProfileWithCommit(ctx, st, coord, cfg, configDir, profileID, yamlBody, nil)
+	coord.ApplyCoordinator().Lock()
+	defer coord.ApplyCoordinator().Unlock()
+	return validateAndApplyActiveProfileLocked(ctx, st, coord, cfg, configDir, profileID, yamlBody, commit)
 }
 
-func validateAndApplyActiveProfileWithCommit(
+// validateAndApplyActiveProfileLocked runs under the same coordinator as API
+// activation and override edits, from the first profile read through commit.
+func validateAndApplyActiveProfileLocked(
 	ctx context.Context,
 	st *store.Store,
 	coord *RuntimeCoordinator,
@@ -629,7 +632,7 @@ func validateAndApplyActiveProfileWithCommit(
 		return err
 	}
 
-	_, err = coord.ApplyCoordinator().ApplyYAML(ctx, apply.StagedRequest{
+	_, err = coord.ApplyCoordinator().ApplyYAMLLocked(ctx, apply.StagedRequest{
 		ProfileID: rec.ID,
 		YAML:      compiled.YAML,
 		ConfigDir: configDir,

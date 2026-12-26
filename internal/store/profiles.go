@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -39,6 +40,24 @@ type ProfileRecord struct {
 	Warnings          []string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+}
+
+// SameSubscriptionSource reports whether a response belongs to the current URL
+// and User-Agent. Both may affect the representation returned by a provider.
+func (p ProfileRecord) SameSubscriptionSource(other ProfileRecord) bool {
+	return p.Kind == other.Kind && p.UserAgent == other.UserAgent && bytes.Equal(p.URLEnc, other.URLEnc)
+}
+
+// SetRefreshedContent advances the metadata cache revision even when two writes
+// fall within one millisecond (the precision used by FormatTime).
+func (p *ProfileRecord) SetRefreshedContent(encrypted []byte, fetchedAt time.Time) {
+	p.ContentYAMLEnc = encrypted
+	p.LastUpdatedAt = fetchedAt
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if !now.After(p.UpdatedAt) {
+		now = p.UpdatedAt.Add(time.Millisecond)
+	}
+	p.UpdatedAt = now
 }
 
 // ProfileSummary carries profile metadata without loading encrypted URL or YAML BLOBs.

@@ -1,7 +1,6 @@
 package profile
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -62,6 +61,9 @@ type SchedulerOptions struct {
 	Fetcher   SubscriptionFetcher
 	DecryptFn func([]byte) ([]byte, error)
 	EncryptFn func([]byte) ([]byte, error)
+	// ApplyLocker serializes post-download reads, compilation and writes with
+	// profile edits and activation. Apply callbacks must not acquire it again.
+	ApplyLocker sync.Locker
 	// ValidateAndApplyActiveWithCommit, when set (preferred), compiles, preflights,
 	// and reloads the active profile while running commit inside the apply coordinator's
 	// Commit hook so DB persistence failures trigger automatic kernel rollback.
@@ -81,6 +83,11 @@ type SchedulerOptions struct {
 	Enabled      *bool // Optional initial enabled state; defaults to true when nil.
 	NowFn        func() time.Time
 	Logger       func(level, msg string)
+}
+
+type subscriptionValidator struct {
+	urlEnc, userAgent, value string
+	updatedAt                time.Time
 }
 
 type profileBackoff struct {
@@ -108,7 +115,7 @@ type Scheduler struct {
 	cancel       context.CancelFunc
 	doneCh       chan struct{}
 	backoff      map[string]profileBackoff
-	lastModified map[string]string
+	lastModified map[string]subscriptionValidator
 
 	profileLocksMu sync.Mutex
 	profileLocks   map[string]*profileLockEntry
@@ -136,7 +143,7 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		backoffJitterFn: jitterBackoffTenPercent,
 		enabled:         enabled,
 		backoff:         make(map[string]profileBackoff),
-		lastModified:    make(map[string]string),
+		lastModified:    make(map[string]subscriptionValidator),
 		profileLocks:    make(map[string]*profileLockEntry),
 	}
 }
@@ -260,21 +267,26 @@ func (s *Scheduler) pruneBackoff(activeIDs map[string]struct{}) {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) getLastModified(id string) string {
+func (s *Scheduler) getLastModified(rec store.ProfileRecord) string {
 	s.mu.Lock()
-	lm := s.lastModified[id]
-	s.mu.Unlock()
-	return lm
+	defer s.mu.Unlock()
+	v := s.lastModified[rec.ID]
+	if v.urlEnc != string(rec.URLEnc) || v.userAgent != rec.UserAgent || !v.updatedAt.Equal(rec.UpdatedAt) {
+		return ""
+	}
+	return v.value
 }
 
-func (s *Scheduler) setLastModified(id, lm string) {
+func (s *Scheduler) setLastModified(rec store.ProfileRecord, lm string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if lm == "" {
-		delete(s.lastModified, id)
+		delete(s.lastModified, rec.ID)
 	} else {
-		s.lastModified[id] = lm
+		s.lastModified[rec.ID] = subscriptionValidator{
+			urlEnc: string(rec.URLEnc), userAgent: rec.UserAgent, updatedAt: rec.UpdatedAt, value: lm,
+		}
 	}
-	s.mu.Unlock()
 }
 
 // Start launches the background polling loop (idempotent until Stop).
@@ -455,12 +467,12 @@ func (s *Scheduler) recordRefreshFailure(ctx context.Context, snapshot store.Pro
 	}
 	latest, exists, err := s.loadLatestProfile(ctx, snapshot)
 	if err != nil {
-		s.logf("warn", "profile %s reload latest before recording failure failed: %s", snapshot.ID, redact.Text(err.Error()))
-	} else if !exists {
-		return nil
-	} else {
-		snapshot = latest
+		return err
 	}
+	if !exists || !latest.SameSubscriptionSource(snapshot) {
+		return nil
+	}
+	snapshot = latest
 	snapshot.LastError = msg
 	_ = s.upsertProfileLogged(ctx, snapshot, "failure metadata")
 	s.recordBackoff(snapshot.ID, now)
@@ -468,24 +480,30 @@ func (s *Scheduler) recordRefreshFailure(ctx context.Context, snapshot store.Pro
 	return errors.New(msg)
 }
 
-func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now time.Time) error {
-	origURLEnc := append([]byte(nil), rec.URLEnc...)
-
+func (s *Scheduler) fetchSubscription(ctx context.Context, rec store.ProfileRecord) (FetchResult, string) {
 	rawURL, err := s.opts.DecryptFn(rec.URLEnc)
 	if err != nil {
-		msg := redact.Text("decrypt subscription URL: " + err.Error())
-		return s.recordRefreshFailure(ctx, rec, now, msg)
+		return FetchResult{}, redact.Text("decrypt subscription URL: " + err.Error())
 	}
-
 	var fres FetchResult
-	var ferr error
 	if cf, ok := s.opts.Fetcher.(ConditionalFetcher); ok {
-		fres, ferr = cf.FetchConditional(ctx, string(rawURL), rec.ETag, s.getLastModified(rec.ID), rec.UserAgent)
+		fres, err = cf.FetchConditional(ctx, string(rawURL), rec.ETag, s.getLastModified(rec), rec.UserAgent)
 	} else {
-		fres, ferr = s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
+		fres, err = s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
 	}
-	if ferr != nil {
-		msg := sanitizeFetchErr(string(rawURL), ferr)
+	if err != nil {
+		return FetchResult{}, sanitizeFetchErr(string(rawURL), err)
+	}
+	return fres, ""
+}
+
+func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now time.Time) error {
+	fres, msg := s.fetchSubscription(ctx, rec)
+	if s.opts.ApplyLocker != nil {
+		s.opts.ApplyLocker.Lock()
+		defer s.opts.ApplyLocker.Unlock()
+	}
+	if msg != "" {
 		return s.recordRefreshFailure(ctx, rec, now, msg)
 	}
 
@@ -504,8 +522,8 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		s.logf("info", "profile %s deleted during refresh; discarding fetched result", rec.ID)
 		return nil
 	}
-	if !bytes.Equal(latest.URLEnc, origURLEnc) {
-		s.logf("info", "profile %s URL changed during refresh; discarding stale result", rec.ID)
+	if !latest.SameSubscriptionSource(rec) {
+		s.logf("info", "profile %s source changed during refresh; discarding stale result", rec.ID)
 		return nil
 	}
 	prev := latest
@@ -517,13 +535,13 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		if fres.ETag != "" {
 			rec.ETag = fres.ETag
 		}
-		if fres.LastModified != "" {
-			s.setLastModified(rec.ID, fres.LastModified)
-		}
 		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
 		if err := s.upsertProfileLogged(ctx, rec, "304 metadata"); err != nil {
 			return err
+		}
+		if fres.LastModified != "" {
+			s.setLastModified(rec, fres.LastModified)
 		}
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s not modified (304); skipped reload", rec.ID)
@@ -555,13 +573,12 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			if !curExists {
 				return errors.New("profile deleted during active reload")
 			}
-			if !bytes.Equal(cur.URLEnc, origURLEnc) {
-				return errors.New("profile URL changed during active reload")
+			if !cur.Active || !cur.SameSubscriptionSource(prev) {
+				return errors.New("profile deactivated or source changed during active reload")
 			}
 			applyUserinfo(&cur, fres.Userinfo)
-			cur.ContentYAMLEnc = encBody
+			cur.SetRefreshedContent(encBody, fetchedAt)
 			cur.ETag = fres.ETag
-			cur.LastUpdatedAt = fetchedAt
 			cur.LastError = ""
 			if err := s.upsertProfileLogged(saveCtx, cur, "post-reload"); err != nil {
 				return err
@@ -576,20 +593,12 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			}
 			msg := redact.Text(actErr.Error())
 			if !committed {
-				failRec := prev
-				if cur, curExists, cerr := s.loadLatestProfile(ctx, prev); cerr == nil && curExists {
-					failRec = cur
-				} else if cerr == nil && !curExists {
-					return nil
-				}
-				failRec.LastError = msg
-				_ = s.upsertProfileLogged(ctx, failRec, "reload failure metadata")
-				s.recordBackoff(failRec.ID, now)
+				return s.recordRefreshFailure(ctx, prev, now, msg)
 			}
 			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
 			return errors.New(msg)
 		}
-		s.setLastModified(rec.ID, fres.LastModified)
+		s.setLastModified(rec, fres.LastModified)
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
@@ -601,45 +610,34 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 				return ctx.Err()
 			}
 			msg := redact.Text(actErr.Error())
-			failRec := prev
-			if cur, curExists, cerr := s.loadLatestProfile(ctx, prev); cerr == nil && curExists {
-				failRec = cur
-			} else if cerr == nil && !curExists {
-				return nil
-			}
-			failRec.LastError = msg
-			_ = s.upsertProfileLogged(ctx, failRec, "reload failure metadata")
-			s.recordBackoff(failRec.ID, now)
-			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
-			return errors.New(msg)
+			return s.recordRefreshFailure(ctx, prev, now, msg)
 		}
 		// Detach the post-apply DB commit briefly so shutdown cancellation cannot split-brain kernel vs DB.
 		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer saveCancel()
-		if cur, curExists, cerr := s.loadLatestProfile(saveCtx, rec); cerr == nil {
-			if !curExists {
-				s.logf("info", "profile %s deleted during active reload; skipping persist", rec.ID)
-				return nil
-			}
-			rec = cur
-			applyUserinfo(&rec, fres.Userinfo)
+		cur, exists, err := s.loadLatestProfile(saveCtx, rec)
+		if err != nil {
+			return err
 		}
-		rec.ContentYAMLEnc = encBody
+		if !exists || !cur.Active || !cur.SameSubscriptionSource(prev) {
+			return nil
+		}
+		rec = cur
+		applyUserinfo(&rec, fres.Userinfo)
+		rec.SetRefreshedContent(encBody, fetchedAt)
 		rec.ETag = fres.ETag
-		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
 		if err := s.upsertProfileLogged(saveCtx, rec, "post-reload"); err != nil {
 			return err
 		}
-		s.setLastModified(rec.ID, fres.LastModified)
+		s.setLastModified(rec, fres.LastModified)
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
 	}
 
-	rec.ContentYAMLEnc = encBody
+	rec.SetRefreshedContent(encBody, fetchedAt)
 	rec.ETag = fres.ETag
-	rec.LastUpdatedAt = fetchedAt
 	rec.LastError = ""
 	if err := s.upsertProfileLogged(ctx, rec, "refreshed"); err != nil {
 		return err
@@ -663,13 +661,13 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
 			return errors.New(msg)
 		}
-		s.setLastModified(rec.ID, fres.LastModified)
+		s.setLastModified(rec, fres.LastModified)
 		s.clearBackoff(rec.ID)
 		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
 		return nil
 	}
 
-	s.setLastModified(rec.ID, fres.LastModified)
+	s.setLastModified(rec, fres.LastModified)
 	s.clearBackoff(rec.ID)
 	s.logf("info", "profile %s refreshed", rec.ID)
 	return nil
