@@ -228,7 +228,11 @@ func NormalizeParams(waitSeconds int, targetHost string) (int, string, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return 0, "", errors.New("target_host must not be an IP literal")
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") {
 		return 0, "", errors.New("target_host must not be a local or internal domain")
 	}
 	return waitSeconds, host, nil
@@ -362,6 +366,9 @@ func (r *Runner) execute(pctx context.Context, p store.IdleProbe, phases Phases)
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   25 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	// Step 1: Establish keep-alive connection and capture httptrace phase timings.

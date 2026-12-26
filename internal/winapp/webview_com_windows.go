@@ -480,6 +480,16 @@ func initComCallbacks() {
 	})
 }
 
+func syncWebViewRasterizationScale(hwnd uintptr, ctrl *wvController) {
+	if hwnd == 0 || ctrl == nil {
+		return
+	}
+	if ctrl3 := ctrl.asEdge().GetICoreWebView2Controller3(); ctrl3 != nil {
+		_ = ctrl3.PutRasterizationScale(rasterizationScaleForDPI(windowDPI(hwnd)))
+		(*comUnknown)(unsafe.Pointer(ctrl3)).release()
+	}
+}
+
 func releaseWebViewCOM(wv *wvWebView2, ctrl *wvController, env *wvEnvironment) {
 	if wv != nil {
 		wv.release()

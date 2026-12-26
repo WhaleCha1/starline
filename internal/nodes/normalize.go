@@ -539,50 +539,68 @@ func detectInfoNode(rawName string) bool {
 	return false
 }
 
-func matchStandaloneCode(s, code string) bool {
-	upperS := strings.ToUpper(s)
-	upperCode := strings.ToUpper(code)
-	_, ambiguous := ambiguousWordCodes[upperCode]
-	offset := 0
-	for {
-		idx := strings.Index(upperS[offset:], upperCode)
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		end := pos + len(upperCode)
-
-		var prev, next rune
-		hasPrev := pos > 0
-		if hasPrev {
-			prev, _ = utf8.DecodeLastRuneInString(s[:pos])
-		}
-		hasNext := end < len(s)
-		if hasNext {
-			next, _ = utf8.DecodeRuneInString(s[end:])
-		}
-
-		// Require non-ASCII-letter boundaries on both sides.
-		if (!hasPrev || !isASCIILetter(prev)) && (!hasNext || !isASCIILetter(next)) {
-			if !ambiguous {
-				return true
-			}
-			// Guard ambiguous English words ("in", "no", "it", "my", "id"):
-			// match only when uppercase in original string or adjacent to a non-space separator/digit.
-			if pos < len(s) && end <= len(s) && s[pos:end] == upperCode {
-				return true
-			}
-			if (hasPrev && (isASCIIDigit(prev) || (isSeparatorRune(prev) && !unicode.IsSpace(prev)))) ||
-				(hasNext && (isASCIIDigit(next) || (isSeparatorRune(next) && !unicode.IsSpace(next)))) {
-				return true
-			}
-		}
-
-		if end >= len(upperS) {
-			return false
-		}
-		offset = pos + 1
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
 	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'a' && ca <= 'z' {
+			ca -= 'a' - 'A'
+		}
+		if cb >= 'a' && cb <= 'z' {
+			cb -= 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func matchStandaloneCode(s, code string) bool {
+	upperCode := strings.ToUpper(code)
+	codeLen := len(upperCode)
+	if codeLen == 0 {
+		return false
+	}
+	_, ambiguous := ambiguousWordCodes[upperCode]
+	for i := 0; i+codeLen <= len(s); {
+		if equalFoldASCII(s[i:i+codeLen], upperCode) {
+			pos := i
+			end := i + codeLen
+
+			var prev, next rune
+			hasPrev := pos > 0
+			if hasPrev {
+				prev, _ = utf8.DecodeLastRuneInString(s[:pos])
+			}
+			hasNext := end < len(s)
+			if hasNext {
+				next, _ = utf8.DecodeRuneInString(s[end:])
+			}
+
+			// Require non-ASCII-letter boundaries on both sides.
+			if (!hasPrev || !isASCIILetter(prev)) && (!hasNext || !isASCIILetter(next)) {
+				if !ambiguous {
+					return true
+				}
+				// Guard ambiguous English words ("in", "no", "it", "my", "id"):
+				// match only when uppercase in original string or adjacent to a non-space separator/digit.
+				if s[pos:end] == upperCode {
+					return true
+				}
+				if (hasPrev && (isASCIIDigit(prev) || (isSeparatorRune(prev) && !unicode.IsSpace(prev)))) ||
+					(hasNext && (isASCIIDigit(next) || (isSeparatorRune(next) && !unicode.IsSpace(next)))) {
+					return true
+				}
+			}
+		}
+
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+	}
+	return false
 }
 
 func dedupRegionCode(s, code string) string {

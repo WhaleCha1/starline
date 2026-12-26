@@ -42,7 +42,7 @@ func templateModuleEnabled(p *bool) bool {
 
 func isBuiltinProxyName(name string) bool {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "RULES":
 		return true
 	default:
 		return false
@@ -134,11 +134,18 @@ func stripDanglingDNSBinding(ns string, validGroups map[string]struct{}, validPr
 	if idx < 0 || idx+1 >= len(ns) {
 		return ns, "", false
 	}
-	grp := strings.TrimSpace(ns[idx+1:])
-	if amp := strings.Index(grp, "&"); amp >= 0 {
-		grp = strings.TrimSpace(grp[:amp])
+	frag := strings.TrimSpace(ns[idx+1:])
+	if frag == "" {
+		return ns, "", false
 	}
-	if grp == "" || isBuiltinProxyName(grp) {
+	grp := frag
+	restParams := ""
+	if amp := strings.Index(frag, "&"); amp >= 0 {
+		grp = strings.TrimSpace(frag[:amp])
+		restParams = strings.TrimSpace(frag[amp+1:])
+	}
+	// Mihomo DNS URL fragments also carry key=value options (e.g. #h3=true, #ecs=...).
+	if grp == "" || strings.Contains(grp, "=") || isBuiltinProxyName(grp) {
 		return ns, "", false
 	}
 	if _, okG := validGroups[grp]; okG {
@@ -147,7 +154,11 @@ func stripDanglingDNSBinding(ns string, validGroups map[string]struct{}, validPr
 	if _, okP := validProxies[grp]; okP {
 		return ns, "", false
 	}
-	return strings.TrimSpace(ns[:idx]), grp, true
+	base := strings.TrimSpace(ns[:idx])
+	if base != "" && restParams != "" {
+		return base + "#" + restParams, grp, true
+	}
+	return base, grp, true
 }
 
 func ensureSafeDNS(doc map[string]any, validGroups map[string]struct{}, validProxies map[string]struct{}) []string {

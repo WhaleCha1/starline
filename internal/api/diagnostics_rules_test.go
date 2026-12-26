@@ -204,7 +204,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	}
 
 	// 8. Switch to long_conn -> 85-95s and 115-125s flip to anomaly on histogram + reliability.
-	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
+	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
 	putRes.Body.Close()
 	if putRes.StatusCode != http.StatusOK {
 		t.Fatalf("PUT long_conn status=%d", putRes.StatusCode)
@@ -241,7 +241,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	}
 
 	// 9. Overlapping anomaly & recycle windows -> anomaly wins.
-	putOverlap := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken, `{"preset":"custom","anomaly_windows_s":[60],"recycle_windows_s":[62]}`)
+	putOverlap := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"preset":"custom","anomaly_windows_s":[60],"recycle_windows_s":[62]}`)
 	putOverlap.Body.Close()
 	if putOverlap.StatusCode != http.StatusOK {
 		t.Fatalf("PUT overlap status=%d", putOverlap.StatusCode)

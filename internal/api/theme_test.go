@@ -122,7 +122,7 @@ func TestThemeAuthAndCSRFEnforcement(t *testing.T) {
 	}
 
 	// Cookie auth with CSRF must succeed for plain text CSS PUT.
-	resp, _ := doCookieCSRFReq(t, ts, srv.csrfToken, srv.csrfToken, http.MethodPut, "/api/theme/custom.css", "text/css; charset=utf-8", []byte(":root { --x: 1; }"))
+	resp, _ := doCookieCSRFReq(t, ts, srv.csrfToken, srv.csrfHeaderValue(), http.MethodPut, "/api/theme/custom.css", "text/css; charset=utf-8", []byte(":root { --x: 1; }"))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT custom.css with cookie+CSRF: want 200, got %d", resp.StatusCode)
 	}

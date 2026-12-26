@@ -193,12 +193,12 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	}
 
 	// 3. CSRF enforcement on PUT and DELETE.
-	noCSRF := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, "", `{"preset":"long_conn"}`)
+	noCSRF := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, "", `{"preset":"long_conn"}`)
 	noCSRF.Body.Close()
 	if noCSRF.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on PUT without CSRF, got %d", noCSRF.StatusCode)
 	}
-	noCSRFD := deleteDetection(t, env.ts.URL+"/api/settings/detection", env.csrfToken, "")
+	noCSRFD := deleteDetection(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, "")
 	noCSRFD.Body.Close()
 	if noCSRFD.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on DELETE without CSRF, got %d", noCSRFD.StatusCode)
@@ -218,7 +218,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 		`{"unknown_field":123}`,
 	}
 	for _, body := range badCases {
-		res := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken, body)
+		res := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, body)
 		res.Body.Close()
 		if res.StatusCode != http.StatusBadRequest {
 			t.Fatalf("expected 400 for %s, got %d", body, res.StatusCode)
@@ -226,7 +226,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	}
 
 	// 5. Switch to long_conn preset -> 90s & 120s promote to anomaly_drop (3), 180s stays idle_recycle (1).
-	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
+	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
 	var dsLC DetectionSettingsResponse
 	if err := json.NewDecoder(putRes.Body).Decode(&dsLC); err != nil {
 		putRes.Body.Close()
@@ -255,7 +255,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	}
 
 	// 6. Explicit correlation_window_s=0 disables error correlation (go-pool-90-err becomes idle_recycle!).
-	putZero := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken, `{"correlation_window_s":0}`)
+	putZero := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"correlation_window_s":0}`)
 	putZero.Body.Close()
 	if putZero.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for correlation_window_s=0, got %d", putZero.StatusCode)
@@ -269,7 +269,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	}
 
 	// 7. DELETE /api/settings/detection reverts cleanly to default/standard.
-	delRes := deleteDetection(t, env.ts.URL+"/api/settings/detection", env.csrfToken, env.csrfToken)
+	delRes := deleteDetection(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken)
 	var dsReset DetectionSettingsResponse
 	_ = json.NewDecoder(delRes.Body).Decode(&dsReset)
 	delRes.Body.Close()
@@ -343,7 +343,7 @@ func TestDetectionProfilePrecedence(t *testing.T) {
 	}
 
 	// Override via UI, then DELETE -> reverts cleanly back to profile (NOT built-in default!).
-	putRes := putDetectionJSON(t, ts.URL+"/api/settings/detection", srv.csrfToken, srv.csrfToken, `{"delay_ok_ms":150}`)
+	putRes := putDetectionJSON(t, ts.URL+"/api/settings/detection", srv.csrfToken, srv.csrfHeaderValue(), `{"delay_ok_ms":150}`)
 	var dsUI DetectionSettingsResponse
 	_ = json.NewDecoder(putRes.Body).Decode(&dsUI)
 	putRes.Body.Close()
@@ -354,7 +354,7 @@ func TestDetectionProfilePrecedence(t *testing.T) {
 		t.Fatalf("expected delay_ok_ms in overridden_keys, got %v", dsUI.OverriddenKeys)
 	}
 
-	delRes := deleteDetection(t, ts.URL+"/api/settings/detection", srv.csrfToken, srv.csrfToken)
+	delRes := deleteDetection(t, ts.URL+"/api/settings/detection", srv.csrfToken, srv.csrfHeaderValue())
 	var dsReverted DetectionSettingsResponse
 	_ = json.NewDecoder(delRes.Body).Decode(&dsReverted)
 	delRes.Body.Close()

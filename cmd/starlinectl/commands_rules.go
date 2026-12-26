@@ -316,6 +316,19 @@ func newRulesGlobalSetCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !opts.yes {
+				var stack map[string]any
+				if _, _, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/rules/stack", nil, nil, &stack); err != nil {
+					return err
+				}
+				existing := apiclient.AsStringSlice(stack, "global_rules")
+				if len(rules) == 0 && len(existing) > 0 {
+					return apiclient.ExitErr(apiclient.ExitConfirmRefused, "clearing all %d global rule(s) requires --yes", len(existing))
+				}
+				if len(rules) < len(existing) {
+					return apiclient.ExitErr(apiclient.ExitConfirmRefused, "replacing %d global rule(s) with %d rule(s) shrinks the list; re-run with --yes", len(existing), len(rules))
+				}
+			}
 			var res map[string]any
 			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/rules/global", nil, body, &res)
 			if err != nil {

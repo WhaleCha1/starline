@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	"gopkg.in/yaml.v3"
 
 	"starline/internal/config"
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 	"starline/internal/rules"
+	"starline/internal/yamlguard"
 )
 
 const (
@@ -601,7 +601,7 @@ func checkForbiddenProviders(root string, groups map[string]config.ProxyGroupMet
 }
 
 func loadExtraDNSUpstreams(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := yamlguard.ReadFileLimited(path, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +614,7 @@ func loadExtraDNSUpstreams(path string) ([]string, error) {
 			NameserverPolicy      map[string]any `yaml:"nameserver-policy"`
 		} `yaml:"dns"`
 	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &raw, yamlguard.Options{}); err != nil {
 		return nil, err
 	}
 	var out []string
@@ -669,7 +669,8 @@ func ExtractDNSBoundGroups(nameservers []string) []string {
 		if amp := strings.Index(grp, "&"); amp >= 0 {
 			grp = strings.TrimSpace(grp[:amp])
 		}
-		if grp == "" {
+		// Ignore Mihomo URL fragment parameters such as `#h3=true` or `#ecs=...`.
+		if grp == "" || strings.Contains(grp, "=") {
 			continue
 		}
 		if _, dup := seen[grp]; dup {
@@ -753,7 +754,7 @@ func IsAutoGroupType(t string) bool {
 
 func isBuiltinTarget(name string) bool {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "RULES":
 		return true
 	default:
 		return false

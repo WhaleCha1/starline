@@ -1,6 +1,7 @@
 package apiclient
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -63,7 +64,8 @@ func IsConfirmMessage(msg string) bool {
 func ReportError(w io.Writer, jsonOut bool, err error) int {
 	code := ExitRuntimeErr
 	msg := err.Error()
-	if ce, ok := err.(*CLIError); ok {
+	var ce *CLIError
+	if errors.As(err, &ce) {
 		code = ce.Code
 		msg = ce.Error()
 	} else if strings.Contains(msg, "unknown command") ||

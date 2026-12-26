@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"starline/internal/yamlguard"
 )
 
 // CurrentProfileSchemaVersion is the highest starline.profile.yaml schema version
@@ -130,12 +130,12 @@ func LoadProfile(path string) (Profile, error) {
 	if err != nil {
 		return Profile{}, fmt.Errorf("resolve profile path %s: %w", path, err)
 	}
-	data, err := os.ReadFile(absPath)
+	data, err := yamlguard.ReadFileLimited(absPath, 1<<20)
 	if err != nil {
 		return Profile{}, fmt.Errorf("read profile %s: %w", absPath, err)
 	}
 	var p Profile
-	if err := yaml.Unmarshal(data, &p); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &p, yamlguard.Options{MaxBytes: 1 << 20}); err != nil {
 		return Profile{}, fmt.Errorf("parse profile %s: %w", absPath, err)
 	}
 	if p.SchemaVersion < 0 || p.SchemaVersion > CurrentProfileSchemaVersion {

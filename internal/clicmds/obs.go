@@ -1,8 +1,10 @@
 package clicmds
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -585,15 +587,25 @@ func NewLogsCmd(env *Env) *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			q.Del("limit")
-			return c.StreamSSE(ctx, "/api/logs/stream", q, func(data []byte) error {
+			return c.StreamSSEEvents(ctx, "/api/logs/stream", q, func(ev apiclient.SSEEvent) error {
 				out := env.out()
+				if ev.Event == "dropped" {
+					if env.isJSON() {
+						return writeDroppedLogNDJSON(out, ev)
+					}
+					fmt.Fprintf(env.errOut(), "warning: logs dropped (%s)\n", compactJSONBytes(ev.Data))
+					return nil
+				}
+				if len(bytes.TrimSpace(ev.Data)) == 0 {
+					return nil
+				}
 				if env.isJSON() {
-					fmt.Fprintf(out, "%s\n", strings.TrimSpace(string(data)))
+					fmt.Fprintf(out, "%s\n", compactJSONBytes(ev.Data))
 					return nil
 				}
 				var m map[string]any
-				if err := json.Unmarshal(data, &m); err != nil {
-					fmt.Fprintf(out, "%s\n", string(data))
+				if err := json.Unmarshal(ev.Data, &m); err != nil {
+					fmt.Fprintf(out, "%s\n", string(ev.Data))
 					return nil
 				}
 				printLogLine(env, m)
@@ -624,4 +636,39 @@ func printLogLine(env *Env, m map[string]any) {
 		return
 	}
 	fmt.Fprintf(out, "%s [%-5s] %-9s %s\n", ts, lvl, src, msg)
+}
+
+func compactJSONBytes(data []byte) string {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return strings.ReplaceAll(string(trimmed), "\n", " ")
+	}
+	return buf.String()
+}
+
+func writeDroppedLogNDJSON(out io.Writer, ev apiclient.SSEEvent) error {
+	obj := map[string]any{
+		"type": "dropped",
+	}
+	if ev.ID != "" {
+		obj["id"] = ev.ID
+	}
+	if len(bytes.TrimSpace(ev.Data)) > 0 {
+		var parsed any
+		if err := json.Unmarshal(ev.Data, &parsed); err == nil {
+			obj["data"] = parsed
+		} else {
+			obj["data"] = string(ev.Data)
+		}
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s\n", raw)
+	return err
 }

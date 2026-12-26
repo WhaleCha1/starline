@@ -107,7 +107,7 @@ func newEventsCmd(opts *cliOptions) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&typesRaw, "types", "", "comma-separated event type filter (e.g. mode.changed,kernel.state)")
+	cmd.Flags().StringVar(&typesRaw, "types", "", "comma-separated event type filter (e.g. routing_mode,kernel_state; also sysproxy_state,service_state,profile_changed,config_reloaded,proxy_switched,recovery,probe_finished,health,snapshot)")
 	cmd.Flags().Uint64Var(&sinceID, "since-id", 0, "replay events after this event ID")
 	cmd.Flags().IntVar(&limit, "limit", 0, "stop after receiving N events (0 = stream until Ctrl+C)")
 	return cmd

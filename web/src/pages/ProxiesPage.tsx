@@ -446,6 +446,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     let cursor = 0;
     let done = 0;
     let okGroups = 0;
+    let failedGroups = 0;
     const concurrency = Math.min(3, targets.length);
     const updates: Record<string, NodeDelaySnapshot> = {};
 
@@ -471,7 +472,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
             okGroups += 1;
           }
         } catch {
-          // continue testing remaining groups
+          failedGroups += 1;
         } finally {
           done += 1;
           setTestingAllProgress({ done, total: targets.length });
@@ -484,7 +485,14 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       setNodeDelays((prev) => ({ ...prev, ...updates }));
     }
     setTestingAllProgress(null);
-    toast.success(t('proxies.testAllDone', { ok: okGroups, total: targets.length }));
+    const summary = t('proxies.testAllDone', { ok: okGroups, total: targets.length });
+    if (okGroups === 0) {
+      toast.error(summary, { duration: 8000 });
+    } else if (failedGroups > 0 || okGroups < targets.length) {
+      toast.warning(summary, { duration: 6000 });
+    } else {
+      toast.success(summary);
+    }
     onRefresh();
   }, [filteredGroups, testingAllProgress, preset, onRefresh, t]);
 

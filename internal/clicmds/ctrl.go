@@ -12,17 +12,17 @@ import (
 	"starline/internal/apiclient"
 )
 
-func lookupProxyGroup(ctx context.Context, c *apiclient.Client, target string) (groupType string, found bool) {
+func lookupProxyGroup(ctx context.Context, c *apiclient.Client, target string) (groupType string, found bool, err error) {
 	var proxiesResp map[string]any
 	if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/proxies", nil, nil, &proxiesResp); err != nil {
-		return "", false
+		return "", false, err
 	}
 	for _, it := range apiclient.AsSlice(proxiesResp, "groups") {
 		if m, ok := it.(map[string]any); ok && apiclient.AsString(m, "name") == target {
-			return apiclient.AsString(m, "type"), true
+			return apiclient.AsString(m, "type"), true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // NewSwitchCmd returns the shared `switch` command.
@@ -46,8 +46,11 @@ func NewSwitchCmd(env *Env) *cobra.Command {
 				return err
 			}
 
-			// Best-effort check to detect Fallback/URLTest fixed-lock behavior.
-			groupType, _ := lookupProxyGroup(cmd.Context(), c, group)
+			// Fail closed on lookup error unless --yes explicitly bypasses the pin safety gate.
+			groupType, _, lookupErr := lookupProxyGroup(cmd.Context(), c, group)
+			if lookupErr != nil && (env.dryRun() || !env.yes()) {
+				return lookupErr
+			}
 			willPin := strings.EqualFold(groupType, "Fallback") || strings.EqualFold(groupType, "URLTest")
 
 			if env.dryRun() {
@@ -185,7 +188,7 @@ func NewDelayCmd(env *Env) *cobra.Command {
 			if forceGroup && forceNode {
 				return apiclient.ValidateArgsErr("cannot specify both --group and --node")
 			}
-			if !env.Compact && (timeoutMs <= 0 || timeoutMs > 30000) {
+			if timeoutMs <= 0 || timeoutMs > 30000 {
 				return apiclient.ValidateArgsErr("--timeout-ms must be between 1 and 30000")
 			}
 			c, err := env.client()
@@ -194,7 +197,10 @@ func NewDelayCmd(env *Env) *cobra.Command {
 			}
 			isGroup := forceGroup
 			if !forceGroup && !forceNode {
-				_, isGroup = lookupProxyGroup(cmd.Context(), c, target)
+				_, isGroup, err = lookupProxyGroup(cmd.Context(), c, target)
+				if err != nil {
+					return err
+				}
 			}
 
 			body := map[string]any{
@@ -282,7 +288,7 @@ func NewKillCmd(env *Env) *cobra.Command {
 			// Single connection close.
 			if len(args) == 1 {
 				id := strings.TrimSpace(args[0])
-				if !env.Compact && id == "" {
+				if id == "" {
 					return apiclient.ValidateArgsErr("empty connection ID")
 				}
 				if env.dryRun() {
@@ -305,12 +311,10 @@ func NewKillCmd(env *Env) *cobra.Command {
 
 			// Scoped bulk close.
 			scope = strings.ToLower(strings.TrimSpace(scope))
-			if !env.Compact {
-				switch scope {
-				case "host", "group", "process", "all":
-				default:
-					return apiclient.ValidateArgsErr(fmt.Sprintf("invalid --scope %q (allowed: host, group, process, all)", scope))
-				}
+			switch scope {
+			case "host", "group", "process", "all":
+			default:
+				return apiclient.ValidateArgsErr(fmt.Sprintf("invalid --scope %q (allowed: host, group, process, all)", scope))
 			}
 			if scope != "all" && strings.TrimSpace(value) == "" {
 				return apiclient.ValidateArgsErr(fmt.Sprintf("--scope %s requires --value", scope))
@@ -393,7 +397,7 @@ func NewProbeCmd(env *Env) *cobra.Command {
 				}
 				return apiclient.ValidateArgsErr("--wait must be between 10 and 240 seconds")
 			}
-			if !env.Compact && strings.TrimSpace(host) == "" {
+			if strings.TrimSpace(host) == "" {
 				return apiclient.ValidateArgsErr("--host cannot be empty")
 			}
 			body := map[string]any{
@@ -417,7 +421,7 @@ func NewProbeCmd(env *Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if env.Compact || !follow {
+			if !follow {
 				return env.WriteJSONOr(raw, func() error {
 					if env.Compact {
 						fmt.Fprintf(env.out(), "probe started: id=%v status=%s\n", started["id"], apiclient.AsString(started, "status"))
@@ -475,8 +479,6 @@ func NewProbeCmd(env *Env) *cobra.Command {
 	cmd.Flags().StringVar(&host, "host", "www.gstatic.com", pickStr(env.Compact,
 		"target HTTPS host",
 		"target HTTPS host for probe"))
-	if !env.Compact {
-		cmd.Flags().BoolVar(&follow, "follow", false, "wait until the probe finishes and print result")
-	}
+	cmd.Flags().BoolVar(&follow, "follow", false, "wait until the probe finishes and print result")
 	return cmd
 }

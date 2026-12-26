@@ -71,24 +71,27 @@ type Deps struct {
 	DataDir             string
 	ConfigDir           string
 	OnSwitchPort        func(ctx context.Context, port int) error
-	ServiceAvailable    *bool
-	KernelUpgrader      KernelUpgrader
-	UWPExempter         UWPExempter
-	ServiceInstaller    ServiceInstaller
-	ServiceConnectFn    func(ctx context.Context) (bool, error)
-	ServiceDisconnectFn func(ctx context.Context)
-	ServicePollTimeout  time.Duration
-	ServicePollInterval time.Duration
-	Autostart           AutostartManager
-	ProfileScheduler    ProfileScheduler
-	ExePath             string
-	EventBus            *events.Bus
-	Apply               *apply.Coordinator
-	RoutingMode         func() string
-	SetRoutingMode      func(string)
-	SetLogStreamLevel   func(string)
-	RefreshCollectors   func(ctx context.Context)
-	Options             ServerOptions
+	ServiceAvailable     *bool
+	ServiceAvailableFn   func() bool
+	SetServiceAvailable  func(bool)
+	KernelUpgrader       KernelUpgrader
+	UWPExempter          UWPExempter
+	ServiceInstaller     ServiceInstaller
+	ServiceConnectFn     func(ctx context.Context) (bool, error)
+	ServiceDisconnectFn  func(ctx context.Context)
+	ServicePollTimeout   time.Duration
+	ServicePollInterval  time.Duration
+	Autostart            AutostartManager
+	ProfileScheduler     ProfileScheduler
+	ExePath              string
+	EventBus             *events.Bus
+	Apply                *apply.Coordinator
+	RoutingMode          func() string
+	SetRoutingMode       func(string)
+	SetLogStreamLevel    func(string)
+	RefreshCollectors    func(ctx context.Context)
+	PublishSysProxyState func(sysproxy.Status)
+	Options              ServerOptions
 }
 
 // ServiceInstaller abstracts one-click elevated service installation and binary checks.
@@ -114,52 +117,55 @@ type ProfileScheduler interface {
 }
 
 type Server struct {
-	startedAt           time.Time
-	csrfToken           string
-	authToken           string
-	allowDevCORS        bool
-	store               *store.Store
-	tracker             *collector.ConnTracker
-	proxies             *collector.ProxyPoller
-	probeRun            *probe.Runner
-	mihomo              *mihomo.Client
-	mihomoURL           string
-	kernel              kernel.Manager
-	logs                *logging.Manager
-	policyMeta          *config.PolicyMeta
-	repoRules           []string
-	ruleMatcher         *rules.Matcher
-	checker             *cfgcheck.Checker
-	profile             config.Profile
-	profileLoaded       bool
-	sysProxy            *sysproxy.Manager
-	assets              *assets.Manager
-	fetcher             *profile.Fetcher
-	dataDir             string
-	configDir           string
-	onSwitchPort        func(ctx context.Context, port int) error
-	serviceAvailMu      sync.RWMutex
-	serviceAvailSet     bool
-	serviceAvailable    bool
-	kernelUpgrader      KernelUpgrader
-	uwpExempter         UWPExempter
-	serviceInstaller    ServiceInstaller
-	serviceConnectFn    func(ctx context.Context) (bool, error)
-	serviceDisconnectFn func(ctx context.Context)
-	servicePollTimeout  time.Duration
-	servicePollInterval time.Duration
-	autostart           AutostartManager
-	profileScheduler    ProfileScheduler
-	exePath             string
-	events              *events.Bus
-	apply               *apply.Coordinator
-	routingModeFn       func() string
-	setRoutingModeFn    func(string)
-	setLogStreamLevelFn func(string)
-	refreshCollectorsFn func(ctx context.Context)
-	webDistDir          string
-	webFS               fs.FS
-	mux                 *http.ServeMux
+	startedAt              time.Time
+	csrfToken              string
+	authToken              string
+	allowDevCORS           bool
+	store                  *store.Store
+	tracker                *collector.ConnTracker
+	proxies                *collector.ProxyPoller
+	probeRun               *probe.Runner
+	mihomo                 *mihomo.Client
+	mihomoURL              string
+	kernel                 kernel.Manager
+	logs                   *logging.Manager
+	policyMeta             *config.PolicyMeta
+	repoRules              []string
+	ruleMatcher            *rules.Matcher
+	checker                *cfgcheck.Checker
+	profile                config.Profile
+	profileLoaded          bool
+	sysProxy               *sysproxy.Manager
+	assets                 *assets.Manager
+	fetcher                *profile.Fetcher
+	dataDir                string
+	configDir              string
+	onSwitchPort           func(ctx context.Context, port int) error
+	serviceAvailMu         sync.RWMutex
+	serviceAvailSet        bool
+	serviceAvailable       bool
+	serviceAvailableFn     func() bool
+	setServiceAvailableFn  func(bool)
+	kernelUpgrader         KernelUpgrader
+	uwpExempter            UWPExempter
+	serviceInstaller       ServiceInstaller
+	serviceConnectFn       func(ctx context.Context) (bool, error)
+	serviceDisconnectFn    func(ctx context.Context)
+	servicePollTimeout     time.Duration
+	servicePollInterval    time.Duration
+	autostart              AutostartManager
+	profileScheduler       ProfileScheduler
+	exePath                string
+	events                 *events.Bus
+	apply                  *apply.Coordinator
+	routingModeFn          func() string
+	setRoutingModeFn       func(string)
+	setLogStreamLevelFn    func(string)
+	refreshCollectorsFn    func(ctx context.Context)
+	publishSysProxyStateFn func(sysproxy.Status)
+	webDistDir             string
+	webFS                  fs.FS
+	mux                    *http.ServeMux
 
 	proxyURLMu sync.RWMutex
 	proxyURL   string
@@ -239,20 +245,23 @@ func NewServerWithDeps(deps Deps) *Server {
 		serviceDisconnectFn: deps.ServiceDisconnectFn,
 		servicePollTimeout:  deps.ServicePollTimeout,
 		servicePollInterval: deps.ServicePollInterval,
-		autostart:           deps.Autostart,
-		profileScheduler:    deps.ProfileScheduler,
-		exePath:             deps.ExePath,
-		events:              deps.EventBus,
-		apply:               applyCoord,
-		routingModeFn:       deps.RoutingMode,
-		setRoutingModeFn:    deps.SetRoutingMode,
-		setLogStreamLevelFn: deps.SetLogStreamLevel,
-		refreshCollectorsFn: deps.RefreshCollectors,
-		webDistDir:          deps.WebDistDir,
-		webFS:               deps.WebFS,
-		protectFn:           secret.Protect,
-		unprotectFn:         secret.Unprotect,
-		mux:                 http.NewServeMux(),
+		autostart:              deps.Autostart,
+		profileScheduler:       deps.ProfileScheduler,
+		exePath:                deps.ExePath,
+		events:                 deps.EventBus,
+		apply:                  applyCoord,
+		routingModeFn:          deps.RoutingMode,
+		setRoutingModeFn:       deps.SetRoutingMode,
+		setLogStreamLevelFn:    deps.SetLogStreamLevel,
+		refreshCollectorsFn:    deps.RefreshCollectors,
+		publishSysProxyStateFn: deps.PublishSysProxyState,
+		serviceAvailableFn:     deps.ServiceAvailableFn,
+		setServiceAvailableFn:  deps.SetServiceAvailable,
+		webDistDir:             deps.WebDistDir,
+		webFS:                  deps.WebFS,
+		protectFn:              secret.Protect,
+		unprotectFn:            secret.Unprotect,
+		mux:                    http.NewServeMux(),
 	}
 	if deps.ServiceAvailable != nil {
 		s.serviceAvailSet = true

@@ -107,23 +107,62 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 
 	var lastSentID int64
 	if filter.SinceID > 0 {
-		lastSentID = filter.SinceID
-		replayFilter := filter
-		replayFilter.Limit = logging.RingBufferCapacity
-		for _, entry := range s.logs.Query(replayFilter) {
-			if entry.ID <= lastSentID {
-				continue
-			}
-			b, err := json.Marshal(toLogDTO(entry))
-			if err != nil {
-				continue
-			}
-			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.ID, b); err != nil {
+		allLogs := s.logs.Query(logging.LogFilter{Limit: logging.RingBufferCapacity})
+		if len(allLogs) == 0 {
+			if err := writeSSEDropped(w, rc, map[string]any{
+				"reason":   "stale_cursor",
+				"since_id": filter.SinceID,
+				"last_id":  int64(0),
+			}); err != nil {
 				return
 			}
 			flusher.Flush()
-			lastSentID = entry.ID
+		} else {
+			oldestID := allLogs[0].ID
+			latestID := allLogs[len(allLogs)-1].ID
+			if filter.SinceID > latestID {
+				if err := writeSSEDropped(w, rc, map[string]any{
+					"reason":   "stale_cursor",
+					"since_id": filter.SinceID,
+					"last_id":  latestID,
+				}); err != nil {
+					return
+				}
+				flusher.Flush()
+				lastSentID = latestID
+			} else {
+				lastSentID = filter.SinceID
+				if oldestID > 0 && oldestID-1 > filter.SinceID {
+					if err := writeSSEDropped(w, rc, map[string]any{
+						"reason":   "replay_gap",
+						"since_id": filter.SinceID,
+						"last_id":  latestID,
+					}); err != nil {
+						return
+					}
+					flusher.Flush()
+				}
+				replayFilter := filter
+				replayFilter.Limit = logging.RingBufferCapacity
+				for _, entry := range s.logs.Query(replayFilter) {
+					if entry.ID <= lastSentID {
+						continue
+					}
+					b, err := json.Marshal(toLogDTO(entry))
+					if err != nil {
+						continue
+					}
+					_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.ID, b); err != nil {
+						return
+					}
+					flusher.Flush()
+					lastSentID = entry.ID
+				}
+				if latestID > lastSentID {
+					lastSentID = latestID
+				}
+			}
 		}
 	}
 
@@ -148,8 +187,10 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if d := droppedFn(); d > lastDropped {
 				lastDropped = d
-				_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if _, err := fmt.Fprintf(w, "event: dropped\ndata: {\"dropped_count\":%d}\n\n", d); err != nil {
+				if err := writeSSEDropped(w, rc, map[string]any{
+					"reason":        "overflow",
+					"dropped_count": d,
+				}); err != nil {
 					return
 				}
 			}
@@ -162,6 +203,15 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 				lastSentID = entry.ID
 			}
 		case <-keepalive.C:
+			if d := droppedFn(); d > lastDropped {
+				lastDropped = d
+				if err := writeSSEDropped(w, rc, map[string]any{
+					"reason":        "overflow",
+					"dropped_count": d,
+				}); err != nil {
+					return
+				}
+			}
 			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
@@ -257,6 +307,18 @@ func (s *Server) handleSystemCleanup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type configCheckErrorEnvelope struct {
+	ConfigCheckResponse
+	Error string `json:"error,omitempty"`
+	Code  string `json:"code,omitempty"`
+}
+
+type configPublishErrorEnvelope struct {
+	ConfigPublishResponse
+	Error string `json:"error,omitempty"`
+	Code  string `json:"code,omitempty"`
+}
+
 // POST /api/config/check
 func (s *Server) handleConfigCheck(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
@@ -274,8 +336,16 @@ func (s *Server) handleConfigCheck(w http.ResponseWriter, r *http.Request) {
 				cooldownS = 1
 			}
 			dto := toConfigCheckDTO(ce.Cached, cooldownS)
+			errMsg := redact.Text(ce.Error())
+			if dto.ErrorSummary != "" {
+				errMsg = dto.ErrorSummary
+			}
 			w.Header().Set("Retry-After", strconv.Itoa(cooldownS))
-			writeJSON(w, http.StatusTooManyRequests, dto)
+			writeJSON(w, http.StatusTooManyRequests, configCheckErrorEnvelope{
+				ConfigCheckResponse: dto,
+				Error:               errMsg,
+				Code:                "cooldown",
+			})
 			return
 		}
 		s.writeAudit(ctx, r, "config.check", "repo", nil, nil, "err", started, err.Error())
@@ -325,39 +395,66 @@ func (s *Server) handleConfigPublish(w http.ResponseWriter, r *http.Request) {
 	pubRes, err := s.checker.Publish(ctx, skipFetch)
 	if err != nil {
 		if errors.Is(err, cfgcheck.ErrUnsupported) {
+			errMsg := redact.Text(err.Error())
 			auditID := s.writeAudit(ctx, r, "config.publish", "remote_sub", map[string]bool{"skip_fetch": skipFetch}, pubRes, "err", started, err.Error())
-			writeJSON(w, http.StatusNotImplemented, ConfigPublishResponse{
-				OK:           false,
-				AuditID:      auditID,
-				ErrorSummary: redact.Text(err.Error()),
+			writeJSON(w, http.StatusNotImplemented, configPublishErrorEnvelope{
+				ConfigPublishResponse: ConfigPublishResponse{
+					OK:           false,
+					AuditID:      auditID,
+					ErrorSummary: errMsg,
+				},
+				Error: errMsg,
+				Code:  "unsupported",
 			})
 			return
 		}
 		if errors.Is(err, cfgcheck.ErrCheckFailed) {
+			errMsg := redact.Text(err.Error())
 			auditID := s.writeAudit(ctx, r, "config.publish", "remote_sub", map[string]bool{"skip_fetch": skipFetch}, pubRes, "err", started, err.Error())
-			writeJSON(w, http.StatusConflict, ConfigPublishResponse{
-				OK:           false,
-				HTTPStatus:   pubRes.HTTPStatus,
-				Bytes:        pubRes.Bytes,
-				RuleCount:    pubRes.RuleCount,
-				AuditID:      auditID,
-				ErrorSummary: redact.Text(err.Error()),
+			writeJSON(w, http.StatusConflict, configPublishErrorEnvelope{
+				ConfigPublishResponse: ConfigPublishResponse{
+					OK:           false,
+					HTTPStatus:   pubRes.HTTPStatus,
+					Bytes:        pubRes.Bytes,
+					RuleCount:    pubRes.RuleCount,
+					AuditID:      auditID,
+					ErrorSummary: errMsg,
+				},
+				Error: errMsg,
+				Code:  "check_failed",
 			})
 			return
 		}
 		var ce *cfgcheck.CooldownError
 		if errors.As(err, &ce) {
-			writeError(w, http.StatusTooManyRequests, redact.Text(err.Error()))
+			cooldownS := int(ce.RetryAfter.Seconds())
+			if cooldownS < 1 {
+				cooldownS = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(cooldownS))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": redact.Text(err.Error()),
+				"code":  "cooldown",
+			})
 			return
 		}
+		errSummary := redact.Text(pubRes.ErrorSummary)
+		errMsg := errSummary
+		if errMsg == "" {
+			errMsg = redact.Text(err.Error())
+		}
 		auditID := s.writeAudit(ctx, r, "config.publish", "remote_sub", map[string]bool{"skip_fetch": skipFetch}, pubRes, "err", started, err.Error())
-		writeJSON(w, http.StatusBadGateway, ConfigPublishResponse{
-			OK:           false,
-			HTTPStatus:   pubRes.HTTPStatus,
-			Bytes:        pubRes.Bytes,
-			RuleCount:    pubRes.RuleCount,
-			AuditID:      auditID,
-			ErrorSummary: redact.Text(pubRes.ErrorSummary),
+		writeJSON(w, http.StatusBadGateway, configPublishErrorEnvelope{
+			ConfigPublishResponse: ConfigPublishResponse{
+				OK:           false,
+				HTTPStatus:   pubRes.HTTPStatus,
+				Bytes:        pubRes.Bytes,
+				RuleCount:    pubRes.RuleCount,
+				AuditID:      auditID,
+				ErrorSummary: errSummary,
+			},
+			Error: errMsg,
+			Code:  "publish_failed",
 		})
 		return
 	}

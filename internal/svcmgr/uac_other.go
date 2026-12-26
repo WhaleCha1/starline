@@ -10,6 +10,10 @@ func defaultStagedSvcPath() string {
 	return ""
 }
 
+func isReparsePoint(string) (bool, error) {
+	return false, nil
+}
+
 type defaultElevator struct{}
 
 func (defaultElevator) RunElevated(context.Context, string, []string) error {

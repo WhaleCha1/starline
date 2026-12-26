@@ -231,3 +231,38 @@ func TestLoadProvidersBinaryMRSAndMissingDistinction(t *testing.T) {
 		t.Errorf("sl-missing skipped rule = %+v, want unsupported_binary=false missing reason", s3)
 	}
 }
+
+func TestResolveSafeProviderPathRejectsSymlinkAncestorForMissingLeaf(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	linkDir := filepath.Join(base, "ruleset")
+	if err := os.Symlink(outside, linkDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := ResolveSafeProviderPath(base, "ruleset/does-not-exist.yaml"); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for missing leaf under escaping symlink dir, got %v", err)
+	}
+}
+
+func TestParseRuleLineCompoundWithFlags(t *testing.T) {
+	pr := parseRuleLine("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT,no-resolve")
+	if pr.ruleType != "AND" || pr.payload != "((NETWORK,UDP),(DST-PORT,443))" || pr.proxy != "REJECT" {
+		t.Fatalf("unexpected parsed compound rule: %+v", pr)
+	}
+	pr2 := parseRuleLine("OR,((IP-CIDR,1.2.3.0/24,no-resolve),(DOMAIN,a.example)),DIRECT,src")
+	if pr2.ruleType != "OR" || pr2.proxy != "DIRECT" {
+		t.Fatalf("unexpected parsed OR rule: %+v", pr2)
+	}
+}
+
+func TestLoadRuleSetFileRejectsYAMLBomb(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bomb.yaml")
+	data := "a0: &a0 [x, x]\na1: &a1 [*a0, *a0]\na2: &a2 [*a1, *a1]\na3: &a3 [*a2, *a2]\na4: &a4 [*a3, *a3]\na5: &a5 [*a4, *a4]\na6: &a6 [*a5, *a5]\na7: &a7 [*a6, *a6]\na8: &a8 [*a7, *a7]\na9: &a9 [*a8, *a8]\na10: &a10 [*a9, *a9]\na11: &a11 [*a10, *a10]\na12: &a12 [*a11, *a11]\na13: &a13 [*a12, *a12]\na14: &a14 [*a13, *a13]\na15: &a15 [*a14, *a14]\na16: &a16 [*a15, *a15]\na17: &a17 [*a16, *a16]\na18: &a18 [*a17, *a17]\na19: &a19 [*a18, *a18]\n"
+	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRuleSetFile(p, "domain"); err == nil {
+		t.Fatal("expected error for YAML alias bomb in rule-set file")
+	}
+}

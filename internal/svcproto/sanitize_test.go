@@ -715,3 +715,57 @@ func TestSanitizeYAMLReservedWinDeviceTrailingSpacesAndDots(t *testing.T) {
 		t.Fatalf("expected providers/console.yaml to be allowed, got: %v", err)
 	}
 }
+
+func TestSanitizeYAMLWave1Hardening(t *testing.T) {
+	runDir := t.TempDir()
+
+	// geox-url is stripped, allow-lan clamped false, non-loopback bind-address clamped to 127.0.0.1.
+	raw := []byte(`
+allow-lan: true
+bind-address: "*"
+geox-url:
+  geoip: "http://169.254.169.254/geoip.dat"
+proxies:
+  - name: wg1
+    type: wireguard
+    private-key: "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+tls:
+  certificate: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+`)
+	out, warnings, err := SanitizeYAML(raw, SanitizeOptions{RunDir: runDir})
+	if err != nil {
+		t.Fatalf("expected valid clamped YAML, got error: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal sanitized output: %v", err)
+	}
+	if _, exists := doc["geox-url"]; exists {
+		t.Fatalf("expected geox-url to be stripped, got %v", doc["geox-url"])
+	}
+	if doc["allow-lan"] != false {
+		t.Fatalf("expected allow-lan=false, got %v", doc["allow-lan"])
+	}
+	if doc["bind-address"] != "127.0.0.1" {
+		t.Fatalf("expected bind-address=127.0.0.1, got %v", doc["bind-address"])
+	}
+	if len(warnings) < 3 {
+		t.Fatalf("expected warnings for stripped/clamped keys, got %v", warnings)
+	}
+
+	// TLS cert/key traversal must be rejected.
+	for _, bad := range []string{
+		"tls:\n  certificate: ../../etc/ssl/cert.pem\n",
+		"tls:\n  private-key: /etc/shadow\n",
+		"listeners:\n  - name: l1\n    type: http\n    certificate: C:\\Windows\\win.ini\n",
+		"rule-providers:\n  bad:\n    type: http\n    url: http://127.0.0.1:8080/rules.yaml\n    path: rules/a.yaml\n",
+		"proxy-providers:\n  bad:\n    type: http\n    url: http://169.254.169.254/latest/meta-data\n    path: proxies/a.yaml\n",
+		"proxy-providers:\n  bad2:\n    type: http\n    url: https://metadata.google.internal/computeMetadata/v1/\n    path: proxies/a.yaml\n",
+		"proxy-providers:\n  bad3:\n    type: http\n    url: http://[64:ff9b::127.0.0.1]/sub\n    path: proxies/a.yaml\n",
+	} {
+		if _, _, err := SanitizeYAML([]byte(bad), SanitizeOptions{RunDir: runDir}); err == nil {
+			t.Errorf("expected YAML to be rejected:\n%s", bad)
+		}
+	}
+}
+

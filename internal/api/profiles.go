@@ -17,8 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"starline/internal/apply"
 	"starline/internal/cfgcheck"
 	"starline/internal/compiler"
@@ -29,6 +27,7 @@ import (
 	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/store"
+	"starline/internal/yamlguard"
 )
 
 const (
@@ -50,7 +49,16 @@ func newProfileID() string {
 	return "prof-" + hex.EncodeToString(b[:])
 }
 
-// isMaliciousImportPath rejects null bytes, Windows device namespaces, and DOS reserved names.
+func isWinDriveSegment(seg string) bool {
+	if len(seg) != 2 || seg[1] != ':' {
+		return false
+	}
+	c := seg[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// isMaliciousImportPath rejects null bytes, Windows device namespaces, NTFS ADS colons,
+// and DOS reserved names (including trailing spaces/dots).
 func isMaliciousImportPath(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.ContainsRune(s, 0) {
@@ -60,12 +68,16 @@ func isMaliciousImportPath(raw string) bool {
 	if strings.HasPrefix(lower, `\\.\`) || strings.HasPrefix(lower, `\\?\`) || strings.HasPrefix(lower, `//./`) || strings.HasPrefix(lower, `//?/`) {
 		return true
 	}
-	// Check each path segment for Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+	// Check each path segment for ADS colons and Windows reserved DOS device names.
 	cleaned := strings.ReplaceAll(s, `\`, "/")
-	for _, seg := range strings.Split(cleaned, "/") {
-		base := strings.ToUpper(seg)
+	for i, seg := range strings.Split(cleaned, "/") {
+		if strings.ContainsRune(seg, ':') && !(i == 0 && isWinDriveSegment(seg)) {
+			return true
+		}
+		trimmed := strings.TrimRight(seg, " .")
+		base := strings.ToUpper(trimmed)
 		if dot := strings.IndexByte(base, '.'); dot >= 0 {
-			base = base[:dot]
+			base = strings.TrimRight(base[:dot], " .")
 		}
 		switch base {
 		case "CON", "PRN", "AUX", "NUL",
@@ -343,6 +355,30 @@ func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov
 	return s.compileProfileWithGlobalRules(ctx, rec, ov, globalRules)
 }
 
+func controllerAddrFromURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "https://")
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	if s == "" {
+		return "127.0.0.1:9097"
+	}
+	return s
+}
+
+func redactWarnings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	for i, msg := range in {
+		out[i] = redact.Text(msg)
+	}
+	return out
+}
+
 func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, error) {
 	if len(rec.ContentYAMLEnc) == 0 {
 		return compiler.CompileResult{}, errors.New("profile has no YAML content yet; refresh or upload content first")
@@ -361,7 +397,7 @@ func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.Prof
 			return compiler.CompileResult{}, fmt.Errorf("invalid override patch JSON: %w", err)
 		}
 	}
-	ctrlAddr := "127.0.0.1:9097"
+	ctrlAddr := controllerAddrFromURL(s.mihomoURL)
 	if s.kernel != nil && s.kernel.MixedPort() > 0 && patch.MixedPort == 0 {
 		// Preserve kernel's configured mixed-port if patch didn't override it.
 		patch.MixedPort = s.kernel.MixedPort()
@@ -385,15 +421,11 @@ func (s *Server) compileAndApplyProfile(ctx context.Context, rec store.ProfileRe
 	if err != nil {
 		return ProfileActivateResponse{}, http.StatusUnprocessableEntity, err
 	}
-	warnings := compiled.Warnings
-	if warnings == nil {
-		warnings = []string{}
-	}
 	resp := ProfileActivateResponse{
 		OK:            true,
 		ProfileID:     rec.ID,
-		Warnings:      warnings,
-		Invariants:    compiled.Invariants,
+		Warnings:      redactWarnings(compiled.Warnings),
+		Invariants:    redactCheckResult(compiled.Invariants),
 		FilteredCount: compiled.FilteredCount,
 	}
 
@@ -904,6 +936,16 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "only remote profiles with a subscription URL can be refreshed")
 		return
 	}
+	if locker, ok := s.profileScheduler.(interface {
+		TryLockProfile(id string) (func(), bool)
+	}); ok {
+		unlock, locked := locker.TryLockProfile(rec.ID)
+		if !locked {
+			writeError(w, http.StatusConflict, "profile refresh already in progress")
+			return
+		}
+		defer unlock()
+	}
 	rawURLBytes, err := s.decryptBytes(rec.URLEnc)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to decrypt subscription URL: "+err.Error())
@@ -912,23 +954,39 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	fres, ferr := s.fetcher.Fetch(ctx, string(rawURLBytes), rec.ETag, rec.UserAgent)
 	if ferr != nil {
-		rec.LastError = redact.Text(ferr.Error())
-		_ = s.store.UpsertProfile(ctx, rec)
-		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, ferr.Error())
-		writeError(w, http.StatusBadGateway, redact.Text(ferr.Error()))
+		msg := redact.Text(ferr.Error())
+		s.apply.Lock()
+		if latest, lerr := s.store.GetProfile(ctx, rec.ID); lerr == nil {
+			latest.LastError = msg
+			_ = s.store.UpsertProfile(ctx, latest)
+		}
+		s.apply.Unlock()
+		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, msg)
+		writeError(w, http.StatusBadGateway, msg)
 		return
+	}
+
+	applyUserinfoToProfile := func(target *store.ProfileRecord, ui profile.Userinfo) {
+		if ui.TotalBytes > 0 || ui.UploadBytes > 0 || ui.DownloadBytes > 0 {
+			target.UploadBytes = ui.UploadBytes
+			target.DownloadBytes = ui.DownloadBytes
+			target.TotalBytes = ui.TotalBytes
+		}
+		if !ui.ExpireAt.IsZero() {
+			target.ExpireAt = ui.ExpireAt
+		}
+	}
+
+	fetchedAt := fres.FetchedAt.UTC()
+	if fetchedAt.IsZero() {
+		fetchedAt = time.Now().UTC()
 	}
 
 	resp := ProfileRefreshResponse{
 		NotModified: fres.NotModified,
 		Warnings:    []string{},
 	}
-	if !fres.NotModified {
-		encBody, encErr := s.encryptBytes(fres.Body)
-		if encErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to encrypt fetched YAML: "+encErr.Error())
-			return
-		}
+	if fres.NotModified {
 		s.apply.Lock()
 		latest, lerr := s.store.GetProfile(ctx, rec.ID)
 		if lerr != nil {
@@ -940,37 +998,139 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, lerr.Error())
 			return
 		}
-		rec = latest
-		rec.ContentYAMLEnc = encBody
-		rec.ETag = fres.ETag
-		rec.LastUpdatedAt = fres.FetchedAt
-		rec.LastError = ""
-		if fres.Userinfo.TotalBytes > 0 || fres.Userinfo.UploadBytes > 0 || fres.Userinfo.DownloadBytes > 0 {
-			rec.UploadBytes = fres.Userinfo.UploadBytes
-			rec.DownloadBytes = fres.Userinfo.DownloadBytes
-			rec.TotalBytes = fres.Userinfo.TotalBytes
+		if fres.ETag != "" {
+			latest.ETag = fres.ETag
 		}
-		if !fres.Userinfo.ExpireAt.IsZero() {
-			rec.ExpireAt = fres.Userinfo.ExpireAt
-		}
-		if err := s.store.UpsertProfile(ctx, rec); err != nil {
+		latest.LastUpdatedAt = fetchedAt
+		latest.LastError = ""
+		applyUserinfoToProfile(&latest, fres.Userinfo)
+		if err := s.store.UpsertProfile(ctx, latest); err != nil {
 			s.apply.Unlock()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.invalidateProfileMeta(rec.ID)
-		if rec.Active {
-			actResp, _, actErr := s.compileAndApplyProfile(ctx, rec)
-			resp.Warnings = actResp.Warnings
-			resp.Reloaded = actResp.Reloaded
-			if actErr != nil {
-				resp.ReloadError = redact.Text(actErr.Error())
-			}
-		} else {
-			s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "refresh"})
+		s.invalidateProfileMeta(latest.ID)
+		s.apply.Unlock()
+		rec = latest
+		resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
+		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": true, "reloaded": false}, "ok", started, "")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	if len(fres.Body) == 0 {
+		msg := "fetched subscription body is empty; keeping previous config"
+		s.apply.Lock()
+		if latest, lerr := s.store.GetProfile(ctx, rec.ID); lerr == nil {
+			latest.LastError = msg
+			_ = s.store.UpsertProfile(ctx, latest)
 		}
 		s.apply.Unlock()
+		s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, nil, "err", started, msg)
+		writeError(w, http.StatusBadGateway, msg)
+		return
 	}
+
+	encBody, encErr := s.encryptBytes(fres.Body)
+	if encErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt fetched YAML: "+encErr.Error())
+		return
+	}
+
+	s.apply.Lock()
+	defer s.apply.Unlock()
+
+	latest, lerr := s.store.GetProfile(ctx, rec.ID)
+	if lerr != nil {
+		if errors.Is(lerr, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "profile not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, lerr.Error())
+		return
+	}
+	next := latest
+	next.ContentYAMLEnc = encBody
+	next.ETag = fres.ETag
+	next.LastUpdatedAt = fetchedAt
+	next.LastError = ""
+	applyUserinfoToProfile(&next, fres.Userinfo)
+
+	if latest.Active {
+		ov, ovErr := s.store.GetProfileOverride(ctx, next.ID)
+		if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, ovErr.Error())
+			return
+		}
+		compiled, cerr := s.compileProfile(ctx, next, ov)
+		if cerr != nil {
+			msg := redact.Text(cerr.Error())
+			latest.LastError = msg
+			_ = s.store.UpsertProfile(ctx, latest)
+			s.writeAudit(ctx, r, "profile.refresh", next.ID, nil, map[string]any{"reloaded": false}, "err", started, msg)
+			writeError(w, http.StatusUnprocessableEntity, msg)
+			return
+		}
+		resp.Warnings = redactWarnings(compiled.Warnings)
+		var commitErr error
+		applyRes, applyErr := s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
+			ProfileID: next.ID,
+			YAML:      compiled.YAML,
+			ConfigDir: s.resolveConfigDir(),
+			Kernel:    s.kernel,
+			Commit: func(cctx context.Context) error {
+				commitErr = s.store.UpsertProfile(cctx, next)
+				return commitErr
+			},
+			OnApplied: func(actx context.Context, res apply.Result) {
+				if res.Reloaded {
+					s.refreshCollectorsFromKernel(actx)
+				}
+				s.invalidateAllProfileMeta()
+				s.publishEvent(events.TypeProfileChanged, map[string]any{
+					"profile_id": next.ID,
+					"name":       next.Name,
+					"action":     "refresh",
+					"reloaded":   res.Reloaded,
+				})
+			},
+		})
+		if applyErr != nil {
+			msg := redact.Text(applyErr.Error())
+			if commitErr == nil {
+				latest.LastError = msg
+				_ = s.store.UpsertProfile(ctx, latest)
+			}
+			s.writeAudit(ctx, r, "profile.refresh", next.ID, nil, map[string]any{"reloaded": false}, "err", started, msg)
+			var portErr kernel.ErrPortInUse
+			if errors.As(applyErr, &portErr) {
+				writeJSON(w, http.StatusConflict, PortInUseErrorResponse{
+					Error: msg,
+					Code:  "port_in_use",
+					Port:  portErr.Port,
+				})
+				return
+			}
+			status := http.StatusUnprocessableEntity
+			if commitErr != nil {
+				status = http.StatusInternalServerError
+			}
+			writeError(w, status, msg)
+			return
+		}
+		resp.Reloaded = applyRes.Reloaded
+		resp.ReloadError = applyRes.ReloadError
+		rec = next
+	} else {
+		if err := s.store.UpsertProfile(ctx, next); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.invalidateProfileMeta(next.ID)
+		s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": next.ID, "name": next.Name, "action": "refresh"})
+		rec = next
+	}
+
 	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, "profile.refresh", rec.ID, nil, map[string]any{"not_modified": resp.NotModified, "reloaded": resp.Reloaded}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
@@ -1172,15 +1332,12 @@ func (s *Server) handleCompilePreview(w http.ResponseWriter, r *http.Request) {
 			Enable bool `yaml:"enable"`
 		} `yaml:"sniffer"`
 	}
-	if err := yaml.Unmarshal(compiled.YAML, &parsed); err != nil {
+	if err := yamlguard.UnmarshalSafe(compiled.YAML, &parsed, yamlguard.Options{}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to inspect compiled output")
 		return
 	}
 
-	warnings := make([]string, len(compiled.Warnings))
-	for i, msg := range compiled.Warnings {
-		warnings[i] = redact.Text(msg)
-	}
+	warnings := redactWarnings(compiled.Warnings)
 	previewLimit := len(parsed.Rules)
 	if previewLimit > maxCompilePreviewRules {
 		previewLimit = maxCompilePreviewRules
@@ -1288,48 +1445,67 @@ func (s *Server) handlePutProfileOverrides(w http.ResponseWriter, r *http.Reques
 	}
 
 	ov.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.invalidateProfileMeta(rec.ID)
-
-	warnings := compiled.Warnings
-	if warnings == nil {
-		warnings = []string{}
-	}
 	resp := UpdateProfileOverrideResponse{
-		Override:      s.toOverrideDTO(ov),
-		Warnings:      warnings,
-		Invariants:    compiled.Invariants,
+		Warnings:      redactWarnings(compiled.Warnings),
+		Invariants:    redactCheckResult(compiled.Invariants),
 		FilteredCount: compiled.FilteredCount,
 	}
 	if req.Apply && rec.Active {
-		actResp, status, actErr := s.compileAndApplyProfile(ctx, rec)
-		resp.Warnings = actResp.Warnings
-		resp.Invariants = actResp.Invariants
-		resp.FilteredCount = actResp.FilteredCount
-		if actErr != nil {
-			rollbackOV.UpdatedAt = time.Now().UTC()
-			_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
-			s.invalidateProfileMeta(rec.ID)
+		var commitErr error
+		applyRes, applyErr := s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
+			ProfileID: rec.ID,
+			YAML:      compiled.YAML,
+			ConfigDir: s.resolveConfigDir(),
+			Kernel:    s.kernel,
+			Commit: func(cctx context.Context) error {
+				if uerr := s.store.UpsertProfileOverride(cctx, ov); uerr != nil {
+					commitErr = uerr
+					return uerr
+				}
+				return nil
+			},
+			OnApplied: func(actx context.Context, res apply.Result) {
+				if res.Reloaded {
+					s.refreshCollectorsFromKernel(actx)
+				}
+				s.invalidateAllProfileMeta()
+				s.publishEvent(events.TypeProfileChanged, map[string]any{
+					"profile_id": rec.ID,
+					"name":       rec.Name,
+					"action":     "override",
+					"reloaded":   res.Reloaded,
+				})
+			},
+		})
+		if applyErr != nil {
+			msg := redact.Text(applyErr.Error())
+			resp.ReloadError = msg
+			s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, msg)
 			var portErr kernel.ErrPortInUse
-			if errors.As(actErr, &portErr) {
-				s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())
+			if errors.As(applyErr, &portErr) {
 				writeJSON(w, http.StatusConflict, PortInUseErrorResponse{
-					Error: actErr.Error(),
+					Error: msg,
 					Code:  "port_in_use",
 					Port:  portErr.Port,
 				})
 				return
 			}
-			resp.ReloadError = redact.Text(actErr.Error())
-			s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "apply": true}, "err", started, actErr.Error())
-			writeError(w, status, redact.Text(actErr.Error()))
+			status := http.StatusUnprocessableEntity
+			if commitErr != nil {
+				status = http.StatusInternalServerError
+			}
+			writeError(w, status, msg)
 			return
 		}
-		resp.Applied = actResp.Reloaded
+		resp.Applied = applyRes.Reloaded
+	} else {
+		if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.invalidateProfileMeta(rec.ID)
 	}
+	resp.Override = s.toOverrideDTO(ov)
 	w.Header().Set("ETag", resp.Override.ETag)
 	s.writeAudit(ctx, r, "profile.override", rec.ID, nil, map[string]any{"preset": ov.Preset, "applied": resp.Applied}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)

@@ -58,6 +58,13 @@ func (e *Env) out() io.Writer {
 	return os.Stdout
 }
 
+func (e *Env) errOut() io.Writer {
+	if e != nil && e.Err != nil {
+		return e.Err
+	}
+	return os.Stderr
+}
+
 func (e *Env) chainSep() string {
 	if e != nil && e.Compact {
 		return " > "

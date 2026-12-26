@@ -284,10 +284,23 @@ export function RulesStackTab({
   const handleAddGlobalRule = async () => {
     const target = newRuleTarget.trim();
     if (!target || !stack) return;
+    if (/[,\r\n\0]/.test(target)) {
+      toast.warning(
+        pick(
+          '目标值不能包含逗号、换行或控制字符',
+          'Target must not contain commas, newlines, or control characters',
+        ),
+        { duration: 5000 },
+      );
+      return;
+    }
     const ruleLine = `${newRuleType},${target},${newRuleAction}`;
     const existing = stack.global_rules ?? [];
     if (existing.includes(ruleLine)) {
-      setNewRuleTarget('');
+      toast.info(
+        pick('该全局规则已存在', 'This global rule already exists'),
+        { duration: 4000 },
+      );
       return;
     }
     const ok = await saveGlobalRules([ruleLine, ...existing]);

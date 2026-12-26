@@ -153,6 +153,7 @@ type ManagedMihomoAdapter struct {
 
 	gen           uint64
 	stopRequested bool
+	startCancel   context.CancelFunc
 	stopCh        chan struct{}
 	doneCh        chan struct{}
 	cmd           *exec.Cmd
@@ -361,6 +362,7 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 		a.mu.RUnlock()
 		return nil
 	}
+	entryGen := a.gen
 	activePath := a.activeConfigPath
 	a.mu.RUnlock()
 
@@ -382,7 +384,16 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
+	startCtx, startCancel := context.WithCancel(ctx)
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+
 	a.mu.Lock()
+	if a.gen != entryGen {
+		a.mu.Unlock()
+		startCancel()
+		return errors.New("start cancelled")
+	}
 	prevMixedPort := a.mixedPort
 	prevShifted := a.portAutoShifted
 	a.restartCount = 0
@@ -390,41 +401,50 @@ func (a *ManagedMihomoAdapter) Start(ctx context.Context) error {
 	a.stopRequested = false
 	a.gen++
 	gen := a.gen
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
+	a.startCancel = startCancel
 	a.stopCh = stopCh
 	a.doneCh = doneCh
 	a.mu.Unlock()
 
-	a.setState(StateStarting)
+	a.setStateIfGen(gen, StateStarting)
 
-	if err := a.launchOnce(ctx, gen, exePath, activePath); err != nil {
+	launchErr := a.launchOnce(startCtx, gen, exePath, activePath)
+
+	a.mu.Lock()
+	if a.gen == gen {
+		a.startCancel = nil
+	}
+	a.mu.Unlock()
+	startCancel()
+
+	if launchErr != nil {
 		a.mu.Lock()
-		a.mixedPort = prevMixedPort
-		a.portAutoShifted = prevShifted
-		a.stopRequested = true
-		close(doneCh)
-		a.stopCh = nil
-		a.doneCh = nil
+		if a.gen == gen {
+			a.mixedPort = prevMixedPort
+			a.portAutoShifted = prevShifted
+			a.stopRequested = true
+			a.stopCh = nil
+			a.doneCh = nil
+		}
 		a.mu.Unlock()
-		a.setState(StateStopped)
-		return err
+		close(doneCh)
+		a.setStateIfGen(gen, StateStopped)
+		return launchErr
 	}
 
 	go a.watchLoop(gen, stopCh, doneCh, exePath, activePath)
 	return nil
 }
 
-// Stop terminates the managed Mihomo kernel and waits for the supervision loop to exit.
+// Stop terminates the managed Mihomo kernel (preempting any in-flight Start)
+// and waits for the supervision loop to exit within ctx.
 func (a *ManagedMihomoAdapter) Stop(ctx context.Context) error {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
 	a.mu.Lock()
 	stopCh := a.stopCh
 	doneCh := a.doneCh
 	cmd := a.cmd
 	job := a.job
+	startCancel := a.startCancel
 	a.stopRequested = true
 	a.gen++
 	a.stopCh = nil
@@ -436,8 +456,12 @@ func (a *ManagedMihomoAdapter) Stop(ctx context.Context) error {
 	a.baseURL = ""
 	a.controllerPort = 0
 	a.restartCount = 0
+	a.startCancel = nil
 	a.mu.Unlock()
 
+	if startCancel != nil {
+		startCancel()
+	}
 	if stopCh != nil {
 		close(stopCh)
 	}
@@ -481,6 +505,7 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	}
 
 	a.mu.RLock()
+	startGen := a.gen
 	state := a.state
 	running := state == StateRunning
 	client := a.client
@@ -511,7 +536,7 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	patched, err := prepareActiveConfigYAML(raw, ctrlPort, mixedPort, secret)
 	if err != nil {
 		sanitized := sanitizeKernelText(err.Error(), secret)
-		a.setLastError(sanitized, secret)
+		a.setLastErrorIfGen(startGen, sanitized, secret)
 		return errors.New(sanitized)
 	}
 
@@ -530,19 +555,33 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	exePath := ResolveExePath(a.opts.ExePath, a.opts.DataDir)
 	if exePath != "" {
 		if err := a.preflight(ctx, exePath, tmpCandidate, secret); err != nil {
-			a.setLastError(err.Error(), secret)
+			a.setLastErrorIfGen(startGen, err.Error(), secret)
 			return err
 		}
 	} else if running {
 		return ErrKernelNotFound
 	}
 
+	a.mu.RLock()
+	genChanged := a.gen != startGen
+	stopped := a.stopRequested
+	curState := a.state
+	a.mu.RUnlock()
+	if genChanged || stopped {
+		return errors.New("reload cancelled")
+	}
+	if running && curState != StateRunning {
+		return ErrKernelStarting
+	}
+
 	hadPrevious := isRegularFile(activePath)
 	if hadPrevious && lastGoodPath != "" {
-		if prevBytes, readErr := os.ReadFile(activePath); readErr == nil {
-			if err := atomicWriteFile(lastGoodPath, prevBytes, 0o600); err != nil {
-				return fmt.Errorf("backup last_good.yaml: %w", err)
-			}
+		prevBytes, readErr := os.ReadFile(activePath)
+		if readErr != nil {
+			return fmt.Errorf("read active.yaml for backup: %w", readErr)
+		}
+		if err := atomicWriteFile(lastGoodPath, prevBytes, 0o600); err != nil {
+			return fmt.Errorf("backup last_good.yaml: %w", err)
 		}
 	}
 
@@ -552,7 +591,7 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	cleanupTmp = false
 
 	if !running || client == nil {
-		a.setLastError("", secret)
+		a.setLastErrorIfGen(startGen, "", secret)
 		return nil
 	}
 
@@ -562,7 +601,7 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 		_, probeErr = a.waitReady(ctx, client, a.opts.ReadyTimeout, secret)
 	}
 	if reloadErr == nil && probeErr == nil {
-		a.setLastError("", secret)
+		a.setLastErrorIfGen(startGen, "", secret)
 		return nil
 	}
 
@@ -572,58 +611,102 @@ func (a *ManagedMihomoAdapter) ReloadConfig(ctx context.Context, configPath stri
 	}
 	causeMsg := sanitizeKernelText(cause.Error(), secret)
 
-	if hadPrevious && isRegularFile(lastGoodPath) {
+	a.mu.RLock()
+	canRollback := a.gen == startGen && !a.stopRequested
+	a.mu.RUnlock()
+
+	if canRollback && hadPrevious && isRegularFile(lastGoodPath) {
 		rbCtx, cancel := context.WithTimeout(context.Background(), a.opts.ReadyTimeout+5*time.Second)
 		defer cancel()
-		if rbErr := a.restoreAndReloadLocked(rbCtx, client, activePath, lastGoodPath, secret); rbErr != nil {
+		if rbErr := a.restoreAndReloadLocked(rbCtx, client, activePath, lastGoodPath, ctrlPort, mixedPort, secret); rbErr != nil {
 			fullMsg := fmt.Sprintf("reload failed (%s); rollback failed (%s)", causeMsg, sanitizeKernelText(rbErr.Error(), secret))
-			a.setLastError(fullMsg, secret)
+			a.setLastErrorIfGen(startGen, fullMsg, secret)
 			return errors.New(fullMsg)
 		}
 		fullMsg := fmt.Sprintf("reload failed (%s); rolled back to last_good.yaml", causeMsg)
-		a.setLastError(fullMsg, secret)
+		a.setLastErrorIfGen(startGen, fullMsg, secret)
 		return errors.New(fullMsg)
 	}
 
 	fullMsg := fmt.Sprintf("reload failed (%s)", causeMsg)
-	a.setLastError(fullMsg, secret)
+	a.setLastErrorIfGen(startGen, fullMsg, secret)
 	return errors.New(fullMsg)
 }
 
-// Rollback restores last_good.yaml into active.yaml and reloads the running kernel if active.
+// Rollback restores last_good.yaml into active.yaml (re-patching live runtime fields
+// when running) and reloads the running kernel if active.
 func (a *ManagedMihomoAdapter) Rollback(ctx context.Context) error {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
 	a.mu.RLock()
-	running := a.state == StateRunning
+	startGen := a.gen
+	state := a.state
+	running := state == StateRunning
 	client := a.client
 	secret := a.secret
+	ctrlPort := a.controllerPort
+	mixedPort := a.mixedPort
 	activePath := a.activeConfigPath
 	lastGoodPath := a.lastGoodPath
 	a.mu.RUnlock()
 
+	if state == StateStarting {
+		return ErrKernelStarting
+	}
 	if lastGoodPath == "" || !isRegularFile(lastGoodPath) {
 		return errors.New("no last_good.yaml backup available")
 	}
+
+	var preflightPath string
 	if exePath := ResolveExePath(a.opts.ExePath, a.opts.DataDir); exePath != "" {
-		if err := a.preflight(ctx, exePath, lastGoodPath, secret); err != nil {
-			a.setLastError(err.Error(), secret)
+		preflightPath = lastGoodPath
+		if running && activePath != "" {
+			goodBytes, err := os.ReadFile(lastGoodPath)
+			if err != nil {
+				return fmt.Errorf("read last_good.yaml: %w", err)
+			}
+			patched, err := prepareActiveConfigYAML(goodBytes, ctrlPort, mixedPort, secret)
+			if err != nil {
+				sanitized := sanitizeKernelText(err.Error(), secret)
+				a.setLastErrorIfGen(startGen, sanitized, secret)
+				return fmt.Errorf("last_good.yaml prepare failed: %s", sanitized)
+			}
+			tmpPath, err := writeTempFile(filepath.Dir(activePath), ".rollback-*.yaml", patched)
+			if err != nil {
+				return fmt.Errorf("write rollback candidate: %w", err)
+			}
+			defer func() { _ = os.Remove(tmpPath) }()
+			preflightPath = tmpPath
+		}
+		if err := a.preflight(ctx, exePath, preflightPath, secret); err != nil {
+			a.setLastErrorIfGen(startGen, err.Error(), secret)
 			return fmt.Errorf("last_good.yaml preflight failed: %w", err)
 		}
 	}
 
-	if err := a.restoreAndReloadLocked(ctx, func() *mihomo.Client {
-		if running {
-			return client
-		}
-		return nil
-	}(), activePath, lastGoodPath, secret); err != nil {
+	a.mu.RLock()
+	genChanged := a.gen != startGen
+	stopped := a.stopRequested
+	curState := a.state
+	a.mu.RUnlock()
+	if genChanged || stopped {
+		return errors.New("rollback cancelled")
+	}
+	if running && curState != StateRunning {
+		return ErrKernelStarting
+	}
+
+	var reloadClient *mihomo.Client
+	if running {
+		reloadClient = client
+	}
+	if err := a.restoreAndReloadLocked(ctx, reloadClient, activePath, lastGoodPath, ctrlPort, mixedPort, secret); err != nil {
 		sanitized := sanitizeKernelText(err.Error(), secret)
-		a.setLastError(sanitized, secret)
+		a.setLastErrorIfGen(startGen, sanitized, secret)
 		return errors.New(sanitized)
 	}
-	a.setLastError("", secret)
+	a.setLastErrorIfGen(startGen, "", secret)
 	return nil
 }
 
@@ -637,6 +720,7 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	defer a.opMu.Unlock()
 
 	a.mu.RLock()
+	startGen := a.gen
 	state := a.state
 	oldPort := a.mixedPort
 	running := state == StateRunning
@@ -664,6 +748,18 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 		}
 	}
 
+	a.mu.RLock()
+	genChanged := a.gen != startGen
+	stopped := a.stopRequested
+	curState := a.state
+	a.mu.RUnlock()
+	if genChanged || stopped {
+		return errors.New("port switch cancelled")
+	}
+	if running && curState != StateRunning {
+		return ErrKernelStarting
+	}
+
 	if activePath != "" && isRegularFile(activePath) {
 		prevBytes, err := os.ReadFile(activePath)
 		if err != nil {
@@ -680,7 +776,9 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 			return fmt.Errorf("patch active.yaml mixed-port: %w", err)
 		}
 		if lastGoodPath != "" {
-			_ = atomicWriteFile(lastGoodPath, prevBytes, 0o600)
+			if err := atomicWriteFile(lastGoodPath, prevBytes, 0o600); err != nil {
+				a.logf("warn", "backup last_good.yaml before mixed-port switch failed: %v", err)
+			}
 		}
 		if err := atomicWriteFile(activePath, patched, 0o600); err != nil {
 			if running && client != nil {
@@ -691,6 +789,10 @@ func (a *ManagedMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	}
 
 	a.mu.Lock()
+	if a.gen != startGen || a.stopRequested {
+		a.mu.Unlock()
+		return errors.New("port switch cancelled")
+	}
 	a.mixedPort = port
 	a.portAutoShifted = port != a.preferredPort
 	a.mu.Unlock()
@@ -1015,7 +1117,11 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 				return
 			}
 
+			if !a.tryLockOpForWatch(gen, stopCh) {
+				return
+			}
 			err := a.launchOnce(loopCtx, gen, exePath, activePath)
+			a.opMu.Unlock()
 			if err == nil {
 				break
 			}
@@ -1041,6 +1147,28 @@ func (a *ManagedMihomoAdapter) watchLoop(gen uint64, stopCh, doneCh chan struct{
 			if count >= maxRestarts {
 				a.setStateIfGen(gen, StateDegraded)
 				return
+			}
+		}
+	}
+}
+
+func (a *ManagedMihomoAdapter) tryLockOpForWatch(gen uint64, stopCh <-chan struct{}) bool {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if a.opMu.TryLock() {
+			if a.isGenCancelled(nil, gen) {
+				a.opMu.Unlock()
+				return false
+			}
+			return true
+		}
+		select {
+		case <-stopCh:
+			return false
+		case <-ticker.C:
+			if a.isGenCancelled(nil, gen) {
+				return false
 			}
 		}
 	}
@@ -1081,12 +1209,20 @@ func (a *ManagedMihomoAdapter) preflight(ctx context.Context, exePath, cfgPath, 
 	return nil
 }
 
-func (a *ManagedMihomoAdapter) restoreAndReloadLocked(ctx context.Context, client *mihomo.Client, activePath, lastGoodPath, secret string) error {
+func (a *ManagedMihomoAdapter) restoreAndReloadLocked(ctx context.Context, client *mihomo.Client, activePath, lastGoodPath string, ctrlPort, mixedPort int, secret string) error {
 	goodBytes, err := os.ReadFile(lastGoodPath)
 	if err != nil {
 		return fmt.Errorf("read last_good.yaml: %w", err)
 	}
-	if err := atomicWriteFile(activePath, goodBytes, 0o600); err != nil {
+	restoreBytes := goodBytes
+	if client != nil {
+		patched, err := prepareActiveConfigYAML(goodBytes, ctrlPort, mixedPort, secret)
+		if err != nil {
+			return fmt.Errorf("prepare last_good.yaml: %w", err)
+		}
+		restoreBytes = patched
+	}
+	if err := atomicWriteFile(activePath, restoreBytes, 0o600); err != nil {
 		return fmt.Errorf("restore active.yaml: %w", err)
 	}
 	if client == nil {

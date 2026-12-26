@@ -271,7 +271,7 @@ function NavRow({
         <Tooltip.Content
           side="right"
           sideOffset={8}
-          className="z-popover rounded-md border border-line starline-glass-overlay px-2.5 py-1 text-micro font-medium text-text shadow-float"
+          className="z-tooltip rounded-md border border-line starline-glass-overlay px-2.5 py-1 text-micro font-medium text-text shadow-float"
         >
           {label}
           <Tooltip.Arrow className="fill-line" />
@@ -517,7 +517,7 @@ export function Sidebar({
       {/* Mobile drawer (Radix Dialog for accessible focus trap + Esc) */}
       <Dialog.Root open={mobileOpen} onOpenChange={onMobileOpenChange}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-drawer bg-backdrop md:hidden" />
+          <Dialog.Overlay className="fixed inset-0 z-drawer starline-modal-backdrop md:hidden" />
           <Dialog.Content
             aria-describedby={undefined}
             className="fixed inset-y-0 left-0 z-drawer w-[var(--layout-sidebar-w)] border-r-0 starline-glass-overlay shadow-overlay md:hidden focus:outline-none"

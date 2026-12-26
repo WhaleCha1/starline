@@ -163,10 +163,25 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	return h.stopLocked(ctx)
 }
 
+func (h *Handler) capabilities() []string {
+	all := svcproto.AllowedMethods()
+	if h.cfg.Upgrader != nil {
+		return all
+	}
+	out := make([]string, 0, len(all))
+	for _, m := range all {
+		if m == svcproto.MethodUpgradeKernel {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 func (h *Handler) handleStatus(req svcproto.Request) svcproto.Response {
 	st := h.statusSnapshot()
 	st.ProtocolVersion = svcproto.ProtocolVersion
-	st.Capabilities = svcproto.AllowedMethods()
+	st.Capabilities = h.capabilities()
 	resp, err := svcproto.NewOKResponse(req.ID, st)
 	if err != nil {
 		return svcproto.NewErrorResponse(req.ID, svcproto.CodeInternal, err.Error())

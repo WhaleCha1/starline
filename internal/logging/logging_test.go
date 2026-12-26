@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -275,5 +276,84 @@ func TestStoreWriterBatchErrorNonBlocking(t *testing.T) {
 	}
 	if got := mgr.DroppedCount(); got != 4 {
 		t.Fatalf("expected DroppedCount=4 after failed batch, got %d", got)
+	}
+}
+
+func TestCloseSubscribersAndConcurrentEmitClose(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir, "debug")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ch, unsub, _ := mgr.Subscribe(LogFilter{})
+	defer unsub()
+
+	mgr.CloseSubscribers()
+
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("expected subscriber channel to close on CloseSubscribers")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber channel close")
+	}
+
+	// Subscribing after CloseSubscribers must return an already-closed channel.
+	ch2, unsub2, _ := mgr.Subscribe(LogFilter{})
+	defer unsub2()
+	if _, open := <-ch2; open {
+		t.Fatal("expected late subscriber channel to be closed")
+	}
+
+	// Reserved slog field keys must be prefixed instead of shadowing envelope keys.
+	mgr.Info("system", "reserved-field-check", WithFields(map[string]string{
+		"id":     "spoof",
+		"source": "fake",
+		"msg":    "override",
+		"custom": "ok",
+	}))
+
+	// Concurrent Emit + Close must be race-free and never panic or leave post-close writes.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				mgr.Info("system", "concurrent emit")
+			}
+		}()
+	}
+	time.Sleep(time.Millisecond)
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(filepath.Join(dir, "starline.jsonl"))
+	if err != nil {
+		t.Fatalf("read starline.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	found := false
+	for _, line := range lines {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["msg"] == "reserved-field-check" {
+			found = true
+			if rec["source"] != "system" {
+				t.Fatalf("reserved source shadowed: %v", rec)
+			}
+			if rec["field_source"] != "fake" || rec["field_id"] != "spoof" || rec["field_msg"] != "override" || rec["custom"] != "ok" {
+				t.Fatalf("expected prefixed reserved fields, got %v", rec)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("did not find reserved-field-check JSONL entry")
 	}
 }

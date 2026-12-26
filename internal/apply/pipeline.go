@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
 )
+
+const rollbackTimeout = 5 * time.Second
 
 // Result summarizes the outcome of a staged kernel config apply.
 type Result struct {
@@ -85,7 +88,7 @@ func (c *Coordinator) ApplyYAMLLocked(ctx context.Context, req StagedRequest) (R
 
 		if err := req.Kernel.ReloadConfig(ctx, tmpPath); err != nil {
 			res.ReloadError = redact.Text(err.Error())
-			c.emitReload(req.ProfileID, false, res.ReloadError)
+			c.emitReload(req.ProfileID, false, res.ReloadError, "")
 			return res, err
 		}
 		res.Reloaded = true
@@ -96,14 +99,29 @@ func (c *Coordinator) ApplyYAMLLocked(ctx context.Context, req StagedRequest) (R
 
 	if req.Commit != nil {
 		if err := req.Commit(ctx); err != nil {
-			if res.Reloaded {
-				if req.Rollback != nil {
-					_ = req.Rollback(ctx)
-				} else if req.Kernel != nil && req.Kernel.LastGoodPath() != "" {
-					_ = req.Kernel.Rollback(ctx)
+			var rbErr error
+			if res.Reloaded || req.Rollback != nil {
+				baseCtx := ctx
+				if baseCtx == nil {
+					baseCtx = context.Background()
 				}
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(baseCtx), rollbackTimeout)
+				if req.Rollback != nil {
+					rbErr = req.Rollback(rbCtx)
+				} else if req.Kernel != nil && req.Kernel.LastGoodPath() != "" {
+					rbErr = req.Kernel.Rollback(rbCtx)
+				}
+				rbCancel()
 			}
-			c.emitReload(req.ProfileID, false, redact.Text(err.Error()))
+			rbMsg := ""
+			if rbErr != nil {
+				rbMsg = redact.Text(rbErr.Error())
+				res.ReloadError = fmt.Sprintf("rollback failed: %s", rbMsg)
+			}
+			c.emitReload(req.ProfileID, false, redact.Text(err.Error()), rbMsg)
+			if rbErr != nil {
+				return res, fmt.Errorf("%w (rollback failed: %w)", err, rbErr)
+			}
 			return res, err
 		}
 	}
@@ -111,7 +129,7 @@ func (c *Coordinator) ApplyYAMLLocked(ctx context.Context, req StagedRequest) (R
 	if req.OnApplied != nil {
 		req.OnApplied(ctx, res)
 	}
-	c.emitReload(req.ProfileID, res.Reloaded, res.ReloadError)
+	c.emitReload(req.ProfileID, res.Reloaded, res.ReloadError, "")
 	return res, nil
 }
 
@@ -122,7 +140,7 @@ func (c *Coordinator) ApplyYAML(ctx context.Context, req StagedRequest) (Result,
 	return c.ApplyYAMLLocked(ctx, req)
 }
 
-func (c *Coordinator) emitReload(profileID string, reloaded bool, errMsg string) {
+func (c *Coordinator) emitReload(profileID string, reloaded bool, errMsg, rollbackErrMsg string) {
 	if c.bus == nil {
 		return
 	}
@@ -132,6 +150,10 @@ func (c *Coordinator) emitReload(profileID string, reloaded bool, errMsg string)
 	}
 	if errMsg != "" {
 		payload["error"] = errMsg
+	}
+	if rollbackErrMsg != "" {
+		payload["rollback_error"] = rollbackErrMsg
+		payload["rollback_failed"] = true
 	}
 	c.bus.Publish(events.TypeConfigReloaded, payload)
 }

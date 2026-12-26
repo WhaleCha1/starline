@@ -1,8 +1,9 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { AlertTriangle, Loader2, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
+import { Button } from './Button';
 
 export type ConfirmTone = 'default' | 'warn' | 'danger';
 
@@ -23,11 +24,16 @@ export interface ConfirmActionProps {
   onConfirm: () => void | Promise<void>;
 }
 
-const CONFIRM_BTN_STYLE: Record<ConfirmTone, string> = {
-  default:
-    'bg-accent text-on-accent hover:bg-accent-hover border-transparent',
-  warn: 'bg-warn-soft text-warn border-warn-border hover:bg-hover',
-  danger: 'bg-err-soft text-err border-err-border hover:bg-drift-soft',
+const CONFIRM_BTN_CLASS: Record<ConfirmTone, string | undefined> = {
+  default: undefined,
+  warn: 'border-warn-border bg-warn-soft text-warn hover:border-warn hover:bg-hover',
+  danger: undefined,
+};
+
+const CONFIRM_BTN_VARIANT: Record<ConfirmTone, 'solid' | 'secondary' | 'danger'> = {
+  default: 'solid',
+  warn: 'secondary',
+  danger: 'danger',
 };
 
 export function ConfirmAction({
@@ -45,6 +51,7 @@ export function ConfirmAction({
   onConfirm,
 }: ConfirmActionProps) {
   const { t } = useI18n();
+  const confirmInputId = useId();
   const [typed, setTyped] = useState('');
   const resolvedConfirmLabel = confirmLabel ?? t('common.confirmExec');
   const resolvedCancelLabel = cancelLabel ?? t('common.cancel');
@@ -69,7 +76,7 @@ export function ConfirmAction({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop" />
+        <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
         <Dialog.Content
           onEscapeKeyDown={(e) => {
             if (pending) e.preventDefault();
@@ -91,14 +98,15 @@ export function ConfirmAction({
               </Dialog.Title>
             </div>
             <Dialog.Close asChild>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="xs"
                 disabled={pending}
                 aria-label={t('common.closeDialog')}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-hover hover:text-text cursor-pointer disabled:opacity-40"
+                className="h-6 w-6 px-0 text-text-3 hover:text-text"
               >
                 <X className="h-4 w-4" />
-              </button>
+              </Button>
             </Dialog.Close>
           </div>
 
@@ -126,7 +134,7 @@ export function ConfirmAction({
           {confirmWord && (
             <div className="mt-3.5">
               <label
-                htmlFor="confirm-word-input"
+                htmlFor={confirmInputId}
                 className="block text-xs text-text-3 mb-1.5"
               >
                 {t('common.typeToConfirm')}{' '}
@@ -136,7 +144,7 @@ export function ConfirmAction({
                 {t('common.toConfirmSuffix')}
               </label>
               <input
-                id="confirm-word-input"
+                id={confirmInputId}
                 type="text"
                 autoComplete="off"
                 value={typed}
@@ -160,26 +168,20 @@ export function ConfirmAction({
 
           <div className="mt-5 flex items-center justify-end gap-2">
             <Dialog.Close asChild>
-              <button
-                type="button"
-                disabled={pending}
-                className="inline-flex h-8 items-center rounded-md border border-line bg-raised px-3 text-xs font-medium text-text-2 hover:bg-hover hover:text-text cursor-pointer disabled:opacity-50"
-              >
+              <Button variant="secondary" size="sm" disabled={pending}>
                 {resolvedCancelLabel}
-              </button>
+              </Button>
             </Dialog.Close>
-            <button
-              type="button"
-              disabled={!canConfirm}
+            <Button
+              variant={CONFIRM_BTN_VARIANT[tone]}
+              size="sm"
+              loading={pending}
+              disabled={!wordMatched}
               onClick={() => void handleConfirm()}
-              className={cn(
-                'inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
-                CONFIRM_BTN_STYLE[tone],
-              )}
+              className={CONFIRM_BTN_CLASS[tone]}
             >
-              {pending && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
-              <span>{resolvedConfirmLabel}</span>
-            </button>
+              {resolvedConfirmLabel}
+            </Button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

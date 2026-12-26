@@ -45,6 +45,7 @@ type BinaryInfo struct {
 // InstallOptions configures a single-UAC elevated service installation.
 type InstallOptions struct {
 	DataDir          string
+	RunDir           string // Optional override passed as --run-dir when non-empty
 	SvcExe           string // Optional override; defaults to LocateBinaries(DataDir)
 	KernelExe        string // Optional override; defaults to LocateBinaries(DataDir)
 	AllowedUserSID   string // Optional override; defaults to svcpipc.CurrentProcessUserSID()
@@ -141,11 +142,12 @@ func NewManager(opts ...Option) *Manager {
 	return m
 }
 
-// LocateBinaries searches for starline-svc.exe and mihomo.exe in strict order:
-//  1. <dataDir>\core\
-//  2. <exeDir>\core\
-//  3. <exeDir>\
-//  4. %ProgramFiles%\Starline\
+// LocateBinaries searches for starline-svc.exe and mihomo.exe in strict order
+// (preferring immutable install locations before user-writable dataDir):
+//  1. <exeDir>\core\
+//  2. <exeDir>\
+//  3. %ProgramFiles%\Starline\
+//  4. <dataDir>\core\
 func LocateBinaries(dataDir string) (svcExe, mihomoExe string) {
 	var exeDir string
 	if exe, err := os.Executable(); err == nil {
@@ -156,14 +158,14 @@ func LocateBinaries(dataDir string) (svcExe, mihomoExe string) {
 
 func binarySearchDirs(dataDir, exeDir, programFiles string) []string {
 	var dirs []string
-	if d := strings.TrimSpace(dataDir); d != "" {
-		dirs = append(dirs, filepath.Join(d, "core"))
-	}
 	if d := strings.TrimSpace(exeDir); d != "" {
 		dirs = append(dirs, filepath.Join(d, "core"), d)
 	}
 	if pf := strings.TrimSpace(programFiles); pf != "" {
 		dirs = append(dirs, filepath.Join(pf, "Starline"))
+	}
+	if d := strings.TrimSpace(dataDir); d != "" {
+		dirs = append(dirs, filepath.Join(d, "core"))
 	}
 	return dirs
 }
@@ -218,6 +220,9 @@ func findRegularInDir(dir string, names []string) string {
 }
 
 func isRegularNonSymlink(path string) bool {
+	if reparse, err := isReparsePoint(path); err != nil || reparse {
+		return false
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		return false
@@ -229,7 +234,7 @@ func isRegularNonSymlink(path string) bool {
 }
 
 // BinaryStatus inspects whether local binaries required for one-click service installation exist
-// and whether an installed starline-svc binary differs by SHA-256 from the staged candidate binary.
+// and whether an installed starline-svc or adjacent staged mihomo.exe differs from the candidate.
 func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = m.dataDir
@@ -257,6 +262,16 @@ func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 	}
 	if info.StagedHash != "" && info.InstalledHash != "" && info.StagedHash != info.InstalledHash {
 		info.NeedsUpgrade = true
+	}
+	if !info.NeedsUpgrade && svcFound && info.InstalledSvcPath != "" && kernelFound && isRegularNonSymlink(mihomoExe) {
+		stagedKernel := filepath.Join(filepath.Dir(info.InstalledSvcPath), "mihomo.exe")
+		if !isRegularNonSymlink(stagedKernel) {
+			info.NeedsUpgrade = true
+		} else if candHash, err1 := fileSHA256Hex(mihomoExe); err1 == nil {
+			if instHash, err2 := fileSHA256Hex(stagedKernel); err2 == nil && candHash != instHash {
+				info.NeedsUpgrade = true
+			}
+		}
 	}
 	return info
 }
@@ -333,6 +348,13 @@ func (m *Manager) Install(ctx context.Context, opts InstallOptions) error {
 		"--allowed-caller-dir", callerDir,
 		"--kernel-exe", kernelExe,
 	}
+	if strings.TrimSpace(opts.RunDir) != "" {
+		runDir, err := validateCleanArgPath(opts.RunDir, "run-dir")
+		if err != nil {
+			return err
+		}
+		args = append(args, "--run-dir", runDir)
+	}
 	if opts.NoStart {
 		args = append(args, "--no-start")
 	}
@@ -341,19 +363,48 @@ func (m *Manager) Install(ctx context.Context, opts InstallOptions) error {
 }
 
 // Uninstall elevates starline-svc.exe exactly once with the strict "uninstall" command.
+// It prefers the SY/BA-protected staged service binary over user-writable lookup locations.
 func (m *Manager) Uninstall(ctx context.Context) error {
 	if !m.platformSupported {
 		return ErrUnsupportedPlatform
 	}
-	svcExe, _ := m.locateFn(m.dataDir)
-	if svcExe == "" && m.stagedSvcPath != "" && isRegularNonSymlink(m.stagedSvcPath) {
+	svcExe := ""
+	if m.stagedSvcPath != "" && isRegularNonSymlink(m.stagedSvcPath) {
 		svcExe = m.stagedSvcPath
+	} else {
+		svcExe, _ = m.locateFn(m.dataDir)
 	}
 	svcExe, err := validateServiceExe(svcExe)
 	if err != nil {
 		return err
 	}
 	return m.elevator.RunElevated(ctx, svcExe, []string{"uninstall"})
+}
+
+func checkParentDirsNoReparse(absPath string) error {
+	dir := filepath.Dir(absPath)
+	for {
+		reparse, err := isReparsePoint(dir)
+		if err != nil {
+			return fmt.Errorf("%w: inspect parent dir %q: %v", ErrInvalidArg, dir, err)
+		}
+		if reparse {
+			return fmt.Errorf("%w: parent dir %q must not be a symlink or reparse point", ErrInvalidArg, dir)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("%w: stat parent dir %q: %v", ErrInvalidArg, dir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: parent dir %q must not be a symlink", ErrInvalidArg, dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return nil
 }
 
 func validateServiceExe(raw string) (string, error) {
@@ -372,6 +423,9 @@ func validateServiceExe(raw string) (string, error) {
 	if !isRegularNonSymlink(p) {
 		return "", fmt.Errorf("%w: %s", ErrBinaryNotFound, p)
 	}
+	if err := checkParentDirsNoReparse(p); err != nil {
+		return "", err
+	}
 	return p, nil
 }
 
@@ -385,6 +439,9 @@ func validateKernelExe(raw string) (string, error) {
 	}
 	if !isRegularNonSymlink(p) {
 		return "", fmt.Errorf("%w: %s", ErrBinaryNotFound, p)
+	}
+	if err := checkParentDirsNoReparse(p); err != nil {
+		return "", err
 	}
 	return p, nil
 }

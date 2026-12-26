@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 	"gopkg.in/natefinch/lumberjack.v2"
 
@@ -30,9 +31,9 @@ const (
 	createNoWindow = windows.CREATE_NO_WINDOW
 
 	// Service log rotation parameters for Session 0 background runs.
-	serviceLogFileName    = "starline-svc.log"
-	serviceLogMaxSizeMB   = 5
-	serviceLogMaxBackups  = 2
+	serviceLogFileName   = "starline-svc.log"
+	serviceLogMaxSizeMB  = 5
+	serviceLogMaxBackups = 2
 
 	// Standard Win32 power broadcast event types (winuser.h).
 	pbtAPMSuspend           = 0x0004
@@ -73,6 +74,51 @@ func isReparsePoint(path string) (bool, error) {
 	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
 }
 
+func openRegularNoFollow(path string) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_SEQUENTIAL_SCAN,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("source %q must not be a symlink or reparse point", path)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("source %q is a directory", path)
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+func reportServiceEventLog(isSvc bool, msg string) {
+	if !isSvc {
+		return
+	}
+	el, err := eventlog.Open(ServiceName)
+	if err != nil {
+		return
+	}
+	defer func() { _ = el.Close() }()
+	_ = el.Error(1, msg)
+}
+
 // ensureExclusiveRunDir creates dir and restricts its protected DACL strictly to
 // SYSTEM and BUILTIN\Administrators when running with sufficient privileges.
 func ensureExclusiveRunDir(dir string) error {
@@ -80,30 +126,41 @@ func ensureExclusiveRunDir(dir string) error {
 }
 
 func ensureExclusiveDir(dir string) error {
-	reparse, err := isReparsePoint(dir)
+	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("inspect dir %q: %w", dir, err)
+		return fmt.Errorf("resolve dir %q: %w", dir, err)
+	}
+	if err := checkExistingAncestorsNoReparse(abs); err != nil {
+		return fmt.Errorf("directory %q rejected: %w", abs, err)
+	}
+	reparse, err := isReparsePoint(abs)
+	if err != nil {
+		return fmt.Errorf("inspect dir %q: %w", abs, err)
 	}
 	if reparse {
-		return fmt.Errorf("directory %q must not be a symlink or reparse point", dir)
+		return fmt.Errorf("directory %q must not be a symlink or reparse point", abs)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return err
 	}
-	reparse, err = isReparsePoint(dir)
+	if err := checkParentDirsNoReparse(abs); err != nil {
+		return fmt.Errorf("directory %q rejected: %w", abs, err)
+	}
+	reparse, err = isReparsePoint(abs)
 	if err != nil {
-		return fmt.Errorf("re-inspect dir %q: %w", dir, err)
+		return fmt.Errorf("re-inspect dir %q: %w", abs, err)
 	}
 	if reparse {
-		return fmt.Errorf("directory %q must not be a symlink or reparse point", dir)
+		return fmt.Errorf("directory %q must not be a symlink or reparse point", abs)
 	}
-	info, err := os.Lstat(dir)
+	info, err := os.Lstat(abs)
 	if err != nil {
-		return fmt.Errorf("stat dir %q: %w", dir, err)
+		return fmt.Errorf("stat dir %q: %w", abs, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("path %q is not a regular directory", dir)
+		return fmt.Errorf("path %q is not a regular directory", abs)
 	}
+	dir = abs
 	// Take ownership (BUILTIN\Administrators) and enforce a protected DACL granting full
 	// control strictly to SYSTEM and BUILTIN\Administrators (inherited by files/subdirs).
 	// Taking ownership defeats pre-created %ProgramData% directory LPE where a low-privilege
@@ -436,21 +493,28 @@ func serviceLogDir(runDir string) string {
 	return filepath.Join(defaultProgramDataBaseDir(), "logs")
 }
 
-func openServiceLogWriter(runDir string) (io.Writer, func() error) {
-	logDir := serviceLogDir(runDir)
-	reparse, err := isReparsePoint(logDir)
-	if err != nil || reparse {
+func openServiceLogWriter(runDir string, isSvc bool) (io.Writer, func() error) {
+	logDir, err := filepath.Abs(serviceLogDir(runDir))
+	if err != nil {
+		reportServiceEventLog(isSvc, fmt.Sprintf("resolve log dir failed: %v", err))
 		return io.Discard, func() error { return nil }
 	}
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
+	if err := ensureExclusiveDir(logDir); err != nil {
+		reportServiceEventLog(isSvc, fmt.Sprintf("secure log dir %q failed: %v", logDir, err))
 		return io.Discard, func() error { return nil }
 	}
-	reparse, err = isReparsePoint(logDir)
+	logPath := filepath.Join(logDir, serviceLogFileName)
+	reparse, err := isReparsePoint(logPath)
 	if err != nil || reparse {
+		reportServiceEventLog(isSvc, fmt.Sprintf("log file %q rejected (reparse=%t err=%v)", logPath, reparse, err))
+		return io.Discard, func() error { return nil }
+	}
+	if info, statErr := os.Lstat(logPath); statErr == nil && (info.Mode()&os.ModeSymlink != 0 || info.IsDir()) {
+		reportServiceEventLog(isSvc, fmt.Sprintf("log file %q must be a regular file", logPath))
 		return io.Discard, func() error { return nil }
 	}
 	rotator := &lumberjack.Logger{
-		Filename:   filepath.Join(logDir, serviceLogFileName),
+		Filename:   logPath,
 		MaxSize:    serviceLogMaxSizeMB,
 		MaxBackups: serviceLogMaxBackups,
 		Compress:   false,
@@ -459,7 +523,7 @@ func openServiceLogWriter(runDir string) (io.Writer, func() error) {
 }
 
 func newServiceLogger(runDir string, isSvc bool) (func(level, msg string), func() error) {
-	fileWriter, closeFn := openServiceLogWriter(runDir)
+	fileWriter, closeFn := openServiceLogWriter(runDir, isSvc)
 	var out io.Writer = fileWriter
 	if !isSvc {
 		if fileWriter == io.Discard {
@@ -614,7 +678,7 @@ func runService(cfg runConfig) error {
 	return serveErr
 }
 
-func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration) error {
+func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration, requireStopped bool) error {
 	st, err := s.Query()
 	if err == nil && st.State != svc.Stopped && st.State != svc.StopPending {
 		_, _ = s.Control(svc.Stop)
@@ -622,10 +686,21 @@ func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration) 
 	stopDeadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(stopDeadline) {
 		st, err = s.Query()
-		if err != nil || st.State == svc.Stopped {
+		if err != nil {
+			if !requireStopped {
+				break
+			}
+			_ = s.Close()
+			return fmt.Errorf("query service %q while waiting to stop: %w", ServiceName, err)
+		}
+		if st.State == svc.Stopped {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+	if requireStopped && (err != nil || st.State != svc.Stopped) {
+		_ = s.Close()
+		return fmt.Errorf("service %q did not reach stopped state before reinstall (state=%d err=%v)", ServiceName, st.State, err)
 	}
 
 	if err := s.Delete(); err != nil {
@@ -656,6 +731,55 @@ func defaultRecoveryActions() []mgr.RecoveryAction {
 		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}
+}
+
+func restorePreviousService(m *mgr.Mgr, prevCfg mgr.Config, prevRecovery []mgr.RecoveryAction, hasRecovery bool) error {
+	if strings.TrimSpace(prevCfg.BinaryPathName) == "" {
+		return errors.New("previous BinaryPathName is empty")
+	}
+	namePtr, err := windows.UTF16PtrFromString(ServiceName)
+	if err != nil {
+		return err
+	}
+	displayPtr, err := windows.UTF16PtrFromString(prevCfg.DisplayName)
+	if err != nil {
+		return err
+	}
+	binPtr, err := windows.UTF16PtrFromString(prevCfg.BinaryPathName)
+	if err != nil {
+		return err
+	}
+	var h windows.Handle
+	for attempt := 0; attempt < 10; attempt++ {
+		h, err = windows.CreateService(
+			m.Handle,
+			namePtr,
+			displayPtr,
+			windows.SERVICE_ALL_ACCESS,
+			prevCfg.ServiceType,
+			prevCfg.StartType,
+			prevCfg.ErrorControl,
+			binPtr,
+			nil, nil, nil, nil, nil,
+		)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) || attempt == 9 {
+			return fmt.Errorf("recreate previous service %q: %w", ServiceName, err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	s := &mgr.Service{Name: ServiceName, Handle: h}
+	defer func() { _ = s.Close() }()
+	if prevCfg.Description != "" {
+		_ = s.UpdateConfig(prevCfg)
+	}
+	if hasRecovery && len(prevRecovery) > 0 {
+		_ = s.SetRecoveryActions(prevRecovery, defaultRecoveryResetPeriod)
+	}
+	_ = s.Start()
+	return nil
 }
 
 func installService(cfg installConfig) error {
@@ -721,10 +845,22 @@ func installService(cfg installConfig) error {
 	defer func() { _ = m.Disconnect() }()
 
 	var existing *mgr.Service
+	var prevCfg mgr.Config
+	var hasPrevCfg bool
+	var prevRecovery []mgr.RecoveryAction
+	var hasPrevRecovery bool
 	if s, openErr := m.OpenService(ServiceName); openErr == nil {
 		if !cfg.Reinstall {
 			_ = s.Close()
 			return fmt.Errorf("service %q already exists (use --reinstall or run uninstall first)", ServiceName)
+		}
+		if c, cfgErr := s.Config(); cfgErr == nil {
+			prevCfg = c
+			hasPrevCfg = true
+		}
+		if rec, recErr := s.RecoveryActions(); recErr == nil {
+			prevRecovery = rec
+			hasPrevRecovery = true
 		}
 		existing = s
 	}
@@ -746,18 +882,39 @@ func installService(cfg installConfig) error {
 	}
 
 	if existing != nil {
-		// Stop and delete only after new assets are staged and validated so failures
-		// leave the previously working service intact.
-		if err := stopAndDeleteService(m, existing, 10*time.Second); err != nil {
+		// Stop and delete only after new assets are staged and validated, and abort
+		// without deleting if the existing service refuses to reach STOPPED.
+		if err := stopAndDeleteService(m, existing, 10*time.Second, true); err != nil {
 			pending.cleanup()
 			return fmt.Errorf("reinstall cleanup failed: %w", err)
 		}
 	}
 
 	if err := pending.promote(); err != nil {
+		if hasPrevCfg {
+			if restoreErr := restorePreviousService(m, prevCfg, prevRecovery, hasPrevRecovery); restoreErr != nil {
+				return errors.Join(fmt.Errorf("promote staged binaries: %w", err), fmt.Errorf("restore previous service: %w", restoreErr))
+			}
+		}
 		return fmt.Errorf("promote staged binaries: %w", err)
 	}
 	staged := pending.stagedAssets
+
+	rollbackAll := func(cause error, created *mgr.Service) error {
+		errs := []error{cause}
+		if created != nil {
+			if delErr := stopAndDeleteService(m, created, 10*time.Second, false); delErr != nil {
+				errs = append(errs, fmt.Errorf("cleanup failed service registration: %w", delErr))
+			}
+		}
+		errs = append(errs, pending.rollback()...)
+		if hasPrevCfg {
+			if restoreErr := restorePreviousService(m, prevCfg, prevRecovery, hasPrevRecovery); restoreErr != nil {
+				errs = append(errs, fmt.Errorf("restore previous service: %w", restoreErr))
+			}
+		}
+		return errors.Join(errs...)
+	}
 
 	args := []string{
 		"run",
@@ -781,21 +938,22 @@ func installService(cfg installConfig) error {
 			break
 		}
 		if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) || attempt == 9 {
-			return fmt.Errorf("create service %q: %w", ServiceName, err)
+			return rollbackAll(fmt.Errorf("create service %q: %w", ServiceName, err), nil)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	defer func() { _ = s.Close() }()
 
 	if err := s.SetRecoveryActions(defaultRecoveryActions(), defaultRecoveryResetPeriod); err != nil {
-		return fmt.Errorf("configure service recovery actions for %q: %w", ServiceName, err)
+		return rollbackAll(fmt.Errorf("configure service recovery actions for %q: %w", ServiceName, err), s)
 	}
 
 	if !cfg.NoStart {
 		if err := s.Start(); err != nil {
-			return fmt.Errorf("start service %q: %w", ServiceName, err)
+			return rollbackAll(fmt.Errorf("start service %q: %w", ServiceName, err), s)
 		}
 	}
+	_ = s.Close()
+	pending.commit()
 	return nil
 }
 
@@ -812,7 +970,7 @@ func uninstallService() error {
 			return fmt.Errorf("open service %q: %w", ServiceName, err)
 		}
 	} else {
-		if err := stopAndDeleteService(m, s, 5*time.Second); err != nil {
+		if err := stopAndDeleteService(m, s, 5*time.Second, false); err != nil {
 			return err
 		}
 	}
@@ -834,7 +992,10 @@ func queryServiceStatus() (string, error) {
 
 	s, err := m.OpenService(ServiceName)
 	if err != nil {
-		return "not_installed", nil
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return "not_installed", nil
+		}
+		return "", fmt.Errorf("open service %q: %w", ServiceName, err)
 	}
 	defer func() { _ = s.Close() }()
 

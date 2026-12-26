@@ -2,12 +2,21 @@ import type { LogEnvelope, LogLevel, SessionResponse } from '../types';
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
   payload?: unknown;
-  constructor(message: string, status: number, payload?: unknown) {
+  constructor(message: string, status: number, payload?: unknown, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.payload = payload;
+    const inferredCode =
+      code ??
+      (payload && typeof payload === 'object' && 'code' in payload && typeof (payload as { code?: unknown }).code === 'string'
+        ? (payload as { code: string }).code
+        : undefined);
+    if (inferredCode) {
+      this.code = inferredCode;
+    }
   }
 }
 
@@ -21,8 +30,80 @@ export function extractPortInUse(err: unknown): number | null {
   return null;
 }
 
+const UNAUTHORIZED_MSG =
+  '未授权 (401)：会话已失效或缺少访问凭据，请从 Starline 桌面工作台重新打开页面';
+
 let cachedCsrfToken: string | null = null;
+let csrfGeneration = 0;
 let inflightSessionPromise: Promise<string> | null = null;
+let inflightSessionGen = -1;
+
+function createAbortError(signal?: AbortSignal | null): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function startSessionTokenRequest(): Promise<string> {
+  const myGen = ++csrfGeneration;
+  inflightSessionGen = myGen;
+  const req = (async () => {
+    const res = await fetch('/api/session', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        if (myGen === csrfGeneration) {
+          cachedCsrfToken = null;
+        }
+        throw new ApiError(UNAUTHORIZED_MSG, res.status);
+      }
+      throw new ApiError(`无法获取会话令牌 (${res.status})`, res.status);
+    }
+    const data = (await res.json()) as SessionResponse;
+    if (!data?.csrf_token) {
+      throw new ApiError('会话令牌为空', 500);
+    }
+    if (myGen === csrfGeneration) {
+      cachedCsrfToken = data.csrf_token;
+    }
+    return data.csrf_token;
+  })().finally(() => {
+    if (inflightSessionGen === myGen) {
+      inflightSessionPromise = null;
+    }
+  });
+  inflightSessionPromise = req;
+  return req;
+}
 
 export async function fetchSessionToken(forceRefresh = false): Promise<string> {
   if (cachedCsrfToken && !forceRefresh) {
@@ -31,58 +112,101 @@ export async function fetchSessionToken(forceRefresh = false): Promise<string> {
   if (inflightSessionPromise && !forceRefresh) {
     return inflightSessionPromise;
   }
-  inflightSessionPromise = (async () => {
-    const res = await fetch('/api/session', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      credentials: 'same-origin',
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        throw new ApiError(
-          '未授权 (401)：会话已失效或缺少访问凭据，请从 Starline 桌面工作台重新打开页面',
-          res.status,
-        );
-      }
-      throw new ApiError(`无法获取会话令牌 (${res.status})`, res.status);
-    }
-    const data = (await res.json()) as SessionResponse;
-    if (!data?.csrf_token) {
-      throw new ApiError('会话令牌为空', 500);
-    }
-    cachedCsrfToken = data.csrf_token;
+  if (forceRefresh) {
+    cachedCsrfToken = null;
+  }
+  return startSessionTokenRequest();
+}
+
+async function refreshCsrfAfter403(
+  staleToken: string | undefined,
+  signal?: AbortSignal | null,
+): Promise<string> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+  // Reuse token if another concurrent 403 already refreshed it.
+  if (cachedCsrfToken && cachedCsrfToken !== staleToken) {
     return cachedCsrfToken;
-  })().finally(() => {
-    inflightSessionPromise = null;
-  });
-  return inflightSessionPromise;
+  }
+  // Coalesce concurrent 403 refreshes onto one in-flight /api/session call.
+  const promise =
+    inflightSessionPromise ??
+    (() => {
+      cachedCsrfToken = null;
+      return startSessionTokenRequest();
+    })();
+  return waitWithAbort(promise, signal);
 }
 
 export function resetCsrfToken(): void {
+  csrfGeneration += 1;
   cachedCsrfToken = null;
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-export async function fetchJson<T>(
+export async function extractApiError(
+  res: Response,
+  fallbackDetail?: string,
+): Promise<ApiError> {
+  if (res.status === 401) {
+    resetCsrfToken();
+  }
+  let detail =
+    res.status === 401
+      ? UNAUTHORIZED_MSG
+      : fallbackDetail || `${res.status} ${res.statusText}`;
+  let payload: unknown;
+  let code: string | undefined;
+  try {
+    const body = await res.json();
+    payload = body;
+    if (body && typeof body === 'object') {
+      const rec = body as Record<string, unknown>;
+      if (typeof rec.code === 'string' && rec.code) {
+        code = rec.code;
+      }
+      if (res.status !== 401) {
+        if (typeof rec.error === 'string' && rec.error) {
+          detail = rec.error;
+        } else if (typeof rec.message === 'string' && rec.message) {
+          detail = rec.message;
+        } else if (typeof rec.error_summary === 'string' && rec.error_summary) {
+          detail = rec.error_summary;
+        } else if (typeof rec.reload_error === 'string' && rec.reload_error) {
+          detail = rec.reload_error;
+        }
+      }
+    }
+  } catch {
+    // ignore non-JSON error body
+  }
+  return new ApiError(detail, res.status, payload, code);
+}
+
+export async function fetchWithCsrf(
   url: string,
   init?: RequestInit,
   _retriedCsrf = false,
-): Promise<T> {
+): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const isMutating = MUTATING_METHODS.has(method);
 
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    ...(init?.headers as Record<string, string> | undefined),
-  };
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
 
+  let tokenUsed: string | undefined;
   if (isMutating) {
-    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
-    const token = await fetchSessionToken(false);
-    headers['X-Starline-CSRF'] = token;
-  } else if (init?.body) {
-    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    tokenUsed = await waitWithAbort(fetchSessionToken(false), init?.signal);
+    headers.set('X-Starline-CSRF', tokenUsed);
+  } else if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
   }
 
   const res = await fetch(url, {
@@ -93,37 +217,32 @@ export async function fetchJson<T>(
   });
 
   if (res.status === 403 && isMutating && !_retriedCsrf) {
-    // Token may have rotated after daemon restart; refresh once and retry.
-    cachedCsrfToken = null;
-    await fetchSessionToken(true);
-    return fetchJson<T>(url, init, true);
+    if (init?.signal?.aborted) {
+      throw createAbortError(init.signal);
+    }
+    // Token may have rotated after daemon restart; coalesce refresh once and retry.
+    await refreshCsrfAfter403(tokenUsed, init?.signal);
+    if (init?.signal?.aborted) {
+      throw createAbortError(init.signal);
+    }
+    return fetchWithCsrf(url, init, true);
   }
 
+  if (res.status === 401) {
+    resetCsrfToken();
+  }
+
+  return res;
+}
+
+export async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+): Promise<T> {
+  const res = await fetchWithCsrf(url, init);
   if (!res.ok) {
-    if (res.status === 401) {
-      cachedCsrfToken = null;
-    }
-    let detail =
-      res.status === 401
-        ? '未授权 (401)：会话已失效或缺少访问凭据，请从 Starline 桌面工作台重新打开页面'
-        : `${res.status} ${res.statusText}`;
-    let payload: unknown;
-    try {
-      const body = await res.json();
-      payload = body;
-      if (res.status !== 401) {
-        if (body && typeof body.error === 'string' && body.error) {
-          detail = body.error;
-        } else if (body && typeof body.message === 'string' && body.message) {
-          detail = body.message;
-        }
-      }
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new ApiError(detail, res.status, payload);
+    throw await extractApiError(res);
   }
-
   if (res.status === 204) {
     return undefined as T;
   }
@@ -143,6 +262,65 @@ export function buildQuery(
 }
 
 /* --------------------------------------------------------------------------
+   Shared SSE Dropped-Frame & Status Probe Helpers
+   -------------------------------------------------------------------------- */
+
+interface SSEDroppedPayload {
+  dropped_count?: number;
+  dropped?: number;
+  count?: number;
+  reason?: string;
+  last_id?: number;
+  since_id?: number;
+}
+
+function isValidEventId(val: unknown): val is number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0;
+}
+
+function parseEventId(rawLastEventId: string | undefined, payloadId: unknown): number | undefined {
+  if (isValidEventId(payloadId)) return payloadId;
+  if (rawLastEventId) {
+    const parsed = Number(rawLastEventId);
+    if (isValidEventId(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+type SSEProbeOutcome = 'retry' | 'unsupported' | 'auth_error';
+
+const SSE_PROBE_TIMEOUT_MS = 5_000;
+
+async function probeSSEEndpoint(
+  url: string,
+  ctrl: AbortController,
+): Promise<{ outcome: SSEProbeOutcome; status?: number }> {
+  const timeout = setTimeout(() => ctrl.abort(), SSE_PROBE_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      credentials: 'same-origin',
+      signal: ctrl.signal,
+    });
+    const status = res.status;
+    void res.body?.cancel().catch(() => {});
+    if (status === 401 || status === 403) {
+      return { outcome: 'auth_error', status };
+    }
+    if (status === 404 || status === 405 || status === 501) {
+      return { outcome: 'unsupported', status };
+    }
+    ctrl.abort();
+    return { outcome: 'retry', status };
+  } catch {
+    return { outcome: 'retry' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/* --------------------------------------------------------------------------
    SSE LogStream Client (with exponential backoff reconnect)
    -------------------------------------------------------------------------- */
 
@@ -159,12 +337,16 @@ export interface LogStreamOptions {
   onStatus?: (status: LogStreamStatus) => void;
   onDropped?: (droppedCount: number) => void;
   onError?: (err: Event) => void;
+  onAuthError?: (status: number) => void;
 }
 
 export class LogStream {
   private opts: LogStreamOptions;
   private es: EventSource | null = null;
+  private probeCtrl: AbortController | null = null;
   private closed = false;
+  private halted = false;
+  private probing = false;
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastId: number | undefined;
@@ -176,6 +358,7 @@ export class LogStream {
 
   start(): void {
     this.closed = false;
+    this.halted = false;
     this.connect(false);
   }
 
@@ -185,6 +368,10 @@ export class LogStream {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.probeCtrl) {
+      this.probeCtrl.abort();
+      this.probeCtrl = null;
+    }
     if (this.es) {
       this.es.close();
       this.es = null;
@@ -193,7 +380,7 @@ export class LogStream {
   }
 
   private connect(isRetry: boolean): void {
-    if (this.closed) return;
+    if (this.closed || this.halted) return;
     if (this.es) {
       this.es.close();
       this.es = null;
@@ -213,19 +400,22 @@ export class LogStream {
     this.es = es;
 
     es.onopen = () => {
+      if (this.es !== es) return;
       this.attempt = 0;
       this.opts.onStatus?.('open');
     };
 
     const handleMessage = (ev: MessageEvent<string>) => {
-      if (!ev.data) return;
+      if (this.es !== es || !ev.data) return;
       try {
-        const parsed = JSON.parse(ev.data) as LogEnvelope & { dropped_count?: number };
-        if (typeof parsed.dropped_count === 'number' && parsed.dropped_count > 0) {
-          this.opts.onDropped?.(parsed.dropped_count);
+        const parsed = JSON.parse(ev.data) as LogEnvelope & SSEDroppedPayload;
+        const count = parsed.dropped_count ?? parsed.dropped ?? parsed.count ?? 0;
+        if (typeof count === 'number' && count > 0) {
+          this.opts.onDropped?.(count);
         }
-        if (typeof parsed.id === 'number') {
-          this.lastId = parsed.id;
+        const id = parseEventId(ev.lastEventId, parsed.id);
+        if (id !== undefined) {
+          this.lastId = id;
         }
         if (parsed.message !== undefined && parsed.level !== undefined) {
           this.opts.onEntry(parsed);
@@ -236,11 +426,24 @@ export class LogStream {
     };
 
     const handleDropped = (ev: MessageEvent<string>) => {
-      if (!ev.data) return;
+      if (this.es !== es || !ev.data) return;
       try {
-        const parsed = JSON.parse(ev.data) as { dropped_count?: number };
-        if (typeof parsed.dropped_count === 'number' && parsed.dropped_count > 0) {
-          this.opts.onDropped?.(parsed.dropped_count);
+        const parsed = JSON.parse(ev.data) as SSEDroppedPayload;
+        const count = parsed.dropped_count ?? parsed.dropped ?? parsed.count ?? 0;
+        if (parsed.reason === 'stale_cursor') {
+          this.lastId = isValidEventId(parsed.last_id) ? parsed.last_id : undefined;
+          this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          return;
+        }
+        if (parsed.reason === 'replay_gap') {
+          if (isValidEventId(parsed.last_id)) {
+            this.lastId = parsed.last_id;
+          }
+          this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          return;
+        }
+        if (typeof count === 'number' && count > 0) {
+          this.opts.onDropped?.(count);
         }
       } catch {
         // ignore malformed dropped frame
@@ -252,16 +455,53 @@ export class LogStream {
     es.addEventListener('dropped', handleDropped as EventListener);
 
     es.onerror = (ev) => {
+      if (this.es !== es) return;
       this.opts.onError?.(ev);
-      if (this.closed) return;
+      if (this.closed || this.halted) return;
       es.close();
       this.es = null;
-      this.scheduleReconnect();
+      if (!this.probing) {
+        void this.probeAndReconnect();
+      }
     };
   }
 
+  private async probeAndReconnect(): Promise<void> {
+    if (this.closed || this.halted) return;
+    this.probing = true;
+    const ctrl = new AbortController();
+    this.probeCtrl = ctrl;
+    try {
+      const result = await probeSSEEndpoint('/api/logs/stream', ctrl);
+      if (this.closed) return;
+      if (result.outcome === 'auth_error') {
+        if (result.status === 401) {
+          resetCsrfToken();
+          this.lastId = undefined;
+        }
+        this.halted = true;
+        this.opts.onAuthError?.(result.status ?? 401);
+        this.opts.onStatus?.('closed');
+        return;
+      }
+      if (result.outcome === 'unsupported') {
+        this.halted = true;
+        this.opts.onStatus?.('closed');
+        return;
+      }
+    } finally {
+      this.probing = false;
+      if (this.probeCtrl === ctrl) {
+        this.probeCtrl = null;
+      }
+    }
+    if (!this.closed && !this.halted) {
+      this.scheduleReconnect();
+    }
+  }
+
   private scheduleReconnect(): void {
-    if (this.closed) return;
+    if (this.closed || this.halted) return;
     this.opts.onStatus?.('reconnecting');
     const base = Math.min(15_000, 1000 * Math.pow(1.8, this.attempt));
     const jitter = Math.random() * 400;
@@ -313,6 +553,7 @@ export interface EventStreamOptions {
   onDropped?: (droppedCount: number) => void;
   onStatus?: (status: EventStreamStatus) => void;
   onError?: (err: Event) => void;
+  onAuthError?: (status: number) => void;
 }
 
 export class EventStream {
@@ -320,7 +561,7 @@ export class EventStream {
   private es: EventSource | null = null;
   private probeCtrl: AbortController | null = null;
   private closed = false;
-  private openedOnce = false;
+  private halted = false;
   private unsupported = false;
   private probing = false;
   private attempt = 0;
@@ -338,6 +579,7 @@ export class EventStream {
       return;
     }
     this.closed = false;
+    this.halted = false;
     this.connect(false);
   }
 
@@ -358,21 +600,22 @@ export class EventStream {
     this.opts.onStatus?.(this.unsupported ? 'unsupported' : 'closed');
   }
 
-  private recordId(rawLastEventId: string | undefined, payloadId: unknown): void {
-    if (typeof payloadId === 'number' && Number.isFinite(payloadId) && payloadId >= 0) {
-      this.lastId = this.lastId !== undefined ? Math.max(this.lastId, payloadId) : payloadId;
+  private recordId(
+    rawLastEventId: string | undefined,
+    payloadId: unknown,
+    allowReset = false,
+  ): void {
+    const id = parseEventId(rawLastEventId, payloadId);
+    if (id === undefined) return;
+    if (allowReset && (this.lastId === undefined || id < this.lastId)) {
+      this.lastId = id;
       return;
     }
-    if (rawLastEventId) {
-      const parsed = Number(rawLastEventId);
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        this.lastId = this.lastId !== undefined ? Math.max(this.lastId, parsed) : parsed;
-      }
-    }
+    this.lastId = this.lastId !== undefined ? Math.max(this.lastId, id) : id;
   }
 
   private connect(isRetry: boolean): void {
-    if (this.closed || this.unsupported) return;
+    if (this.closed || this.halted || this.unsupported) return;
     if (this.es) {
       this.es.close();
       this.es = null;
@@ -387,12 +630,13 @@ export class EventStream {
     this.es = es;
 
     es.onopen = () => {
-      this.openedOnce = true;
+      if (this.es !== es) return;
       this.attempt = 0;
       this.opts.onStatus?.('open');
     };
 
     const handleSnapshot = (ev: MessageEvent<string>) => {
+      if (this.es !== es) return;
       let parsed: Record<string, unknown> | undefined;
       if (ev.data) {
         try {
@@ -401,7 +645,8 @@ export class EventStream {
           return;
         }
       }
-      this.recordId(ev.lastEventId, parsed?.id);
+      // Allow snapshot ID to reset cursor downward after daemon restarts.
+      this.recordId(ev.lastEventId, parsed?.id, true);
       const event: DomainEvent = {
         id: typeof parsed?.id === 'number' ? parsed.id : undefined,
         type: 'snapshot',
@@ -413,14 +658,22 @@ export class EventStream {
     };
 
     const handleDropped = (ev: MessageEvent<string>) => {
-      if (!ev.data) return;
+      if (this.es !== es || !ev.data) return;
       try {
-        const parsed = JSON.parse(ev.data) as {
-          dropped_count?: number;
-          dropped?: number;
-          count?: number;
-        };
+        const parsed = JSON.parse(ev.data) as SSEDroppedPayload;
         const count = parsed.dropped_count ?? parsed.dropped ?? parsed.count ?? 0;
+        if (parsed.reason === 'stale_cursor') {
+          this.lastId = isValidEventId(parsed.last_id) ? parsed.last_id : undefined;
+          this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          return;
+        }
+        if (parsed.reason === 'replay_gap') {
+          if (isValidEventId(parsed.last_id)) {
+            this.lastId = parsed.last_id;
+          }
+          this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          return;
+        }
         if (typeof count === 'number' && count > 0) {
           this.opts.onDropped?.(count);
         }
@@ -430,6 +683,7 @@ export class EventStream {
     };
 
     const createDomainHandler = (fallbackType: DomainEventType) => (ev: MessageEvent<string>) => {
+      if (this.es !== es) return;
       let parsed: Partial<DomainEvent> | undefined;
       if (ev.data) {
         try {
@@ -454,51 +708,53 @@ export class EventStream {
     }
 
     es.onerror = (ev) => {
+      if (this.es !== es) return;
       this.opts.onError?.(ev);
-      if (this.closed) return;
+      if (this.closed || this.halted || this.unsupported) return;
       es.close();
       this.es = null;
-      if (!this.openedOnce && !this.probing) {
+      if (!this.probing) {
         void this.probeSupportAndReconnect();
-        return;
       }
-      this.scheduleReconnect();
     };
   }
 
   private async probeSupportAndReconnect(): Promise<void> {
-    if (this.closed || this.unsupported) return;
+    if (this.closed || this.halted || this.unsupported) return;
     this.probing = true;
     const ctrl = new AbortController();
     this.probeCtrl = ctrl;
     try {
-      const res = await fetch('/api/events', {
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' },
-        credentials: 'same-origin',
-        signal: ctrl.signal,
-      });
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
+      const result = await probeSSEEndpoint('/api/events', ctrl);
+      if (this.closed) return;
+      if (result.outcome === 'unsupported') {
         this.unsupported = true;
         this.opts.onStatus?.('unsupported');
         return;
       }
-      ctrl.abort();
-    } catch {
-      // network error or aborted probe; fall back to backoff reconnect
+      if (result.outcome === 'auth_error') {
+        if (result.status === 401) {
+          resetCsrfToken();
+          this.lastId = undefined;
+        }
+        this.halted = true;
+        this.opts.onAuthError?.(result.status ?? 401);
+        this.opts.onStatus?.('closed');
+        return;
+      }
     } finally {
       this.probing = false;
       if (this.probeCtrl === ctrl) {
         this.probeCtrl = null;
       }
     }
-    if (!this.closed && !this.unsupported) {
+    if (!this.closed && !this.halted && !this.unsupported) {
       this.scheduleReconnect();
     }
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.unsupported) return;
+    if (this.closed || this.halted || this.unsupported) return;
     this.opts.onStatus?.('reconnecting');
     const base = Math.min(15_000, 1000 * Math.pow(1.8, this.attempt));
     const jitter = Math.random() * 400;

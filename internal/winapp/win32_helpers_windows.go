@@ -142,6 +142,13 @@ func scaleDPI(px int32, dpi uint32) int32 {
 	return int32((int64(px)*int64(dpi) + 48) / 96)
 }
 
+func rasterizationScaleForDPI(dpi uint32) float64 {
+	if dpi == 0 {
+		dpi = 96
+	}
+	return float64(dpi) / 96.0
+}
+
 // osLParamPointer converts a Win32 lParam that is documented to hold a pointer
 // to OS-allocated (non-Go) memory into an unsafe.Pointer.
 func osLParamPointer(lParam uintptr) unsafe.Pointer {

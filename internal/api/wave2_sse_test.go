@@ -152,13 +152,13 @@ func TestEventsSSESnapshotReplayFilterAndLive(t *testing.T) {
 	}
 	reader := bufio.NewReader(resp.Body)
 
-	// Expect snapshot + replayed e3 (e2 filtered out by types=routing_mode).
+	// Expect replayed e3 BEFORE snapshot (e2 filtered out by types=routing_mode), strictly monotonic IDs.
 	frames := readSSEFrames(t, reader, 2, 2*time.Second)
-	if frames[0].Event != events.TypeSnapshot {
-		t.Fatalf("frame[0].Event = %q, want %q", frames[0].Event, events.TypeSnapshot)
+	if frames[0].Event != events.TypeRoutingMode || frames[0].ID != strconv.FormatUint(e3.ID, 10) {
+		t.Fatalf("frame[0] = %+v, want routing_mode id=%d", frames[0], e3.ID)
 	}
-	if frames[1].Event != events.TypeRoutingMode || frames[1].ID != strconv.FormatUint(e3.ID, 10) {
-		t.Fatalf("frame[1] = %+v, want routing_mode id=%d", frames[1], e3.ID)
+	if frames[1].Event != events.TypeSnapshot || frames[1].ID != strconv.FormatUint(e3.ID, 10) {
+		t.Fatalf("frame[1] = %+v, want snapshot id=%d", frames[1], e3.ID)
 	}
 
 	// Non-matching live event is skipped; matching live event is delivered.
@@ -180,7 +180,7 @@ func TestEventsSSEReplayGapAndStaleCursor(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Replay gap: since_id=1 when ring only holds 5..8.
+	// Replay gap: since_id=1 when ring only holds 5..8 -> dropped(replay_gap, last_id=8) + replayed 5..8 + snapshot(id=8).
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	req1, _ := http.NewRequestWithContext(ctx1, http.MethodGet, ts.URL+"/api/events?since_id=1", nil)
 	req1.Header.Set("Authorization", "Bearer tok")
@@ -188,22 +188,29 @@ func TestEventsSSEReplayGapAndStaleCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frames1 := readSSEFrames(t, bufio.NewReader(resp1.Body), 2, 2*time.Second)
+	frames1 := readSSEFrames(t, bufio.NewReader(resp1.Body), 6, 2*time.Second)
 	cancel1()
 	_ = resp1.Body.Close()
 
-	if frames1[0].Event != events.TypeSnapshot {
-		t.Fatalf("frame[0].Event = %q, want snapshot", frames1[0].Event)
+	if frames1[0].Event != "dropped" || !strings.Contains(frames1[0].Data, `"replay_gap"`) || !strings.Contains(frames1[0].Data, `"last_id":8`) {
+		t.Fatalf("frame[0] = %+v, want dropped replay_gap with last_id=8", frames1[0])
 	}
-	if frames1[1].Event != "dropped" || !strings.Contains(frames1[1].Data, "replay_gap") {
-		t.Fatalf("frame[1] = %+v, want dropped replay_gap", frames1[1])
+	for i := 0; i < 4; i++ {
+		wantID := strconv.Itoa(5 + i)
+		if frames1[1+i].Event != events.TypeHealthHeartbeat || frames1[1+i].ID != wantID {
+			t.Fatalf("replayed frame[%d] = %+v, want health id=%s", 1+i, frames1[1+i], wantID)
+		}
+	}
+	if frames1[5].Event != events.TypeSnapshot || frames1[5].ID != "8" {
+		t.Fatalf("frame[5] = %+v, want snapshot id=8", frames1[5])
 	}
 
-	// Stale cursor: since_id=999 > snapID=8.
+	// Stale cursor: since_id=999 > snapID=8 (and query since_id overrides Last-Event-ID=5).
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, ts.URL+"/api/events?since_id=999", nil)
 	req2.Header.Set("Authorization", "Bearer tok")
+	req2.Header.Set("Last-Event-ID", "5")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -211,13 +218,103 @@ func TestEventsSSEReplayGapAndStaleCursor(t *testing.T) {
 	defer resp2.Body.Close()
 	r2 := bufio.NewReader(resp2.Body)
 	frames2 := readSSEFrames(t, r2, 2, 2*time.Second)
-	if frames2[1].Event != "dropped" || !strings.Contains(frames2[1].Data, "stale_cursor") {
-		t.Fatalf("frame[1] = %+v, want dropped stale_cursor", frames2[1])
+	if frames2[0].Event != "dropped" || !strings.Contains(frames2[0].Data, `"stale_cursor"`) || !strings.Contains(frames2[0].Data, `"last_id":8`) {
+		t.Fatalf("frame[0] = %+v, want dropped stale_cursor with last_id=8", frames2[0])
+	}
+	if frames2[1].Event != events.TypeSnapshot || frames2[1].ID != "8" {
+		t.Fatalf("frame[1] = %+v, want snapshot id=8", frames2[1])
 	}
 	eNext := bus.Publish(events.TypeRoutingMode, map[string]any{"mode": "global"})
 	live := readSSEFrames(t, r2, 1, 2*time.Second)
 	if live[0].ID != strconv.FormatUint(eNext.ID, 10) {
 		t.Fatalf("live after stale cursor = %+v, want id=%d", live[0], eNext.ID)
+	}
+}
+
+func TestEventsSSEOverflowAndBusClose(t *testing.T) {
+	bus := events.NewBus(8)
+	srv := NewServerWithDeps(Deps{EventBus: bus, Options: ServerOptions{AuthToken: "tok"}})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Overflow emits dropped(reason=overflow, dropped_count>0) when subscriber queue saturates.
+	// Block inside Snapshot() (which runs AFTER Subscribe) so the queue deterministically overflows
+	// before the SSE loop starts draining sub.C().
+	snapEntered := make(chan struct{}, 1)
+	releaseSnap := make(chan struct{})
+	bus.SetSnapshotFunc(func() any {
+		select {
+		case snapEntered <- struct{}{}:
+		default:
+		}
+		<-releaseSnap
+		return map[string]any{"ready": true}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	type respRes struct {
+		resp *http.Response
+		err  error
+	}
+	respCh := make(chan respRes, 1)
+	go func() {
+		r, e := http.DefaultClient.Do(req)
+		respCh <- respRes{resp: r, err: e}
+	}()
+	select {
+	case <-snapEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Snapshot hook")
+	}
+	for i := 0; i < events.DefaultSubscriberBufSize+5; i++ {
+		bus.Publish(events.TypeHealthHeartbeat, map[string]any{"n": i})
+	}
+	close(releaseSnap)
+
+	rr := <-respCh
+	if rr.err != nil {
+		t.Fatal(rr.err)
+	}
+	defer rr.resp.Body.Close()
+	reader := bufio.NewReader(rr.resp.Body)
+	init := readSSEFrames(t, reader, 1, 2*time.Second)
+	if init[0].Event != events.TypeSnapshot {
+		t.Fatalf("expected initial snapshot, got %+v", init[0])
+	}
+	// Snapshot has released, so sub.C() may already have drained an entry before trigger runs.
+	// Publish trigger to guarantee TakeDropped() fires promptly if needed, and verify dropped_count >= 5.
+	bus.Publish(events.TypeHealthHeartbeat, map[string]any{"n": "trigger"})
+	ovFrame := readSSEFrames(t, reader, 1, 2*time.Second)
+	var ovPayload struct {
+		Reason       string `json:"reason"`
+		DroppedCount int    `json:"dropped_count"`
+	}
+	if err := json.Unmarshal([]byte(ovFrame[0].Data), &ovPayload); err != nil {
+		t.Fatalf("decode overflow dropped payload %q: %v", ovFrame[0].Data, err)
+	}
+	if ovFrame[0].Event != "dropped" || ovPayload.Reason != "overflow" || ovPayload.DroppedCount < 5 {
+		t.Fatalf("expected overflow dropped frame with dropped_count>=5, got frame=%+v payload=%+v", ovFrame[0], ovPayload)
+	}
+
+	// 2. Bus.Close terminates active SSE stream cleanly.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			if _, err := reader.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	bus.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE handler did not terminate after Bus.Close()")
 	}
 }
 
@@ -228,13 +325,28 @@ func TestLogsStreamHonorsSinceIDAndLastEventID(t *testing.T) {
 	}
 	defer logs.Close()
 
-	e1 := logs.Emit("system", "info", "first")
-	e2 := logs.Emit("system", "info", "second")
-	e3 := logs.Emit("system", "info", "third")
-
 	srv := NewServerWithDeps(Deps{Logs: logs, Options: ServerOptions{AuthToken: "tok"}})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+
+	// Empty ring with since_id > 0 emits stale_cursor with last_id:0.
+	ctx0, cancel0 := context.WithCancel(context.Background())
+	req0, _ := http.NewRequestWithContext(ctx0, http.MethodGet, ts.URL+"/api/logs/stream?since_id=50", nil)
+	req0.Header.Set("Authorization", "Bearer tok")
+	resp0, err := http.DefaultClient.Do(req0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyFrames := readSSEFrames(t, bufio.NewReader(resp0.Body), 1, 2*time.Second)
+	cancel0()
+	_ = resp0.Body.Close()
+	if emptyFrames[0].Event != "dropped" || !strings.Contains(emptyFrames[0].Data, `"stale_cursor"`) || !strings.Contains(emptyFrames[0].Data, `"last_id":0`) {
+		t.Fatalf("empty ring stale_cursor = %+v", emptyFrames[0])
+	}
+
+	e1 := logs.Emit("system", "info", "first")
+	e2 := logs.Emit("system", "info", "second")
+	e3 := logs.Emit("system", "info", "third")
 
 	// Case 1: query ?since_id=<e1.ID>
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -272,6 +384,46 @@ func TestLogsStreamHonorsSinceIDAndLastEventID(t *testing.T) {
 	live := readSSEFrames(t, r2, 1, 2*time.Second)
 	if live[0].ID != strconv.FormatInt(e4.ID, 10) {
 		t.Fatalf("live after Last-Event-ID = %+v, want ID %d", live[0], e4.ID)
+	}
+
+	// Case 3: stale_cursor (> latestID) resets cursor so subsequent live entries still arrive.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	req3, _ := http.NewRequestWithContext(ctx3, http.MethodGet, ts.URL+"/api/logs/stream?since_id=999999", nil)
+	req3.Header.Set("Authorization", "Bearer tok")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	r3 := bufio.NewReader(resp3.Body)
+	staleFrames := readSSEFrames(t, r3, 1, 2*time.Second)
+	wantLast := fmt.Sprintf(`"last_id":%d`, e4.ID)
+	if staleFrames[0].Event != "dropped" || !strings.Contains(staleFrames[0].Data, `"stale_cursor"`) || !strings.Contains(staleFrames[0].Data, wantLast) {
+		t.Fatalf("logs stale_cursor = %+v, want %s", staleFrames[0], wantLast)
+	}
+	e5 := logs.Emit("system", "info", "fifth")
+	afterStale := readSSEFrames(t, r3, 1, 2*time.Second)
+	if afterStale[0].ID != strconv.FormatInt(e5.ID, 10) {
+		t.Fatalf("live after logs stale_cursor = %+v, want ID %d", afterStale[0], e5.ID)
+	}
+
+	// Case 4: replay_gap when ring wraps past since_id.
+	for i := 0; i < logging.RingBufferCapacity+10; i++ {
+		logs.Emit("system", "info", fmt.Sprintf("fill-%d", i))
+	}
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	req4, _ := http.NewRequestWithContext(ctx4, http.MethodGet, fmt.Sprintf("%s/api/logs/stream?since_id=%d", ts.URL, e1.ID), nil)
+	req4.Header.Set("Authorization", "Bearer tok")
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapFrames := readSSEFrames(t, bufio.NewReader(resp4.Body), 1, 2*time.Second)
+	cancel4()
+	_ = resp4.Body.Close()
+	if gapFrames[0].Event != "dropped" || !strings.Contains(gapFrames[0].Data, `"replay_gap"`) || !strings.Contains(gapFrames[0].Data, `"last_id":`) {
+		t.Fatalf("logs replay_gap = %+v", gapFrames[0])
 	}
 }
 

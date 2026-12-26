@@ -101,22 +101,21 @@ type OverviewStats struct {
 func (s *Store) QueryOverview(ctx context.Context, since time.Time) (OverviewStats, error) {
 	sinceStr := FormatTime(since)
 	var st OverviewStats
-	query := fmt.Sprintf(`
+	err := s.withReadTx(ctx, func(q sqlQuerier) error {
+		query := fmt.Sprintf(`
 SELECT
 	COUNT(*),
 	COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0),
 	COALESCE(MAX(CASE WHEN is_ai_host = 1 THEN duration_ms ELSE 0 END), 0)
 FROM conn_sessions
 WHERE close_ts >= ?`, sqlTrueCliffCond(""))
-	err := s.reader().QueryRowContext(ctx, query, sinceStr).Scan(&st.ClosedCount, &st.CliffDropCount, &st.LongestAIDurationMS)
-	if err != nil {
-		return st, err
-	}
-	if err := s.reader().QueryRowContext(ctx, `
-SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount); err != nil {
-		return st, err
-	}
-	return st, nil
+		if err := q.QueryRowContext(ctx, query, sinceStr).Scan(&st.ClosedCount, &st.CliffDropCount, &st.LongestAIDurationMS); err != nil {
+			return err
+		}
+		return q.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount)
+	})
+	return st, err
 }
 
 // QueryTrafficSince returns cumulative upload and download bytes for sessions closed at or after since.
@@ -165,16 +164,24 @@ func buildSessionWhere(f SessionFilter) ([]string, []any) {
 }
 
 func (s *Store) QuerySessionsCount(ctx context.Context, f SessionFilter) (int64, error) {
+	return s.querySessionsCountQ(ctx, s.reader(), f)
+}
+
+func (s *Store) querySessionsCountQ(ctx context.Context, q sqlQuerier, f SessionFilter) (int64, error) {
 	clauses, args := buildSessionWhere(f)
 	query := fmt.Sprintf(`SELECT COUNT(*) FROM conn_sessions WHERE %s`, strings.Join(clauses, " AND "))
 	var total int64
-	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
 		return 0, err
 	}
 	return total, nil
 }
 
 func (s *Store) QuerySessions(ctx context.Context, f SessionFilter) ([]ConnSession, error) {
+	return s.querySessionsQ(ctx, s.reader(), f)
+}
+
+func (s *Store) querySessionsQ(ctx context.Context, q sqlQuerier, f SessionFilter) ([]ConnSession, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 200
@@ -194,11 +201,15 @@ WHERE %s
 ORDER BY close_ts DESC, id DESC
 LIMIT ?`, strings.Join(clauses, " AND "))
 
-	return s.scanConnSessions(ctx, query, args...)
+	return s.scanConnSessionsQ(ctx, q, query, args...)
 }
 
 func (s *Store) scanConnSessions(ctx context.Context, query string, args ...any) ([]ConnSession, error) {
-	rows, err := s.reader().QueryContext(ctx, query, args...)
+	return s.scanConnSessionsQ(ctx, s.reader(), query, args...)
+}
+
+func (s *Store) scanConnSessionsQ(ctx context.Context, q sqlQuerier, query string, args ...any) ([]ConnSession, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +248,10 @@ func (s *Store) QueryHistogram(ctx context.Context, since time.Time, host string
 }
 
 func (s *Store) QueryHistogramWithScope(ctx context.Context, since time.Time, host, scope string) ([]HistogramBin, error) {
+	return s.queryHistogramWithScopeQ(ctx, s.reader(), since, host, scope)
+}
+
+func (s *Store) queryHistogramWithScopeQ(ctx context.Context, q sqlQuerier, since time.Time, host, scope string) ([]HistogramBin, error) {
 	bins := []HistogramBin{
 		{Label: "0-30s", MinS: 0, MaxS: intPtr(30), CliffDanger: false},
 		{Label: "30-55s", MinS: 30, MaxS: intPtr(55), CliffDanger: false},
@@ -272,7 +287,7 @@ FROM conn_sessions
 WHERE %s`, strings.Join(clauses, " AND "))
 
 	var c [9]sql.NullInt64
-	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(
+	if err := q.QueryRowContext(ctx, query, args...).Scan(
 		&c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7], &c[8],
 	); err != nil {
 		return nil, err
@@ -501,6 +516,10 @@ ORDER BY minute_ts ASC`, sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
 // QueryGroupClosedSessions returns the most recent sessions matching exact group membership over [start, end].
 func (s *Store) QueryGroupClosedSessions(ctx context.Context, groupName string, start, end time.Time, hostExact string, limit int) ([]ConnSession, error) {
+	return s.queryGroupClosedSessionsQ(ctx, s.reader(), groupName, start, end, hostExact, limit)
+}
+
+func (s *Store) queryGroupClosedSessionsQ(ctx context.Context, q sqlQuerier, groupName string, start, end time.Time, hostExact string, limit int) ([]ConnSession, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 120
 	}
@@ -514,7 +533,7 @@ FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC
 LIMIT ?`, strings.Join(clauses, " AND "))
-	return s.scanConnSessions(ctx, query, args...)
+	return s.scanConnSessionsQ(ctx, q, query, args...)
 }
 
 // FindSessionByConnID returns the most recent closed session matching a Mihomo conn_id, if present.

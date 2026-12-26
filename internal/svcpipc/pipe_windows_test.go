@@ -314,9 +314,20 @@ func TestWinPipeBuildPipeSDDL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPipeSDDL: %v", err)
 	}
-	want := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%s)", sid)
-	if sddl != want {
-		t.Fatalf("SDDL=%q want=%q", sddl, want)
+	wantStrict := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;%s)", sid)
+	if sddl != wantStrict {
+		t.Fatalf("strict SDDL=%q want=%q", sddl, wantStrict)
+	}
+	if strings.Contains(sddl, "GRGW") {
+		t.Fatalf("strict SDDL must not grant GRGW/FILE_CREATE_PIPE_INSTANCE: %q", sddl)
+	}
+	sddlNonElev, err := BuildPipeSDDLForMode(sid, false)
+	if err != nil {
+		t.Fatalf("BuildPipeSDDLForMode(false): %v", err)
+	}
+	wantNonElev := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%s)", sid)
+	if sddlNonElev != wantNonElev {
+		t.Fatalf("non-elevated SDDL=%q want=%q", sddlNonElev, wantNonElev)
 	}
 	if _, err := BuildPipeSDDL("not-a-sid"); err == nil {
 		t.Fatal("expected invalid SID to be rejected")

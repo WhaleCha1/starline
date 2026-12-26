@@ -438,8 +438,35 @@ func TestHandleStatusReportsProtocolVersionAndCapabilities(t *testing.T) {
 	if st.ProtocolVersion != svcproto.ProtocolVersion {
 		t.Fatalf("expected ProtocolVersion=%d, got %d", svcproto.ProtocolVersion, st.ProtocolVersion)
 	}
-	if want := svcproto.AllowedMethods(); !reflect.DeepEqual(st.Capabilities, want) {
-		t.Fatalf("expected Capabilities=%v, got %v", want, st.Capabilities)
+	var wantWithoutUpgrade []string
+	for _, m := range svcproto.AllowedMethods() {
+		if m != svcproto.MethodUpgradeKernel {
+			wantWithoutUpgrade = append(wantWithoutUpgrade, m)
+		}
+	}
+	if !reflect.DeepEqual(st.Capabilities, wantWithoutUpgrade) {
+		t.Fatalf("expected Capabilities=%v without upgrader, got %v", wantWithoutUpgrade, st.Capabilities)
+	}
+
+	hWithUpgrader := NewHandler(HandlerConfig{
+		RunDir:      t.TempDir(),
+		KernelExe:   "/bin/true",
+		Upgrader:    &blockingUpgrader{},
+		RestrictDir: func(string) error { return nil },
+	})
+	respUp := hWithUpgrader.Handle(context.Background(), svcproto.Request{
+		ID:     "status-2",
+		Method: svcproto.MethodStatus,
+	}, svcpipc.PeerInfo{})
+	if !respUp.OK {
+		t.Fatalf("status with upgrader failed: %+v", respUp.Error)
+	}
+	var stUp svcproto.StatusResult
+	if err := json.Unmarshal(respUp.Result, &stUp); err != nil {
+		t.Fatalf("unmarshal status with upgrader: %v", err)
+	}
+	if want := svcproto.AllowedMethods(); !reflect.DeepEqual(stUp.Capabilities, want) {
+		t.Fatalf("expected Capabilities=%v with upgrader, got %v", want, stUp.Capabilities)
 	}
 }
 

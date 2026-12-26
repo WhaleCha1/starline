@@ -411,6 +411,8 @@ func TestHandleRulesSourceLayerClassification(t *testing.T) {
 		Store:  st,
 		Mihomo: mc,
 	})
+	srv.protectFn = func(b []byte) ([]byte, error) { return append([]byte(nil), b...), nil }
+	srv.unprotectFn = func(b []byte) ([]byte, error) { return append([]byte(nil), b...), nil }
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	token := srv.AuthToken()

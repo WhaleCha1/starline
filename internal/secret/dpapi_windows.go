@@ -5,6 +5,7 @@ package secret
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -29,6 +30,25 @@ type dataBlob struct {
 	pbData *byte
 }
 
+func checkDPAPILength(n int) error {
+	if n > math.MaxUint32 {
+		return errors.New("dpapi input exceeds uint32 maximum length")
+	}
+	return nil
+}
+
+func wipeAndFreeBlob(blob *dataBlob) {
+	if blob == nil || blob.pbData == nil {
+		return
+	}
+	if blob.cbData > 0 {
+		clear(unsafe.Slice(blob.pbData, blob.cbData))
+	}
+	_, _, _ = procLocalFree.Call(uintptr(unsafe.Pointer(blob.pbData)))
+	blob.pbData = nil
+	blob.cbData = 0
+}
+
 // Available reports whether Windows CurrentUser DPAPI is available.
 func Available() bool {
 	return true
@@ -39,6 +59,9 @@ func Available() bool {
 func Protect(plaintext []byte) ([]byte, error) {
 	if len(plaintext) == 0 {
 		return []byte{}, nil
+	}
+	if err := checkDPAPILength(len(plaintext)); err != nil {
+		return nil, err
 	}
 	inBlob := dataBlob{
 		cbData: uint32(len(plaintext)),
@@ -61,11 +84,7 @@ func Protect(plaintext []byte) ([]byte, error) {
 		}
 		return nil, errors.New("dpapi CryptProtectData failed")
 	}
-	defer func() {
-		if outBlob.pbData != nil {
-			_, _, _ = procLocalFree.Call(uintptr(unsafe.Pointer(outBlob.pbData)))
-		}
-	}()
+	defer wipeAndFreeBlob(&outBlob)
 	out := make([]byte, outBlob.cbData)
 	if outBlob.cbData > 0 && outBlob.pbData != nil {
 		copy(out, unsafe.Slice(outBlob.pbData, outBlob.cbData))
@@ -78,6 +97,9 @@ func Protect(plaintext []byte) ([]byte, error) {
 func Unprotect(ciphertext []byte) ([]byte, error) {
 	if len(ciphertext) == 0 {
 		return []byte{}, nil
+	}
+	if err := checkDPAPILength(len(ciphertext)); err != nil {
+		return nil, err
 	}
 	inBlob := dataBlob{
 		cbData: uint32(len(ciphertext)),
@@ -100,11 +122,7 @@ func Unprotect(ciphertext []byte) ([]byte, error) {
 		}
 		return nil, errors.New("dpapi CryptUnprotectData failed")
 	}
-	defer func() {
-		if outBlob.pbData != nil {
-			_, _, _ = procLocalFree.Call(uintptr(unsafe.Pointer(outBlob.pbData)))
-		}
-	}()
+	defer wipeAndFreeBlob(&outBlob)
 	out := make([]byte, outBlob.cbData)
 	if outBlob.cbData > 0 && outBlob.pbData != nil {
 		copy(out, unsafe.Slice(outBlob.pbData, outBlob.cbData))

@@ -84,6 +84,7 @@
   --p-z-popover: 40;
   --p-z-drawer: 50;
   --p-z-modal: 60;
+  --p-z-tooltip: 65;
   --p-z-toast: 70;
 
   /* Typography Stacks (Windows CJK-safe) */

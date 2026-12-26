@@ -378,3 +378,82 @@ func TestClientStreamLogsCancellation(t *testing.T) {
 		t.Fatalf("unexpected log lines: %+v", got)
 	}
 }
+
+func TestClientTypedAPIErrorAndContextUnwrap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			http.Error(w, "bad secret", http.StatusUnauthorized)
+		case "/connections":
+			<-r.Context().Done()
+		case "/logs":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "super-secret-value")
+
+	// HTTP 401 returns typed *APIError with StatusCode.
+	_, err := c.Version(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected *APIError 401, got %T %v", err, err)
+	}
+
+	// StreamLogs 403 returns typed *APIError with StatusCode.
+	err = c.StreamLogs(context.Background(), "info", nil)
+	apiErr = nil
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected *APIError 403 from StreamLogs, got %T %v", err, err)
+	}
+
+	// context.Canceled unwraps cleanly.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = c.Connections(cancelCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected errors.Is(err, context.Canceled), got %v", err)
+	}
+
+	// context.DeadlineExceeded unwraps cleanly.
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer dlCancel()
+	_, err = c.Connections(dlCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected errors.Is(err, context.DeadlineExceeded), got %v", err)
+	}
+
+	// Fallback deadlines applied when caller passes context.Background().
+	var gotDeadlines atomic.Int32
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer dlSrv.Close()
+	dlClient := NewClient(dlSrv.URL, "")
+	origTransport := dlClient.stream.Transport
+	dlClient.stream.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if _, ok := req.Context().Deadline(); ok {
+			gotDeadlines.Add(1)
+		}
+		return origTransport.RoundTrip(req)
+	})
+	if err := dlClient.UpdateRuleProvider(context.Background(), "rp1"); err != nil {
+		t.Fatalf("UpdateRuleProvider: %v", err)
+	}
+	if err := dlClient.UpdateProxyProvider(context.Background(), "pp1"); err != nil {
+		t.Fatalf("UpdateProxyProvider: %v", err)
+	}
+	if err := dlClient.UpgradeGeo(context.Background()); err != nil {
+		t.Fatalf("UpgradeGeo: %v", err)
+	}
+	if got := gotDeadlines.Load(); got != 3 {
+		t.Fatalf("expected fallback deadline on all 3 stream ops, got %d/3", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

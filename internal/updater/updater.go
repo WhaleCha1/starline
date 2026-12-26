@@ -42,6 +42,13 @@ var (
 	ErrSHA256Mismatch = errors.New("downloaded asset sha256 mismatch")
 	// ErrNoBackup indicates no *.bak executable exists for Rollback.
 	ErrNoBackup = errors.New("no backup executable available for rollback")
+	// ErrDowngradeRejected indicates the requested or signed manifest version is older than MinVersion.
+	ErrDowngradeRejected = errors.New("version downgrade rejected")
+)
+
+const (
+	renameRetryAttempts = 6
+	renameRetryDelay    = 50 * time.Millisecond
 )
 
 // Options configures a kernel Updater.
@@ -50,6 +57,7 @@ type Options struct {
 	PublicKey        ed25519.PublicKey                                 // Trusted Ed25519 public key for manifest verification
 	TargetPath       string                                            // Current kernel binary path to replace atomically
 	StagingDir       string                                            // Optional staging directory; defaults to <dir(TargetPath)>/.staging
+	MinVersion       string                                            // Optional minimum allowed semver version to block signed downgrade replay
 	OS               string                                            // Target OS; defaults to runtime.GOOS
 	Arch             string                                            // Target arch; defaults to runtime.GOARCH
 	HTTPClient       *http.Client                                      // Optional; defaults to netguard.NewSafeHTTPClient
@@ -78,12 +86,14 @@ type Updater struct {
 	pubKey           ed25519.PublicKey
 	targetPath       string
 	stagingDir       string
+	minVersion       string
 	goos             string
 	goarch           string
 	client           *http.Client
 	maxManifestBytes int64
 	maxAssetBytes    int64
 	preflight        func(ctx context.Context, stagedPath string) error
+	renameFn         func(src, dst string) error
 
 	opMu sync.Mutex
 }
@@ -100,6 +110,12 @@ func New(opts Options) (*Updater, error) {
 	targetPath := strings.TrimSpace(opts.TargetPath)
 	if targetPath == "" {
 		return nil, errors.New("updater requires a non-empty TargetPath")
+	}
+	minVersion := strings.TrimSpace(opts.MinVersion)
+	if minVersion != "" {
+		if err := ValidateVersion(minVersion); err != nil {
+			return nil, fmt.Errorf("invalid MinVersion: %w", err)
+		}
 	}
 	stagingDir := strings.TrimSpace(opts.StagingDir)
 	if stagingDir == "" {
@@ -142,6 +158,7 @@ func New(opts Options) (*Updater, error) {
 		pubKey:           pubCopy,
 		targetPath:       targetPath,
 		stagingDir:       stagingDir,
+		minVersion:       minVersion,
 		goos:             goos,
 		goarch:           goarch,
 		client:           client,
@@ -199,6 +216,11 @@ func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, e
 		return UpgradeResult{}, err
 	}
 	wantVersion := strings.TrimSpace(version)
+	if u.minVersion != "" {
+		if cmp, ok := compareSemver(wantVersion, u.minVersion); ok && cmp < 0 {
+			return UpgradeResult{}, fmt.Errorf("%w: requested %q < min %q", ErrDowngradeRejected, wantVersion, u.minVersion)
+		}
+	}
 
 	u.opMu.Lock()
 	defer u.opMu.Unlock()
@@ -209,6 +231,11 @@ func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, e
 	}
 	if manifest.Version != wantVersion {
 		return UpgradeResult{}, fmt.Errorf("%w: requested %q, manifest has %q", ErrVersionMismatch, wantVersion, manifest.Version)
+	}
+	if u.minVersion != "" {
+		if cmp, ok := compareSemver(manifest.Version, u.minVersion); ok && cmp < 0 {
+			return UpgradeResult{}, fmt.Errorf("%w: manifest %q < min %q", ErrDowngradeRejected, manifest.Version, u.minVersion)
+		}
 	}
 
 	asset, ok := selectAsset(manifest.Assets, u.goos, u.goarch)
@@ -250,7 +277,7 @@ func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, e
 		return UpgradeResult{}, fmt.Errorf("create target dir: %w", err)
 	}
 
-	// Ensure the swap source resides in targetDir so os.Rename is atomic on the same volume.
+	// Ensure the swap source resides in targetDir so rename is atomic on the same volume.
 	swapSrc := stagedPath
 	cleanupSwap := false
 	if !sameDir(filepath.Dir(stagedPath), targetDir) {
@@ -269,46 +296,69 @@ func (u *Updater) Upgrade(ctx context.Context, version string) (UpgradeResult, e
 
 	backupPath := u.BackupPath()
 	prevBakTmp := ""
-	targetExists := isRegularFile(u.targetPath)
+	targetExists, err := checkRegularTargetOrMissing(u.targetPath)
+	if err != nil {
+		return UpgradeResult{}, fmt.Errorf("inspect target executable: %w", err)
+	}
 
 	if targetExists {
-		if isRegularFile(backupPath) {
+		bakExists, bakErr := checkRegularTargetOrMissing(backupPath)
+		if bakErr != nil {
+			return UpgradeResult{}, fmt.Errorf("inspect backup executable: %w", bakErr)
+		}
+		if bakExists {
 			prevBakTmp = backupPath + ".prev"
 			_ = os.Remove(prevBakTmp)
-			if err := os.Rename(backupPath, prevBakTmp); err != nil {
+			if err := u.rename(backupPath, prevBakTmp); err != nil {
 				return UpgradeResult{}, fmt.Errorf("preserve previous backup: %w", err)
 			}
 		}
-		if err := os.Rename(u.targetPath, backupPath); err != nil {
+		if err := u.rename(u.targetPath, backupPath); err != nil {
+			var restoreErr error
 			if prevBakTmp != "" {
-				_ = os.Rename(prevBakTmp, backupPath)
+				restoreErr = u.rename(prevBakTmp, backupPath)
 			}
-			return UpgradeResult{}, fmt.Errorf("backup current executable: %w", err)
+			return UpgradeResult{}, errors.Join(fmt.Errorf("backup current executable: %w", err), wrapIfErr("restore previous backup", restoreErr))
 		}
 	}
 
-	if err := os.Rename(swapSrc, u.targetPath); err != nil {
+	if err := u.rename(swapSrc, u.targetPath); err != nil {
+		var rbErrs []error
 		if targetExists {
-			_ = os.Rename(backupPath, u.targetPath)
+			if rerr := u.rename(backupPath, u.targetPath); rerr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback target from backup: %w", rerr))
+			}
 			if prevBakTmp != "" {
-				_ = os.Rename(prevBakTmp, backupPath)
+				if rerr := u.rename(prevBakTmp, backupPath); rerr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("restore previous backup: %w", rerr))
+				}
 			}
 		}
-		return UpgradeResult{}, fmt.Errorf("atomic replace executable: %w", err)
+		return UpgradeResult{}, errors.Join(fmt.Errorf("atomic replace executable: %w", err), errors.Join(rbErrs...))
 	}
 	cleanupSwap = false
 	if swapSrc == stagedPath {
 		stagedPath = ""
 	}
 
-	// Post-swap integrity check; automatically restore *.bak on mismatch.
+	// Post-swap integrity check; automatically restore *.bak on mismatch and surface rollback errors.
 	if err := verifyFileDigest(u.targetPath, actualSize, actualSHA); err != nil {
+		var rbErrs []error
 		if targetExists {
-			_ = os.Remove(u.targetPath)
-			_ = os.Rename(backupPath, u.targetPath)
-			if prevBakTmp != "" {
-				_ = os.Rename(prevBakTmp, backupPath)
+			if rmErr := os.Remove(u.targetPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("remove corrupt target: %w", rmErr))
 			}
+			if rerr := u.rename(backupPath, u.targetPath); rerr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback target from backup: %w", rerr))
+			}
+			if prevBakTmp != "" {
+				if rerr := u.rename(prevBakTmp, backupPath); rerr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("restore previous backup: %w", rerr))
+				}
+			}
+		}
+		if len(rbErrs) > 0 {
+			return UpgradeResult{}, errors.Join(fmt.Errorf("post-install verification failed (rollback incomplete): %w", err), errors.Join(rbErrs...))
 		}
 		return UpgradeResult{}, fmt.Errorf("post-install verification failed (rolled back): %w", err)
 	}
@@ -336,31 +386,70 @@ func (u *Updater) Rollback() error {
 	defer u.opMu.Unlock()
 
 	backupPath := u.BackupPath()
-	if !isRegularFile(backupPath) {
+	bakExists, err := checkRegularTargetOrMissing(backupPath)
+	if err != nil {
+		return fmt.Errorf("inspect backup executable: %w", err)
+	}
+	if !bakExists {
 		return ErrNoBackup
 	}
 
-	targetExists := isRegularFile(u.targetPath)
+	targetExists, err := checkRegularTargetOrMissing(u.targetPath)
+	if err != nil {
+		return fmt.Errorf("inspect target executable: %w", err)
+	}
 	failedTmp := ""
 	if targetExists {
 		failedTmp = u.targetPath + ".rollback-tmp"
 		_ = os.Remove(failedTmp)
-		if err := os.Rename(u.targetPath, failedTmp); err != nil {
+		if err := u.rename(u.targetPath, failedTmp); err != nil {
 			return fmt.Errorf("move current executable aside: %w", err)
 		}
 	}
 
-	if err := os.Rename(backupPath, u.targetPath); err != nil {
+	if err := u.rename(backupPath, u.targetPath); err != nil {
+		var restoreErr error
 		if failedTmp != "" {
-			_ = os.Rename(failedTmp, u.targetPath)
+			restoreErr = u.rename(failedTmp, u.targetPath)
 		}
-		return fmt.Errorf("restore backup executable: %w", err)
+		return errors.Join(fmt.Errorf("restore backup executable: %w", err), wrapIfErr("restore previous target", restoreErr))
 	}
 
 	if failedTmp != "" {
 		_ = os.Remove(failedTmp)
 	}
 	return nil
+}
+
+func (u *Updater) rename(src, dst string) error {
+	if u.renameFn != nil {
+		return u.renameFn(src, dst)
+	}
+	return renameWithRetry(src, dst, renameRetryAttempts, renameRetryDelay)
+}
+
+func renameWithRetry(src, dst string, attempts int, delay time.Duration) error {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		lastErr = os.Rename(src, dst)
+		if lastErr == nil {
+			return nil
+		}
+		if i < attempts-1 {
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
+}
+
+func wrapIfErr(label string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", label, err)
 }
 
 func (u *Updater) downloadAndVerify(ctx context.Context, asset ManifestAsset) (string, string, int64, error) {
@@ -400,6 +489,9 @@ func (u *Updater) downloadAndVerify(ctx context.Context, asset ManifestAsset) (s
 	if err != nil {
 		return "", "", 0, fmt.Errorf("stream asset: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		return "", "", 0, fmt.Errorf("sync staging file: %w", err)
+	}
 	if err := f.Close(); err != nil {
 		return "", "", 0, fmt.Errorf("close staging file: %w", err)
 	}
@@ -427,8 +519,22 @@ func selectAsset(assets []ManifestAsset, goos, goarch string) (ManifestAsset, bo
 }
 
 func isRegularFile(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && !fi.IsDir()
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+func checkRegularTargetOrMissing(path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("%q is not a regular file (symlink/dir rejected)", path)
+	}
+	return true, nil
 }
 
 func sameDir(a, b string) bool {
@@ -466,6 +572,9 @@ func copyToTempFile(srcPath, dstDir, pattern string) (string, error) {
 	if _, err := io.Copy(dst, src); err != nil {
 		return "", err
 	}
+	if err := dst.Sync(); err != nil {
+		return "", err
+	}
 	if err := dst.Close(); err != nil {
 		return "", err
 	}
@@ -477,6 +586,9 @@ func copyToTempFile(srcPath, dstDir, pattern string) (string, error) {
 }
 
 func verifyFileDigest(path string, expectedSize int64, expectedSHA string) error {
+	if !isRegularFile(path) {
+		return fmt.Errorf("%q is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -499,4 +611,72 @@ func verifyFileDigest(path string, expectedSize int64, expectedSHA string) error
 		return fmt.Errorf("%w: installed %s, expected %s", ErrSHA256Mismatch, got, expectedSHA)
 	}
 	return nil
+}
+
+type semverParts struct {
+	core   [3]int
+	preRel string
+}
+
+func parseSemverParts(v string) (semverParts, bool) {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var pre string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
+	}
+	segs := strings.Split(s, ".")
+	if len(segs) != 3 {
+		return semverParts{}, false
+	}
+	var out semverParts
+	out.preRel = pre
+	for i := 0; i < 3; i++ {
+		if segs[i] == "" {
+			return semverParts{}, false
+		}
+		n := 0
+		for j := 0; j < len(segs[i]); j++ {
+			c := segs[i][j]
+			if c < '0' || c > '9' {
+				return semverParts{}, false
+			}
+			n = n*10 + int(c-'0')
+		}
+		out.core[i] = n
+	}
+	return out, true
+}
+
+func compareSemver(a, b string) (int, bool) {
+	pa, okA := parseSemverParts(a)
+	pb, okB := parseSemverParts(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < 3; i++ {
+		if pa.core[i] != pb.core[i] {
+			if pa.core[i] < pb.core[i] {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	if pa.preRel == pb.preRel {
+		return 0, true
+	}
+	if pa.preRel == "" {
+		return 1, true
+	}
+	if pb.preRel == "" {
+		return -1, true
+	}
+	if pa.preRel < pb.preRel {
+		return -1, true
+	}
+	return 1, true
 }

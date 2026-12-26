@@ -77,11 +77,12 @@ var sensitiveJSONKeys = map[string]struct{}{
 
 // Manifest contains non-sensitive bundle metadata.
 type Manifest struct {
-	Version     string `json:"version"`
-	GeneratedAt string `json:"generated_at"`
-	OS          string `json:"os"`
-	Arch        string `json:"arch"`
-	GoVersion   string `json:"go_version,omitempty"`
+	Version     string   `json:"version"`
+	GeneratedAt string   `json:"generated_at"`
+	OS          string   `json:"os"`
+	Arch        string   `json:"arch"`
+	GoVersion   string   `json:"go_version,omitempty"`
+	SkippedLogs []string `json:"skipped_logs,omitempty"`
 }
 
 // ProfileSummary contains strictly non-sensitive subscription metadata.
@@ -164,6 +165,16 @@ func Write(w io.Writer, in Input) error {
 		version = "unknown"
 	}
 
+	maxBytes := in.MaxLogFileBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxLogFileBytes
+	}
+
+	logs, skippedLogs, err := collectLogs(in.LogDir, in.LogFiles, maxBytes)
+	if err != nil {
+		return err
+	}
+
 	zw := zip.NewWriter(w)
 
 	manifest := Manifest{
@@ -172,6 +183,7 @@ func Write(w io.Writer, in Input) error {
 		OS:          runtime.GOOS,
 		Arch:        runtime.GOARCH,
 		GoVersion:   runtime.Version(),
+		SkippedLogs: skippedLogs,
 	}
 	if err := writeJSONEntry(zw, EntryManifest, manifest, genAt, false); err != nil {
 		_ = zw.Close()
@@ -200,17 +212,6 @@ func Write(w io.Writer, in Input) error {
 		return err
 	}
 	if err := writeJSONEntry(zw, EntryAssets, defaultObject(in.Assets), genAt, true); err != nil {
-		_ = zw.Close()
-		return err
-	}
-
-	maxBytes := in.MaxLogFileBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxLogFileBytes
-	}
-
-	logs, err := collectLogs(in.LogDir, in.LogFiles, maxBytes)
-	if err != nil {
 		_ = zw.Close()
 		return err
 	}
@@ -341,25 +342,30 @@ func writeEntry(zw *zip.Writer, name string, data []byte, modTime time.Time) err
 	return nil
 }
 
-func collectLogs(logDir string, memLogs map[string][]byte, maxBytes int64) (map[string][]byte, error) {
+func collectLogs(logDir string, memLogs map[string][]byte, maxBytes int64) (map[string][]byte, []string, error) {
 	out := make(map[string][]byte)
+	var skipped []string
 
 	if dir := strings.TrimSpace(logDir); dir != "" {
 		entries, err := os.ReadDir(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read log dir: %w", err)
+			return nil, nil, fmt.Errorf("read log dir: %w", err)
 		}
 		for _, entry := range entries {
-			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
 			name := entry.Name()
 			zipName := LogsDirPrefix + name
+			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				if strings.HasSuffix(strings.ToLower(name), ".jsonl") {
+					skipped = append(skipped, redact.Text(name+": symlink or directory skipped"))
+				}
+				continue
+			}
 			if !IsAllowedEntry(zipName) {
 				continue
 			}
 			data, err := readFileTail(filepath.Join(dir, name), maxBytes)
 			if err != nil {
+				skipped = append(skipped, redact.Text(name+": "+err.Error()))
 				continue
 			}
 			out[zipName] = data
@@ -378,20 +384,17 @@ func collectLogs(logDir string, memLogs map[string][]byte, maxBytes int64) (map[
 		out[zipName] = data
 	}
 
-	return out, nil
+	sort.Strings(skipped)
+	return out, skipped, nil
 }
 
 func readFileTail(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, info, err := openRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
 	size := info.Size()
 	if size <= maxBytes {
 		return io.ReadAll(f)

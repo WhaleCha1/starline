@@ -181,20 +181,52 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 		files = files[:a.maxFiles]
 	}
 
+	type pendingCursor struct {
+		fileName  string
+		cur       fileCursor
+		truncated bool
+	}
+
 	batch := make([]store.AgyEvent, 0)
+	idleCursors := make([]pendingCursor, 0, len(files))
+	eventCursors := make([]pendingCursor, 0, len(files))
 	for _, lf := range files {
-		evs, err := a.readNewLines(lf.path, lf.name, lf.modTime)
+		evs, cur, truncated, err := a.readNewLines(lf.path, lf.name, lf.modTime)
 		if err != nil {
 			continue
 		}
-		batch = append(batch, evs...)
+		pc := pendingCursor{fileName: lf.name, cur: cur, truncated: truncated}
+		if len(evs) > 0 {
+			batch = append(batch, evs...)
+			eventCursors = append(eventCursors, pc)
+		} else {
+			idleCursors = append(idleCursors, pc)
+		}
 	}
+
+	commitCursors := func(list []pendingCursor) {
+		if len(list) == 0 {
+			return
+		}
+		a.mu.Lock()
+		for _, pc := range list {
+			prev, ok := a.cursors[pc.fileName]
+			if !ok || prev == nil || pc.truncated || pc.cur.offset > prev.offset || (pc.cur.offset == prev.offset && pc.cur.lineNo > prev.lineNo) {
+				a.cursors[pc.fileName] = &fileCursor{offset: pc.cur.offset, lineNo: pc.cur.lineNo}
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	commitCursors(idleCursors)
 	if len(batch) > 0 {
 		if a.store != nil {
 			if _, err := a.store.InsertAgyEvents(ctx, batch); err != nil {
-				a.emitLog("collector", "error", fmt.Sprintf("store.InsertAgyEvents failed (%d rows): %v", len(batch), err))
+				a.emitLog("collector", "error", fmt.Sprintf("store.InsertAgyEvents failed (%d rows); keeping cursors for retry: %v", len(batch), err))
+				return
 			}
 		}
+		commitCursors(eventCursors)
 		for _, ev := range batch {
 			lvl := "warn"
 			if ev.Level == "E" || ev.Level == "F" {
@@ -211,17 +243,17 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 	}
 }
 
-func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) ([]store.AgyEvent, error) {
+func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) ([]store.AgyEvent, fileCursor, bool, error) {
 	// Always open directly instead of trusting DirEntry size (Windows NTFS lags metadata on open logs).
 	f, err := os.Open(fullPath)
 	if err != nil {
-		return nil, err
+		return nil, fileCursor{}, false, err
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fileCursor{}, false, err
 	}
 	size := st.Size()
 	a.mu.RLock()
@@ -256,7 +288,7 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 		cur.lineNo = 0
 	}
 	if _, err := f.Seek(cur.offset, io.SeekStart); err != nil {
-		return nil, err
+		return nil, fileCursor{}, false, err
 	}
 
 	reader := bufio.NewReader(f)
@@ -281,13 +313,7 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 			break
 		}
 	}
-	a.mu.Lock()
-	prev, ok := a.cursors[fileName]
-	if !ok || prev == nil || truncated || cur.offset > prev.offset || (cur.offset == prev.offset && cur.lineNo > prev.lineNo) {
-		a.cursors[fileName] = &fileCursor{offset: cur.offset, lineNo: cur.lineNo}
-	}
-	a.mu.Unlock()
-	return events, nil
+	return events, cur, truncated, nil
 }
 
 // ParseAgyLine extracts relevant retry / network timeout events from a single CLI log line.

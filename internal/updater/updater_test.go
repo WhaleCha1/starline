@@ -436,3 +436,190 @@ func TestUpdaterRejectsRemotePlaintextHTTP(t *testing.T) {
 		t.Fatal("expected ValidateManifest to reject remote plaintext http asset URL")
 	}
 }
+
+func TestUpdaterMinVersionRejectsDowngrade(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	payload := []byte("old-binary")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			m := Manifest{
+				Version: "v1.1.0",
+				Assets: []ManifestAsset{{
+					OS:        runtime.GOOS,
+					Arch:      runtime.GOARCH,
+					FileName:  "mihomo",
+					URL:       srv.URL + "/bin",
+					SHA256:    sha256Hex(payload),
+					SizeBytes: int64(len(payload)),
+				}},
+			}
+			sm, err := SignManifest(priv, m)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sm)
+		default:
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := New(Options{
+		ManifestURL: srv.URL + "/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  filepath.Join(t.TempDir(), "mihomo"),
+		MinVersion:  "v1.2.0",
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Upgrade(context.Background(), "v1.1.0"); !errors.Is(err, ErrDowngradeRejected) {
+		t.Fatalf("expected ErrDowngradeRejected, got %v", err)
+	}
+}
+
+func TestUpdaterRejectsSymlinkTargetAndBackup(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	payload := []byte("binary-v2")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			m := Manifest{
+				Version: "v2.0.0",
+				Assets: []ManifestAsset{{
+					OS:        runtime.GOOS,
+					Arch:      runtime.GOARCH,
+					FileName:  "mihomo",
+					URL:       srv.URL + "/bin",
+					SHA256:    sha256Hex(payload),
+					SizeBytes: int64(len(payload)),
+				}},
+			}
+			sm, err := SignManifest(priv, m)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sm)
+		default:
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "real")
+	if err := os.WriteFile(realBin, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symTarget := filepath.Join(dir, "mihomo")
+	if err := os.Symlink(realBin, symTarget); err != nil {
+		t.Skipf("symlink creation not permitted: %v", err)
+	}
+
+	u, err := New(Options{
+		ManifestURL: srv.URL + "/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  symTarget,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Upgrade(context.Background(), "v2.0.0"); err == nil {
+		t.Fatal("expected Upgrade to reject symlink target")
+	}
+
+	// Symlink backup must be rejected by Rollback().
+	regularTarget := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regularTarget, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBin, regularTarget+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := New(Options{
+		ManifestURL: srv.URL + "/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  regularTarget,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u2.Rollback(); err == nil {
+		t.Fatal("expected Rollback to reject symlink backup")
+	}
+}
+
+func TestUpdaterSurfacesRollbackRenameError(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	payload := []byte("binary-v2")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			m := Manifest{
+				Version: "v2.0.0",
+				Assets: []ManifestAsset{{
+					OS:        runtime.GOOS,
+					Arch:      runtime.GOARCH,
+					FileName:  "mihomo",
+					URL:       srv.URL + "/bin",
+					SHA256:    sha256Hex(payload),
+					SizeBytes: int64(len(payload)),
+				}},
+			}
+			sm, err := SignManifest(priv, m)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sm)
+		default:
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "mihomo")
+	if err := os.WriteFile(target, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u, err := New(Options{
+		ManifestURL: srv.URL + "/manifest.json",
+		PublicKey:   pub,
+		TargetPath:  target,
+		NetGuard:    netguard.Options{AllowLoopbackForTest: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	swapErr := errors.New("swap boom")
+	rbErr := errors.New("rollback boom")
+	u.renameFn = func(src, dst string) error {
+		if src == target && dst == target+".bak" {
+			return os.Rename(src, dst)
+		}
+		if dst == target && src == target+".bak" {
+			return rbErr
+		}
+		if dst == target {
+			return swapErr
+		}
+		return os.Rename(src, dst)
+	}
+
+	_, err = u.Upgrade(context.Background(), "v2.0.0")
+	if !errors.Is(err, swapErr) || !errors.Is(err, rbErr) {
+		t.Fatalf("expected both swap and rollback errors joined, got %v", err)
+	}
+}
+

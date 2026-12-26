@@ -34,7 +34,8 @@ export function Switch({
       aria-label={ariaLabel}
       className={cn(
         'relative inline-flex shrink-0 items-center rounded-full border transition-colors duration-150',
-        isSm ? 'h-4 w-8' : 'h-5 w-9',
+        "after:absolute after:inset-x-0 after:content-['']",
+        isSm ? 'h-4 w-8 after:-inset-y-1.5' : 'h-5 w-9 after:-inset-y-1',
         disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
         checked
           ? 'border-accent-border bg-accent'

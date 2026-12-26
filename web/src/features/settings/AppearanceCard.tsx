@@ -617,7 +617,7 @@ export function AppearanceCard({
           control={
             <Switch
               checked={launchAtLogin}
-              disabled={!launchAtLoginSupported || !onUpdateAutomation || automationBusy}
+              disabled={!launchAtLoginSupported || !automation || !onUpdateAutomation || automationBusy}
               onCheckedChange={(checked) => {
                 if (onUpdateAutomation) void onUpdateAutomation({ launch_at_login: checked });
               }}

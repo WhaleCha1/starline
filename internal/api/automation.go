@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"starline/internal/apply"
-	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
 	"starline/internal/store"
@@ -349,6 +348,7 @@ func (s *Server) handleKernelRestorePreferredPort(w http.ResponseWriter, r *http
 		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(preferredPort))
 	}
 	sysProxyUpdated := s.syncOwnedSysProxy(preferredPort)
+	s.refreshCollectorsFromKernel(ctx)
 	if s.onSwitchPort != nil {
 		_ = s.onSwitchPort(ctx, preferredPort)
 	}
@@ -489,35 +489,49 @@ func (s *Server) pushActiveConfigToKernel(ctx context.Context) error {
 	}
 
 	st, _ := s.kernel.Status(ctx)
-	if s.kernel.Mode() == "service" {
-		if err := writeFileAtomic0600(activePath, compiled.YAML); err != nil {
-			return err
-		}
-		if st.State == kernel.StateRunning && st.Connected {
-			if err := s.kernel.ReloadConfig(ctx, activePath); err != nil {
-				return err
-			}
-			s.publishEvent(events.TypeConfigReloaded, map[string]any{"profile_id": rec.ID, "reloaded": true})
-		} else {
-			if err := s.kernel.Start(ctx); err != nil {
-				return err
-			}
-		}
-	} else {
-		cfgDir := filepath.Dir(activePath)
-		tmpPath, err := apply.WriteTempYAML(cfgDir, ".autostart-*.yaml", compiled.YAML)
+	activeDir := filepath.Dir(activePath)
+	isServiceColdStart := s.kernel.Mode() == "service" && !(st.State == kernel.StateRunning && st.Connected)
+	if isServiceColdStart {
+		prevBytes, prevErr := os.ReadFile(activePath)
+		hadPrev := prevErr == nil
+		_, err = s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
+			ProfileID: rec.ID,
+			YAML:      compiled.YAML,
+			ConfigDir: activeDir,
+			Commit: func(actx context.Context) error {
+				if wErr := writeFileAtomic0600(activePath, compiled.YAML); wErr != nil {
+					return wErr
+				}
+				return s.kernel.Start(actx)
+			},
+			Rollback: func(_ context.Context) error {
+				if hadPrev {
+					return writeFileAtomic0600(activePath, prevBytes)
+				}
+				if rmErr := os.Remove(activePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return rmErr
+				}
+				return nil
+			},
+		})
 		if err != nil {
 			return err
 		}
-		defer func() { _ = os.Remove(tmpPath) }()
-		if err := s.kernel.ReloadConfig(ctx, tmpPath); err != nil {
-			return err
+	} else {
+		needsStart := s.kernel.Mode() != "service" && st.State != kernel.StateRunning && st.State != kernel.StateStarting
+		req := apply.StagedRequest{
+			ProfileID: rec.ID,
+			YAML:      compiled.YAML,
+			ConfigDir: activeDir,
+			Kernel:    s.kernel,
 		}
-		s.publishEvent(events.TypeConfigReloaded, map[string]any{"profile_id": rec.ID, "reloaded": true})
-		if st.State != kernel.StateRunning && st.State != kernel.StateStarting {
-			if err := s.kernel.Start(ctx); err != nil {
-				return err
+		if needsStart {
+			req.Commit = func(actx context.Context) error {
+				return s.kernel.Start(actx)
 			}
+		}
+		if _, err := s.apply.ApplyYAMLLocked(ctx, req); err != nil {
+			return err
 		}
 	}
 

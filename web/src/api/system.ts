@@ -30,7 +30,13 @@ import type {
   UwpExemptRequest,
   UwpExemptResponse,
 } from '../types';
-import { ApiError, fetchJson, fetchSessionToken } from './client';
+import {
+  ApiError,
+  extractApiError,
+  fetchJson,
+  fetchWithCsrf,
+  resetCsrfToken,
+} from './client';
 
 export const systemApi = {
   /* Runtime & Log Level */
@@ -165,26 +171,17 @@ export const systemApi = {
     }),
 
   /* Redacted Diagnostic Bundle Export */
-  exportDiagBundle: async (): Promise<{ blob: Blob; filename: string }> => {
-    const token = await fetchSessionToken(false);
-    const res = await fetch('/api/diag/export', {
+  exportDiagBundle: async (signal?: AbortSignal): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetchWithCsrf('/api/diag/export', {
       method: 'POST',
-      credentials: 'same-origin',
       headers: {
-        'Content-Type': 'application/json',
-        'X-Starline-CSRF': token,
+        Accept: 'application/zip, application/octet-stream, application/json',
       },
       body: JSON.stringify({}),
+      signal,
     });
     if (!res.ok) {
-      let detail = `导出诊断包失败 (${res.status})`;
-      try {
-        const body = await res.json();
-        if (body?.error) detail = body.error;
-      } catch {
-        // ignore non-json error body
-      }
-      throw new ApiError(detail, res.status);
+      throw await extractApiError(res, `导出诊断包失败 (${res.status})`);
     }
     const cd = res.headers.get('Content-Disposition') ?? '';
     const match = cd.match(/filename="?([^";]+)"?/i);
@@ -204,6 +201,9 @@ export const systemApi = {
       signal,
     });
     if (!res.ok) {
+      if (res.status === 401) {
+        resetCsrfToken();
+      }
       throw new ApiError(`读取自定义样式失败 (${res.status})`, res.status);
     }
     return await res.text();

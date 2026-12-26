@@ -140,6 +140,7 @@ export function HomePage({
   const l = (zh: string, en: string) => (isEn ? en : zh);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [probePending, setProbePending] = useState(false);
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
@@ -186,8 +187,10 @@ export function HomePage({
         const res = await api.overview('24h', ctrl.signal);
         if (cancelled) return;
         setOverview(res);
-      } catch {
-        // keep last snapshot
+        setOverviewError(null);
+      } catch (err) {
+        if (cancelled || ctrl.signal.aborted) return;
+        setOverviewError(err instanceof Error ? err.message : String(err));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -884,7 +887,7 @@ export function HomePage({
                 <span className="hidden sm:block h-3.5 w-px bg-line-subtle shrink-0" aria-hidden="true" />
                 <button
                   type="button"
-                  onClick={() => navigate('/diagnostics?tab=connections')}
+                  onClick={() => navigate('/diagnostics?tab=connections&cliff=1')}
                   className="inline-flex min-h-7 items-center gap-1.5 text-xs text-warn hover:underline transition-colors cursor-pointer"
                 >
                   <Activity className="h-3.5 w-3.5 shrink-0" />
@@ -985,6 +988,28 @@ export function HomePage({
         )}
       </section>
 
+      {overviewError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/50 px-3.5 py-2 text-xs text-warn"
+        >
+          <span className="min-w-0 break-all">
+            {overview
+              ? l(
+                  `统计数据刷新失败（当前显示上次快照）：${overviewError}`,
+                  `Overview refresh failed (showing last snapshot): ${overviewError}`,
+                )
+              : l(
+                  `无法加载统计概览：${overviewError}`,
+                  `Failed to load overview telemetry: ${overviewError}`,
+                )}
+          </span>
+          <Button variant="secondary" size="xs" onClick={onRefresh}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
+
       {/* 3-cell Telemetry KPI Slab (system proxy lives solely in Topbar) */}
       <KpiSlab
         columns={3}
@@ -1036,7 +1061,7 @@ export function HomePage({
               todayAnomaly > 0
                 ? l('点击前往诊断页查详情', 'Click to inspect in Diagnostics')
                 : t('home.diag.allCalm'),
-            onClick: () => navigate('/diagnostics?tab=connections'),
+            onClick: () => navigate('/diagnostics?tab=connections&cliff=1'),
           },
         ]}
       />

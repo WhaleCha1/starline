@@ -33,13 +33,24 @@ type stagedAssets struct {
 }
 
 type pendingAssetPair struct {
-	pending string
-	final   string
+	pending  string
+	final    string
+	backup   string
+	hadFinal bool
+	promoted bool
 }
 
 type pendingStagedAssets struct {
 	stagedAssets
-	pairs []pendingAssetPair
+	pairs    []pendingAssetPair
+	renameFn func(src, dst string) error
+}
+
+func (p *pendingStagedAssets) rename(src, dst string) error {
+	if p != nil && p.renameFn != nil {
+		return p.renameFn(src, dst)
+	}
+	return renameWithRetry(src, dst, stageRenameAttempts, stageRenameDelay)
 }
 
 func (p *pendingStagedAssets) cleanup() {
@@ -53,20 +64,140 @@ func (p *pendingStagedAssets) cleanup() {
 	}
 }
 
+// rollback restores any pairs promoted during promote() back to their previous
+// files (or removes newly created targets) and cleans up pending .new files.
+func (p *pendingStagedAssets) rollback() []error {
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	for i := len(p.pairs) - 1; i >= 0; i-- {
+		pair := &p.pairs[i]
+		if !pair.promoted {
+			if pair.pending != "" {
+				_ = os.Remove(pair.pending)
+			}
+			continue
+		}
+		if pair.hadFinal {
+			if err := p.rename(pair.backup, pair.final); err != nil {
+				errs = append(errs, fmt.Errorf("restore %q from %q: %w", pair.final, pair.backup, err))
+				continue
+			}
+			pair.backup = ""
+		} else {
+			if err := os.Remove(pair.final); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove newly promoted %q: %w", pair.final, err))
+				continue
+			}
+		}
+		pair.promoted = false
+	}
+	return errs
+}
+
+// commit removes *.old backups created during promote() after service registration succeeds.
+func (p *pendingStagedAssets) commit() {
+	if p == nil {
+		return
+	}
+	for i := range p.pairs {
+		if p.pairs[i].backup != "" {
+			_ = os.Remove(p.pairs[i].backup)
+			p.pairs[i].backup = ""
+		}
+	}
+}
+
 func (p *pendingStagedAssets) promote() error {
 	if p == nil {
 		return nil
 	}
-	for i, pair := range p.pairs {
-		if err := renameWithRetry(pair.pending, pair.final, stageRenameAttempts, stageRenameDelay); err != nil {
-			// Clean up remaining pending files so stale .new artifacts are not left behind.
-			for _, rem := range p.pairs[i:] {
-				if rem.pending != "" {
-					_ = os.Remove(rem.pending)
+	for i := range p.pairs {
+		pair := &p.pairs[i]
+		reparse, err := isReparsePoint(pair.final)
+		if err != nil {
+			rbErrs := p.rollback()
+			p.cleanup()
+			return errors.Join(fmt.Errorf("inspect %q: %w", pair.final, err), errors.Join(rbErrs...))
+		}
+		if reparse {
+			rbErrs := p.rollback()
+			p.cleanup()
+			return errors.Join(fmt.Errorf("destination %q must not be a symlink or reparse point", pair.final), errors.Join(rbErrs...))
+		}
+		if info, statErr := os.Lstat(pair.final); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				rbErrs := p.rollback()
+				p.cleanup()
+				return errors.Join(fmt.Errorf("destination %q must be a regular file", pair.final), errors.Join(rbErrs...))
+			}
+			backupPath := pair.final + ".old"
+			if bpReparse, bpErr := isReparsePoint(backupPath); bpErr != nil {
+				rbErrs := p.rollback()
+				p.cleanup()
+				return errors.Join(fmt.Errorf("inspect backup %q: %w", backupPath, bpErr), errors.Join(rbErrs...))
+			} else if bpReparse {
+				rbErrs := p.rollback()
+				p.cleanup()
+				return errors.Join(fmt.Errorf("backup %q must not be a symlink or reparse point", backupPath), errors.Join(rbErrs...))
+			}
+			_ = os.Remove(backupPath)
+			if err := p.rename(pair.final, backupPath); err != nil {
+				rbErrs := p.rollback()
+				p.cleanup()
+				return errors.Join(fmt.Errorf("backup %q to %q: %w", pair.final, backupPath, err), errors.Join(rbErrs...))
+			}
+			pair.backup = backupPath
+			pair.hadFinal = true
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			rbErrs := p.rollback()
+			p.cleanup()
+			return errors.Join(fmt.Errorf("stat %q: %w", pair.final, statErr), errors.Join(rbErrs...))
+		}
+
+		if err := p.rename(pair.pending, pair.final); err != nil {
+			var rbErrs []error
+			if pair.hadFinal && pair.backup != "" {
+				if rerr := p.rename(pair.backup, pair.final); rerr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("restore %q from %q: %w", pair.final, pair.backup, rerr))
+				} else {
+					pair.backup = ""
 				}
 			}
-			return fmt.Errorf("replace %q: %w", pair.final, err)
+			rbErrs = append(rbErrs, p.rollback()...)
+			p.cleanup()
+			return errors.Join(fmt.Errorf("replace %q: %w", pair.final, err), errors.Join(rbErrs...))
 		}
+		pair.promoted = true
+	}
+	return nil
+}
+
+func checkExistingAncestorsNoReparse(absPath string) error {
+	dir := filepath.Dir(absPath)
+	for {
+		reparse, err := isReparsePoint(dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("inspect parent dir %q: %w", dir, err)
+			}
+		} else if reparse {
+			return fmt.Errorf("parent directory %q must not be a symlink or reparse point", dir)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("stat parent dir %q: %w", dir, err)
+			}
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("parent directory %q must not be a symlink", dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
 	return nil
 }
@@ -228,6 +359,7 @@ func stageServiceAssets(srcSvcExe, srcKernelExe, binDir, runDir string, restrict
 	if err := pending.promote(); err != nil {
 		return stagedAssets{}, err
 	}
+	pending.commit()
 	return pending.stagedAssets, nil
 }
 
@@ -292,11 +424,22 @@ func copyAndValidateFile(src, dst, pendingPath string, perm os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("stat source %q: %w", src, err)
 	}
-	in, err := os.Open(src)
+	in, err := openRegularNoFollow(src)
 	if err != nil {
 		return fmt.Errorf("open source %q: %w", src, err)
 	}
 	defer func() { _ = in.Close() }()
+
+	fInfo, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("fstat source %q: %w", src, err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", src)
+	}
+	if !os.SameFile(srcInfo, fInfo) {
+		return fmt.Errorf("source %q changed between stat and open", src)
+	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".starline-stage-*.tmp")
 	if err != nil {
@@ -327,12 +470,12 @@ func copyAndValidateFile(src, dst, pendingPath string, perm os.FileMode) error {
 	}
 
 	// Validate staged file is regular and complete before promoting to .new.
-	if written != srcInfo.Size() {
+	if written != fInfo.Size() {
 		cleanupTmp()
-		return fmt.Errorf("staged size mismatch for %q: wrote %d want %d", src, written, srcInfo.Size())
+		return fmt.Errorf("staged size mismatch for %q: wrote %d want %d", src, written, fInfo.Size())
 	}
 	stInfo, err := os.Lstat(tmpName)
-	if err != nil || !stInfo.Mode().IsRegular() || stInfo.Size() != srcInfo.Size() {
+	if err != nil || !stInfo.Mode().IsRegular() || stInfo.Size() != fInfo.Size() {
 		cleanupTmp()
 		return fmt.Errorf("staged file validation failed for %q", dst)
 	}

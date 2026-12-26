@@ -334,7 +334,7 @@ func TestCookieCSRFAndIndexInjection(t *testing.T) {
 	var sess SessionResponse
 	_ = json.NewDecoder(sessRes.Body).Decode(&sess)
 	sessRes.Body.Close()
-	if sessRes.StatusCode != http.StatusOK || sessRes.Header.Get("Cache-Control") != "no-store" || sess.CSRFToken != srv.csrfToken {
+	if sessRes.StatusCode != http.StatusOK || sessRes.Header.Get("Cache-Control") != "no-store" || sess.CSRFToken != srv.csrfHeaderValue() || sess.CSRFToken == srv.csrfToken {
 		t.Fatalf("unexpected cookie /api/session: status=%d cc=%q body=%+v", sessRes.StatusCode, sessRes.Header.Get("Cache-Control"), sess)
 	}
 
@@ -489,3 +489,270 @@ func TestDevCORSDefaultDisabledAndExplicitlyEnabled(t *testing.T) {
 		}
 	}
 }
+
+func TestIsAllowedHostAndWithSecurityMatrix(t *testing.T) {
+	t.Run("isAllowedHost", func(t *testing.T) {
+		cases := []struct {
+			host string
+			want bool
+		}{
+			{"127.0.0.1:9099", true},
+			{"localhost:8080", true},
+			{"LOCALHOST:65535", true},
+			{"127.0.0.1:1", true},
+			{"[::1]:9099", true},
+			{"", false},
+			{"127.0.0.1", false},
+			{"localhost", false},
+			{"127.0.0.1:0", false},
+			{"127.0.0.1:65536", false},
+			{"127.0.0.1:-1", false},
+			{"127.0.0.1:abc", false},
+			{"evil.example:9099", false},
+			{"0.0.0.0:9099", false},
+			{"10.0.0.1:9099", false},
+			{"[2001:db8::1]:9099", false},
+			{"[::]:9099", false},
+			{"[::ffff:192.168.1.1]:9099", false},
+		}
+		for _, tc := range cases {
+			if got := isAllowedHost(tc.host); got != tc.want {
+				t.Errorf("isAllowedHost(%q) = %v, want %v", tc.host, got, tc.want)
+			}
+		}
+	})
+
+	distDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(distDir, "index.html"), []byte("<!doctype html><html><body>ok</body></html>"), 0o600); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	srv, ts, _, _ := newAuthTestServer(t, ServerOptions{AuthToken: "matrix-bearer-token"}, distDir)
+
+	// Obtain cookie and CSRF token exclusively via public HTTP endpoints so tests do not depend on internal token fields.
+	idxRes, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	idxRes.Body.Close()
+	var sid *http.Cookie
+	for _, c := range idxRes.Cookies() {
+		if c.Name == sessionCookieName {
+			sid = c
+		}
+	}
+	if sid == nil {
+		t.Fatal("expected starline_sid cookie from GET /")
+	}
+	sessReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/session", nil)
+	sessReq.AddCookie(sid)
+	sessRes, err := http.DefaultClient.Do(sessReq)
+	if err != nil {
+		t.Fatalf("GET /api/session: %v", err)
+	}
+	var sess SessionResponse
+	_ = json.NewDecoder(sessRes.Body).Decode(&sess)
+	sessRes.Body.Close()
+	if sessRes.StatusCode != http.StatusOK || sess.CSRFToken == "" {
+		t.Fatalf("unexpected /api/session: status=%d body=%+v", sessRes.StatusCode, sess)
+	}
+
+	do := func(method, path, host, body, contentType string, headers map[string]string, useCookie bool) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if host != "" {
+			req.Host = host
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if useCookie {
+			req.AddCookie(sid)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s (host=%q): %v", method, path, host, err)
+		}
+		return res
+	}
+
+	// Valid Bearer + spoofed Host -> 403.
+	res := do(http.MethodGet, "/api/overview", "evil.example:9099", "", "", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("valid Bearer + bad Host: got %d, want 403", res.StatusCode)
+	}
+
+	// Valid Cookie+CSRF + spoofed Host -> 403.
+	res = do(http.MethodPost, "/api/system/cleanup", "evil.example:9099", "{}", "application/json", map[string]string{
+		csrfHeaderName: sess.CSRFToken,
+	}, true)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("valid Cookie+CSRF + bad Host: got %d, want 403", res.StatusCode)
+	}
+
+	// Valid Bearer + IPv6 loopback Host -> 200.
+	res = do(http.MethodGet, "/api/overview", "[::1]:9099", "", "", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("valid Bearer + [::1]:9099 Host: got %d, want 200", res.StatusCode)
+	}
+
+	// OPTIONS with spoofed Host -> 403.
+	res = do(http.MethodOptions, "/api/overview", "evil.example:9099", "", "", nil, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("OPTIONS bad Host: got %d, want 403", res.StatusCode)
+	}
+
+	// Non-API mutating request guards.
+	res = do(http.MethodPost, "/not-api", "", "{}", "application/json", nil, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unauth non-API POST: got %d, want 401", res.StatusCode)
+	}
+	res = do(http.MethodPost, "/not-api", "evil.example:9099", "{}", "application/json", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("non-API POST bad Host: got %d, want 403", res.StatusCode)
+	}
+	res = do(http.MethodPost, "/not-api", "", "{}", "application/json", map[string]string{
+		"Authorization":  "Bearer " + srv.AuthToken(),
+		"Sec-Fetch-Site": "cross-site",
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("non-API POST cross-site: got %d, want 403", res.StatusCode)
+	}
+	res = do(http.MethodPost, "/not-api", "", "{}", "application/json", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+		"Origin":        "https://evil.example",
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("non-API POST forged Origin: got %d, want 403", res.StatusCode)
+	}
+
+	// Theme content-type allowlists.
+	res = do(http.MethodPut, "/api/theme/custom.css", "", "body{}", "text/html", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Errorf("PUT /api/theme/custom.css text/html: got %d, want 415", res.StatusCode)
+	}
+	res = do(http.MethodPut, "/api/theme/custom.css", "", "body{}", "text/css", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode == http.StatusUnsupportedMediaType {
+		t.Errorf("PUT /api/theme/custom.css text/css unexpectedly rejected with 415")
+	}
+	res = do(http.MethodPost, "/api/theme/assets", "", "a=1", "application/x-www-form-urlencoded", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Errorf("POST /api/theme/assets form-urlencoded: got %d, want 415", res.StatusCode)
+	}
+	res = do(http.MethodPost, "/api/theme/assets", "", "--abc--\r\n", "multipart/form-data; boundary=abc", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode == http.StatusUnsupportedMediaType {
+		t.Errorf("POST /api/theme/assets multipart/form-data unexpectedly rejected with 415")
+	}
+
+	// DELETE empty body bypasses Content-Type requirement; DELETE with body enforces it.
+	res = do(http.MethodDelete, "/api/settings/detection", "", "", "", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode == http.StatusUnsupportedMediaType {
+		t.Errorf("DELETE empty body unexpectedly rejected with 415")
+	}
+	res = do(http.MethodDelete, "/api/settings/detection", "", "x=1", "text/plain", map[string]string{
+		"Authorization": "Bearer " + srv.AuthToken(),
+	}, false)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Errorf("DELETE with non-JSON body: got %d, want 415", res.StatusCode)
+	}
+
+	// Invalid Authorization header on /api/health returns minimal liveness (200 {ok:true}) without leaking metadata.
+	res = do(http.MethodGet, "/api/health", "", "", "", map[string]string{
+		"Authorization": "Bearer invalid-token",
+	}, false)
+	var hMap map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&hMap)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(hMap) != 1 || hMap["ok"] != true {
+		t.Errorf("invalid Bearer on /api/health: status=%d body=%v, want 200 {ok:true}", res.StatusCode, hMap)
+	}
+}
+
+func TestDecodeJSONBodyBoundaries(t *testing.T) {
+	type payload struct {
+		Name string `json:"name"`
+	}
+
+	t.Run("valid", func(t *testing.T) {
+		var dst payload
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok"}`))
+		rec := httptest.NewRecorder()
+		if err := decodeJSONBody(rec, req, 64, &dst, true); err != nil || dst.Name != "ok" {
+			t.Fatalf("got dst=%+v err=%v", dst, err)
+		}
+	})
+
+	t.Run("empty_body", func(t *testing.T) {
+		var dst payload
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("   "))
+		rec := httptest.NewRecorder()
+		if err := decodeJSONBody(rec, req, 64, &dst, true); err != nil {
+			t.Fatalf("empty body unexpected err=%v", err)
+		}
+	})
+
+	t.Run("trailing_garbage", func(t *testing.T) {
+		var dst payload
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok"}{"extra":1}`))
+		rec := httptest.NewRecorder()
+		if err := decodeJSONBody(rec, req, 64, &dst, true); err == nil {
+			t.Fatal("expected error for trailing JSON content")
+		}
+	})
+
+	t.Run("unknown_field", func(t *testing.T) {
+		var dst payload
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok","evil":true}`))
+		rec := httptest.NewRecorder()
+		if err := decodeJSONBody(rec, req, 64, &dst, true); err == nil {
+			t.Fatal("expected error for unknown field")
+		}
+	})
+
+	t.Run("oversized", func(t *testing.T) {
+		var dst payload
+		big := `{"name":"` + strings.Repeat("a", 128) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(big))
+		rec := httptest.NewRecorder()
+		if err := decodeJSONBody(rec, req, 32, &dst, true); err == nil {
+			t.Fatal("expected MaxBytesReader error for oversized body")
+		}
+	})
+}
+

@@ -144,12 +144,18 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 		Status:         st,
 		ExpectedServer: s.expectedProxyServer(),
 	}
-	s.publishEvent(events.TypeSysProxyState, map[string]any{
-		"action":  action,
-		"enabled": st.Enabled,
-		"dirty":   st.Dirty,
-		"server":  st.Server,
-	})
+	if s.publishSysProxyStateFn != nil {
+		s.publishSysProxyStateFn(st)
+	} else {
+		s.publishEvent(events.TypeSysProxyState, map[string]any{
+			"action":    action,
+			"enabled":   st.Enabled,
+			"owned":     st.Enabled && st.Dirty,
+			"dirty":     st.Dirty,
+			"server":    st.Server,
+			"supported": st.Supported,
+		})
+	}
 	s.writeAudit(ctx, r, "sysproxy."+action, action, nil, map[string]any{"enabled": st.Enabled, "dirty": st.Dirty}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
 }

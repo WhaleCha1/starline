@@ -89,15 +89,16 @@ func (b svcpipcKernelClient) UWPExempt(ctx context.Context, packageFamily string
 }
 
 type kernelInitOptions struct {
-	cmd           *cobra.Command
-	cfg           config.Config
-	dataDir       string
-	coreDir       string
-	configDir     string
-	st            *store.Store
-	logMgr        *logging.Manager
-	automationCfg api.AutomationConfig
-	onClientFn    func(*mihomo.Client)
+	cmd              *cobra.Command
+	cfg              config.Config
+	dataDir          string
+	coreDir          string
+	configDir        string
+	st               *store.Store
+	logMgr           *logging.Manager
+	automationCfg    api.AutomationConfig
+	onClientFn       func(*mihomo.Client)
+	onServiceAvailFn func(bool)
 }
 
 type kernelRuntime struct {
@@ -107,10 +108,18 @@ type kernelRuntime struct {
 	externalMode     bool
 	serviceDisabled  bool
 
-	configDir  string
-	logMgr     *logging.Manager
-	onClientFn func(*mihomo.Client)
-	svcMu      sync.Mutex
+	configDir        string
+	logMgr           *logging.Manager
+	onClientFn       func(*mihomo.Client)
+	onServiceAvailFn func(bool)
+	svcMu            sync.Mutex
+}
+
+func (r *kernelRuntime) setServiceAvailable(avail bool) {
+	r.serviceAvailable = avail
+	if r.onServiceAvailFn != nil {
+		r.onServiceAvailFn(avail)
+	}
 }
 
 func (r *kernelRuntime) makeStateHandler(owner func() kernel.Manager) func(state string) {
@@ -170,6 +179,7 @@ func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		r.setServiceAvailable(true)
 		if st.Connected {
 			r.onClientFn(cur.Client())
 		}
@@ -207,6 +217,7 @@ func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
 	_, _ = svcAdapter.Status(pctx)
 	cancel()
 
+	r.setServiceAvailable(true)
 	r.onClientFn(svcAdapter.Client())
 	r.logMgr.Info("system", fmt.Sprintf("hot-switched kernel mode -> service (pipe=%s, state=%s, tun_enabled=%v)", svcproto.DefaultPipeName, svcSt.State, svcSt.TUNEnabled))
 	return true, nil
@@ -222,9 +233,11 @@ func (r *kernelRuntime) DisconnectToManaged(ctx context.Context) {
 	}
 	cur := r.manager.Current()
 	if cur != nil && cur.Mode() != "service" {
+		r.setServiceAvailable(false)
 		return
 	}
 	r.manager.Swap(r.managed)
+	r.setServiceAvailable(false)
 	r.onClientFn(r.managed.Client())
 	r.logMgr.Info("system", "hot-switched kernel mode -> managed (userspace)")
 }
@@ -234,10 +247,11 @@ func (r *kernelRuntime) DisconnectToManaged(ctx context.Context) {
 // Portable mode and STARLINE_NO_SERVICE=1 always stay in userspace managed mode.
 func initKernelManager(ctx context.Context, o kernelInitOptions) *kernelRuntime {
 	rt := &kernelRuntime{
-		configDir:       o.configDir,
-		logMgr:          o.logMgr,
-		onClientFn:      o.onClientFn,
-		serviceDisabled: o.cfg.Portable || envFlagTrue("STARLINE_NO_SERVICE"),
+		configDir:        o.configDir,
+		logMgr:           o.logMgr,
+		onClientFn:       o.onClientFn,
+		onServiceAvailFn: o.onServiceAvailFn,
+		serviceDisabled:  o.cfg.Portable || envFlagTrue("STARLINE_NO_SERVICE"),
 	}
 
 	explicitExternal := envFlagTrue("STARLINE_EXTERNAL")

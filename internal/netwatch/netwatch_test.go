@@ -163,3 +163,60 @@ func TestWatcherMaxWaitPreventsStarvation(t *testing.T) {
 	}
 	<-done
 }
+
+func TestWatcherConcurrentStartStopNoDeadlock(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var canceled atomic.Bool
+
+	w := New(50*time.Millisecond, nil)
+	w.registerOSFn = func() (func(), error) {
+		close(entered)
+		<-release
+		return func() { canceled.Store(true) }, nil
+	}
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- w.Start()
+	}()
+
+	<-entered
+	stopDone := make(chan struct{})
+	go func() {
+		w.Stop()
+		close(stopDone)
+	}()
+
+	// Wait briefly until Stop() has flipped running=false inside w.mu.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		running := w.running
+		w.mu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after release")
+	}
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop deadlocked waiting on doneCh when racing with Start")
+	}
+
+	if !canceled.Load() {
+		t.Fatal("expected cancelOS cleanup to run when Stop raced with Start")
+	}
+}

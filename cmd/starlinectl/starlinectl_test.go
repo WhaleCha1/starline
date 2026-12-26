@@ -46,12 +46,13 @@ func TestStarlinectlHelpListsCommands(t *testing.T) {
 }
 
 func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
-	var lastMethod, lastPath, lastAuth string
+	var lastMethod, lastPath, lastAuth, lastIfMatch string
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lastMethod = r.Method
 		lastPath = r.URL.Path
 		lastAuth = r.Header.Get("Authorization")
+		lastIfMatch = r.Header.Get("If-Match")
 		lastBody = nil
 		if r.Body != nil {
 			_ = json.NewDecoder(r.Body).Decode(&lastBody)
@@ -71,7 +72,11 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 				"has_unsupported_scripts": true,
 				"warnings":                []string{"JS script ignored"},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/profiles/p1/overrides":
+			w.Header().Set("ETag", `W/"abc123"`)
+			_ = json.NewEncoder(w).Encode(map[string]any{"profile_id": "p1", "preset": "balanced", "updated_at": "2026-12-26T00:00:00Z", "etag": `W/"abc123"`})
 		case r.Method == http.MethodPut && r.URL.Path == "/api/profiles/p1/overrides":
+			w.Header().Set("ETag", `W/"def456"`)
 			_ = json.NewEncoder(w).Encode(map[string]any{"applied": true})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/kernel/switch-port":
 			_ = json.NewEncoder(w).Encode(map[string]any{"port": 7899, "mixed_proxy_url": "http://127.0.0.1:7899", "sysproxy_updated": true})
@@ -121,12 +126,27 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 		t.Fatalf("profile add dry-run leaked secret URL: code=%d out=%q", code, out)
 	}
 
-	// Override set.
-	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "long_conn"); code != apiclient.ExitOK {
+	// Override get prints ETag.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "get", "p1")
+	if code != apiclient.ExitOK || !strings.Contains(out, `etag=W/"abc123"`) {
+		t.Fatalf("override get unexpected: code=%d out=%q", code, out)
+	}
+
+	// Override set dry-run includes has_patch/has_custom_yaml/if_match.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--dry-run", "--json", "override", "set", "p1", "--patch", `{"dns_mode":"fake-ip"}`, "--if-match", `W/"abc123"`)
+	var dryPreview map[string]any
+	if code != apiclient.ExitOK || json.Unmarshal([]byte(out), &dryPreview) != nil ||
+		dryPreview["has_patch"] != true || dryPreview["has_custom_yaml"] != false || dryPreview["if_match"] != `W/"abc123"` {
+		t.Fatalf("override set dry-run unexpected: code=%d out=%q", code, out)
+	}
+
+	// Override set forwards If-Match header and prints updated ETag.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "override", "set", "p1", "--preset", "long_conn", "--if-match", `W/"abc123"`)
+	if code != apiclient.ExitOK {
 		t.Fatalf("override set exited %d", code)
 	}
-	if lastMethod != http.MethodPut || lastPath != "/api/profiles/p1/overrides" || lastBody["preset"] != "long_conn" {
-		t.Fatalf("override set request mismatch: %s %s %v", lastMethod, lastPath, lastBody)
+	if lastMethod != http.MethodPut || lastPath != "/api/profiles/p1/overrides" || lastBody["preset"] != "long_conn" || lastIfMatch != `W/"abc123"` || !strings.Contains(out, `etag=W/"def456"`) {
+		t.Fatalf("override set request mismatch: %s %s if-match=%q body=%v out=%q", lastMethod, lastPath, lastIfMatch, lastBody, out)
 	}
 
 	// Switch-port requires --yes.
@@ -146,8 +166,9 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 		t.Fatalf("rollback exited %d", code)
 	}
 
-	// export-diag writes valid zip atomically and refuses overwrite without --yes.
-	zipPath := filepath.Join(t.TempDir(), "diag.zip")
+	// export-diag writes valid zip atomically, refuses overwrite without --yes, and rejects symlinks.
+	tmpDir := t.TempDir()
+	zipPath := filepath.Join(tmpDir, "diag.zip")
 	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != apiclient.ExitOK {
 		t.Fatalf("export-diag exited %d", code)
 	}
@@ -161,6 +182,12 @@ func TestStarlinectlProfilesOverridesKernelSysproxy(t *testing.T) {
 	_ = zr.Close()
 	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", zipPath); code != apiclient.ExitConfirmRefused {
 		t.Fatalf("overwrite without --yes = %d, want 4", code)
+	}
+	symPath := filepath.Join(tmpDir, "diag-link.zip")
+	if err := os.Symlink(zipPath, symPath); err == nil {
+		if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "export-diag", "-o", symPath, "--yes"); code != apiclient.ExitBadArgs {
+			t.Fatalf("export-diag symlink = %d, want 2", code)
+		}
 	}
 }
 
@@ -340,12 +367,18 @@ func TestStarlinectlEventsAndCacheFlush(t *testing.T) {
 	}
 	t.Setenv("STARLINE_AUTH_TOKEN", "")
 
+	// events --help advertises canonical snake_case event types (not mode.changed,kernel.state).
+	helpOut, _, code := execCtl(t, "events", "--help")
+	if code != apiclient.ExitOK || !strings.Contains(helpOut, "routing_mode,kernel_state") || strings.Contains(helpOut, "mode.changed") {
+		t.Fatalf("events --help unexpected: code=%d out=%q", code, helpOut)
+	}
+
 	// events text mode: dropped goes to stderr and does not count toward --limit 2.
-	out, errOut, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "events", "--types", "mode.changed,kernel.state", "--since-id", "5", "--limit", "2")
+	out, errOut, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "events", "--types", "routing_mode,kernel_state", "--since-id", "5", "--limit", "2")
 	if code != apiclient.ExitOK {
 		t.Fatalf("events text failed: code=%d err=%q", code, errOut)
 	}
-	if lastTypes != "mode.changed,kernel.state" || lastSinceID != "5" {
+	if lastTypes != "routing_mode,kernel_state" || lastSinceID != "5" {
 		t.Errorf("events query = types:%q since_id:%q", lastTypes, lastSinceID)
 	}
 	if !strings.Contains(errOut, "warning: events dropped") || !strings.Contains(errOut, "replay_gap") {

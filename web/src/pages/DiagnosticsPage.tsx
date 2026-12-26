@@ -130,17 +130,22 @@ export function DiagnosticsPage({
   const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = parseTab(searchParams.get('tab'));
-  const [cliffOnly, setCliffOnly] = useState(initialCliffOnly);
+  const urlCliffOnly = searchParams.get('cliff') === '1';
+  const [cliffOnly, setCliffOnly] = useState(initialCliffOnly || urlCliffOnly);
 
   useEffect(() => {
-    if (initialCliffOnly) setCliffOnly(true);
-  }, [initialCliffOnly]);
+    if (initialCliffOnly || urlCliffOnly) setCliffOnly(true);
+  }, [initialCliffOnly, urlCliffOnly]);
 
   const setActiveTab = useCallback(
     (tab: DiagnosticsTab) => {
       const next = new URLSearchParams(searchParams);
       if (tab === 'drops') next.delete('tab');
       else next.set('tab', tab);
+      if (tab !== 'connections') {
+        next.delete('cliff');
+        setCliffOnly(false);
+      }
       setSearchParams(next, { replace: true });
     },
     [searchParams, setSearchParams],
@@ -710,6 +715,8 @@ export function DiagnosticsPage({
         <RulesPage
           hostFilterChips={hostFilterChips}
           activeConns={activeConns}
+          proxyGroups={proxyGroups}
+          onRefresh={onRefresh}
         />
       )}
 

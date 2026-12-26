@@ -75,7 +75,18 @@ export function AddProfileDialog({
           await api.activateProfile(created.id);
         } catch (actErr) {
           const conflictPort = extractPortInUse(actErr);
-          if (conflictPort) onPortConflict?.(conflictPort);
+          if (conflictPort) {
+            onPortConflict?.(conflictPort);
+          } else {
+            const msg = actErr instanceof Error ? actErr.message : String(actErr);
+            toast.warning(
+              tr(
+                `订阅已添加，但激活失败：${msg}`,
+                `Profile added, but activation failed: ${msg}`,
+              ),
+              { duration: 8000 },
+            );
+          }
         }
       }
       toast.success(tr('订阅已添加', 'Profile added'));
@@ -123,83 +134,91 @@ export function AddProfileDialog({
             ]}
           />
 
-          <div className="space-y-3">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.name')}</span>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={t('profiles.addDialog.namePlaceholder')}
-                className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
-              />
-            </label>
-
-            {kind === 'remote' ? (
-              <>
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.url')}</span>
-                  <div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-sunken px-3 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-focus">
-                    <Link2 className="h-3.5 w-3.5 text-text-faint shrink-0" />
-                    <input
-                      type="url"
-                      value={url}
-                      onChange={(e) => setUrl(e.target.value)}
-                      placeholder={t('profiles.addDialog.urlPlaceholder')}
-                      className="h-full flex-1 min-w-0 bg-transparent border-0 font-mono text-xs text-text placeholder:text-text-faint outline-none focus:outline-none focus-visible:outline-none focus:ring-0"
-                    />
-                  </div>
-                </label>
-                <div className="space-y-1.5">
-                  <span className="block text-xs font-medium text-text-2">
-                    {tr('自动更新频率', 'Auto-update interval')}
-                  </span>
-                  <SegmentedSwitch<string>
-                    value={interval}
-                    onChange={setInterval}
-                    ariaLabel={t('profiles.addDialog.interval')}
-                    options={[
-                      { value: '360', label: '6h' },
-                      { value: '720', label: '12h' },
-                      { value: '1440', label: '24h' },
-                      { value: '0', label: tr('手动', 'Manual') },
-                    ]}
-                  />
-                </div>
-              </>
-            ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleCreate();
+            }}
+            className="space-y-4"
+          >
+            <div className="space-y-3">
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.yaml')}</span>
-                <textarea
-                  rows={8}
-                  value={yaml}
-                  onChange={(e) => setYaml(e.target.value)}
-                  placeholder="proxies:&#10;  - ..."
-                  className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
+                <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.name')}</span>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t('profiles.addDialog.namePlaceholder')}
+                  className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
                 />
               </label>
-            )}
-          </div>
 
-          {error && (
-            <div className="rounded-md border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
-              {error}
+              {kind === 'remote' ? (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.url')}</span>
+                    <div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-sunken px-3 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-focus">
+                      <Link2 className="h-3.5 w-3.5 text-text-faint shrink-0" />
+                      <input
+                        type="url"
+                        value={url}
+                        onChange={(e) => setUrl(e.target.value)}
+                        placeholder={t('profiles.addDialog.urlPlaceholder')}
+                        className="h-full flex-1 min-w-0 bg-transparent border-0 font-mono text-xs text-text placeholder:text-text-faint outline-none focus:outline-none focus-visible:outline-none focus:ring-0"
+                      />
+                    </div>
+                  </label>
+                  <div className="space-y-1.5">
+                    <span className="block text-xs font-medium text-text-2">
+                      {tr('自动更新频率', 'Auto-update interval')}
+                    </span>
+                    <SegmentedSwitch<string>
+                      value={interval}
+                      onChange={setInterval}
+                      ariaLabel={t('profiles.addDialog.interval')}
+                      options={[
+                        { value: '360', label: '6h' },
+                        { value: '720', label: '12h' },
+                        { value: '1440', label: '24h' },
+                        { value: '0', label: tr('手动', 'Manual') },
+                      ]}
+                    />
+                  </div>
+                </>
+              ) : (
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-text-2">{t('profiles.addDialog.yaml')}</span>
+                  <textarea
+                    rows={8}
+                    value={yaml}
+                    onChange={(e) => setYaml(e.target.value)}
+                    placeholder="proxies:&#10;  - ..."
+                    className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
+                  />
+                </label>
+              )}
             </div>
-          )}
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="solid"
-              size="sm"
-              loading={pending}
-              onClick={() => void handleCreate()}
-            >
-              {t('profiles.addDialog.submit')}
-            </Button>
-          </div>
+            {error && (
+              <div role="alert" className="rounded-md border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
+                {error}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                size="sm"
+                loading={pending}
+              >
+                {t('profiles.addDialog.submit')}
+              </Button>
+            </div>
+          </form>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

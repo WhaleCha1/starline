@@ -73,8 +73,10 @@ type ConnTracker struct {
 	droppedRows    atomic.Int64
 	lastDropWarnAt atomic.Int64
 
+	pollMu            sync.Mutex // serializes tick() across Run() and concurrent PollOnce()
 	flushMu           sync.Mutex
 	mu                sync.RWMutex
+	clientEpoch       uint64 // guarded by mu; bumped whenever client changes or clears
 	active            map[string]*trackedConn
 	ring              *activityStore
 	lastFlushAt       time.Time
@@ -107,6 +109,7 @@ func (t *ConnTracker) SetClient(c *mihomo.Client) {
 	changed := t.client != c
 	t.client = c
 	if c == nil || changed {
+		t.clientEpoch++
 		t.resetLocked()
 	}
 	t.mu.Unlock()
@@ -133,10 +136,15 @@ func (t *ConnTracker) resetLocked() {
 }
 
 func (t *ConnTracker) getClient() *mihomo.Client {
-	t.mu.RLock()
-	c := t.client
-	t.mu.RUnlock()
+	c, _ := t.getClientAndEpoch()
 	return c
+}
+
+func (t *ConnTracker) getClientAndEpoch() (*mihomo.Client, uint64) {
+	t.mu.RLock()
+	c, epoch := t.client, t.clientEpoch
+	t.mu.RUnlock()
+	return c, epoch
 }
 
 // PollOnce triggers a single connection poll tick immediately (no-op when client is nil).
@@ -295,10 +303,15 @@ func (t *ConnTracker) persistClosedSessions(ctx context.Context, closed []store.
 }
 
 func (t *ConnTracker) tick(ctx context.Context) {
-	client := t.getClient()
+	t.pollMu.Lock()
+	defer t.pollMu.Unlock()
+
+	client, epoch := t.getClientAndEpoch()
 	if client == nil {
 		t.mu.Lock()
-		t.connected = false
+		if t.clientEpoch == epoch {
+			t.connected = false
+		}
 		t.mu.Unlock()
 		return
 	}
@@ -308,6 +321,10 @@ func (t *ConnTracker) tick(ctx context.Context) {
 	sampleAt := time.Now().UTC()
 	if err != nil {
 		t.mu.Lock()
+		if t.clientEpoch != epoch {
+			t.mu.Unlock()
+			return
+		}
 		wasConnected := t.connected
 		t.connected = false
 		t.lastError = redact.Text(err.Error())
@@ -320,13 +337,18 @@ func (t *ConnTracker) tick(ctx context.Context) {
 
 	if t.GetMihomoVersion() == "" {
 		if v, verr := client.Version(reqCtx); verr == nil && v.Version != "" {
-			t.mihomoVersionMu.Lock()
-			t.mihomoVersion = v.Version
-			t.mihomoVersionMu.Unlock()
+			// Keep lock ordering consistent with resetLocked(): mu -> mihomoVersionMu.
+			t.mu.RLock()
+			if t.clientEpoch == epoch {
+				t.mihomoVersionMu.Lock()
+				t.mihomoVersion = v.Version
+				t.mihomoVersionMu.Unlock()
+			}
+			t.mu.RUnlock()
 		}
 	}
 
-	closed := t.IngestSnapshotWithTotals(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt)
+	closed := t.ingestSnapshotForEpoch(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt, true, epoch, true)
 	if len(closed) > 0 {
 		t.persistClosedSessions(ctx, closed)
 		for _, cs := range closed {
@@ -344,16 +366,16 @@ func (t *ConnTracker) tick(ctx context.Context) {
 // IngestSnapshot updates tracked active connections and returns sessions that disappeared
 // since the previous snapshot. Exported for deterministic unit testing.
 func (t *ConnTracker) IngestSnapshot(conns []mihomo.Connection, now time.Time) []store.ConnSession {
-	return t.ingestSnapshot(conns, 0, 0, now, false)
+	return t.ingestSnapshotForEpoch(conns, 0, 0, now, false, 0, false)
 }
 
 // IngestSnapshotWithTotals also detects Mihomo counter resets (restarts) and clears
 // the in-memory baseline without emitting bogus drop/cliff events.
 func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time) []store.ConnSession {
-	return t.ingestSnapshot(conns, uploadTotal, downloadTotal, now, true)
+	return t.ingestSnapshotForEpoch(conns, uploadTotal, downloadTotal, now, true, 0, false)
 }
 
-func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool) []store.ConnSession {
+func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool, expectedEpoch uint64, checkEpoch bool) []store.ConnSession {
 	seen := make(map[string]struct{}, len(conns))
 
 	var warnMsg string
@@ -361,6 +383,10 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 	gapThreshold := 10 * t.interval
 
 	t.mu.Lock()
+	if checkEpoch && t.clientEpoch != expectedEpoch {
+		t.mu.Unlock()
+		return nil
+	}
 	t.connected = true
 	t.lastPollAt = now
 	t.lastError = ""
@@ -414,6 +440,12 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 		if !t.lastTotalsAt.IsZero() && gapThreshold > 0 && now.Sub(t.lastTotalsAt) > gapThreshold {
 			isGap = true
 		}
+		// Zeroed totals after non-zero traffic indicate a kernel restart with no traffic yet;
+		// clear active baseline so previously tracked connections do not emit bogus drops.
+		if len(t.active) > 0 {
+			warnMsg = "mihomo counters reset to zero detected; clearing active baseline without emitting drop events"
+		}
+		t.active = make(map[string]*trackedConn)
 		t.currentUpBps = 0
 		t.currentDownBps = 0
 		t.lastUploadTotal = 0
@@ -469,6 +501,10 @@ func (t *ConnTracker) ingestSnapshot(conns []mihomo.Connection, uploadTotal, dow
 			}
 			if len(chain) > 0 {
 				prev.chain = chain
+			}
+			// Clear dstIP if a later chain update routes through a relay group.
+			if prev.dstIP != "" && redact.ShouldRedactDstIP(prev.host, prev.chain) {
+				prev.dstIP = ""
 			}
 			if c.Rule != "" {
 				prev.rule = c.Rule

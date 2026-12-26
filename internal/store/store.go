@@ -47,6 +47,7 @@ const (
 	RetentionHealthDays   = 14
 	RetentionLogsDays     = 7
 	RetentionAuditDays    = 90
+	RetentionSwitchesDays = 90
 )
 
 // ClassifyCliffBucket returns the raw duration-window cliff label for a connection duration.
@@ -290,7 +291,21 @@ func readPoolSize() int {
 	return n
 }
 
-func buildReadOnlyDSN(path string) string {
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Store) withReadTx(ctx context.Context, fn func(q sqlQuerier) error) error {
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(tx)
+}
+
+func buildFileURI(path string) string {
 	slash := filepath.ToSlash(path)
 	if abs, err := filepath.Abs(path); err == nil {
 		slash = filepath.ToSlash(abs)
@@ -299,7 +314,19 @@ func buildReadOnlyDSN(path string) string {
 	if len(slash) >= 2 && slash[1] == ':' {
 		u.Path = "/" + slash
 	}
-	return u.String() + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
+	return u.String()
+}
+
+func buildReadOnlyDSN(path string) string {
+	return buildFileURI(path) + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
+}
+
+func buildWriterDSN(path string, enableWAL bool) string {
+	base := buildFileURI(path)
+	if enableWAL {
+		return base + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+	}
+	return base + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
 }
 
 func Open(path string) (*Store, error) {
@@ -320,9 +347,9 @@ func Open(path string) (*Store, error) {
 		if info, statErr := os.Stat(path); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
 			isBrandNew = true
 			// Set auto_vacuum before journal_mode(WAL) writes the database header.
-			dsn = path + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+			dsn = buildWriterDSN(path, false)
 		} else {
-			dsn = path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+			dsn = buildWriterDSN(path, true)
 		}
 	}
 

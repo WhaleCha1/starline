@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ const (
 	maxMihomoResponseBytes = 32 << 20 // 32 MiB
 	maxDrainBytes          = 4096
 	maxDelayTimeoutMs      = 30000
+	defaultStreamOpTimeout = 60 * time.Second
 )
 
 // Client talks directly to the local Mihomo external controller API.
@@ -219,6 +221,46 @@ func (c *Client) setAuth(req *http.Request) {
 	}
 }
 
+// APIError represents an error communicating with the Mihomo controller API.
+// Message is always redacted; Unwrap exposes only safe context sentinels so
+// errors.Is works without leaking unredacted underlying error text.
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int // 0 for transport, stream, or decode failures
+	Message    string
+	cause      error
+}
+
+func (e *APIError) Error() string {
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("mihomo %s %s returned %d: %s", e.Method, e.Path, e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("mihomo %s %s failed: %s", e.Method, e.Path, e.Message)
+}
+
+func (e *APIError) Unwrap() error {
+	return e.cause
+}
+
+func safeContextCause(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func withFallbackDeadline(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 func (c *Client) doRequest(ctx context.Context, client *http.Client, method, path string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
@@ -238,13 +280,27 @@ func (c *Client) doRequest(ctx context.Context, client *http.Client, method, pat
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("mihomo %s %s failed: %s", method, redact.Text(path), redact.Text(err.Error()))
+		cause := safeContextCause(err)
+		if cause == nil {
+			cause = safeContextCause(ctx.Err())
+		}
+		return &APIError{
+			Method:  method,
+			Path:    redact.Text(path),
+			Message: redact.Text(err.Error()),
+			cause:   cause,
+		}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("mihomo %s %s returned %d: %s", method, redact.Text(path), resp.StatusCode, redact.SanitizeLogLine(string(raw)))
+		return &APIError{
+			Method:     method,
+			Path:       redact.Text(path),
+			StatusCode: resp.StatusCode,
+			Message:    redact.SanitizeLogLine(string(raw)),
+		}
 	}
 	if out == nil || resp.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
@@ -354,7 +410,9 @@ func (c *Client) FlushDNSCache(ctx context.Context) error {
 // UpdateRuleProvider triggers a remote refresh of a single rule-provider via PUT /providers/rules/{name}.
 func (c *Client) UpdateRuleProvider(ctx context.Context, name string) error {
 	path := "/providers/rules/" + url.PathEscape(name)
-	return c.doRequest(ctx, c.stream, http.MethodPut, path, nil, nil)
+	callCtx, cancel := withFallbackDeadline(ctx, defaultStreamOpTimeout)
+	defer cancel()
+	return c.doRequest(callCtx, c.stream, http.MethodPut, path, nil, nil)
 }
 
 // GetProxyProviders retrieves proxy-provider metadata from GET /providers/proxies.
@@ -372,12 +430,16 @@ func (c *Client) GetProxyProviders(ctx context.Context) (map[string]ProxyProvide
 // UpdateProxyProvider triggers a remote refresh of a single proxy-provider via PUT /providers/proxies/{name}.
 func (c *Client) UpdateProxyProvider(ctx context.Context, name string) error {
 	path := "/providers/proxies/" + url.PathEscape(name)
-	return c.doRequest(ctx, c.stream, http.MethodPut, path, nil, nil)
+	callCtx, cancel := withFallbackDeadline(ctx, defaultStreamOpTimeout)
+	defer cancel()
+	return c.doRequest(callCtx, c.stream, http.MethodPut, path, nil, nil)
 }
 
 // UpgradeGeo asks Mihomo to refresh its GeoIP/GeoSite databases via POST /upgrade/geo.
 func (c *Client) UpgradeGeo(ctx context.Context) error {
-	return c.doRequest(ctx, c.stream, http.MethodPost, "/upgrade/geo", nil, nil)
+	callCtx, cancel := withFallbackDeadline(ctx, defaultStreamOpTimeout)
+	defer cancel()
+	return c.doRequest(callCtx, c.stream, http.MethodPost, "/upgrade/geo", nil, nil)
 }
 
 // Restart asks Mihomo to perform a self-restart via POST /restart.
@@ -487,12 +549,8 @@ func (c *Client) ReloadConfig(ctx context.Context, path string) error {
 	if clean == "" {
 		return fmt.Errorf("mihomo reload config path cannot be empty")
 	}
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-	}
+	callCtx, cancel := withFallbackDeadline(ctx, 15*time.Second)
+	defer cancel()
 	return c.doRequest(callCtx, c.stream, http.MethodPut, "/configs?force=true", map[string]string{"path": clean}, nil)
 }
 
@@ -535,13 +593,27 @@ func (c *Client) StreamLogs(ctx context.Context, level string, onLine func(LogLi
 	c.setAuth(req)
 	resp, err := c.stream.Do(req)
 	if err != nil {
-		return fmt.Errorf("mihomo GET /logs failed: %s", redact.Text(err.Error()))
+		cause := safeContextCause(err)
+		if cause == nil {
+			cause = safeContextCause(ctx.Err())
+		}
+		return &APIError{
+			Method:  http.MethodGet,
+			Path:    "/logs",
+			Message: redact.Text(err.Error()),
+			cause:   cause,
+		}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("mihomo GET /logs returned %d: %s", resp.StatusCode, redact.SanitizeLogLine(string(raw)))
+		return &APIError{
+			Method:     http.MethodGet,
+			Path:       "/logs",
+			StatusCode: resp.StatusCode,
+			Message:    redact.SanitizeLogLine(string(raw)),
+		}
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -560,7 +632,12 @@ func (c *Client) StreamLogs(ctx context.Context, level string, onLine func(LogLi
 		}
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		return fmt.Errorf("mihomo /logs stream error: %s", redact.Text(err.Error()))
+		return &APIError{
+			Method:  http.MethodGet,
+			Path:    "/logs",
+			Message: redact.Text(err.Error()),
+			cause:   safeContextCause(err),
+		}
 	}
 	return ctx.Err()
 }

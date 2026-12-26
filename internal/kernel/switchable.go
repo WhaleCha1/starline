@@ -42,6 +42,7 @@ var (
 	_ tunReader            = (*ServiceMihomoAdapter)(nil)
 	_ tunReader            = (*SwitchableManager)(nil)
 	_ portPolicyController = (*ManagedMihomoAdapter)(nil)
+	_ portPolicyController = (*ServiceMihomoAdapter)(nil)
 	_ portPolicyController = (*SwitchableManager)(nil)
 	_ kernelUpgrader       = (*ServiceMihomoAdapter)(nil)
 	_ kernelUpgrader       = (*SwitchableManager)(nil)
@@ -56,8 +57,11 @@ var ErrNoKernelManager = errors.New("kernel manager is not configured")
 // callers can hot-swap between ManagedMihomoAdapter and ServiceMihomoAdapter
 // at runtime without restarting the daemon. The lock is never held across I/O.
 type SwitchableManager struct {
-	mu  sync.RWMutex
-	cur Manager
+	mu            sync.RWMutex
+	cur           Manager
+	hasPortPolicy bool
+	portStrategy  string
+	preferredPort int
 }
 
 // NewSwitchableManager wraps initial (may be nil) in a hot-swappable Manager.
@@ -80,7 +84,15 @@ func (s *SwitchableManager) Swap(next Manager) (prev Manager) {
 	s.mu.Lock()
 	prev = s.cur
 	s.cur = next
+	hasPolicy := s.hasPortPolicy
+	strategy := s.portStrategy
+	preferred := s.preferredPort
 	s.mu.Unlock()
+	if hasPolicy && next != nil {
+		if c, ok := next.(portPolicyController); ok {
+			c.SetPortPolicy(strategy, preferred)
+		}
+	}
 	return prev
 }
 
@@ -235,20 +247,41 @@ func (s *SwitchableManager) ServiceVersion() string {
 	return ""
 }
 
-// SetPortPolicy forwards to the current Manager if it supports port policies.
+// SetPortPolicy retains the port policy on SwitchableManager and forwards it to the current Manager if supported.
 func (s *SwitchableManager) SetPortPolicy(strategy string, preferredPort int) {
-	cur := s.Current()
-	if c, ok := cur.(interface{ SetPortPolicy(string, int) }); ok {
-		c.SetPortPolicy(strategy, preferredPort)
+	normStrategy := NormalizePortStrategy(strategy)
+	s.mu.Lock()
+	s.hasPortPolicy = true
+	s.portStrategy = normStrategy
+	if preferredPort > 0 && preferredPort <= 65535 {
+		s.preferredPort = preferredPort
+	}
+	pref := s.preferredPort
+	cur := s.cur
+	s.mu.Unlock()
+	if c, ok := cur.(portPolicyController); ok {
+		c.SetPortPolicy(normStrategy, pref)
 	}
 }
 
 // PortPolicy forwards to the current Manager if it supports port policies.
-// Otherwise it falls back to (PortStrategyAutoFallback, MixedPort, false).
+// Otherwise it falls back to the retained policy, or (PortStrategyAutoFallback, MixedPort, false).
 func (s *SwitchableManager) PortPolicy() (strategy string, preferredPort int, autoShifted bool) {
-	cur := s.Current()
-	if c, ok := cur.(interface{ PortPolicy() (string, int, bool) }); ok {
+	s.mu.RLock()
+	cur := s.cur
+	hasPolicy := s.hasPortPolicy
+	retainedStrategy := s.portStrategy
+	retainedPref := s.preferredPort
+	s.mu.RUnlock()
+	if c, ok := cur.(portPolicyController); ok {
 		return c.PortPolicy()
+	}
+	if hasPolicy {
+		port := retainedPref
+		if port <= 0 && cur != nil {
+			port = cur.MixedPort()
+		}
+		return retainedStrategy, port, cur != nil && port > 0 && cur.MixedPort() != port
 	}
 	if cur == nil {
 		return PortStrategyAutoFallback, 0, false

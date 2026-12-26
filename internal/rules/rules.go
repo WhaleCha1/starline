@@ -12,11 +12,10 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
-
 	"starline/internal/config"
 	"starline/internal/mihomo"
 	"starline/internal/redact"
+	"starline/internal/yamlguard"
 )
 
 // ErrPathTraversal is returned when a rule-provider path attempts to escape baseDir.
@@ -112,8 +111,25 @@ func NewMatcher(baseDir string) *Matcher {
 	}
 }
 
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isPathWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 // ResolveSafeProviderPath resolves an exact relative rule-provider path under baseDir.
-// It strictly forbids absolute paths, `..` traversal segments, and symlink escapes.
+// It strictly forbids absolute paths, Windows drive-letter/UNC paths, `..` traversal
+// segments, and symlink escapes (including escaping symlinked ancestor directories).
 func ResolveSafeProviderPath(baseDir, rawPath string) (string, error) {
 	baseDir = strings.TrimSpace(baseDir)
 	rawPath = strings.TrimSpace(rawPath)
@@ -123,8 +139,8 @@ func ResolveSafeProviderPath(baseDir, rawPath string) (string, error) {
 	if strings.ContainsRune(rawPath, 0) {
 		return "", ErrPathTraversal
 	}
-	// Reject explicit absolute paths and Windows drive-letter paths.
-	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "\\") || filepath.VolumeName(rawPath) != "" {
+	// Reject explicit absolute paths, UNC paths, and Windows drive-letter paths on every OS.
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "\\") || filepath.VolumeName(rawPath) != "" || hasWindowsDrivePrefix(rawPath) {
 		return "", fmt.Errorf("%w: absolute path not allowed", ErrPathTraversal)
 	}
 	// Reject any `..` segment before normalization (handles both slash styles).
@@ -144,19 +160,32 @@ func ResolveSafeProviderPath(baseDir, rawPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if !isPathWithin(absBase, absTarget) {
 		return "", fmt.Errorf("%w: resolved path escapes base directory", ErrPathTraversal)
 	}
 
-	// Verify symlink destination does not escape baseDir when both exist.
+	// Verify symlink destination does not escape baseDir (walking ancestors when leaf does not exist yet).
 	if evalBase, errB := filepath.EvalSymlinks(absBase); errB == nil {
 		if evalTarget, errT := filepath.EvalSymlinks(absTarget); errT == nil {
-			relEval, errR := filepath.Rel(evalBase, evalTarget)
-			if errR != nil || relEval == ".." || strings.HasPrefix(relEval, ".."+string(os.PathSeparator)) {
+			if !isPathWithin(evalBase, evalTarget) {
 				return "", fmt.Errorf("%w: symlink escapes base directory", ErrPathTraversal)
 			}
 			return evalTarget, nil
+		}
+		// Walk up until reaching an existing ancestor directory (or absBase).
+		cur := absTarget
+		for cur != absBase {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+			if evalAnc, errA := filepath.EvalSymlinks(cur); errA == nil {
+				if !isPathWithin(evalBase, evalAnc) {
+					return "", fmt.Errorf("%w: symlink ancestor escapes base directory", ErrPathTraversal)
+				}
+				break
+			}
 		}
 	}
 	return absTarget, nil
@@ -213,7 +242,7 @@ func isMRSData(fullPath string, data []byte) bool {
 }
 
 func loadRuleSetFile(fullPath, behavior string) (*ruleSetData, error) {
-	data, err := os.ReadFile(fullPath)
+	data, err := yamlguard.ReadFileLimited(fullPath, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +258,8 @@ func loadRuleSetFile(fullPath, behavior string) (*ruleSetData, error) {
 	var doc struct {
 		Payload []string `yaml:"payload"`
 	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+	if err := yamlguard.UnmarshalSafe(data, &doc, yamlguard.Options{}); err != nil {
+		if !errors.Is(err, yamlguard.ErrRejected) && (bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)) {
 			return &ruleSetData{
 				behavior:          beh,
 				format:            "binary",
@@ -599,18 +628,31 @@ func parseRuleLine(raw string) parsedRule {
 		return parsedRule{}
 	}
 	upperPrefix := strings.ToUpper(s)
-	// Handle compound logical rules like AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+	// Handle compound logical rules like AND,((NETWORK,UDP),(DST-PORT,443)),REJECT[,no-resolve]
 	for _, op := range []string{"AND,", "OR,", "NOT,"} {
 		if strings.HasPrefix(upperPrefix, op) {
-			idx := strings.LastIndex(s, ",")
-			if idx > len(op)-1 {
-				return parsedRule{
-					ruleType: strings.TrimSuffix(op, ","),
-					payload:  strings.TrimSpace(s[len(op):idx]),
-					proxy:    strings.TrimSpace(s[idx+1:]),
-				}
+			expr, rest, ok := splitCompoundRule(s[len(op):])
+			if !ok {
+				return parsedRule{ruleType: strings.TrimSuffix(op, ","), payload: strings.TrimSpace(s[len(op):])}
 			}
-			return parsedRule{ruleType: strings.TrimSuffix(op, ","), payload: s[len(op):]}
+			restParts := splitTrimClean(rest)
+			for len(restParts) > 0 {
+				last := strings.ToLower(restParts[len(restParts)-1])
+				if restParts[len(restParts)-1] == "" || last == "no-resolve" || last == "src" {
+					restParts = restParts[:len(restParts)-1]
+					continue
+				}
+				break
+			}
+			proxy := ""
+			if len(restParts) > 0 {
+				proxy = restParts[len(restParts)-1]
+			}
+			return parsedRule{
+				ruleType: strings.TrimSuffix(op, ","),
+				payload:  expr,
+				proxy:    proxy,
+			}
 		}
 	}
 

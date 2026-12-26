@@ -48,6 +48,10 @@ type tunStatusReader interface {
 }
 
 func (s *Server) setServiceAvailable(available bool) {
+	if s.setServiceAvailableFn != nil {
+		s.setServiceAvailableFn(available)
+		return
+	}
 	s.serviceAvailMu.Lock()
 	s.serviceAvailSet = true
 	s.serviceAvailable = available
@@ -55,6 +59,9 @@ func (s *Server) setServiceAvailable(available bool) {
 }
 
 func (s *Server) isServiceAvailable() bool {
+	if s.serviceAvailableFn != nil {
+		return s.serviceAvailableFn()
+	}
 	s.serviceAvailMu.RLock()
 	set := s.serviceAvailSet
 	val := s.serviceAvailable

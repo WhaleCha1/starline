@@ -3,10 +3,9 @@ package config
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"starline/internal/yamlguard"
 )
 
 // ProxyGroupMeta holds strictly non-sensitive policy group metadata loaded from YAML.
@@ -76,12 +75,12 @@ type rawPolicyMeta struct {
 // LoadPolicyMeta parses only non-sensitive whitelist metadata from a Mihomo YAML config.
 // UUIDs, passwords, server addresses, and subscription URLs are never decoded or retained.
 func LoadPolicyMeta(path string) (PolicyMeta, error) {
-	data, err := os.ReadFile(path)
+	data, err := yamlguard.ReadFileLimited(path, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return PolicyMeta{}, fmt.Errorf("read policy meta %s: %w", path, err)
 	}
 	var raw rawPolicyMeta
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &raw, yamlguard.Options{}); err != nil {
 		return PolicyMeta{}, fmt.Errorf("parse policy meta %s: %w", path, err)
 	}
 
@@ -134,14 +133,14 @@ func LoadPolicyMeta(path string) (PolicyMeta, error) {
 
 // LoadRepoRules reads only the `rules:` string list from a Mihomo YAML config.
 func LoadRepoRules(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := yamlguard.ReadFileLimited(path, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read repo rules %s: %w", path, err)
 	}
 	var doc struct {
 		Rules []string `yaml:"rules"`
 	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &doc, yamlguard.Options{}); err != nil {
 		return nil, fmt.Errorf("parse repo rules %s: %w", path, err)
 	}
 	if doc.Rules == nil {
@@ -180,7 +179,7 @@ func ExtractBlacklist(configPath, clashVergePath string) []string {
 	}
 
 	if configPath != "" {
-		if data, err := os.ReadFile(configPath); err == nil {
+		if data, err := yamlguard.ReadFileLimited(configPath, yamlguard.DefaultMaxBytes); err == nil {
 			var doc struct {
 				Proxies []struct {
 					Server string `yaml:"server"`
@@ -189,7 +188,7 @@ func ExtractBlacklist(configPath, clashVergePath string) []string {
 					URL string `yaml:"url"`
 				} `yaml:"proxy-providers"`
 			}
-			if yaml.Unmarshal(data, &doc) == nil {
+			if yamlguard.UnmarshalSafe(data, &doc, yamlguard.Options{}) == nil {
 				for _, p := range doc.Proxies {
 					add(p.Server)
 				}

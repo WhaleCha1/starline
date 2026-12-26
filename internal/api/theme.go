@@ -43,6 +43,8 @@ var (
 	reSafeAssetName     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	reCSSHexEscape      = regexp.MustCompile(`\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?`)
 	reCSSImportStmt     = regexp.MustCompile(`(?is)@import\b[^;]*`)
+	reCSSURLFunc        = regexp.MustCompile(`(?is)url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\)`)
+	reCSSImageSet       = regexp.MustCompile(`(?is)(?:-webkit-)?image-set\s*\(([^)]*)\)`)
 	reCSSExternalTarget = regexp.MustCompile(`(?i)(?:https?:|//|javascript:|vbscript:|data:|file:|ftp:)`)
 	reCSSDangerPatterns = []struct {
 		re     *regexp.Regexp
@@ -180,6 +182,20 @@ func unescapeCSSForScan(src string) string {
 	return b.String()
 }
 
+func isAllowedCSSURL(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return true
+	}
+	if strings.HasPrefix(t, "#") {
+		return !strings.ContainsAny(t, "\r\n\x00")
+	}
+	if strings.HasPrefix(t, "/api/theme/assets/") {
+		return !strings.Contains(t, "..") && !strings.Contains(t, `\`) && !hasControlChar(t) && !reCSSExternalTarget.MatchString(t)
+	}
+	return false
+}
+
 func validateCustomCSS(css string) error {
 	if len(css) > maxCustomCSSBytes {
 		return errors.New("custom CSS exceeds 256 KiB limit")
@@ -209,12 +225,29 @@ func validateCustomCSS(css string) error {
 		}
 	}
 
-	// Check @import rules only on comment-stripped & unescaped views to block obfuscated
-	// external imports while avoiding false positives from plain text inside CSS comments.
+	// Check @import, url(), and image-set() on comment-stripped & unescaped views to block
+	// obfuscated external resource loads/exfiltration while allowing harmless text in comments.
 	for _, v := range views[1:] {
 		for _, stmt := range reCSSImportStmt.FindAllString(v, -1) {
 			if reCSSExternalTarget.MatchString(stmt) {
 				return errors.New("external @import URL is not allowed in custom CSS")
+			}
+		}
+		for _, m := range reCSSURLFunc.FindAllStringSubmatch(v, -1) {
+			target := m[1]
+			if target == "" {
+				target = m[2]
+			}
+			if target == "" {
+				target = m[3]
+			}
+			if !isAllowedCSSURL(target) {
+				return errors.New("external or non-asset url() is not allowed in custom CSS; only /api/theme/assets/... and #fragments are permitted")
+			}
+		}
+		for _, m := range reCSSImageSet.FindAllStringSubmatch(v, -1) {
+			if reCSSExternalTarget.MatchString(m[1]) {
+				return errors.New("external image-set() URL is not allowed in custom CSS")
 			}
 		}
 	}
@@ -418,7 +451,41 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+func checkNoSymlinkPath(p string) error {
+	info, err := os.Lstat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("symlink forbidden at %q", filepath.Base(p))
+	}
+	return nil
+}
+
+func (s *Server) checkThemeDirNoSymlink() error {
+	themes := s.themesDir()
+	if themes == "" {
+		return errors.New("data directory not configured")
+	}
+	if err := checkNoSymlinkPath(themes); err != nil {
+		return errors.New("themes directory must not be a symlink")
+	}
+	if err := checkNoSymlinkPath(s.themeAssetsDir()); err != nil {
+		return errors.New("theme assets directory must not be a symlink")
+	}
+	return nil
+}
+
 func resolveSafeChildPath(dir, name string) (string, error) {
+	if err := checkNoSymlinkPath(filepath.Dir(dir)); err != nil {
+		return "", errors.New("themes directory must not be a symlink")
+	}
+	if err := checkNoSymlinkPath(dir); err != nil {
+		return "", errors.New("theme assets directory must not be a symlink")
+	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
@@ -429,6 +496,17 @@ func resolveSafeChildPath(dir, name string) (string, error) {
 	}
 	if filepath.Dir(absTarget) != absDir {
 		return "", errors.New("path escapes theme assets directory")
+	}
+	if evalDir, err := filepath.EvalSymlinks(absDir); err == nil {
+		if evalTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+			if filepath.Dir(evalTarget) != evalDir {
+				return "", errors.New("path escapes theme assets directory")
+			}
+		} else if !os.IsNotExist(err) {
+			return "", errors.New("failed to resolve theme asset path")
+		}
+	} else if !os.IsNotExist(err) {
+		return "", errors.New("failed to resolve theme assets directory")
 	}
 	return absTarget, nil
 }
@@ -505,6 +583,10 @@ func (s *Server) handleGetCustomCSS(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if err := checkNoSymlinkPath(s.themesDir()); err != nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	info, err := os.Lstat(cssPath)
 	if err != nil || !info.Mode().IsRegular() {
 		w.WriteHeader(http.StatusOK)
@@ -517,8 +599,19 @@ func (s *Server) handleGetCustomCSS(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	data, err := os.ReadFile(cssPath)
+	f, err := os.Open(cssPath)
 	if err != nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !os.SameFile(info, fInfo) || !fInfo.Mode().IsRegular() || fInfo.Size() > maxCustomCSSBytes {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxCustomCSSBytes+1))
+	if err != nil || len(data) > maxCustomCSSBytes {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -539,6 +632,10 @@ func (s *Server) handlePutCustomCSS(w http.ResponseWriter, r *http.Request) {
 	cssPath := s.customCSSPath()
 	if cssPath == "" {
 		writeError(w, http.StatusServiceUnavailable, "data directory not configured")
+		return
+	}
+	if err := checkNoSymlinkPath(s.themesDir()); err != nil {
+		writeError(w, http.StatusBadRequest, "themes directory must not be a symlink")
 		return
 	}
 
@@ -602,6 +699,10 @@ func (s *Server) handleDeleteCustomCSS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "data directory not configured")
 		return
 	}
+	if err := checkNoSymlinkPath(s.themesDir()); err != nil {
+		writeError(w, http.StatusBadRequest, "themes directory must not be a symlink")
+		return
+	}
 	if err := os.Remove(cssPath); err != nil && !os.IsNotExist(err) {
 		s.writeAudit(r.Context(), r, "theme.css.delete", "custom.css", nil, nil, "err", started, err.Error())
 		writeError(w, http.StatusInternalServerError, "failed to delete custom.css: "+err.Error())
@@ -646,9 +747,32 @@ func (s *Server) handleGetThemeAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid theme asset")
 		return
 	}
-	data, err := os.ReadFile(target)
+	if info.Size() > maxThemeAssetBytes {
+		writeError(w, http.StatusBadRequest, "theme asset exceeds 4 MiB limit")
+		return
+	}
+	f, err := os.Open(target)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !os.SameFile(info, fInfo) || !fInfo.Mode().IsRegular() {
+		writeError(w, http.StatusBadRequest, "invalid theme asset")
+		return
+	}
+	if fInfo.Size() > maxThemeAssetBytes {
+		writeError(w, http.StatusBadRequest, "theme asset exceeds 4 MiB limit")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxThemeAssetBytes+1))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if int64(len(data)) > maxThemeAssetBytes {
+		writeError(w, http.StatusBadRequest, "theme asset exceeds 4 MiB limit")
 		return
 	}
 	if ext == ".svg" {

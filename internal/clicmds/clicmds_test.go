@@ -179,12 +179,12 @@ func TestRouteDropsAndProbeFollowFlag(t *testing.T) {
 		t.Fatalf("unexpected full delay: %s", fullOut.String())
 	}
 
-	// probe --follow exists only in full mode.
+	// probe --follow is exposed in both full and compact modes.
 	if f := NewProbeCmd(fullEnv).Flags().Lookup("follow"); f == nil {
 		t.Fatal("expected --follow flag in full mode")
 	}
-	if f := NewProbeCmd(cmpEnv).Flags().Lookup("follow"); f != nil {
-		t.Fatal("did not expect --follow flag in compact mode")
+	if f := NewProbeCmd(cmpEnv).Flags().Lookup("follow"); f == nil {
+		t.Fatal("expected --follow flag in compact mode")
 	}
 
 	// Verify cobra root can register all 12 commands cleanly.
@@ -197,5 +197,97 @@ func TestRouteDropsAndProbeFollowFlag(t *testing.T) {
 	)
 	if len(root.Commands()) != 12 {
 		t.Fatalf("registered %d commands, want 12", len(root.Commands()))
+	}
+}
+
+func TestSwitchFailClosedAndCompactValidation(t *testing.T) {
+	putCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/proxies" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"proxies unavailable"}`))
+			return
+		}
+		if r.Method == http.MethodPut {
+			putCalled = true
+			_, _ = w.Write([]byte(`{"group":"Auto","previous":"A","now":"B"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	cmpEnv, _, _, yes, _ := newTestEnv(srv.URL, true, &out)
+
+	sw := NewSwitchCmd(cmpEnv)
+	sw.SetArgs([]string{"Auto", "B"})
+	if err := sw.Execute(); err == nil || putCalled {
+		t.Fatalf("expected switch to fail closed on /api/proxies error (err=%v, putCalled=%v)", err, putCalled)
+	}
+
+	// With --yes, explicit operator override proceeds even if lookup failed.
+	*yes = true
+	sw2 := NewSwitchCmd(cmpEnv)
+	sw2.SetArgs([]string{"Auto", "B"})
+	if err := sw2.Execute(); err != nil || !putCalled {
+		t.Fatalf("expected switch --yes to proceed (err=%v, putCalled=%v)", err, putCalled)
+	}
+	*yes = false
+
+	// Compact mode enforces delay --timeout-ms, kill conn_id/scope, and probe --host validation.
+	for _, tc := range []struct {
+		name string
+		cmd  func() *cobra.Command
+		args []string
+	}{
+		{"delay timeout zero", func() *cobra.Command { return NewDelayCmd(cmpEnv) }, []string{"--node", "--timeout-ms", "0", "N1"}},
+		{"kill blank id", func() *cobra.Command { return NewKillCmd(cmpEnv) }, []string{"   "}},
+		{"kill invalid scope", func() *cobra.Command { return NewKillCmd(cmpEnv) }, []string{"--scope", "bogus"}},
+		{"probe empty host", func() *cobra.Command { return NewProbeCmd(cmpEnv) }, []string{"--host", "   "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.cmd()
+			c.SetArgs(tc.args)
+			err := c.Execute()
+			ce, ok := err.(*apiclient.CLIError)
+			if !ok || ce.Code != apiclient.ExitBadArgs {
+				t.Fatalf("got err=%v, want ExitBadArgs", err)
+			}
+		})
+	}
+}
+
+func TestLogsFollowSurfacesDroppedAndCompactsJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: dropped\ndata: {\"reason\":\"replay_gap\",\"since_id\":1,\"last_id\":10}\n\n"))
+		_, _ = w.Write([]byte("id: 10\ndata: {\"id\":10,\ndata: \"level\":\"info\",\"message\":\"ok\"}\n\n"))
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	env, jsonOut, _, _, _ := newTestEnv(srv.URL, true, &out)
+	env.Err = &errBuf
+	*jsonOut = true
+
+	cmd := NewLogsCmd(env)
+	cmd.SetArgs([]string{"--follow"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("logs -f --json: %v", err)
+	}
+	if errBuf.Len() != 0 {
+		t.Errorf("expected empty stderr in --json mode, got %q", errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d NDJSON lines, want 2: %q", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"type":"dropped"`) || !strings.Contains(lines[0], `"replay_gap"`) {
+		t.Errorf("line 0 missing dropped payload: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], `"message":"ok"`) || strings.Contains(lines[1], "\n") {
+		t.Errorf("line 1 not compact JSON: %q", lines[1])
 	}
 }

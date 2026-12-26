@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	MaxSystemLogRows                = 50000
-	retentionDeleteBatchSize        = 2000
-	retentionIncrementalVacuumPages = 200
+	MaxSystemLogRows                 = 50000
+	retentionDeleteBatchSize         = 2000
+	retentionIncrementalVacuumPages  = 2048
+	retentionIncrementalVacuumSteps  = 16
+	retentionBatchYield              = 5 * time.Millisecond
 )
 
 // ControlAuditRecord logs every mutating control action (including dry_run).
@@ -75,6 +77,7 @@ type RetentionReport struct {
 	ActivityBuckets int64
 	AgyEvents       int64
 	ProxyHealth     int64
+	ProxySwitches   int64
 	SystemLogs      int64
 	ControlAudit    int64
 	IdleProbes      int64
@@ -464,6 +467,20 @@ ORDER BY bucket_ts ASC`, groupName, FormatTime(start), FormatTime(end))
 	return out, rows.Err()
 }
 
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (s *Store) deleteBatched(ctx context.Context, table, whereClause string, args ...any) (int64, error) {
 	query := fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT ?)`, table, table, whereClause)
 	batchArgs := make([]any, 0, len(args)+1)
@@ -483,6 +500,10 @@ func (s *Store) deleteBatched(ctx context.Context, table, whereClause string, ar
 		if n == 0 || n < int64(retentionDeleteBatchSize) {
 			break
 		}
+		// Briefly yield the sole writer connection so live telemetry inserts are not starved.
+		if err := sleepWithContext(ctx, retentionBatchYield); err != nil {
+			return total, err
+		}
 	}
 	return total, nil
 }
@@ -490,7 +511,7 @@ func (s *Store) deleteBatched(ctx context.Context, table, whereClause string, ar
 // CleanupRetention enforces retention windows per PHASE1_DESIGN §7 using bounded
 // batched deletes to avoid long write locks:
 // conn_sessions/activity_buckets/agy_events: 30d; proxy_health: 14d;
-// system_logs: 7d and 50k rows max; control_audit/idle_probes: 90d.
+// system_logs: 7d and 50k rows max; proxy_switches/control_audit/idle_probes: 90d.
 func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionReport, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -501,6 +522,7 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 	d14 := FormatTime(now.AddDate(0, 0, -RetentionHealthDays))
 	d7 := FormatTime(now.AddDate(0, 0, -RetentionLogsDays))
 	d90 := FormatTime(now.AddDate(0, 0, -RetentionAuditDays))
+	dSwitch := FormatTime(now.AddDate(0, 0, -RetentionSwitchesDays))
 
 	var err error
 	if rep.ConnSessions, err = s.deleteBatched(ctx, "conn_sessions", "close_ts < ?", d30); err != nil {
@@ -513,6 +535,9 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 		return rep, err
 	}
 	if rep.ProxyHealth, err = s.deleteBatched(ctx, "proxy_health", "ts < ?", d14); err != nil {
+		return rep, err
+	}
+	if rep.ProxySwitches, err = s.deleteBatched(ctx, "proxy_switches", "ts < ?", dSwitch); err != nil {
 		return rep, err
 	}
 	nAge, err := s.deleteBatched(ctx, "system_logs", "ts < ?", d7)
@@ -541,7 +566,7 @@ func (s *Store) CleanupRetention(ctx context.Context, now time.Time) (RetentionR
 		return rep, err
 	}
 	totalDeleted := rep.ConnSessions + rep.ActivityBuckets + rep.AgyEvents +
-		rep.ProxyHealth + rep.SystemLogs + rep.ControlAudit + rep.IdleProbes
+		rep.ProxyHealth + rep.ProxySwitches + rep.SystemLogs + rep.ControlAudit + rep.IdleProbes
 	if totalDeleted > 0 {
 		s.incrementalVacuumBestEffort(ctx, retentionIncrementalVacuumPages)
 	}
@@ -552,14 +577,36 @@ func (s *Store) incrementalVacuumBestEffort(ctx context.Context, maxPages int) {
 	if maxPages <= 0 || ctx.Err() != nil {
 		return
 	}
-	// Drain result rows because SQLite/modernc steps OP_IncrVacuum once per row;
-	// ExecContext would stop after reclaiming only a single page.
-	// Older DBs without auto_vacuum=INCREMENTAL return no rows or an ignored error.
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
-	if err != nil {
+	var autoVac int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVac); err != nil || autoVac != 2 {
+		// Older DBs without auto_vacuum=INCREMENTAL (2) cannot reclaim pages incrementally.
 		return
 	}
-	for rows.Next() {
+	// Drain result rows because SQLite/modernc steps OP_IncrVacuum once per row;
+	// ExecContext would stop after reclaiming only a single page.
+	for step := 0; step < retentionIncrementalVacuumSteps; step++ {
+		if ctx.Err() != nil {
+			return
+		}
+		var freelist int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelist); err != nil || freelist <= 0 {
+			return
+		}
+		rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
+		if err != nil {
+			return
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+		var after int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&after); err != nil || after <= 0 || after >= freelist {
+			return
+		}
+		if step+1 < retentionIncrementalVacuumSteps {
+			if err := sleepWithContext(ctx, retentionBatchYield); err != nil {
+				return
+			}
+		}
 	}
-	_ = rows.Close()
 }

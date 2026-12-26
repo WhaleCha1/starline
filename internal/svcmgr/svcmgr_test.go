@@ -42,13 +42,14 @@ func TestLocateBinariesOrder(t *testing.T) {
 		}
 	}
 
-	// Put mihomo in <dataDir>/core (highest priority) and also <pf>/Starline.
+	// Immutable install dirs must take precedence over user-writable <dataDir>/core.
 	dataMihomo := filepath.Join(dDataCore, "mihomo.exe")
+	dataSvc := filepath.Join(dDataCore, "starline-svc.exe")
 	exeCoreSvc := filepath.Join(dExeCore, "starline-svc.exe")
 	exeRootSvc := filepath.Join(exeDir, "starline-svc.exe")
 	pfMihomo := filepath.Join(dPfStar, "mihomo.exe")
 
-	for _, f := range []string{dataMihomo, exeCoreSvc, exeRootSvc, pfMihomo} {
+	for _, f := range []string{dataMihomo, dataSvc, exeCoreSvc, exeRootSvc, pfMihomo} {
 		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
 			t.Fatalf("write %q: %v", f, err)
 		}
@@ -59,8 +60,17 @@ func TestLocateBinariesOrder(t *testing.T) {
 	if gotSvc != exeCoreSvc {
 		t.Fatalf("expected exe/core starline-svc.exe %q, got %q", exeCoreSvc, gotSvc)
 	}
-	if gotKernel != dataMihomo {
-		t.Fatalf("expected data/core mihomo.exe %q, got %q", dataMihomo, gotKernel)
+	if gotKernel != pfMihomo {
+		t.Fatalf("expected ProgramFiles mihomo.exe %q, got %q", pfMihomo, gotKernel)
+	}
+
+	// When install dirs lack mihomo.exe, <dataDir>/core still works as fallback.
+	if err := os.Remove(pfMihomo); err != nil {
+		t.Fatal(err)
+	}
+	_, gotKernelFallback := locateBinariesInDirs(dirs)
+	if gotKernelFallback != dataMihomo {
+		t.Fatalf("expected fallback data/core mihomo.exe %q, got %q", dataMihomo, gotKernelFallback)
 	}
 }
 
@@ -119,12 +129,22 @@ func TestManagerBinaryStatusAndInstallUninstallMocked(t *testing.T) {
 		t.Fatalf("args mismatch:\ngot:  %#v\nwant: %#v", call.args, wantArgs)
 	}
 
+	// Install with explicit RunDir preserves --run-dir.
+	customRunDir := filepath.Join(base, "custom-run")
+	if err := mgr.Install(context.Background(), InstallOptions{DataDir: base, RunDir: customRunDir}); err != nil {
+		t.Fatalf("Install with RunDir: %v", err)
+	}
+	wantRunArgs := append(append([]string(nil), wantArgs...), "--run-dir", customRunDir)
+	if !reflect.DeepEqual(elev.calls[1].args, wantRunArgs) {
+		t.Fatalf("args with RunDir mismatch:\ngot:  %#v\nwant: %#v", elev.calls[1].args, wantRunArgs)
+	}
+
 	// Uninstall uses strictly ["uninstall"].
 	if err := mgr.Uninstall(context.Background()); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	if len(elev.calls) != 2 || !reflect.DeepEqual(elev.calls[1].args, []string{"uninstall"}) {
-		t.Fatalf("unexpected uninstall call: %#v", elev.calls[1])
+	if len(elev.calls) != 3 || !reflect.DeepEqual(elev.calls[2].args, []string{"uninstall"}) {
+		t.Fatalf("unexpected uninstall call: %#v", elev.calls[2])
 	}
 }
 
@@ -166,6 +186,14 @@ func TestManagerRejectsUnsafeInputsAndNonWindows(t *testing.T) {
 		t.Fatalf("expected 0 elevated calls on invalid inputs, got %d", len(elev.calls))
 	}
 
+	// Reject service exe under symlinked parent directory.
+	linkDir := filepath.Join(base, "linkdir")
+	if err := os.Symlink(base, linkDir); err == nil {
+		if err := mgr.Install(context.Background(), InstallOptions{SvcExe: filepath.Join(linkDir, "starline-svc.exe"), KernelExe: kernelExe}); !errors.Is(err, ErrInvalidArg) {
+			t.Fatalf("expected ErrInvalidArg for parent symlink svc exe, got %v", err)
+		}
+	}
+
 	// Non-platform-supported reports CanOneClickInstall=false and ErrUnsupportedPlatform.
 	unsupportedMgr := NewManager(
 		WithDataDir(base),
@@ -181,24 +209,36 @@ func TestManagerRejectsUnsafeInputsAndNonWindows(t *testing.T) {
 	}
 }
 
-func TestManagerUninstallFallsBackToStagedSvcExe(t *testing.T) {
+func TestManagerUninstallPrefersStagedSvcExe(t *testing.T) {
 	base := t.TempDir()
-	staged := filepath.Join(base, "starline-svc.exe")
+	stagedDir := filepath.Join(base, "staged")
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stagedDir, "starline-svc.exe")
+	located := filepath.Join(dataDir, "starline-svc.exe")
 	if err := os.WriteFile(staged, []byte("staged"), 0o600); err != nil {
-		t.Fatalf("write staged: %v", err)
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(located, []byte("located"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	elev := &fakeElevator{}
 	mgr := NewManager(
 		WithElevator(elev),
-		WithBinaryLocator(func(string) (string, string) { return "", "" }),
+		WithBinaryLocator(func(string) (string, string) { return located, "" }),
 		WithStagedSvcPath(staged),
 		WithPlatformSupported(true),
 	)
 	if err := mgr.Uninstall(context.Background()); err != nil {
-		t.Fatalf("Uninstall fallback failed: %v", err)
+		t.Fatalf("Uninstall failed: %v", err)
 	}
 	if len(elev.calls) != 1 || elev.calls[0].exe != staged {
-		t.Fatalf("expected fallback staged exe %q, got %#v", staged, elev.calls)
+		t.Fatalf("expected staged exe %q to be preferred, got %#v", staged, elev.calls)
 	}
 }
 
@@ -224,16 +264,20 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 	stagedExe := filepath.Join(base, "staged", "starline-svc.exe")
 	installedExe := filepath.Join(base, "installed", "starline-svc.exe")
 	kernelExe := filepath.Join(base, "staged", "mihomo.exe")
-	for _, p := range []string{stagedExe, installedExe, kernelExe} {
+	installedKernel := filepath.Join(base, "installed", "mihomo.exe")
+	for _, p := range []string{stagedExe, installedExe, kernelExe, installedKernel} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", p, err)
 		}
 	}
-	if err := os.WriteFile(kernelExe, []byte("kernel"), 0o600); err != nil {
+	if err := os.WriteFile(kernelExe, []byte("kernel-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installedKernel, []byte("kernel-v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Matching hash -> NeedsUpgrade=false.
+	// 1. Matching service + kernel hashes -> NeedsUpgrade=false.
 	if err := os.WriteFile(stagedExe, []byte("same-binary-v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +291,7 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 	)
 	stMatch := mgr.BinaryStatus(base)
 	if stMatch.NeedsUpgrade {
-		t.Fatalf("expected NeedsUpgrade=false on matching hash, got %+v", stMatch)
+		t.Fatalf("expected NeedsUpgrade=false on matching hashes, got %+v", stMatch)
 	}
 	if stMatch.StagedHash == "" || stMatch.StagedHash != stMatch.InstalledHash {
 		t.Fatalf("expected matching non-empty hashes, got %+v", stMatch)
@@ -256,7 +300,23 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 		t.Fatalf("expected InstalledSvcPath=%q, got %q", installedExe, stMatch.InstalledSvcPath)
 	}
 
-	// 2. Mismatched hash -> NeedsUpgrade=true.
+	// 2. Updated candidate mihomo.exe -> NeedsUpgrade=true even when svc binary matches.
+	if err := os.WriteFile(kernelExe, []byte("kernel-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.BinaryStatus(base).NeedsUpgrade {
+		t.Fatal("expected NeedsUpgrade=true on mismatched mihomo.exe hash")
+	}
+
+	// 3. Missing installed mihomo.exe while candidate exists -> NeedsUpgrade=true.
+	if err := os.Remove(installedKernel); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.BinaryStatus(base).NeedsUpgrade {
+		t.Fatal("expected NeedsUpgrade=true when installed mihomo.exe is missing")
+	}
+
+	// 4. Mismatched service hash -> NeedsUpgrade=true.
 	if err := os.WriteFile(stagedExe, []byte("new-binary-v2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +328,7 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 		t.Fatalf("expected differing non-empty hashes, got %+v", stDiff)
 	}
 
-	// 3. Missing installed exe -> NeedsUpgrade=false (never false-positive).
+	// 5. Missing installed exe -> NeedsUpgrade=false (never false-positive).
 	missingInstalled := filepath.Join(base, "missing", "starline-svc.exe")
 	mgrMissingInstalled := NewManager(
 		WithBinaryLocator(func(string) (string, string) { return stagedExe, kernelExe }),
@@ -283,7 +343,7 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 		t.Fatalf("expected StagedHash populated even when installed exe missing, got %+v", stMissing)
 	}
 
-	// 4. Missing staged exe -> NeedsUpgrade=false.
+	// 6. Missing staged exe -> NeedsUpgrade=false.
 	mgrNoStaged := NewManager(
 		WithBinaryLocator(func(string) (string, string) { return "", kernelExe }),
 		WithStagedSvcPath(installedExe),

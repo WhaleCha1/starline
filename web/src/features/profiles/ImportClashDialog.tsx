@@ -189,51 +189,59 @@ export function ImportClashDialog({
             />
           </div>
 
-          <div className="space-y-3">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.path')}</span>
-              <input
-                type="text"
-                value={importPath}
-                onChange={(e) => setImportPath(e.target.value)}
-                placeholder={tr(
-                  '点击上方按钮自动填入，或粘贴目录 / YAML 路径',
-                  'Use auto-detect above or paste a directory / YAML path',
-                )}
-                className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.name')}</span>
-              <input
-                type="text"
-                value={importName}
-                onChange={(e) => setImportName(e.target.value)}
-                placeholder={tr('留空则自动命名', 'Leave blank to auto-name')}
-                className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
-              />
-            </label>
-          </div>
-
-          {error && (
-            <div className="rounded-md border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
-              {error}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleImportClash();
+            }}
+            className="space-y-4"
+          >
+            <div className="space-y-3">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.path')}</span>
+                <input
+                  type="text"
+                  value={importPath}
+                  onChange={(e) => setImportPath(e.target.value)}
+                  placeholder={tr(
+                    '点击上方按钮自动填入，或粘贴目录 / YAML 路径',
+                    'Use auto-detect above or paste a directory / YAML path',
+                  )}
+                  className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-text-2">{t('profiles.importDialog.name')}</span>
+                <input
+                  type="text"
+                  value={importName}
+                  onChange={(e) => setImportName(e.target.value)}
+                  placeholder={tr('留空则自动命名', 'Leave blank to auto-name')}
+                  className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint"
+                />
+              </label>
             </div>
-          )}
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="solid"
-              size="sm"
-              loading={pending}
-              onClick={() => void handleImportClash()}
-            >
-              {t('profiles.importDialog.submit')}
-            </Button>
-          </div>
+            {error && (
+              <div role="alert" className="rounded-md border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
+                {error}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                size="sm"
+                loading={pending}
+              >
+                {t('profiles.importDialog.submit')}
+              </Button>
+            </div>
+          </form>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

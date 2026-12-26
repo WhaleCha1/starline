@@ -14,6 +14,7 @@ import (
 
 	"starline/internal/cfgcheck"
 	"starline/internal/config"
+	"starline/internal/yamlguard"
 )
 
 const defaultControllerAddr = "127.0.0.1:9097"
@@ -159,7 +160,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	}
 
 	var doc map[string]any
-	if err := yaml.Unmarshal(baseYAML, &doc); err != nil {
+	if err := yamlguard.UnmarshalSafe(baseYAML, &doc, yamlguard.Options{}); err != nil {
 		return CompileResult{}, fmt.Errorf("parse base YAML: %w", err)
 	}
 	if doc == nil {
@@ -206,7 +207,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	// Layer 4: CustomYAML (deep merge by name for proxies/proxy-groups, explicit prepend-rules/append-rules)
 	if len(strings.TrimSpace(string(opts.CustomYAML))) > 0 {
 		var overlay map[string]any
-		if err := yaml.Unmarshal(opts.CustomYAML, &overlay); err != nil {
+		if err := yamlguard.UnmarshalSafe(opts.CustomYAML, &overlay, yamlguard.Options{MaxBytes: 512 << 10}); err != nil {
 			return CompileResult{}, fmt.Errorf("parse custom YAML: %w", err)
 		}
 		if overlay != nil {
@@ -880,7 +881,7 @@ func parsePolicyMetaBytes(data []byte) (config.PolicyMeta, error) {
 			StoreSelected bool `yaml:"store-selected"`
 		} `yaml:"profile"`
 	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &raw, yamlguard.Options{}); err != nil {
 		return config.PolicyMeta{}, err
 	}
 	meta := config.PolicyMeta{

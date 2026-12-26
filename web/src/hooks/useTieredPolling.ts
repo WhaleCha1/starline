@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { EventStream, api, type DomainEvent } from '../api';
+import { EventStream, api, type DomainEvent, type EventStreamStatus } from '../api';
 import type {
   ActiveConnection,
   HealthResponse,
@@ -48,11 +48,14 @@ const EVENT_TIER_MAP: Record<DomainEvent['type'], readonly PollTier[]> = {
 
 const TIER_ORDER: readonly PollTier[] = ['fast', 'medium', 'slow'];
 
+const SNAPSHOT_DEDUPE_WINDOW_MS = 1_500;
+
 interface TierPollState {
   timer: number | null;
   inFlight: boolean;
   gen: number;
   ctrl: AbortController | null;
+  lastFinishedAt: number;
 }
 
 export interface TieredPollingState {
@@ -60,12 +63,14 @@ export interface TieredPollingState {
   trafficRate: TrafficRateState | null;
   daemonOffline: string | null;
   lastSyncMs: number;
+  eventStreamStatus: EventStreamStatus;
   mode: ProxyMode;
   setMode: Dispatch<SetStateAction<ProxyMode>>;
   runtimeConfig: RuntimeConfigResponse | null;
   runtimeUi: RuntimeUIConfig | undefined;
   kernelStatus: KernelStatusResponse | null;
   serviceStatus: ServiceStatusResponse | null;
+  serviceError: string | null;
   setServiceStatus: Dispatch<SetStateAction<ServiceStatusResponse | null>>;
   sysProxy: SysProxyStatusResponse | null;
   setSysProxy: Dispatch<SetStateAction<SysProxyStatusResponse | null>>;
@@ -97,6 +102,7 @@ function errorMessage(reason: unknown): string {
  */
 export function useTieredPolling(): TieredPollingState {
   const [lastSyncMs, setLastSyncMs] = useState(0);
+  const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>('connecting');
 
   // Core shared slices polled quietly across routes
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -109,6 +115,7 @@ export function useTieredPolling(): TieredPollingState {
   // P2-A & P2-B slices
   const [kernelStatus, setKernelStatus] = useState<KernelStatusResponse | null>(null);
   const [serviceStatus, setServiceStatus] = useState<ServiceStatusResponse | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(null);
   const [sysProxy, setSysProxy] = useState<SysProxyStatusResponse | null>(null);
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [profilesLoaded, setProfilesLoaded] = useState(false);
@@ -133,9 +140,9 @@ export function useTieredPolling(): TieredPollingState {
   useEffect(() => {
     let cancelled = false;
     const tiers: Record<PollTier, TierPollState> = {
-      fast: { timer: null, inFlight: false, gen: 0, ctrl: null },
-      medium: { timer: null, inFlight: false, gen: 0, ctrl: null },
-      slow: { timer: null, inFlight: false, gen: 0, ctrl: null },
+      fast: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
+      medium: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
+      slow: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
     };
 
     const isHidden = () =>
@@ -147,6 +154,17 @@ export function useTieredPolling(): TieredPollingState {
         window.clearTimeout(state.timer);
         state.timer = null;
       }
+    };
+
+    const abortTier = (tier: PollTier) => {
+      const state = tiers[tier];
+      state.gen += 1;
+      clearTimer(tier);
+      if (state.ctrl) {
+        state.ctrl.abort();
+        state.ctrl = null;
+      }
+      state.inFlight = false;
     };
 
     const scheduleNext = (tier: PollTier) => {
@@ -241,8 +259,9 @@ export function useTieredPolling(): TieredPollingState {
 
       if (svcRes.status === 'fulfilled') {
         setServiceStatus(svcRes.value);
+        setServiceError(null);
       } else {
-        setServiceStatus(null);
+        setServiceError(errorMessage(svcRes.reason));
       }
 
       if (prRes.status === 'fulfilled') {
@@ -279,6 +298,7 @@ export function useTieredPolling(): TieredPollingState {
         if (myGen === state.gen) {
           state.inFlight = false;
           state.ctrl = null;
+          state.lastFinishedAt = Date.now();
           scheduleNext(tier);
         }
       }
@@ -307,9 +327,16 @@ export function useTieredPolling(): TieredPollingState {
       }
     };
 
-    const scheduleTierRefresh = (tierList: readonly PollTier[]) => {
+    const scheduleTierRefresh = (tierList: readonly PollTier[], skipIfFresh = false) => {
       if (cancelled || isHidden()) return;
+      const now = Date.now();
       for (const tier of tierList) {
+        if (skipIfFresh) {
+          const st = tiers[tier];
+          if (st.inFlight || (st.lastFinishedAt > 0 && now - st.lastFinishedAt < SNAPSHOT_DEDUPE_WINDOW_MS)) {
+            continue;
+          }
+        }
         if (eventDebounceTimers[tier] !== null) {
           window.clearTimeout(eventDebounceTimers[tier]!);
         }
@@ -323,14 +350,17 @@ export function useTieredPolling(): TieredPollingState {
     };
 
     const eventStream = new EventStream({
+      onStatus: (status) => {
+        if (!cancelled) setEventStreamStatus(status);
+      },
       onEvent: (ev) => {
         const mapped = EVENT_TIER_MAP[ev.type];
         if (mapped) {
-          scheduleTierRefresh(mapped);
+          scheduleTierRefresh(mapped, ev.type === 'snapshot');
         }
       },
       onDropped: () => {
-        scheduleTierRefresh(TIER_ORDER);
+        scheduleTierRefresh(TIER_ORDER, false);
       },
     });
 
@@ -340,20 +370,20 @@ export function useTieredPolling(): TieredPollingState {
         clearEventTimers();
         eventStream.close();
         for (const tier of TIER_ORDER) {
-          clearTimer(tier);
+          abortTier(tier);
         }
       } else {
         // Single-flight catchup refresh + resume live SSE stream on return to foreground
-        eventStream.start();
         runAll(false);
+        eventStream.start();
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
+    runAll(false);
     if (!isHidden()) {
       eventStream.start();
     }
-    runAll(false);
 
     return () => {
       cancelled = true;
@@ -362,12 +392,7 @@ export function useTieredPolling(): TieredPollingState {
       clearEventTimers();
       eventStream.close();
       for (const tier of TIER_ORDER) {
-        const state = tiers[tier];
-        state.gen += 1;
-        clearTimer(tier);
-        state.ctrl?.abort();
-        state.ctrl = null;
-        state.inFlight = false;
+        abortTier(tier);
       }
     };
   }, []);
@@ -381,12 +406,14 @@ export function useTieredPolling(): TieredPollingState {
     trafficRate,
     daemonOffline,
     lastSyncMs,
+    eventStreamStatus,
     mode,
     setMode,
     runtimeConfig,
     runtimeUi,
     kernelStatus,
     serviceStatus,
+    serviceError,
     setServiceStatus,
     sysProxy,
     setSysProxy,

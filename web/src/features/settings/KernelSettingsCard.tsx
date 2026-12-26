@@ -28,7 +28,9 @@ export interface KernelSettingsCardProps {
   sysProxy: SysProxyStatusResponse | null;
   runtime: RuntimeConfigResponse | null;
   automation?: AutomationSettingsResponse | null;
+  automationError?: string | null;
   automationBusy?: boolean;
+  onRetryAutomation?: () => void;
   onUpdateAutomation?: (patch: UpdateAutomationSettingsRequest) => Promise<void>;
   onRefreshGlobal: () => void;
   onPortConflict: (port: number) => void;
@@ -38,7 +40,9 @@ export function KernelSettingsCard({
   kernelStatus,
   runtime,
   automation = null,
+  automationError = null,
   automationBusy = false,
+  onRetryAutomation,
   onUpdateAutomation,
   onRefreshGlobal,
   onPortConflict,
@@ -332,6 +336,25 @@ export function KernelSettingsCard({
             {automationBusy && <span className="text-xs text-text-3">{t('common.saving')}</span>}
           </div>
 
+          {automationError && (
+            <div
+              role="alert"
+              className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err"
+            >
+              <span className="min-w-0 break-all">
+                {tr(
+                  `无法加载自动策略（为防止覆盖真实配置，已暂停修改）：${automationError}`,
+                  `Failed to load automation settings (controls disabled to prevent overwriting): ${automationError}`,
+                )}
+              </span>
+              {onRetryAutomation && (
+                <Button variant="secondary" size="xs" onClick={onRetryAutomation}>
+                  {t('common.retry')}
+                </Button>
+              )}
+            </div>
+          )}
+
           <SettingRow
             title={tr('端口冲突策略', 'Port conflict strategy')}
             description={tr(
@@ -341,7 +364,7 @@ export function KernelSettingsCard({
             control={
               <SegmentedSwitch<PortStrategy>
                 value={portStrategy}
-                disabled={!onUpdateAutomation || automationBusy}
+                disabled={!automation || !onUpdateAutomation || automationBusy}
                 onChange={(next) => {
                   if (onUpdateAutomation) void onUpdateAutomation({ port_strategy: next });
                 }}
@@ -363,7 +386,7 @@ export function KernelSettingsCard({
             control={
               <Switch
                 checked={autoStartKernel}
-                disabled={!onUpdateAutomation || automationBusy}
+                disabled={!automation || !onUpdateAutomation || automationBusy}
                 onCheckedChange={(checked) => {
                   if (onUpdateAutomation) void onUpdateAutomation({ auto_start_kernel: checked });
                 }}
@@ -378,7 +401,7 @@ export function KernelSettingsCard({
             control={
               <Switch
                 checked={autoEnableSysProxy}
-                disabled={!onUpdateAutomation || automationBusy}
+                disabled={!automation || !onUpdateAutomation || automationBusy}
                 onCheckedChange={(checked) => {
                   if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_sysproxy: checked });
                 }}
@@ -393,7 +416,7 @@ export function KernelSettingsCard({
             control={
               <Switch
                 checked={autoEnableTun}
-                disabled={!onUpdateAutomation || automationBusy}
+                disabled={!automation || !onUpdateAutomation || automationBusy}
                 onCheckedChange={(checked) => {
                   if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
                 }}
@@ -413,7 +436,7 @@ export function KernelSettingsCard({
                 <SegmentedSwitch<string>
                   value={String(defaultIntervalMin)}
                   size="sm"
-                  disabled={!onUpdateAutomation || automationBusy || !autoUpdateProfiles}
+                  disabled={!automation || !onUpdateAutomation || automationBusy || !autoUpdateProfiles}
                   onChange={(val) => {
                     const v = Math.trunc(Number(val));
                     if (onUpdateAutomation && v > 0) {
@@ -429,7 +452,7 @@ export function KernelSettingsCard({
                 />
                 <Switch
                   checked={autoUpdateProfiles}
-                  disabled={!onUpdateAutomation || automationBusy}
+                  disabled={!automation || !onUpdateAutomation || automationBusy}
                   onCheckedChange={(checked) => {
                     if (onUpdateAutomation) void onUpdateAutomation({ auto_update_profiles: checked });
                   }}

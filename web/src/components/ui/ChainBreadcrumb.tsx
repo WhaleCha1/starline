@@ -130,7 +130,7 @@ export function ChainBreadcrumb({
       <Tooltip.Portal>
         <Tooltip.Content
           sideOffset={6}
-          className="z-popover max-w-[420px] rounded-md border border-line bg-overlay px-2.5 py-1.5 font-mono text-micro text-text shadow-float break-all"
+          className="z-tooltip max-w-[420px] rounded-md border border-line bg-overlay px-2.5 py-1.5 font-mono text-micro text-text shadow-float break-all"
         >
           {fullText}
           <Tooltip.Arrow className="fill-line" />

@@ -27,6 +27,7 @@ const (
 	StoreBatchSize     = 32
 	StoreFlushInterval = 250 * time.Millisecond
 	StoreFlushTimeout  = 2 * time.Second
+	StoreCloseTimeout  = 3 * time.Second
 )
 
 // Entry is the unified structured log envelope emitted to ring buffer, SSE, JSONL, and SQLite.
@@ -87,13 +88,17 @@ type Manager struct {
 	logger   *slog.Logger
 	rotator  *lumberjack.Logger
 
-	mu       sync.RWMutex
-	ring     []Entry
-	ringHead int
-	ringLen  int
-	nextID   int64
-	subs     map[*subscriber]struct{}
-	closed   bool
+	mu         sync.RWMutex
+	ring       []Entry
+	ringHead   int
+	ringLen    int
+	nextID     int64
+	subs       map[*subscriber]struct{}
+	subsClosed bool
+	closed     bool
+
+	writeMu       sync.RWMutex
+	rotatorClosed atomic.Bool
 
 	totalDropped atomic.Uint64
 
@@ -260,11 +265,15 @@ func (m *Manager) flushStoreBatch(ctx context.Context, batchFn func(context.Cont
 	if err := batchFn(ctx, batch); err != nil {
 		m.totalDropped.Add(uint64(len(batch)))
 		if m.logger != nil {
-			m.logger.Error("persist system logs batch failed",
-				slog.String("source", "logging"),
-				slog.Int("batch_size", len(batch)),
-				slog.String("error", redact.Text(err.Error())),
-			)
+			m.writeMu.RLock()
+			if !m.rotatorClosed.Load() {
+				m.logger.Error("persist system logs batch failed",
+					slog.String("source", "logging"),
+					slog.Int("batch_size", len(batch)),
+					slog.String("error", redact.Text(err.Error())),
+				)
+			}
+			m.writeMu.RUnlock()
 		}
 	}
 }
@@ -438,9 +447,17 @@ func (m *Manager) Emit(source, level, message string, opts ...Option) Entry {
 			attrs = append(attrs, slog.String("group", e.Group))
 		}
 		for k, v := range e.Fields {
-			attrs = append(attrs, slog.String(k, v))
+			key := safeSlogFieldKey(k)
+			if key == "" {
+				continue
+			}
+			attrs = append(attrs, slog.String(key, v))
 		}
-		m.logger.LogAttrs(context.Background(), slogLvl, e.Message, attrs...)
+		m.writeMu.RLock()
+		if !m.rotatorClosed.Load() {
+			m.logger.LogAttrs(context.Background(), slogLvl, e.Message, attrs...)
+		}
+		m.writeMu.RUnlock()
 	}
 
 	// Persist ONLY warn/error entries and system lifecycle info events into SQLite.
@@ -475,6 +492,19 @@ func (m *Manager) Emit(source, level, message string, opts ...Option) Entry {
 	}
 
 	return e
+}
+
+func safeSlogFieldKey(k string) string {
+	trimmed := strings.TrimSpace(k)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case "time", "level", "msg", "id", "source", "trace_id", "conn_id", "group":
+		return "field_" + trimmed
+	default:
+		return trimmed
+	}
 }
 
 func shouldPersistSQLite(source, level string) bool {
@@ -540,7 +570,7 @@ func (m *Manager) Subscribe(f LogFilter) (<-chan Entry, func(), func() uint64) {
 	}
 
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.subsClosed {
 		close(sub.ch)
 		sub.closed.Store(true)
 	} else {
@@ -566,7 +596,26 @@ func (m *Manager) DroppedCount() uint64 {
 	return m.totalDropped.Load()
 }
 
-// Close closes all subscriber channels, drains async SQLite writes, and closes the JSONL rotator.
+// CloseSubscribers disconnects all active SSE log subscribers and prevents new ones
+// from attaching, while keeping the ring buffer, JSONL file, and SQLite writer active.
+// Safe to call before http.Server.Shutdown so /api/logs/stream exits immediately.
+func (m *Manager) CloseSubscribers() {
+	m.mu.Lock()
+	m.closeSubscribersLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) closeSubscribersLocked() {
+	m.subsClosed = true
+	for sub := range m.subs {
+		delete(m.subs, sub)
+		if sub.closed.CompareAndSwap(false, true) {
+			close(sub.ch)
+		}
+	}
+}
+
+// Close closes all subscriber channels, drains async SQLite writes (bounded), and closes the JSONL rotator.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -574,12 +623,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
-	for sub := range m.subs {
-		delete(m.subs, sub)
-		if sub.closed.CompareAndSwap(false, true) {
-			close(sub.ch)
-		}
-	}
+	m.closeSubscribersLocked()
 	storeCh := m.storeCh
 	storeDone := m.storeDone
 	m.storeCh = nil
@@ -589,11 +633,26 @@ func (m *Manager) Close() error {
 	if storeCh != nil {
 		m.storeClosing.Store(true)
 		close(storeCh)
-		<-storeDone
+		timer := time.NewTimer(StoreCloseTimeout)
+		select {
+		case <-storeDone:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
 	}
 	if rotator != nil {
-		return rotator.Close()
+		m.writeMu.Lock()
+		m.rotatorClosed.Store(true)
+		err := rotator.Close()
+		m.writeMu.Unlock()
+		return err
 	}
+	m.rotatorClosed.Store(true)
 	return nil
 }
 

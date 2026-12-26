@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -222,23 +223,33 @@ func validateFallbackTargetURL(u *url.URL, allowLoopback bool) error {
 	return nil
 }
 
+func scrubURLFromText(msg, targetURL string) string {
+	if targetURL == "" {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, targetURL, "[REDACTED_URL]")
+	if u, parseErr := url.Parse(targetURL); parseErr == nil {
+		if u.RawQuery != "" {
+			msg = strings.ReplaceAll(msg, u.RawQuery, "[REDACTED]")
+		}
+		if u.Path != "" && u.Path != "/" {
+			msg = strings.ReplaceAll(msg, u.Path, "/[REDACTED]")
+		}
+	}
+	return msg
+}
+
 // sanitizeFetchErr redacts any secret query strings, subscription paths, userinfo,
-// tokens, or literal rawURL occurrences from HTTP error messages.
+// tokens, or literal rawURL / redirect URL occurrences from HTTP error messages.
 func sanitizeFetchErr(rawURL string, err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
-	if rawURL != "" {
-		msg = strings.ReplaceAll(msg, rawURL, "[REDACTED_URL]")
-		if u, parseErr := url.Parse(rawURL); parseErr == nil {
-			if u.RawQuery != "" {
-				msg = strings.ReplaceAll(msg, u.RawQuery, "[REDACTED]")
-			}
-			if u.Path != "" && u.Path != "/" {
-				msg = strings.ReplaceAll(msg, u.Path, "/[REDACTED]")
-			}
-		}
+	msg = scrubURLFromText(msg, rawURL)
+	var uErr *url.Error
+	if errors.As(err, &uErr) && uErr.URL != "" && uErr.URL != rawURL {
+		msg = scrubURLFromText(msg, uErr.URL)
 	}
 	return redact.Text(msg)
 }
@@ -259,9 +270,15 @@ func parseRetryAfter(resp *http.Response, maxDelay time.Duration) (time.Duration
 		return 0, false
 	}
 	var d time.Duration
-	if secs, err := strconv.Atoi(raw); err == nil {
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
 		if secs < 0 {
 			secs = 0
+		}
+		if maxDelay > 0 && secs > int64(maxDelay/time.Second) {
+			return maxDelay, true
+		}
+		if secs > int64(math.MaxInt64/int64(time.Second)) {
+			return time.Duration(math.MaxInt64), true
 		}
 		d = time.Duration(secs) * time.Second
 	} else if t, err := http.ParseTime(raw); err == nil {

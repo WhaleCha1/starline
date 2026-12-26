@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+
+	"starline/internal/netguard"
 )
 
 const (
@@ -40,6 +43,7 @@ type SanitizeOptions struct {
 var strippedTopLevelKeys = map[string]struct{}{
 	"script":                   {},
 	"scripts":                  {},
+	"geox-url":                 {},
 	"external-ui":              {},
 	"external-ui-url":          {},
 	"external-ui-name":         {},
@@ -51,14 +55,17 @@ var strippedTopLevelKeys = map[string]struct{}{
 }
 
 var pathFieldKeys = map[string]struct{}{
-	"path":          {},
-	"file":          {},
-	"geoip-path":    {},
-	"geosite-path":  {},
-	"mmdb-path":     {},
-	"asn-path":      {},
-	"database-path": {},
-	"cache-path":    {},
+	"path":             {},
+	"file":             {},
+	"geoip-path":       {},
+	"geosite-path":     {},
+	"mmdb-path":        {},
+	"asn-path":         {},
+	"database-path":    {},
+	"cache-path":       {},
+	"ca-path":          {},
+	"client-auth-cert": {},
+	"client-auth-key":  {},
 }
 
 var reservedWinDeviceNames = map[string]struct{}{
@@ -220,6 +227,33 @@ func SanitizeYAMLWithSecret(raw []byte, opts SanitizeOptions) ([]byte, string, [
 		doc["mixed-port"] = opts.MixedPort
 	}
 
+	// 8. Clamp LAN exposure in service mode: disallow allow-lan and force loopback bind-address.
+	if oldLAN, exists := findKeyCI(doc, "allow-lan"); exists {
+		deleteKeyCI(doc, "allow-lan")
+		if b, ok := oldLAN.(bool); !ok || b {
+			warnings = append(warnings, "allow-lan clamped to false by service policy")
+		}
+		doc["allow-lan"] = false
+	}
+	if oldBind, exists := findKeyCI(doc, "bind-address"); exists {
+		deleteKeyCI(doc, "bind-address")
+		keep := false
+		if s, ok := oldBind.(string); ok {
+			bs := strings.Trim(strings.TrimSpace(s), "[]")
+			if strings.EqualFold(bs, "localhost") {
+				keep = true
+				doc["bind-address"] = bs
+			} else if addr, err := netip.ParseAddr(bs); err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback() {
+				keep = true
+				doc["bind-address"] = addr.Unmap().String()
+			}
+		}
+		if !keep {
+			warnings = append(warnings, "bind-address clamped to loopback 127.0.0.1 by service policy")
+			doc["bind-address"] = "127.0.0.1"
+		}
+	}
+
 	out, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("marshal sanitized YAML: %w", err)
@@ -298,7 +332,12 @@ func ValidateRelativeSafePath(rawPath, runDir string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("resolve runDir: %w", err)
 		}
-		if evalRun, err := filepath.EvalSymlinks(absRunDir); err == nil {
+		evalRun, err := filepath.EvalSymlinks(absRunDir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("resolve runDir symlinks: %w", err)
+			}
+		} else {
 			absRunDir = evalRun
 		}
 		target := filepath.Join(absRunDir, filepath.FromSlash(relClean))
@@ -311,10 +350,17 @@ func ValidateRelativeSafePath(rawPath, runDir string) (string, error) {
 			return "", fmt.Errorf("path %q escapes run directory", rawPath)
 		}
 
-		// Walk each prefix component on disk to reject symlinks anywhere inside runDir.
+		// Walk each prefix component on disk to reject symlinks/reparse points anywhere inside runDir.
 		cur := absRunDir
 		for _, seg := range cleanParts {
 			cur = filepath.Join(cur, seg)
+			reparse, rerr := isReparsePoint(cur)
+			if rerr != nil {
+				return "", fmt.Errorf("inspect reparse point %q: %w", seg, rerr)
+			}
+			if reparse {
+				return "", fmt.Errorf("reparse point component forbidden in path %q", rawPath)
+			}
 			info, statErr := os.Lstat(cur)
 			if statErr != nil {
 				if errors.Is(statErr, os.ErrNotExist) {
@@ -413,6 +459,19 @@ func validateControlFreeStringOrList(val any, field string) error {
 	}
 }
 
+func isTLSFilePathLocation(loc, keyLower string) bool {
+	if keyLower != "certificate" && keyLower != "private-key" && keyLower != "ca" {
+		return false
+	}
+	l := strings.ToLower(strings.TrimSpace(loc))
+	return l == "" || l == "tls" || strings.HasPrefix(l, "tls.") ||
+		strings.HasPrefix(l, "listeners[") || strings.HasPrefix(l, "listeners.")
+}
+
+func isInlinePEM(s string) bool {
+	return strings.HasPrefix(strings.TrimSpace(s), "-----BEGIN ")
+}
+
 func sanitizePathsAndProviders(node any, runDir, loc string) error {
 	switch v := node.(type) {
 	case map[string]any:
@@ -423,10 +482,12 @@ func sanitizePathsAndProviders(node any, runDir, loc string) error {
 			if loc != "" {
 				childLoc = loc + "." + k
 			}
-			if _, isPathKey := pathFieldKeys[kl]; isPathKey {
+			_, isPathKey := pathFieldKeys[kl]
+			isTLSPath := isTLSFilePathLocation(loc, kl)
+			if isPathKey || isTLSPath {
 				// HTTP/WebSocket/H2/XHTTP proxy transport paths (e.g. proxies[0].ws-opts.path: "/")
 				// are remote URL paths, never local OS filesystem paths.
-				if isNetworkTransportPath(childLoc) {
+				if isPathKey && isNetworkTransportPath(childLoc) {
 					if err := validateControlFreeStringOrList(child, childLoc); err != nil {
 						return err
 					}
@@ -435,6 +496,9 @@ func sanitizePathsAndProviders(node any, runDir, loc string) error {
 				rawStr, ok := child.(string)
 				if !ok {
 					return fmt.Errorf("field %q must be a string path", childLoc)
+				}
+				if isTLSPath && isInlinePEM(rawStr) {
+					continue
 				}
 				safePath, err := ValidateRelativeSafePath(rawStr, runDir)
 				if err != nil {
@@ -460,6 +524,21 @@ func sanitizePathsAndProviders(node any, runDir, loc string) error {
 					scheme := strings.ToLower(u.Scheme)
 					if scheme != "http" && scheme != "https" {
 						return fmt.Errorf("disallowed provider URL scheme %q in %q", u.Scheme, childLoc)
+					}
+					host := strings.TrimSpace(u.Hostname())
+					if host == "" {
+						return fmt.Errorf("missing host in provider URL %q", childLoc)
+					}
+					hostLower := strings.ToLower(strings.TrimSuffix(host, "."))
+					if hostLower == "localhost" || strings.HasSuffix(hostLower, ".localhost") ||
+						hostLower == "metadata.google.internal" || hostLower == "metadata.goog" {
+						return fmt.Errorf("disallowed local/metadata provider URL host %q in %q", host, childLoc)
+					}
+					if addr, perr := netip.ParseAddr(host); perr == nil {
+						unmapped := addr.Unmap().WithZone("")
+						if netguard.IsBlockedIP(net.IP(unmapped.AsSlice()), false) {
+							return fmt.Errorf("disallowed non-public provider URL IP %s in %q", unmapped.String(), childLoc)
+						}
 					}
 				}
 			}

@@ -77,7 +77,7 @@ export function HelpTip({
         <Tooltip.Content
           side={side}
           sideOffset={6}
-          className="z-popover max-w-[260px] rounded-lg border border-line bg-overlay px-2.5 py-2 text-micro leading-relaxed text-text shadow-float"
+          className="z-tooltip max-w-[260px] rounded-lg border border-line bg-overlay px-2.5 py-2 text-micro leading-relaxed text-text shadow-float"
         >
           {text}
           <Tooltip.Arrow className="fill-line" />

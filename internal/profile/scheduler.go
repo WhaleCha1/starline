@@ -1,7 +1,9 @@
 package profile
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -31,6 +33,14 @@ var refreshBackoffSteps = []time.Duration{
 type ProfileStore interface {
 	ListProfiles(ctx context.Context) ([]store.ProfileRecord, error)
 	UpsertProfile(ctx context.Context, p store.ProfileRecord) error
+}
+
+// ProfileGetter is an optional extension of ProfileStore allowing refreshOne to
+// re-read the latest profile row before applying or persisting updates so
+// concurrent deletes, renames, URL edits, or active-profile switches are not clobbered.
+// *store.Store satisfies this interface directly.
+type ProfileGetter interface {
+	GetProfile(ctx context.Context, id string) (store.ProfileRecord, error)
 }
 
 // SubscriptionFetcher is the narrow HTTP fetch contract required by Scheduler.
@@ -412,24 +422,55 @@ func (s *Scheduler) runOnceLocked(ctx context.Context) error {
 	return firstErr
 }
 
-func (s *Scheduler) recordRefreshFailure(ctx context.Context, prev store.ProfileRecord, now time.Time, msg string) error {
+func (s *Scheduler) loadLatestProfile(ctx context.Context, fallback store.ProfileRecord) (store.ProfileRecord, bool, error) {
+	pg, ok := s.opts.Store.(ProfileGetter)
+	if !ok {
+		return fallback, true, nil
+	}
+	latest, err := pg.GetProfile(ctx, fallback.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ProfileRecord{}, false, nil
+	}
+	if err != nil {
+		return store.ProfileRecord{}, false, err
+	}
+	return latest, true, nil
+}
+
+func (s *Scheduler) upsertProfileLogged(ctx context.Context, rec store.ProfileRecord, reason string) error {
+	if err := s.opts.Store.UpsertProfile(ctx, rec); err != nil {
+		s.logf("warn", "profile %s %s save failed: %s", rec.ID, reason, redact.Text(err.Error()))
+		return err
+	}
+	return nil
+}
+
+func (s *Scheduler) recordRefreshFailure(ctx context.Context, snapshot store.ProfileRecord, now time.Time, msg string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	prev.LastError = msg
-	_ = s.opts.Store.UpsertProfile(ctx, prev)
-	s.recordBackoff(prev.ID, now)
-	s.logf("warn", "profile %s refresh failed: %s", prev.ID, msg)
+	latest, exists, err := s.loadLatestProfile(ctx, snapshot)
+	if err != nil {
+		s.logf("warn", "profile %s reload latest before recording failure failed: %s", snapshot.ID, redact.Text(err.Error()))
+	} else if !exists {
+		return nil
+	} else {
+		snapshot = latest
+	}
+	snapshot.LastError = msg
+	_ = s.upsertProfileLogged(ctx, snapshot, "failure metadata")
+	s.recordBackoff(snapshot.ID, now)
+	s.logf("warn", "profile %s refresh failed: %s", snapshot.ID, msg)
 	return errors.New(msg)
 }
 
 func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now time.Time) error {
-	prev := rec
+	origURLEnc := append([]byte(nil), rec.URLEnc...)
 
 	rawURL, err := s.opts.DecryptFn(rec.URLEnc)
 	if err != nil {
 		msg := redact.Text("decrypt subscription URL: " + err.Error())
-		return s.recordRefreshFailure(ctx, prev, now, msg)
+		return s.recordRefreshFailure(ctx, rec, now, msg)
 	}
 
 	var fres FetchResult
@@ -441,13 +482,30 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 	}
 	if ferr != nil {
 		msg := sanitizeFetchErr(string(rawURL), ferr)
-		return s.recordRefreshFailure(ctx, prev, now, msg)
+		return s.recordRefreshFailure(ctx, rec, now, msg)
 	}
 
 	fetchedAt := fres.FetchedAt.UTC()
 	if fetchedAt.IsZero() {
 		fetchedAt = now
 	}
+
+	// Re-read the latest DB state after network I/O so concurrent deletes, renames,
+	// URL edits, or active-profile switches are never clobbered by a stale snapshot.
+	latest, exists, gerr := s.loadLatestProfile(ctx, rec)
+	if gerr != nil {
+		return gerr
+	}
+	if !exists {
+		s.logf("info", "profile %s deleted during refresh; discarding fetched result", rec.ID)
+		return nil
+	}
+	if !bytes.Equal(latest.URLEnc, origURLEnc) {
+		s.logf("info", "profile %s URL changed during refresh; discarding stale result", rec.ID)
+		return nil
+	}
+	prev := latest
+	rec = latest
 
 	applyUserinfo(&rec, fres.Userinfo)
 
@@ -460,8 +518,7 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		}
 		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
-		if err := s.opts.Store.UpsertProfile(ctx, rec); err != nil {
-			s.logf("warn", "profile %s 304 metadata save failed: %s", rec.ID, redact.Text(err.Error()))
+		if err := s.upsertProfileLogged(ctx, rec, "304 metadata"); err != nil {
 			return err
 		}
 		s.clearBackoff(rec.ID)
@@ -488,18 +545,34 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 				return ctx.Err()
 			}
 			msg := redact.Text(actErr.Error())
-			prev.LastError = msg
-			_ = s.opts.Store.UpsertProfile(ctx, prev)
-			s.recordBackoff(prev.ID, now)
+			failRec := prev
+			if cur, curExists, cerr := s.loadLatestProfile(ctx, prev); cerr == nil && curExists {
+				failRec = cur
+			} else if cerr == nil && !curExists {
+				return nil
+			}
+			failRec.LastError = msg
+			_ = s.upsertProfileLogged(ctx, failRec, "reload failure metadata")
+			s.recordBackoff(failRec.ID, now)
 			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
 			return errors.New(msg)
+		}
+		// Detach the post-apply DB commit briefly so shutdown cancellation cannot split-brain kernel vs DB.
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer saveCancel()
+		if cur, curExists, cerr := s.loadLatestProfile(saveCtx, rec); cerr == nil {
+			if !curExists {
+				s.logf("info", "profile %s deleted during active reload; skipping persist", rec.ID)
+				return nil
+			}
+			rec = cur
+			applyUserinfo(&rec, fres.Userinfo)
 		}
 		rec.ContentYAMLEnc = encBody
 		rec.ETag = fres.ETag
 		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
-		if err := s.opts.Store.UpsertProfile(ctx, rec); err != nil {
-			s.logf("warn", "profile %s save failed after reload: %s", rec.ID, redact.Text(err.Error()))
+		if err := s.upsertProfileLogged(saveCtx, rec, "post-reload"); err != nil {
 			return err
 		}
 		s.setLastModified(rec.ID, fres.LastModified)
@@ -512,8 +585,7 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 	rec.ETag = fres.ETag
 	rec.LastUpdatedAt = fetchedAt
 	rec.LastError = ""
-	if err := s.opts.Store.UpsertProfile(ctx, rec); err != nil {
-		s.logf("warn", "profile %s save failed: %s", rec.ID, redact.Text(err.Error()))
+	if err := s.upsertProfileLogged(ctx, rec, "refreshed"); err != nil {
 		return err
 	}
 
@@ -522,13 +594,13 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 			msg := redact.Text(actErr.Error())
 			// Restore previous stored YAML, ETag, userinfo, and LastUpdatedAt
 			// (use a detached short timeout so cancellation never strands bad YAML).
-			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			if ctx.Err() == nil {
 				prev.LastError = msg
 				s.recordBackoff(prev.ID, now)
 			}
-			_ = s.opts.Store.UpsertProfile(restoreCtx, prev)
+			_ = s.upsertProfileLogged(restoreCtx, prev, "rollback")
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

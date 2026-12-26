@@ -32,11 +32,21 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"),        // IPv4 loopback
 	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local
 	netip.MustParsePrefix("172.16.0.0/12"),      // RFC 1918 private
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1 (RFC 5737)
 	netip.MustParsePrefix("192.168.0.0/16"),     // RFC 1918 private
+	// Note: 198.18.0.0/15 is deliberately NOT blocked because Mihomo TUN fake-ip resolves public domains into it.
+	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2 (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3 (RFC 5737)
 	netip.MustParsePrefix("224.0.0.0/4"),        // IPv4 multicast
+	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved for future use (RFC 1112)
 	netip.MustParsePrefix("255.255.255.255/32"), // IPv4 broadcast
-	netip.MustParsePrefix("::/128"),             // IPv6 unspecified
+	netip.MustParsePrefix("::/96"),              // Deprecated IPv4-compatible IPv6 (incl. :: and ::1)
 	netip.MustParsePrefix("::1/128"),            // IPv6 loopback
+	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("2001::/32"),          // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2002::/16"),          // 6to4 tunneling (RFC 3056)
 	netip.MustParsePrefix("fc00::/7"),           // IPv6 ULA
 	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 	netip.MustParsePrefix("ff00::/8"),           // IPv6 multicast
@@ -338,6 +348,9 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= opts.MaxRedirects {
 				return fmt.Errorf("stopped after %d redirects", opts.MaxRedirects)
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+				return fmt.Errorf("redirect blocked: %w: HTTPS to HTTP downgrade disallowed", ErrBlocked)
 			}
 			if _, err := parseAndValidateURL(req.Context(), req.URL.String(), opts, cache); err != nil {
 				return fmt.Errorf("redirect blocked: %w", err)

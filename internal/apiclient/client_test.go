@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,13 +55,18 @@ func TestClientExitCodeMapping(t *testing.T) {
 	}{
 		{"bad args", 400, "/api/rules/match", `{"error":"invalid target"}`, ExitBadArgs},
 		{"confirm refused 400", 400, "/api/connections/close", `{"error":"confirm required"}`, ExitConfirmRefused},
+		{"confirm required code", 400, "/api/tun", `{"code":"confirm_required","error":"explicit flag needed"}`, ExitConfirmRefused},
 		{"unauthorized 401", 401, "/api/overview", `{"error":"unauthorized"}`, ExitAuthFail},
 		{"csrf forbidden", 403, "/api/mode", `{"error":"forbidden"}`, ExitAuthFail},
 		{"publish conflict", 409, "/api/config/publish", `{"error":"validation failed"}`, ExitValidationFail},
+		{"publish check_failed code", 409, "/api/config/publish", `{"code":"check_failed","error_summary":"invariant failed"}`, ExitValidationFail},
+		{"publish port_in_use code", 409, "/api/config/publish", `{"code":"port_in_use","error":"7897 busy"}`, ExitBusy},
 		{"activate validation conflict", 409, "/api/profiles/p1/activate", `{"error":"schema invalid"}`, ExitValidationFail},
 		{"activate port conflict", 409, "/api/profiles/p1/activate", `{"error":"port 7897 already in use"}`, ExitBusy},
 		{"conflict busy", 409, "/api/proxies/test", `{"error":"busy"}`, ExitBusy},
+		{"precondition failed 412", 412, "/api/profiles/p1/overrides", `{"code":"etag_mismatch","error":"modified concurrently"}`, ExitBusy},
 		{"unprocessable entity", 422, "/api/profiles/p1/activate", `{"error":"invalid yaml"}`, ExitValidationFail},
+		{"reload_error fallback", 422, "/api/rules/global", `{"ok":false,"reload_error":"bad reload"}`, ExitValidationFail},
 		{"locked busy", 423, "/api/mode", `{"error":"locked"}`, ExitBusy},
 		{"service unavailable", 503, "/api/proxies", `{"error":"mihomo down"}`, ExitUnreachable},
 		{"gateway timeout", 504, "/api/proxies/delay", `{"error":"timeout"}`, ExitTimeout},
@@ -86,6 +92,12 @@ func TestClientExitCodeMapping(t *testing.T) {
 			}
 			if ce.Code != tc.wantCode {
 				t.Errorf("exit code = %d, want %d (msg=%s)", ce.Code, tc.wantCode, ce.Msg)
+			}
+			if tc.name == "reload_error fallback" && !strings.Contains(ce.Msg, "bad reload") {
+				t.Errorf("expected reload_error msg, got %q", ce.Msg)
+			}
+			if tc.name == "publish check_failed code" && !strings.Contains(ce.Msg, "invariant failed") {
+				t.Errorf("expected error_summary msg, got %q", ce.Msg)
 			}
 		})
 	}
@@ -213,8 +225,8 @@ func TestClientRateLimitRetryAfter(t *testing.T) {
 			if !errors.As(err, &ce) {
 				t.Fatalf("expected *CLIError, got %v", err)
 			}
-			if ce.Code != ExitRuntimeErr {
-				t.Errorf("exit code = %d, want %d", ce.Code, ExitRuntimeErr)
+			if ce.Code != ExitBusy {
+				t.Errorf("exit code = %d, want %d", ce.Code, ExitBusy)
 			}
 			if !strings.Contains(ce.Msg, tc.wantSubstr) {
 				t.Errorf("error msg = %q, want substring %q", ce.Msg, tc.wantSubstr)
@@ -230,12 +242,14 @@ func TestClientURLValidation(t *testing.T) {
 }
 
 func TestClientBearerHeaderAndDownloadZIP(t *testing.T) {
-	var gotJSONAuth, gotSSEAuth, gotZIPAuth, gotZIPOrigin string
+	var gotJSONAuth, gotSSEAuth, gotZIPAuth, gotZIPOrigin, gotIfMatch string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/health":
 			gotJSONAuth = r.Header.Get("Authorization")
+			gotIfMatch = r.Header.Get("If-Match")
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `W/"etag-1"`)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/api/logs/stream":
 			gotSSEAuth = r.Header.Get("Authorization")
@@ -257,8 +271,12 @@ func TestClientBearerHeaderAndDownloadZIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithToken: %v", err)
 	}
-	if _, _, err := c.DoJSON(context.Background(), http.MethodGet, "/api/health", nil, nil, nil); err != nil {
-		t.Fatalf("DoJSON: %v", err)
+	_, _, respHdr, err := c.DoJSONWithHeaders(context.Background(), http.MethodGet, "/api/health", nil, http.Header{"If-Match": []string{`W/"etag-0"`}}, nil, nil)
+	if err != nil {
+		t.Fatalf("DoJSONWithHeaders: %v", err)
+	}
+	if gotIfMatch != `W/"etag-0"` || respHdr.Get("ETag") != `W/"etag-1"` {
+		t.Errorf("headers mismatch: gotIfMatch=%q respETag=%q", gotIfMatch, respHdr.Get("ETag"))
 	}
 	if err := c.StreamSSE(context.Background(), "/api/logs/stream", nil, func([]byte) error { return nil }); err != nil {
 		t.Fatalf("StreamSSE: %v", err)
@@ -298,5 +316,13 @@ func TestFormatAndReportHelpers(t *testing.T) {
 	code := ReportError(&buf, true, ValidateArgsErr("bad flag"))
 	if code != ExitBadArgs || !strings.Contains(buf.String(), `"exit_code": 2`) {
 		t.Errorf("ReportError JSON = code %d body %q", code, buf.String())
+	}
+
+	// Wrapped *CLIError must retain its exit code via errors.As.
+	buf.Reset()
+	wrapped := fmt.Errorf("outer context: %w", ExitErr(ExitBusy, "locked"))
+	code = ReportError(&buf, true, wrapped)
+	if code != ExitBusy || !strings.Contains(buf.String(), `"exit_code": 8`) {
+		t.Errorf("ReportError wrapped = code %d body %q", code, buf.String())
 	}
 }

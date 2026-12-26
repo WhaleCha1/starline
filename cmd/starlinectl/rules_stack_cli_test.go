@@ -206,9 +206,21 @@ func TestStarlinectlRulesStackAndGlobalCommands(t *testing.T) {
 	if err := os.WriteFile(ruleFile, []byte("# comment\n\nDOMAIN-SUFFIX,first.test,DIRECT\n  DOMAIN,second.test,REJECT  \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "set", "--file", ruleFile)
-	if code != apiclient.ExitOK || lastBody["apply"] != true || len(globalList) != 2 || globalList[1] != "DOMAIN,second.test,REJECT" {
-		t.Fatalf("rules global set --file mismatch: code=%d body=%v saved=%v", code, lastBody, globalList)
+	// rules global set shrinking existing list requires --yes.
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "set", "--file", ruleFile); code != apiclient.ExitConfirmRefused {
+		t.Fatalf("rules global set shrink without --yes = %d, want 4", code)
+	}
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "set", "--file", ruleFile, "--yes"); code != apiclient.ExitOK || lastBody["apply"] != true || len(globalList) != 2 || globalList[1] != "DOMAIN,second.test,REJECT" {
+		t.Fatalf("rules global set --file --yes mismatch: code=%d body=%v saved=%v", code, lastBody, globalList)
+	}
+
+	// Clearing all global rules via empty rule file requires --yes.
+	emptyFile := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(emptyFile, []byte("# empty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "set", "--file", emptyFile); code != apiclient.ExitConfirmRefused {
+		t.Fatalf("rules global set clear without --yes = %d, want 4", code)
 	}
 
 	// rules global set without input flags fails with ExitBadArgs.

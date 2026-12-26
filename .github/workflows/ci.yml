@@ -12,6 +12,7 @@ jobs:
   test-linux:
     name: Go Tests (Linux, -race)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,12 +21,15 @@ jobs:
           cache: true
       - name: Run go vet
         run: go vet ./...
-      - name: Run unit tests with race detector
-        run: go test -race -count=1 ./...
+      - name: Run unit tests with race detector and shuffle
+        run: |
+          go test -race -shuffle=on -count=1 -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -n 1
 
   build-windows:
     name: Go Test & Build (Windows, CGO_ENABLED=0)
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       CGO_ENABLED: "0"
     steps:
@@ -37,16 +41,17 @@ jobs:
       - name: Run go vet
         run: go vet ./...
       - name: Run unit tests
-        run: go test -count=1 ./...
+        run: go test -shuffle=on -count=1 ./...
       - name: Build release binaries
         run: |
-          go build -o starline.exe ./cmd/starline
-          go build -o starlinectl.exe ./cmd/starlinectl
-          go build -o starline-svc.exe ./cmd/starline-svc
+          go build -trimpath -ldflags "-s -w -H windowsgui" -o starline.exe ./cmd/starline
+          go build -trimpath -ldflags "-s -w" -o starlinectl.exe ./cmd/starlinectl
+          go build -trimpath -ldflags "-s -w" -o starline-svc.exe ./cmd/starline-svc
 
   web-check:
-    name: Web Check (pnpm)
+    name: Web Check (pnpm) & embed_web Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -64,10 +69,24 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Lint tokens, typecheck, and build
         run: pnpm run check
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify embed_web vet and builds
+        working-directory: .
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet -tags embed_web ./web ./cmd/starline
+          go build -tags embed_web -o "$RUNNER_TEMP/starline-embed" ./cmd/starline
+          GOOS=windows GOARCH=amd64 go vet -tags embed_web ./web ./cmd/starline
+          GOOS=windows GOARCH=amd64 go build -tags embed_web -trimpath -ldflags "-s -w -H windowsgui" -o "$RUNNER_TEMP/starline-embed.exe" ./cmd/starline
 
   secret-scan:
     name: Secret Scan (gitleaks)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:

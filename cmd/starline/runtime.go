@@ -285,7 +285,7 @@ func (rc *RuntimeCoordinator) StopLogStream() {
 	}
 }
 
-func (rc *RuntimeCoordinator) restartLogStream(ctx context.Context, mc *mihomo.Client) {
+func (rc *RuntimeCoordinator) restartLogStream(_ context.Context, mc *mihomo.Client) {
 	rc.mu.RLock()
 	logMgr := rc.logMgr
 	rc.mu.RUnlock()
@@ -294,11 +294,9 @@ func (rc *RuntimeCoordinator) restartLogStream(ctx context.Context, mc *mihomo.C
 		rc.StopLogStream()
 		return
 	}
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = rc.ctx
-	}
-	lctx, lcancel := context.WithCancel(baseCtx)
+	// Always bind the live /logs stream to the daemon lifecycle ctx so short-lived
+	// HTTP request contexts never cancel it when the handler returns.
+	lctx, lcancel := context.WithCancel(rc.ctx)
 	ls := collector.NewLogStream(mc, logMgr, rc.currentLogLevel())
 
 	rc.logMu.Lock()
@@ -340,12 +338,8 @@ func (rc *RuntimeCoordinator) SyncKernelClient(ctx context.Context, mc *mihomo.C
 
 	if mc != nil {
 		rc.restartLogStream(ctx, mc)
-		pollBase := ctx
-		if pollBase == nil {
-			pollBase = rc.ctx
-		}
 		rc.runBG(func() {
-			pctx, pcancel := context.WithTimeout(pollBase, 5*time.Second)
+			pctx, pcancel := context.WithTimeout(rc.ctx, 5*time.Second)
 			defer pcancel()
 			if tracker != nil {
 				tracker.PollOnce(pctx)

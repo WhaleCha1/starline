@@ -81,7 +81,7 @@ export function RoutingPage({
   }, [searchParams]);
   const [scrubberMode, setScrubberMode] = useState<ScrubberMode>('live');
   const [customDate, setCustomDate] = useState<string>(() => isoDateOffset(2));
-  const [routing, setRouting] = useState<RoutingResponse | null>(null);
+  const [routingState, setRoutingState] = useState<{ key: string; data: RoutingResponse } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [delayPendingTarget, setDelayPendingTarget] = useState<string | null>(null);
@@ -100,9 +100,10 @@ export function RoutingPage({
   const lastRationaleRef = useRef<string>('');
   const [liveRationale, setLiveRationale] = useState<string>('');
 
-  // Auto-pick default group (prefer profile ui.default_group, else first visible business group)
+  // Auto-pick default group and reconcile if a profile switch removes the selected group
   useEffect(() => {
-    if (selectedGroup || groups.length === 0) return;
+    if (groups.length === 0) return;
+    if (selectedGroup && groups.some((g) => g.name === selectedGroup)) return;
     const configured = defaultGroup?.trim();
     const preferred =
       (configured ? groups.find((g) => g.name === configured) : undefined) ??
@@ -127,6 +128,8 @@ export function RoutingPage({
   }, [scrubberMode, customDate]);
 
   const isReplay = scrubberMode !== 'live';
+  const requestKey = `${selectionMode}:${selectionMode === 'group' ? selectedGroup : selectedConnId}:${windowRange}:${queryDate ?? 'live'}`;
+  const routing = routingState?.key === requestKey ? routingState.data : null;
 
   useEffect(() => {
     if (selectionMode === 'group' && !selectedGroup) return;
@@ -147,9 +150,9 @@ export function RoutingPage({
           ctrl.signal,
         );
         if (cancelled) return;
-        setRouting(res);
+        setRoutingState({ key: requestKey, data: res });
         setError(null);
-        const key = `${selectionMode}:${selectedGroup}:${selectedConnId}:${res.group?.now ?? ''}:${res.rationale}`;
+        const key = `${requestKey}:${res.group?.now ?? ''}:${res.rationale}`;
         if (lastRationaleRef.current !== key) {
           lastRationaleRef.current = key;
           setLiveRationale(res.rationale || '');
@@ -162,7 +165,10 @@ export function RoutingPage({
       }
     };
 
-    setLoading((prev) => (routing ? prev : true));
+    setError(null);
+    lastRationaleRef.current = '';
+    setLiveRationale('');
+    setLoading(true);
     void fetchRouting();
     if (isReplay) {
       return () => {
@@ -176,8 +182,7 @@ export function RoutingPage({
       ctrl.abort();
       window.clearInterval(timer);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectionMode, selectedGroup, selectedConnId, windowRange, queryDate, isReplay]);
+  }, [selectionMode, selectedGroup, selectedConnId, windowRange, queryDate, isReplay, requestKey]);
 
   const executeSwitch = useCallback(
     async (group: string, target: string) => {

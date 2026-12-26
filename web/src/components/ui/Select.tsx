@@ -78,7 +78,7 @@ export function Select({
           position="popper"
           sideOffset={4}
           className={cn(
-            'z-toast min-w-[var(--radix-select-trigger-width)] max-h-[var(--radix-select-content-available-height)] overflow-hidden rounded-lg border starline-glass-overlay text-text shadow-float',
+            'z-tooltip min-w-[var(--radix-select-trigger-width)] max-h-[var(--radix-select-content-available-height)] overflow-hidden rounded-lg border starline-glass-overlay text-text shadow-float',
           )}
         >
           <SelectPrimitive.ScrollUpButton className="flex h-6 items-center justify-center text-text-3 cursor-default">

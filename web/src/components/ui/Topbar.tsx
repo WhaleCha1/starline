@@ -235,7 +235,6 @@ export function Topbar({
                       : t('topbar.sysproxy.ariaEnable')
                 }
                 size="sm"
-                className="after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-['']"
               />
             </div>
           )}

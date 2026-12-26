@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -307,17 +308,17 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		savedGlobal, serr := s.store.SetGlobalRules(ctx, nextGlobal)
-		if serr != nil {
-			writeError(w, http.StatusInternalServerError, serr.Error())
-			return
-		}
-		s.bumpGlobalRulesRev()
-
-		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
-		if applyErr != nil {
-			_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+		var savedGlobal []string
+		reloaded, status, applyErr := s.applyCompiledYAMLWithCommit(ctx, compiled.YAML, func(cctx context.Context) error {
+			sg, serr := s.store.SetGlobalRules(cctx, nextGlobal)
+			if serr != nil {
+				return serr
+			}
+			savedGlobal = sg
 			s.bumpGlobalRulesRev()
+			return nil
+		})
+		if applyErr != nil {
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, QuickRuleResponse{
@@ -366,17 +367,14 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.invalidateProfileMeta(active.ID)
-
-	reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".quickrule-*.yaml")
-	if applyErr != nil {
-		rollbackOV.UpdatedAt = time.Now().UTC()
-		_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
+	reloaded, status, applyErr := s.applyCompiledYAMLWithCommit(ctx, compiled.YAML, func(cctx context.Context) error {
+		if uerr := s.store.UpsertProfileOverride(cctx, ov); uerr != nil {
+			return uerr
+		}
 		s.invalidateProfileMeta(active.ID)
+		return nil
+	})
+	if applyErr != nil {
 		errMsg := redact.Text(applyErr.Error())
 		s.writeAudit(ctx, r, "profile.quick_rule", active.ID, nil, map[string]any{"scope": scope, "rule": ruleLine, "reloaded": false}, "err", started, errMsg)
 		writeJSON(w, status, QuickRuleResponse{

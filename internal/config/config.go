@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"starline/internal/yamlguard"
 )
 
 const Version = "0.2.0"
@@ -395,14 +395,14 @@ func discoverFileUp(rel string) string {
 // ReadClashSecret extracts only the top-level `secret:` scalar from clash-verge.yaml.
 // It never returns any other fields from the YAML file.
 func ReadClashSecret(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	data, err := yamlguard.ReadFileLimited(path, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return "", err
 	}
 	var doc struct {
 		Secret string `yaml:"secret"`
 	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &doc, yamlguard.Options{}); err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(doc.Secret), nil

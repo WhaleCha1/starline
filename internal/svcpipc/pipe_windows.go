@@ -43,24 +43,53 @@ func newDefaultTransport(allowedUserSID string) Transport {
 	return &windowsPipeTransport{allowedUserSID: allowedUserSID}
 }
 
-// BuildPipeSDDL constructs a restrictive protected DACL granting full access only to
-// SYSTEM (SY), BUILTIN\Administrators (BA), and optionally the recorded interactive user SID.
-//
-// Note: dropping FILE_CREATE_PIPE_INSTANCE (0x0004) via explicit mask 0x0012019b was tested
-// locally and breaks subsequent CreateNamedPipe instances with "Access is denied." when the
-// listener runs under a non-elevated user token (e.g. interactive mode and unit tests).
-// Keeping GRGW preserves full functionality while retaining the protected SY/BA/user DACL
-// and FILE_FLAG_FIRST_PIPE_INSTANCE squatting protection.
+// pipeClientOnlyMask grants FILE_GENERIC_READ | (FILE_GENERIC_WRITE & ~FILE_CREATE_PIPE_INSTANCE),
+// allowing CreateFile(GENERIC_READ|GENERIC_WRITE) while preventing extra CreateNamedPipe instances.
+const pipeClientOnlyMask = "0x0012019b"
+
+// BuildPipeSDDL constructs the strict service-mode protected DACL granting full access to
+// SYSTEM (SY) and BUILTIN\Administrators (BA), and client-only read/write rights without
+// FILE_CREATE_PIPE_INSTANCE (0x0004) to allowedUserSID.
 func BuildPipeSDDL(allowedUserSID string) (string, error) {
+	return BuildPipeSDDLForMode(allowedUserSID, true)
+}
+
+// BuildPipeSDDLForMode constructs the protected Named Pipe DACL. When systemMode is true
+// (used by NT AUTHORITY\SYSTEM and elevated Administrators), allowedUserSID receives
+// 0x0012019b (no FILE_CREATE_PIPE_INSTANCE). Non-elevated listeners matching allowedUserSID
+// set systemMode=false so subsequent CreateNamedPipe instances can be created under the same token.
+func BuildPipeSDDLForMode(allowedUserSID string, systemMode bool) (string, error) {
 	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 	if allowedUserSID != "" {
 		sid, err := windows.StringToSid(allowedUserSID)
 		if err != nil {
 			return "", fmt.Errorf("invalid allowed user SID %q: %w", allowedUserSID, err)
 		}
-		sddl += fmt.Sprintf("(A;;GRGW;;;%s)", sid.String())
+		rights := pipeClientOnlyMask
+		if !systemMode {
+			rights = "GRGW"
+		}
+		sddl += fmt.Sprintf("(A;;%s;;;%s)", rights, sid.String())
 	}
 	return sddl, nil
+}
+
+func isCurrentProcessPrivileged() bool {
+	token := windows.GetCurrentProcessToken()
+	if tu, err := token.GetTokenUser(); err == nil && tu.User.Sid != nil {
+		if tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+			return true
+		}
+	}
+	if !token.IsElevated() {
+		return false
+	}
+	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return false
+	}
+	isAdmin, err := token.IsMember(adminSID)
+	return err == nil && isAdmin
 }
 
 // CurrentProcessUserSID returns the SID string of the current process token user.
@@ -74,7 +103,8 @@ func CurrentProcessUserSID() (string, error) {
 }
 
 func (t *windowsPipeTransport) Listen(addr string) (Listener, error) {
-	sddl, err := BuildPipeSDDL(t.allowedUserSID)
+	systemMode := isCurrentProcessPrivileged()
+	sddl, err := BuildPipeSDDLForMode(t.allowedUserSID, systemMode)
 	if err != nil {
 		return nil, err
 	}

@@ -105,43 +105,55 @@ func (c *Client) applyAuthAndJSONHeaders(req *http.Request, method, accept strin
 
 // DoJSON executes an HTTP request and optionally decodes JSON into out.
 func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Values, bodyObj any, out any) (int, []byte, error) {
+	status, data, _, err := c.DoJSONWithHeaders(ctx, method, path, query, nil, bodyObj, out)
+	return status, data, err
+}
+
+// DoJSONWithHeaders executes an HTTP request with optional extra request headers,
+// returning response status, raw body bytes, response headers, and any classified CLI error.
+func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, query url.Values, headers http.Header, bodyObj any, out any) (int, []byte, http.Header, error) {
 	var reqBody io.Reader
 	if bodyObj != nil {
 		raw, err := json.Marshal(bodyObj)
 		if err != nil {
-			return 0, nil, WrapExitErr(ExitBadArgs, "encode request body", err)
+			return 0, nil, nil, WrapExitErr(ExitBadArgs, "encode request body", err)
 		}
 		reqBody = bytes.NewReader(raw)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.buildURL(path, query), reqBody)
 	if err != nil {
-		return 0, nil, WrapExitErr(ExitBadArgs, "build request", err)
+		return 0, nil, nil, WrapExitErr(ExitBadArgs, "build request", err)
+	}
+	for k, vals := range headers {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
 	}
 	c.applyAuthAndJSONHeaders(req, method, "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, classifyTransportErr(err, c.baseURL)
+		return 0, nil, nil, classifyTransportErr(err, c.baseURL)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return resp.StatusCode, nil, classifyTransportErr(err, c.baseURL)
+		return resp.StatusCode, nil, resp.Header.Clone(), classifyTransportErr(err, c.baseURL)
 	}
 
 	if resp.StatusCode >= 400 {
-		msg := extractAPIError(data, resp.Status)
-		return resp.StatusCode, data, classifyHTTPResponseErr(resp.StatusCode, path, msg, resp.Header.Get("Retry-After"))
+		msg, apiCode := extractAPIErrorAndCode(data, resp.Status)
+		return resp.StatusCode, data, resp.Header.Clone(), classifyHTTPResponseErrWithCode(resp.StatusCode, path, msg, apiCode, resp.Header.Get("Retry-After"))
 	}
 
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return resp.StatusCode, data, WrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", method, path), err)
+			return resp.StatusCode, data, resp.Header.Clone(), WrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", method, path), err)
 		}
 	}
-	return resp.StatusCode, data, nil
+	return resp.StatusCode, data, resp.Header.Clone(), nil
 }
 
 // DownloadZIP executes a request expecting application/zip and writes the body into dst.
@@ -171,7 +183,8 @@ func (c *Client) DownloadZIP(ctx context.Context, method, path string, bodyObj a
 
 	if resp.StatusCode >= 400 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		return 0, "", classifyHTTPResponseErr(resp.StatusCode, path, extractAPIError(data, resp.Status), resp.Header.Get("Retry-After"))
+		msg, apiCode := extractAPIErrorAndCode(data, resp.Status)
+		return 0, "", classifyHTTPResponseErrWithCode(resp.StatusCode, path, msg, apiCode, resp.Header.Get("Retry-After"))
 	}
 
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, 128<<20))
@@ -220,7 +233,8 @@ func (c *Client) StreamSSEEvents(ctx context.Context, path string, query url.Val
 
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return classifyHTTPResponseErr(resp.StatusCode, path, extractAPIError(body, resp.Status), resp.Header.Get("Retry-After"))
+		msg, apiCode := extractAPIErrorAndCode(body, resp.Status)
+		return classifyHTTPResponseErrWithCode(resp.StatusCode, path, msg, apiCode, resp.Header.Get("Retry-After"))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -306,37 +320,47 @@ func classifyTransportErr(err error, addr string) error {
 }
 
 func classifyHTTPErr(status int, path, msg string) error {
-	return classifyHTTPResponseErr(status, path, msg, "")
+	return classifyHTTPResponseErrWithCode(status, path, msg, "", "")
 }
 
 func classifyHTTPResponseErr(status int, path, msg, retryAfter string) error {
+	return classifyHTTPResponseErrWithCode(status, path, msg, "", retryAfter)
+}
+
+func classifyHTTPResponseErrWithCode(status int, path, msg, apiCode, retryAfter string) error {
 	switch status {
 	case http.StatusBadRequest:
-		if IsConfirmMessage(msg) {
+		if IsConfirmMessage(msg) || strings.EqualFold(apiCode, "confirm_required") {
 			return ExitErr(ExitConfirmRefused, "%s", msg)
 		}
 		return ExitErr(ExitBadArgs, "%s", msg)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return ExitErr(ExitAuthFail, "%s", msg)
 	case http.StatusConflict:
-		if strings.Contains(path, "/config/publish") || strings.Contains(path, "/activate") {
+		switch strings.ToLower(strings.TrimSpace(apiCode)) {
+		case "check_failed":
+			return ExitErr(ExitValidationFail, "%s", msg)
+		case "port_in_use", "etag_mismatch", "service_unavailable", "tun_conflict", "kernel_not_running", "uac_cancelled", "binary_not_found", "service_installer_unavailable":
+			return ExitErr(ExitBusy, "%s", msg)
+		}
+		if apiCode == "" && (strings.Contains(path, "/config/publish") || strings.Contains(path, "/activate")) {
 			if !strings.Contains(strings.ToLower(msg), "port") {
 				return ExitErr(ExitValidationFail, "%s", msg)
 			}
 		}
 		return ExitErr(ExitBusy, "%s", msg)
-	case http.StatusLocked:
+	case http.StatusLocked, http.StatusPreconditionFailed:
 		return ExitErr(ExitBusy, "%s", msg)
 	case http.StatusUnprocessableEntity:
 		return ExitErr(ExitValidationFail, "%s", msg)
 	case http.StatusTooManyRequests:
 		if secs, ok := parseRetryAfterSeconds(retryAfter); ok {
 			if secs == 0 {
-				return ExitErr(ExitRuntimeErr, "%s (rate limited; retry immediately)", msg)
+				return ExitErr(ExitBusy, "%s (rate limited; retry immediately)", msg)
 			}
-			return ExitErr(ExitRuntimeErr, "%s (rate limited; retry after %ds)", msg, secs)
+			return ExitErr(ExitBusy, "%s (rate limited; retry after %ds)", msg, secs)
 		}
-		return ExitErr(ExitRuntimeErr, "%s (rate limited / cooldown)", msg)
+		return ExitErr(ExitBusy, "%s (rate limited / cooldown)", msg)
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		return ExitErr(ExitUnreachable, "%s", msg)
 	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
@@ -359,21 +383,33 @@ func parseRetryAfterSeconds(raw string) (int, bool) {
 }
 
 func extractAPIError(body []byte, fallback string) string {
+	msg, _ := extractAPIErrorAndCode(body, fallback)
+	return msg
+}
+
+func extractAPIErrorAndCode(body []byte, fallback string) (string, string) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 {
 		var m map[string]any
 		if json.Unmarshal(trimmed, &m) == nil {
-			for _, k := range []string{"error", "message", "detail"} {
+			code := ""
+			if c, ok := m["code"].(string); ok {
+				code = strings.TrimSpace(c)
+			}
+			for _, k := range []string{"error", "message", "detail", "error_summary", "reload_error"} {
 				if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
-					return strings.TrimSpace(v)
+					return strings.TrimSpace(v), code
 				}
+			}
+			if code != "" {
+				return code, code
 			}
 		}
 		s := string(trimmed)
 		if len(s) > 240 {
 			s = s[:240] + "..."
 		}
-		return s
+		return s, ""
 	}
-	return fallback
+	return fallback, ""
 }

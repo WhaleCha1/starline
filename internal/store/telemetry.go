@@ -337,6 +337,10 @@ type delayStats struct {
 }
 
 func (s *Store) queryProxyDelayStats(ctx context.Context, start, end time.Time) (map[string]delayStats, error) {
+	return s.queryProxyDelayStatsQ(ctx, s.reader(), start, end)
+}
+
+func (s *Store) queryProxyDelayStatsQ(ctx context.Context, q sqlQuerier, start, end time.Time) (map[string]delayStats, error) {
 	dClauses := []string{"ts >= ?", "delay_ms > 0"}
 	dArgs := []any{FormatTime(start)}
 	if !end.IsZero() {
@@ -344,7 +348,7 @@ func (s *Store) queryProxyDelayStats(ctx context.Context, start, end time.Time) 
 		dArgs = append(dArgs, FormatTime(end))
 	}
 	dQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, strings.Join(dClauses, " AND "))
-	dRows, err := s.reader().QueryContext(ctx, dQuery, dArgs...)
+	dRows, err := q.QueryContext(ctx, dQuery, dArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -428,47 +432,53 @@ FROM conn_sessions
 WHERE %s
 GROUP BY chain_head`, sqlLongConnCond(""), sqlTrueCliffCond(""), strings.Join(clauses, " AND "))
 
-	rows, err := s.reader().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	byNode := make(map[string]*ReliabilityAgg)
-	for rows.Next() {
-		var head string
-		var count, over60, longSamples, cliffs, up, down int64
-		if err := rows.Scan(&head, &count, &over60, &longSamples, &cliffs, &up, &down); err != nil {
-			return nil, err
+	if err := s.withReadTx(ctx, func(q sqlQuerier) error {
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
 		}
-		pct := 0.0
-		if count > 0 {
-			pct = math.Round((float64(over60)/float64(count))*1000) / 10
+		for rows.Next() {
+			var head string
+			var count, over60, longSamples, cliffs, up, down int64
+			if err := rows.Scan(&head, &count, &over60, &longSamples, &cliffs, &up, &down); err != nil {
+				rows.Close()
+				return err
+			}
+			pct := 0.0
+			if count > 0 {
+				pct = math.Round((float64(over60)/float64(count))*1000) / 10
+			}
+			longPct, shortCount := computeLongConnStats(count, over60, longSamples)
+			byNode[head] = &ReliabilityAgg{
+				Name:                head,
+				ChainHead:           head,
+				ConnCount:           count,
+				SurvivalSampleCount: count,
+				Over60sSurvivalPct:  pct,
+				LongConnSampleCount: longSamples,
+				LongConnSurvivalPct: longPct,
+				ShortConnCount:      shortCount,
+				CliffDrops:          cliffs,
+				UpBytes:             up,
+				DownBytes:           down,
+			}
 		}
-		longPct, shortCount := computeLongConnStats(count, over60, longSamples)
-		byNode[head] = &ReliabilityAgg{
-			Name:                head,
-			ChainHead:           head,
-			ConnCount:           count,
-			SurvivalSampleCount: count,
-			Over60sSurvivalPct:  pct,
-			LongConnSampleCount: longSamples,
-			LongConnSurvivalPct: longPct,
-			ShortConnCount:      shortCount,
-			CliffDrops:          cliffs,
-			UpBytes:             up,
-			DownBytes:           down,
+		rErr := rows.Err()
+		rows.Close()
+		if rErr != nil {
+			return rErr
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 
-	delayMap, err := s.queryProxyDelayStats(ctx, start, end)
-	if err != nil {
+		delayMap, err := s.queryProxyDelayStatsQ(ctx, q, start, end)
+		if err != nil {
+			return err
+		}
+		applyProxyDelayStats(byNode, delayMap, scope)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	applyProxyDelayStats(byNode, delayMap, scope)
 
 	out := make([]ReliabilityAgg, 0, len(byNode))
 	for _, agg := range byNode {

@@ -80,6 +80,7 @@ export function SettingsPage({
 
   const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
   const [automation, setAutomation] = useState<AutomationSettingsResponse | null>(null);
+  const [automationError, setAutomationError] = useState<string | null>(null);
   const [automationBusy, setAutomationBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<SettingsSectionId>(() =>
     resolveTabFromHash(typeof window !== 'undefined' ? window.location.hash : ''),
@@ -116,8 +117,9 @@ export function SettingsPage({
     try {
       const res = await api.automationSettings();
       setAutomation(res);
-    } catch {
-      // keep fallback when backend endpoint is not yet ready
+      setAutomationError(null);
+    } catch (err) {
+      setAutomationError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -127,6 +129,7 @@ export function SettingsPage({
       try {
         const res = await api.updateAutomationSettings(patch);
         setAutomation(res);
+        setAutomationError(null);
         toast.success(tr('自动策略已保存', 'Automation settings saved'));
         if (patch.port_strategy !== undefined || patch.preferred_port !== undefined) {
           onRefreshGlobal();
@@ -235,7 +238,9 @@ export function SettingsPage({
             sysProxy={sysProxy}
             runtime={runtime}
             automation={automation}
+            automationError={automationError}
             automationBusy={automationBusy}
+            onRetryAutomation={() => void loadAutomation()}
             onUpdateAutomation={handleUpdateAutomation}
             onRefreshGlobal={onRefreshGlobal}
             onPortConflict={onPortConflict}

@@ -42,7 +42,6 @@ export function OnboardingWizard({
   open,
   onOpenChange,
   onCompleted,
-  onPortConflict,
 }: OnboardingWizardProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en-US';
@@ -77,6 +76,30 @@ export function OnboardingWizard({
   const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
   const [coexistenceLoading, setCoexistenceLoading] = useState(false);
   const [parallelStarting, setParallelStarting] = useState(false);
+
+  const resetWizardState = () => {
+    setStep(1);
+    setImportMode('remote');
+    setName('');
+    setUrl('');
+    setClashPath('');
+    setClashCandidates([]);
+    setImportError(null);
+    setCreatedProfile(null);
+    setImportWarnings([]);
+    setPreset('long_conn');
+    setProbeResult(null);
+    setProbeError(null);
+    setProxyError(null);
+    setCoexistence(null);
+  };
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetWizardState();
+    }
+    onOpenChange(nextOpen);
+  };
 
   useEffect(() => {
     if (open) {
@@ -167,7 +190,15 @@ export function OnboardingWizard({
         if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
       } catch (actErr) {
         const conflictPort = extractPortInUse(actErr);
-        if (!conflictPort) {
+        if (conflictPort) {
+          setImportWarnings((prev) => [
+            ...prev,
+            l(
+              `端口 ${conflictPort} 正被占用，请在下一步改用并行试用或先退出其他代理。`,
+              `Port ${conflictPort} is currently in use; choose parallel trial in Step 2 or stop the other proxy.`,
+            ),
+          ]);
+        } else {
           setImportWarnings((prev) => [
             ...prev,
             actErr instanceof Error ? actErr.message : String(actErr),
@@ -216,7 +247,15 @@ export function OnboardingWizard({
           if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
         } catch (actErr) {
           const conflictPort = extractPortInUse(actErr);
-          if (!conflictPort) {
+          if (conflictPort) {
+            setImportWarnings((prev) => [
+              ...prev,
+              l(
+                `端口 ${conflictPort} 正被占用，请在下一步改用并行试用或先退出其他代理。`,
+                `Port ${conflictPort} is currently in use; choose parallel trial in Step 2 or stop the other proxy.`,
+              ),
+            ]);
+          } else {
             setImportWarnings((prev) => [
               ...prev,
               actErr instanceof Error ? actErr.message : String(actErr),
@@ -326,6 +365,7 @@ export function OnboardingWizard({
         ),
       );
       onCompleted();
+      resetWizardState();
       onOpenChange(false);
     } catch (err) {
       setProxyError(err instanceof Error ? err.message : String(err));
@@ -346,6 +386,7 @@ export function OnboardingWizard({
         }
       }
       onCompleted();
+      resetWizardState();
       onOpenChange(false);
     } finally {
       setSkippingStart(false);
@@ -366,6 +407,12 @@ export function OnboardingWizard({
         }
       }
       if (detected?.conflict_detected) {
+        setProxyError(
+          l(
+            '检测到端口或其他代理冲突，请改用并行试用或先退出其他代理客户端。',
+            'Port or proxy conflict detected; use parallel trial or exit the other proxy client first.',
+          ),
+        );
         return;
       }
 
@@ -405,11 +452,14 @@ export function OnboardingWizard({
           );
           return;
         }
+        setProxyError(startErr instanceof Error ? startErr.message : String(startErr));
+        return;
       }
 
       await api.setSysProxy({ action: 'enable' });
       toast.success(l('系统代理已开启，Starline 已就绪', 'System proxy enabled; Starline is ready'));
       onCompleted();
+      resetWizardState();
       onOpenChange(false);
     } catch (err) {
       setProxyError(err instanceof Error ? err.message : String(err));
@@ -421,8 +471,6 @@ export function OnboardingWizard({
   const hasConflict = Boolean(coexistence?.conflict_detected);
   const parallelPort = coexistence?.suggested_parallel_port ?? 0;
   const step2Busy = parallelStarting || enablingProxy || skippingStart;
-  // Keep optional prop referenced without altering external caller contract
-  void onPortConflict;
 
   const steps = [
     { num: 1, label: l('导入配置', 'Import Profile') },
@@ -430,7 +478,7 @@ export function OnboardingWizard({
   ] as const;
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={handleDialogOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[3px]" />
         <Dialog.Content

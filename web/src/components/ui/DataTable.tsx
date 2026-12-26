@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   flexRender,
   getCoreRowModel,
@@ -54,6 +54,7 @@ export function DataTable<TData>({
   className,
 }: DataTableProps<TData>) {
   const [sorting, setSorting] = useState<SortingState>(initialSorting);
+  const [estimatedRowHeight, setEstimatedRowHeight] = useState(DEFAULT_ESTIMATED_ROW_HEIGHT);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const table = useReactTable({
@@ -69,22 +70,43 @@ export function DataTable<TData>({
   const rows = table.getRowModel().rows;
   const shouldVirtualize = rows.length > VIRTUALIZE_THRESHOLD;
 
-  const estimateRowHeight = useMemo(() => {
-    if (typeof window === 'undefined' || !scrollRef.current) {
-      return DEFAULT_ESTIMATED_ROW_HEIGHT;
+  useLayoutEffect(() => {
+    if (typeof window === 'undefined') return;
+    const readRowHeight = () => {
+      const target = scrollRef.current ?? document.documentElement;
+      const raw = window.getComputedStyle(target).getPropertyValue('--density-row-h').trim();
+      const parsed = Number.parseFloat(raw);
+      return Number.isFinite(parsed) && parsed >= 20 ? parsed : DEFAULT_ESTIMATED_ROW_HEIGHT;
+    };
+
+    const sync = () => {
+      const next = readRowHeight();
+      setEstimatedRowHeight((prev) => (prev === next ? prev : next));
+    };
+
+    sync();
+    const densityRoot = scrollRef.current?.closest('[data-density]') ?? document.documentElement;
+    const observer = new MutationObserver(sync);
+    observer.observe(densityRoot, { attributes: true, attributeFilter: ['data-density'] });
+    if (densityRoot !== document.documentElement) {
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-density'] });
     }
-    const raw = window.getComputedStyle(scrollRef.current).getPropertyValue('--density-row-h').trim();
-    const parsed = Number.parseFloat(raw);
-    return Number.isFinite(parsed) && parsed >= 20 ? parsed : DEFAULT_ESTIMATED_ROW_HEIGHT;
-  }, [shouldVirtualize, rows.length]);
+    return () => observer.disconnect();
+  }, [shouldVirtualize]);
 
   const rowVirtualizer = useVirtualizer({
     count: shouldVirtualize ? rows.length : 0,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => rows[index]?.id ?? index,
-    estimateSize: () => estimateRowHeight,
+    estimateSize: () => estimatedRowHeight,
     overscan: 12,
   });
+
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizer.measure();
+    }
+  }, [estimatedRowHeight, shouldVirtualize, rowVirtualizer]);
 
   const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
   const totalSize = shouldVirtualize ? rowVirtualizer.getTotalSize() : 0;
@@ -157,9 +179,11 @@ export function DataTable<TData>({
   const visibleColCount = Math.max(1, table.getVisibleLeafColumns().length);
   const renderRows = shouldVirtualize
     ? virtualItems.length > 0
-      ? virtualItems.map((vi) => rows[vi.index]).filter(Boolean)
-      : rows.slice(0, 20)
-    : rows;
+      ? virtualItems
+          .map((vi) => ({ row: rows[vi.index], index: vi.index }))
+          .filter((entry): entry is { row: (typeof rows)[number]; index: number } => Boolean(entry.row))
+      : rows.slice(0, 20).map((row, index) => ({ row, index }))
+    : rows.map((row, index) => ({ row, index }));
 
   return (
     <div
@@ -180,6 +204,13 @@ export function DataTable<TData>({
               {hg.headers.map((header) => {
                 const canSort = header.column.getCanSort();
                 const sortDir = header.column.getIsSorted();
+                const ariaSort = canSort
+                  ? sortDir === 'asc'
+                    ? 'ascending'
+                    : sortDir === 'desc'
+                      ? 'descending'
+                      : 'none'
+                  : undefined;
                 const meta = header.column.columnDef.meta as
                   | { align?: 'left' | 'right' | 'center'; className?: string }
                   | undefined;
@@ -188,6 +219,7 @@ export function DataTable<TData>({
                   <th
                     key={header.id}
                     scope="col"
+                    aria-sort={ariaSort}
                     className={cn(
                       'px-3 py-2 font-medium whitespace-nowrap',
                       align === 'right' && 'text-right',
@@ -230,12 +262,26 @@ export function DataTable<TData>({
               <td colSpan={visibleColCount} style={{ height: paddingTop, padding: 0, border: 0 }} />
             </tr>
           )}
-          {renderRows.map((row) => {
+          {renderRows.map(({ row, index }) => {
             const isSelected = selectedRowId !== undefined && row.id === selectedRowId;
             return (
               <tr
                 key={row.id}
+                data-index={shouldVirtualize ? index : undefined}
+                ref={shouldVirtualize ? rowVirtualizer.measureElement : undefined}
+                tabIndex={onRowClick ? 0 : undefined}
                 onClick={onRowClick ? () => onRowClick(row.original) : undefined}
+                onKeyDown={
+                  onRowClick
+                    ? (e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onRowClick(row.original);
+                        }
+                      }
+                    : undefined
+                }
                 aria-selected={onRowClick ? isSelected : undefined}
                 className={cn(
                   'h-[var(--density-row-h)] transition-colors',

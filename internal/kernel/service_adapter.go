@@ -65,6 +65,7 @@ type ServiceAdapterOptions struct {
 	ActiveConfigPath string // User-space path read locally; NEVER forwarded to the SYSTEM service.
 	Logger           func(level, msg string)
 	OnStateChange    func(state string)
+	OnClientChange   func(client *mihomo.Client) // Optional; invoked outside locks when the controller client rotates or clears
 }
 
 // ServiceMihomoAdapter implements Manager by delegating privileged lifecycle, TUN,
@@ -78,8 +79,12 @@ type ServiceMihomoAdapter struct {
 	opMu sync.Mutex
 
 	mu               sync.RWMutex
+	gen              uint64
 	state            string
 	mixedPort        int
+	preferredPort    int
+	portStrategy     string
+	portAutoShifted  bool
 	activeConfigPath string
 	lastConfigYAML   []byte
 	lastGoodYAML     []byte
@@ -107,6 +112,8 @@ func NewServiceMihomoAdapter(client ServiceClient, opts ServiceAdapterOptions) *
 		opts:             opts,
 		state:            StateStopped,
 		mixedPort:        opts.MixedPort,
+		preferredPort:    opts.MixedPort,
+		portStrategy:     NormalizePortStrategy(""),
 		activeConfigPath: strings.TrimSpace(opts.ActiveConfigPath),
 	}
 }
@@ -147,6 +154,32 @@ func (a *ServiceMihomoAdapter) ActiveConfigPath() string {
 
 func (a *ServiceMihomoAdapter) LastGoodPath() string {
 	return ""
+}
+
+// SetPortPolicy updates the port conflict strategy and preferred mixed-port.
+// While stopped, mixedPort tracks preferredPort immediately; while running,
+// portAutoShifted reflects whether the active port differs from preferredPort.
+func (a *ServiceMihomoAdapter) SetPortPolicy(strategy string, preferredPort int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.portStrategy = NormalizePortStrategy(strategy)
+	if preferredPort > 0 && preferredPort <= 65535 {
+		a.preferredPort = preferredPort
+		if a.state != StateRunning && a.state != StateStarting {
+			a.mixedPort = preferredPort
+			a.portAutoShifted = false
+		} else {
+			a.portAutoShifted = a.mixedPort != a.preferredPort
+		}
+	}
+}
+
+// PortPolicy returns the configured port strategy, preferred port, and whether
+// the current mixed-port shifted away from preferredPort.
+func (a *ServiceMihomoAdapter) PortPolicy() (strategy string, preferredPort int, autoShifted bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.portStrategy, a.preferredPort, a.portAutoShifted
 }
 
 // TUNEnabled returns the last observed TUN state reported by the service.
@@ -190,9 +223,18 @@ func (a *ServiceMihomoAdapter) Status(ctx context.Context) (Status, error) {
 		}, err
 	}
 
+	a.mu.RLock()
+	reqGen := a.gen
+	a.mu.RUnlock()
+
 	svcSt, err := a.svc.Status(ctx)
 	if err != nil {
 		a.mu.Lock()
+		if a.gen != reqGen {
+			st := a.snapshotLocked()
+			a.mu.Unlock()
+			return st, nil
+		}
 		sec := a.secret
 		oldState := a.state
 		msg := sanitizeKernelText(err.Error(), sec)
@@ -201,18 +243,9 @@ func (a *ServiceMihomoAdapter) Status(ctx context.Context) (Status, error) {
 			a.state = StateDegraded
 		}
 		newState := a.state
-		st := Status{
-			Mode:             "service",
-			State:            newState,
-			Connected:        false,
-			URL:              a.baseURL,
-			MixedPort:        a.mixedPort,
-			Version:          a.kernelVersion,
-			Meta:             a.meta,
-			ActiveConfigPath: a.activeConfigPath,
-			LastError:        msg,
-			Error:            msg,
-		}
+		st := a.snapshotLocked()
+		st.Connected = false
+		st.Error = msg
 		changed := oldState != newState
 		cb := a.opts.OnStateChange
 		a.mu.Unlock()
@@ -222,9 +255,15 @@ func (a *ServiceMihomoAdapter) Status(ctx context.Context) (Status, error) {
 		return st, errors.New(msg)
 	}
 
-	st, changed, newState := a.applyServiceStatus(svcSt)
+	st, changed, newState, clientChanged, newClient, stale := a.applyServiceStatusIfGen(reqGen, svcSt)
+	if stale {
+		return st, nil
+	}
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(newState)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(newClient)
 	}
 	return st, nil
 }
@@ -245,7 +284,15 @@ func (a *ServiceMihomoAdapter) Start(ctx context.Context) error {
 	a.mu.RUnlock()
 
 	var cfgYAML []byte
-	if len(cached) > 0 {
+	if activePath != "" && isRegularFile(activePath) {
+		raw, err := os.ReadFile(activePath)
+		if err != nil {
+			msg := sanitizeKernelText(fmt.Sprintf("read active config: %s", err.Error()), oldSec)
+			a.setLastError(msg, oldSec)
+			return errors.New(msg)
+		}
+		cfgYAML = raw
+	} else if len(cached) > 0 {
 		cfgYAML = cached
 	} else if activePath != "" {
 		raw, err := os.ReadFile(activePath)
@@ -256,6 +303,10 @@ func (a *ServiceMihomoAdapter) Start(ctx context.Context) error {
 		}
 		cfgYAML = raw
 	}
+
+	a.mu.Lock()
+	a.gen++
+	a.mu.Unlock()
 
 	svcSt, err := a.svc.Start(ctx, cfgYAML, mixedPort, nil)
 	if err != nil {
@@ -270,9 +321,12 @@ func (a *ServiceMihomoAdapter) Start(ctx context.Context) error {
 		a.mu.Unlock()
 	}
 
-	_, changed, newState := a.applyServiceStatus(svcSt)
+	_, changed, newState, clientChanged, newClient := a.applyServiceStatus(svcSt)
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(newState)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(newClient)
 	}
 	a.logf("info", "service kernel started pid=%d controller=%s tun=%v", svcSt.PID, sanitizeControllerURL(svcSt.ControllerURL), svcSt.TUNEnabled)
 	return nil
@@ -297,7 +351,9 @@ func (a *ServiceMihomoAdapter) Stop(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
+	a.gen++
 	changed := a.state != StateStopped
+	clientChanged := a.client != nil
 	a.state = StateStopped
 	a.client = nil
 	a.secret = ""
@@ -305,10 +361,14 @@ func (a *ServiceMihomoAdapter) Stop(ctx context.Context) error {
 	a.pid = 0
 	a.tunEnabled = false
 	a.lastError = ""
+	a.portAutoShifted = a.preferredPort > 0 && a.mixedPort != a.preferredPort
 	a.mu.Unlock()
 
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(StateStopped)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(nil)
 	}
 	a.logf("info", "service kernel stopped")
 	return nil
@@ -364,15 +424,19 @@ func (a *ServiceMihomoAdapter) ReloadBytes(ctx context.Context, configYAML []byt
 	}
 
 	a.mu.Lock()
+	a.gen++
 	if len(prevYAML) > 0 {
 		a.lastGoodYAML = prevYAML
 	}
 	a.lastConfigYAML = payload
 	a.mu.Unlock()
 
-	_, changed, newState := a.applyServiceStatus(svcSt)
+	_, changed, newState, clientChanged, newClient := a.applyServiceStatus(svcSt)
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(newState)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(newClient)
 	}
 	a.logf("info", "service kernel reloaded (%d bytes)", len(payload))
 	return nil
@@ -390,6 +454,10 @@ func (a *ServiceMihomoAdapter) SetTUN(ctx context.Context, enabled bool) error {
 	oldSec := a.secret
 	a.mu.RUnlock()
 
+	a.mu.Lock()
+	a.gen++
+	a.mu.Unlock()
+
 	svcSt, err := a.svc.SetTUN(ctx, enabled)
 	if err != nil {
 		msg := sanitizeKernelText(err.Error(), oldSec)
@@ -397,9 +465,12 @@ func (a *ServiceMihomoAdapter) SetTUN(ctx context.Context, enabled bool) error {
 		return errors.New(msg)
 	}
 
-	_, changed, newState := a.applyServiceStatus(svcSt)
+	_, changed, newState, clientChanged, newClient := a.applyServiceStatus(svcSt)
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(newState)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(newClient)
 	}
 	a.logf("info", "service kernel tun set enabled=%v", svcSt.TUNEnabled)
 	return nil
@@ -422,6 +493,10 @@ func (a *ServiceMihomoAdapter) Rollback(ctx context.Context) error {
 		return errors.New("no previous config snapshot available for rollback")
 	}
 
+	a.mu.Lock()
+	a.gen++
+	a.mu.Unlock()
+
 	svcSt, err := a.svc.Reload(ctx, prev)
 	if err != nil {
 		msg := sanitizeKernelText(err.Error(), oldSec)
@@ -433,9 +508,12 @@ func (a *ServiceMihomoAdapter) Rollback(ctx context.Context) error {
 	a.lastConfigYAML = prev
 	a.mu.Unlock()
 
-	_, changed, newState := a.applyServiceStatus(svcSt)
+	_, changed, newState, clientChanged, newClient := a.applyServiceStatus(svcSt)
 	if changed && a.opts.OnStateChange != nil {
 		a.opts.OnStateChange(newState)
+	}
+	if clientChanged && a.opts.OnClientChange != nil {
+		a.opts.OnClientChange(newClient)
 	}
 	return nil
 }
@@ -452,13 +530,18 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	defer a.opMu.Unlock()
 
 	a.mu.RLock()
+	state := a.state
 	oldPort := a.mixedPort
-	running := a.state == StateRunning || a.client != nil
+	running := state == StateRunning || a.client != nil
 	tunCur := a.tunEnabled
 	sec := a.secret
 	cachedYAML := cloneBytes(a.lastConfigYAML)
 	activePath := a.activeConfigPath
 	a.mu.RUnlock()
+
+	if state == StateStarting {
+		return ErrKernelStarting
+	}
 
 	if port == oldPort {
 		return nil
@@ -468,7 +551,7 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 	}
 
 	baseYAML := cachedYAML
-	if len(baseYAML) == 0 && activePath != "" && isRegularFile(activePath) {
+	if activePath != "" && isRegularFile(activePath) {
 		raw, err := os.ReadFile(activePath)
 		if err != nil {
 			return fmt.Errorf("read active config: %w", err)
@@ -489,11 +572,35 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 		if a.svc == nil {
 			return ErrUnsupported
 		}
+		a.mu.Lock()
+		a.gen++
+		a.mu.Unlock()
 		svcSt, err := a.svc.Start(ctx, patched, port, &tunCur)
 		if err != nil {
 			msg := sanitizeKernelText(err.Error(), sec)
 			a.setLastError(msg, sec)
 			return errors.New(msg)
+		}
+		// Immediately sync live controller credentials and port so any subsequent
+		// mismatch/persist error cannot leave a.client stranded on the dead process.
+		a.mu.Lock()
+		if len(baseYAML) > 0 {
+			a.lastGoodYAML = baseYAML
+		}
+		if len(patched) > 0 {
+			a.lastConfigYAML = cloneBytes(patched)
+		}
+		if svcSt.MixedPort <= 0 {
+			a.mixedPort = port
+		}
+		a.portAutoShifted = a.preferredPort > 0 && a.mixedPort != a.preferredPort
+		a.mu.Unlock()
+		_, changed, newState, clientChanged, newClient := a.applyServiceStatus(svcSt)
+		if changed && a.opts.OnStateChange != nil {
+			a.opts.OnStateChange(newState)
+		}
+		if clientChanged && a.opts.OnClientChange != nil {
+			a.opts.OnClientChange(newClient)
 		}
 		if svcSt.MixedPort > 0 && svcSt.MixedPort != port {
 			msg := fmt.Sprintf("service reported mixed-port %d after switching to %d", svcSt.MixedPort, port)
@@ -507,19 +614,6 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 				return errors.New(msg)
 			}
 		}
-		a.mu.Lock()
-		if len(cachedYAML) > 0 {
-			a.lastGoodYAML = cachedYAML
-		}
-		if len(patched) > 0 {
-			a.lastConfigYAML = cloneBytes(patched)
-		}
-		a.mixedPort = port
-		a.mu.Unlock()
-		_, changed, newState := a.applyServiceStatus(svcSt)
-		if changed && a.opts.OnStateChange != nil {
-			a.opts.OnStateChange(newState)
-		}
 		a.logf("info", "service kernel switched mixed-port from %d to %d", oldPort, port)
 		return nil
 	}
@@ -530,13 +624,15 @@ func (a *ServiceMihomoAdapter) SwitchMixedPort(ctx context.Context, port int) er
 		}
 	}
 	a.mu.Lock()
-	if len(cachedYAML) > 0 {
-		a.lastGoodYAML = cachedYAML
+	a.gen++
+	if len(baseYAML) > 0 {
+		a.lastGoodYAML = baseYAML
 	}
 	if len(patched) > 0 {
 		a.lastConfigYAML = cloneBytes(patched)
 	}
 	a.mixedPort = port
+	a.portAutoShifted = a.preferredPort > 0 && a.mixedPort != a.preferredPort
 	a.mu.Unlock()
 	a.logf("info", "service kernel mixed-port updated offline from %d to %d", oldPort, port)
 	return nil
@@ -614,7 +710,35 @@ func (a *ServiceMihomoAdapter) UWPExempt(ctx context.Context, packageFamily stri
 	return res, nil
 }
 
-func (a *ServiceMihomoAdapter) applyServiceStatus(svcSt ServiceStatus) (Status, bool, string) {
+func (a *ServiceMihomoAdapter) snapshotLocked() Status {
+	st := Status{
+		Mode:             "service",
+		State:            a.state,
+		Connected:        a.state == StateRunning && a.client != nil,
+		Version:          a.kernelVersion,
+		Meta:             a.meta,
+		URL:              a.baseURL,
+		MixedPort:        a.mixedPort,
+		PreferredPort:    a.preferredPort,
+		PortStrategy:     a.portStrategy,
+		PortAutoShifted:  a.portAutoShifted,
+		LastError:        a.lastError,
+		ActiveConfigPath: a.activeConfigPath,
+		Error:            a.lastError,
+	}
+	return st
+}
+
+func (a *ServiceMihomoAdapter) applyServiceStatus(svcSt ServiceStatus) (Status, bool, string, bool, *mihomo.Client) {
+	st, changed, newState, clientChanged, newClient, _ := a.applyServiceStatusLocked(false, 0, svcSt)
+	return st, changed, newState, clientChanged, newClient
+}
+
+func (a *ServiceMihomoAdapter) applyServiceStatusIfGen(reqGen uint64, svcSt ServiceStatus) (Status, bool, string, bool, *mihomo.Client, bool) {
+	return a.applyServiceStatusLocked(true, reqGen, svcSt)
+}
+
+func (a *ServiceMihomoAdapter) applyServiceStatusLocked(checkGen bool, reqGen uint64, svcSt ServiceStatus) (Status, bool, string, bool, *mihomo.Client, bool) {
 	state := strings.TrimSpace(svcSt.State)
 	if state == "" {
 		if svcSt.Running {
@@ -629,7 +753,13 @@ func (a *ServiceMihomoAdapter) applyServiceStatus(svcSt ServiceStatus) (Status, 
 	sanitizedErr := sanitizeKernelText(svcSt.LastError, sec)
 
 	a.mu.Lock()
+	if checkGen && a.gen != reqGen {
+		st := a.snapshotLocked()
+		a.mu.Unlock()
+		return st, false, st.State, false, nil, true
+	}
 	oldState := a.state
+	oldClient := a.client
 	a.state = state
 	a.pid = svcSt.PID
 	a.tunEnabled = svcSt.TUNEnabled
@@ -641,6 +771,7 @@ func (a *ServiceMihomoAdapter) applyServiceStatus(svcSt ServiceStatus) (Status, 
 	if svcSt.MixedPort > 0 && svcSt.MixedPort <= 65535 {
 		a.mixedPort = svcSt.MixedPort
 	}
+	a.portAutoShifted = a.preferredPort > 0 && a.mixedPort != a.preferredPort
 	a.lastError = sanitizedErr
 	if len(svcSt.Warnings) > 0 {
 		a.warnings = append([]string(nil), svcSt.Warnings...)
@@ -667,21 +798,13 @@ func (a *ServiceMihomoAdapter) applyServiceStatus(svcSt ServiceStatus) (Status, 
 		a.client = nil
 	}
 
-	st := Status{
-		Mode:             "service",
-		State:            a.state,
-		Connected:        svcSt.Running && a.client != nil,
-		Version:          a.kernelVersion,
-		Meta:             a.meta,
-		URL:              a.baseURL,
-		MixedPort:        a.mixedPort,
-		LastError:        a.lastError,
-		ActiveConfigPath: a.activeConfigPath,
-		Error:            a.lastError,
-	}
+	newClient := a.client
+	st := a.snapshotLocked()
+	st.Connected = svcSt.Running && newClient != nil
 	changed := oldState != a.state
+	clientChanged := oldClient != newClient
 	a.mu.Unlock()
-	return st, changed, state
+	return st, changed, state, clientChanged, newClient, false
 }
 
 func (a *ServiceMihomoAdapter) setLastError(msg, secret string) {

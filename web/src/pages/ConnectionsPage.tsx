@@ -114,12 +114,14 @@ export function ConnectionsPage({
     }
   }, [searchParams]);
 
+  const urlCliffOnly = searchParams.get('cliff') === '1';
+
   useEffect(() => {
-    if (initialCliffOnly) {
+    if (initialCliffOnly || urlCliffOnly) {
       setTab('sessions');
       setCliffOnly(true);
     }
-  }, [initialCliffOnly]);
+  }, [initialCliffOnly, urlCliffOnly]);
 
   const handleManualRefresh = useCallback(() => {
     refreshRuleStack();

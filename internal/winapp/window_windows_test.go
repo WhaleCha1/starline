@@ -133,6 +133,15 @@ func TestScaleDPI(t *testing.T) {
 	if got := scaleDPI(960, 0); got != 960 {
 		t.Errorf("scaleDPI(960, 0) = %d, want 960", got)
 	}
+	if got := rasterizationScaleForDPI(96); got != 1.0 {
+		t.Errorf("rasterizationScaleForDPI(96) = %v, want 1.0", got)
+	}
+	if got := rasterizationScaleForDPI(144); got != 1.5 {
+		t.Errorf("rasterizationScaleForDPI(144) = %v, want 1.5", got)
+	}
+	if got := rasterizationScaleForDPI(0); got != 1.0 {
+		t.Errorf("rasterizationScaleForDPI(0) = %v, want 1.0", got)
+	}
 }
 
 func TestNCCalcSizeAndMinMaxInfo(t *testing.T) {

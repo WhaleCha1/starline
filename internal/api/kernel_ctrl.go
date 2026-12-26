@@ -268,9 +268,20 @@ func (s *Server) handleKernelSwitchPort(w http.ResponseWriter, r *http.Request) 
 
 	if s.store != nil {
 		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(req.Port))
+		if cfg, lerr := LoadAutomationConfig(ctx, s.store); lerr == nil {
+			cfg.PreferredPort = req.Port
+			_ = saveAutomationConfig(ctx, s.store, cfg)
+			if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
+				pc.SetPortPolicy(cfg.PortStrategy, req.Port)
+			}
+		}
+	} else if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
+		strat, _, _ := s.readPortPolicy()
+		pc.SetPortPolicy(strat, req.Port)
 	}
 
 	sysProxyUpdated := s.syncOwnedSysProxy(req.Port)
+	s.refreshCollectorsFromKernel(ctx)
 	if s.onSwitchPort != nil {
 		_ = s.onSwitchPort(ctx, req.Port)
 	}

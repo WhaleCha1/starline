@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -43,6 +44,21 @@ type shellExecuteInfoW struct {
 	dwHotKey     uint32
 	hIcon        windows.Handle
 	hProcess     windows.Handle
+}
+
+func isReparsePoint(path string) (bool, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return false, nil
+		}
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
 }
 
 func defaultStagedSvcPath() string {
@@ -88,6 +104,11 @@ func (defaultElevator) RunElevated(ctx context.Context, exePath string, args []s
 	sei.cbSize = uint32(unsafe.Sizeof(sei))
 
 	r1, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(filePtr)
+	runtime.KeepAlive(paramsPtr)
+	runtime.KeepAlive(dirPtr)
+	runtime.KeepAlive(&sei)
 	if r1 == 0 {
 		if errors.Is(callErr, windows.ERROR_CANCELLED) {
 			return ErrCancelled

@@ -3,7 +3,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -22,10 +25,12 @@ import (
 )
 
 const (
-	csrfHeaderName     = "X-Starline-CSRF"
-	sessionCookieName  = "starline_sid"
-	devOriginLocalhost = "http://localhost:5173"
-	devOriginLoopback  = "http://127.0.0.1:5173"
+	csrfHeaderName      = "X-Starline-CSRF"
+	sessionCookieName   = "starline_sid"
+	csrfDomainSeparator = "starline:csrf:v1"
+	defaultAppCSP       = "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+	devOriginLocalhost  = "http://localhost:5173"
+	devOriginLoopback   = "http://127.0.0.1:5173"
 )
 
 // randRead is swappable in unit tests to verify fail-closed behavior on CSPRNG errors.
@@ -73,7 +78,7 @@ func newTraceID() string {
 	return generateRandomHex(8)
 }
 
-// isAllowedHost strictly requires 127.0.0.1:<port> or localhost:<port>.
+// isAllowedHost strictly requires loopback Host values (127.0.0.0/8, ::1, or localhost) with a valid port.
 func isAllowedHost(rawHost string) bool {
 	h := strings.TrimSpace(rawHost)
 	if h == "" {
@@ -83,12 +88,16 @@ func isAllowedHost(rawHost string) bool {
 	if err != nil {
 		return false
 	}
-	hostLower := strings.ToLower(host)
-	if hostLower != "127.0.0.1" && hostLower != "localhost" {
-		return false
-	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	hostLower := strings.ToLower(host)
+	if hostLower == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() || !addr.IsLoopback() {
 		return false
 	}
 	return true
@@ -169,12 +178,26 @@ func (s *Server) authenticateCookie(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(val), []byte(s.csrfToken)) == 1
 }
 
+func deriveCSRFToken(sessionSecret string) string {
+	mac := hmac.New(sha256.New, []byte(sessionSecret))
+	mac.Write([]byte(csrfDomainSeparator))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) csrfHeaderValue() string {
+	if len(s.csrfToken) == 0 {
+		return ""
+	}
+	return deriveCSRFToken(s.csrfToken)
+}
+
 func (s *Server) verifyCSRFHeader(r *http.Request) bool {
 	provided := strings.TrimSpace(r.Header.Get(csrfHeaderName))
-	if len(provided) == 0 || len(s.csrfToken) == 0 {
+	expected := s.csrfHeaderValue()
+	if len(provided) == 0 || len(expected) == 0 {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.csrfToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter) {
@@ -196,6 +219,11 @@ func authKindFromRequest(r *http.Request) authKind {
 
 func (s *Server) withSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", defaultAppCSP)
+
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if s.allowDevCORS && isDevCORSOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -308,7 +336,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, SessionResponse{CSRFToken: s.csrfToken})
+	writeJSON(w, http.StatusOK, SessionResponse{CSRFToken: s.csrfHeaderValue()})
 }
 
 func actorFromRequest(r *http.Request) string {

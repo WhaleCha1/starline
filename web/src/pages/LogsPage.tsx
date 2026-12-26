@@ -75,9 +75,13 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
   const [entries, setEntries] = useState<LogEnvelope[]>([]);
   const [streamStatus, setStreamStatus] = useState<LogStreamStatus>('connecting');
   const [droppedCount, setDroppedCount] = useState(0);
+  const [pausedOverflowCount, setPausedOverflowCount] = useState(0);
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
   const pausedQueueRef = useRef<LogEnvelope[]>([]);
+  const seenIdsRef = useRef<Set<number>>(new Set());
+  const seenOrderRef = useRef<number[]>([]);
+  const lastSeenIdRef = useRef<number | undefined>(undefined);
 
   const [sourceFilter, setSourceFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | LogLevel>('');
@@ -85,6 +89,20 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
   const [keyword, setKeyword] = useState('');
   const [useRegex, setUseRegex] = useState(false);
   const [hideRejectNoise, setHideRejectNoise] = useState(true);
+
+  const recordSeenId = useCallback((id: number): boolean => {
+    if (seenIdsRef.current.has(id)) return false;
+    seenIdsRef.current.add(id);
+    seenOrderRef.current.push(id);
+    if (seenOrderRef.current.length > MAX_BUFFER * 2) {
+      const oldest = seenOrderRef.current.shift();
+      if (oldest !== undefined) seenIdsRef.current.delete(oldest);
+    }
+    if (lastSeenIdRef.current === undefined || id > lastSeenIdRef.current) {
+      lastSeenIdRef.current = id;
+    }
+    return true;
+  }, []);
 
   useEffect(() => {
     pausedRef.current = paused;
@@ -98,31 +116,20 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
     }
   }, [paused]);
 
-  // Initial backfill + live SSE subscription
+  // Initial backfill + live SSE subscription with visibilitychange pause/resume
   useEffect(() => {
     let cancelled = false;
     let stream: SseLogStream | null = null;
 
-    const start = async () => {
-      let sinceId: number | undefined;
-      try {
-        const initial = await api.logs({ limit: 300 });
-        if (cancelled) return;
-        const list = initial.logs ?? [];
-        setEntries(list);
-        if (typeof initial.dropped_count === 'number') {
-          setDroppedCount(initial.dropped_count);
-        }
-        if (list.length > 0) {
-          sinceId = list[list.length - 1].id;
-        }
-      } catch {
-        // SSE will still try to connect and show reconnecting status
-      }
+    const closeStream = () => {
+      stream?.close();
+      stream = null;
+    };
 
-      if (cancelled) return;
+    const connectStream = () => {
+      if (cancelled || document.hidden || stream) return;
       stream = new SseLogStream({
-        since_id: sinceId,
+        since_id: lastSeenIdRef.current,
         onStatus: (st) => {
           if (!cancelled) setStreamStatus(st);
         },
@@ -131,15 +138,16 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         },
         onEntry: (entry) => {
           if (cancelled) return;
+          if (!recordSeenId(entry.id)) return;
           if (pausedRef.current) {
             pausedQueueRef.current.push(entry);
             if (pausedQueueRef.current.length > 500) {
               pausedQueueRef.current.shift();
+              setPausedOverflowCount((n) => n + 1);
             }
             return;
           }
           setEntries((prev) => {
-            if (prev.length > 0 && prev[prev.length - 1].id === entry.id) return prev;
             const next = [...prev, entry];
             return next.length > MAX_BUFFER ? next.slice(next.length - MAX_BUFFER) : next;
           });
@@ -148,12 +156,43 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
       stream.start();
     };
 
+    const onVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        closeStream();
+      } else {
+        connectStream();
+      }
+    };
+
+    const start = async () => {
+      try {
+        const initial = await api.logs({ limit: 300 });
+        if (cancelled) return;
+        const deduped: LogEnvelope[] = [];
+        for (const item of initial.logs ?? []) {
+          if (recordSeenId(item.id)) deduped.push(item);
+        }
+        setEntries(deduped);
+        if (typeof initial.dropped_count === 'number') {
+          setDroppedCount(initial.dropped_count);
+        }
+      } catch {
+        // SSE will still try to connect and show reconnecting status
+      }
+
+      if (cancelled) return;
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      connectStream();
+    };
+
     void start();
     return () => {
       cancelled = true;
-      stream?.close();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      closeStream();
     };
-  }, []);
+  }, [recordSeenId]);
 
   const normalizedNoiseGroups = useMemo(
     () => (noiseGroups ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean),
@@ -339,10 +378,10 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
       <LogStream
         entries={filteredEntries}
         streamStatus={streamStatus}
-        droppedCount={droppedCount}
+        droppedCount={droppedCount + pausedOverflowCount}
         paused={paused}
         onTogglePause={() => setPaused((p) => !p)}
-        onClickHost={(host) => navigate(`/connections?q=${encodeURIComponent(host)}`)}
+        onClickHost={(host) => navigate(`/diagnostics?tab=connections&q=${encodeURIComponent(host)}`)}
         onClickGroup={(group) => navigate(`/routing?group=${encodeURIComponent(group)}`)}
         emptyHint={
           hideRejectNoise && foldedNoiseCount > 0
@@ -355,6 +394,9 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         onClear={() => {
           setEntries([]);
           pausedQueueRef.current = [];
+          seenIdsRef.current.clear();
+          seenOrderRef.current = [];
+          setPausedOverflowCount(0);
         }}
       />
     </div>

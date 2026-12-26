@@ -52,6 +52,26 @@ func isLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func dashboardURLFromAddr(listenAddr string, fallbackPort int) string {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return fmt.Sprintf("http://127.0.0.1:%d", fallbackPort)
+	}
+	p, pErr := strconv.Atoi(portStr)
+	if pErr != nil || p <= 0 || p > 65535 {
+		p = fallbackPort
+	}
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		h = "localhost"
+	} else if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		h = ip.String()
+	} else {
+		h = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(h, strconv.Itoa(p))
+}
+
 func generateAuthToken() (string, error) {
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -146,8 +166,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		return apiclient.ExitErr(apiclient.ExitBadArgs, "refusing non-loopback listen address %q (only 127.0.0.1/localhost/::1 allowed)", cfg.ListenAddr)
 	}
 
-	port := winapp.ExtractPort(cfg.ListenAddr, 9099)
-	dashboardURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	dashboardURL := dashboardURLFromAddr(cfg.ListenAddr, 9099)
 
 	// Single-instance Named Mutex (port-independent) — strictly in serve mode!
 	releaseMutex, alreadyRunning, err := winapp.AcquireSingleInstance()
@@ -290,6 +309,11 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	var wg sync.WaitGroup
 	var bgMu sync.Mutex
 	var bgClosed bool
+	closeBG := func() {
+		bgMu.Lock()
+		bgClosed = true
+		bgMu.Unlock()
+	}
 	spawnBG := func(fn func()) bool {
 		bgMu.Lock()
 		if bgClosed {
@@ -336,6 +360,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		onClientFn: func(mc *mihomo.Client) {
 			coord.SyncKernelClient(ctx, mc)
 		},
+		onServiceAvailFn: coord.SetServiceAvailable,
 	})
 	kernelMgr := kernelRT.manager
 	serviceAvailable := kernelRT.serviceAvailable
@@ -495,18 +520,20 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		Fetcher:             subFetcher,
 		DataDir:             dataDir,
 		ConfigDir:           configDir,
-		ServiceAvailable:    &serviceAvailable,
-		ServiceInstaller:    svcMgr,
-		ServiceConnectFn:    kernelRT.TryConnectService,
-		ServiceDisconnectFn: kernelRT.DisconnectToManaged,
-		Autostart:           autostartMgr,
-		ProfileScheduler:    profileScheduler,
-		ExePath:             exePath,
-		EventBus:            coord.EventBus(),
-		Apply:               coord.ApplyCoordinator(),
-		RoutingMode:         coord.RoutingMode,
-		SetRoutingMode:      coord.SetRoutingMode,
-		SetLogStreamLevel:   coord.SetLogStreamLevel,
+		ServiceAvailableFn:   coord.ServiceAvailable,
+		SetServiceAvailable:  coord.SetServiceAvailable,
+		ServiceInstaller:     svcMgr,
+		ServiceConnectFn:     kernelRT.TryConnectService,
+		ServiceDisconnectFn:  kernelRT.DisconnectToManaged,
+		Autostart:            autostartMgr,
+		ProfileScheduler:     profileScheduler,
+		ExePath:              exePath,
+		EventBus:             coord.EventBus(),
+		Apply:                coord.ApplyCoordinator(),
+		RoutingMode:          coord.RoutingMode,
+		SetRoutingMode:       coord.SetRoutingMode,
+		SetLogStreamLevel:    coord.SetLogStreamLevel,
+		PublishSysProxyState: coord.PublishSysProxyState,
 		RefreshCollectors: func(rctx context.Context) {
 			coord.SyncKernelClient(rctx, kernelMgr.Client())
 		},
@@ -537,6 +564,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		stop()
+		closeBG()
 		coord.StopLogStream()
 		if netWatcherStarted {
 			netWatcher.Stop()
@@ -623,12 +651,21 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		})
 	}
 
+	var openDone chan struct{}
 	if shouldOpen {
-		go func() {
+		done := make(chan struct{})
+		started := spawnBG(func() {
+			defer close(done)
+			if ctx.Err() != nil {
+				return
+			}
 			if err := winapp.OpenNativeWindow(dashboardURL, dataDir); err != nil {
 				logMgr.Warn("system", fmt.Sprintf("auto-open dashboard failed: %v", err))
 			}
-		}()
+		})
+		if started {
+			openDone = done
+		}
 	}
 
 	var serveErr error
@@ -641,14 +678,12 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 
 	// Graceful shutdown order:
-	// cancel ctx -> stop netWatcher & profileScheduler -> httpSrv.Shutdown(5s) ->
-	// CloseNativeWindow(3s) -> tray.Stop(3s) -> safeDisableSysProxy (once) ->
+	// cancel ctx -> closeBG -> stop logStream, netWatcher, profileScheduler ->
+	// close SSE brokers (EventBus + logMgr subscribers) -> httpSrv.Shutdown(5s) ->
+	// wait openWindow -> CloseNativeWindow(3s) -> tray.Stop(3s) -> safeDisableSysProxy (once) ->
 	// kernelMgr.Stop(5s, once) -> probeRunner.Stop() -> wg.Wait() -> WAL TRUNCATE -> st.Close()
 	stop()
-
-	bgMu.Lock()
-	bgClosed = true
-	bgMu.Unlock()
+	closeBG()
 
 	coord.StopLogStream()
 
@@ -657,10 +692,19 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 	}
 	profileScheduler.Stop()
 
+	coord.EventBus().Close()
+	logMgr.CloseSubscribers()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = httpSrv.Shutdown(shutdownCtx)
 	cancel()
 
+	if openDone != nil {
+		select {
+		case <-openDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	winapp.CloseNativeWindow()
 
 	if tray != nil {

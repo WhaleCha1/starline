@@ -84,6 +84,13 @@ function RouteFallback() {
   );
 }
 
+function LegacyConnectionsRedirect() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  params.set('tab', 'connections');
+  return <Navigate to={`/diagnostics?${params.toString()}`} replace />;
+}
+
 const WIZARD_DISMISSED_KEY = 'starline:wizard-dismissed';
 const PRO_MODE_KEY = 'starline:pro-mode';
 
@@ -286,10 +293,19 @@ function WorkspaceShell() {
     setSwitchPortError(null);
   }, []);
 
+  const actionRefs = useRef<{
+    toggleSysProxy: (enable: boolean) => Promise<void>;
+    recoverSysProxy: () => Promise<void>;
+    toggleTun: (enabled: boolean) => Promise<void>;
+    startKernel: () => Promise<void>;
+    stopKernel: () => Promise<void>;
+    modeChange: (nextMode: ProxyMode) => Promise<void>;
+  } | null>(null);
+
   const handleConfirmPortSwitch = useCallback(async () => {
     const nextPort = Math.trunc(Number(suggestedPort));
     if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
-      setSwitchPortError(t('portConflict.invalidPort'));
+      if (mountedRef.current) setSwitchPortError(t('portConflict.invalidPort'));
       return;
     }
     setSwitchPortPending(true);
@@ -302,12 +318,14 @@ function WorkspaceShell() {
           ? t('toast.portSwitchedWithSysproxy', { port: portNum })
           : t('toast.portSwitched', { port: portNum }),
       );
-      setConflictPort(null);
+      if (mountedRef.current) setConflictPort(null);
       handleRefresh();
     } catch (err) {
-      setSwitchPortError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setSwitchPortError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSwitchPortPending(false);
+      if (mountedRef.current) setSwitchPortPending(false);
     }
   }, [suggestedPort, handleRefresh, t]);
 
@@ -326,7 +344,10 @@ function WorkspaceShell() {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.sysproxyFail', { error: msg }), {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleToggleSysProxy(enable) },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.toggleSysProxy(enable),
+          },
         });
       } finally {
         if (mountedRef.current) setSysProxyPending(false);
@@ -347,7 +368,10 @@ function WorkspaceShell() {
         t('toast.sysproxyRecoverFail', { error: err instanceof Error ? err.message : String(err) }),
         {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleRecoverSysProxy() },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.recoverSysProxy(),
+          },
         },
       );
     } finally {
@@ -388,7 +412,10 @@ function WorkspaceShell() {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.tunFail', { error: msg }), {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleToggleTun(enabled) },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.toggleTun(enabled),
+          },
         });
       } finally {
         if (mountedRef.current) setTunPending(false);
@@ -412,7 +439,10 @@ function WorkspaceShell() {
         t('toast.kernelStartFail', { error: err instanceof Error ? err.message : String(err) }),
         {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleStartKernel() },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.startKernel(),
+          },
         },
       );
     }
@@ -428,7 +458,10 @@ function WorkspaceShell() {
         t('toast.kernelStopFail', { error: err instanceof Error ? err.message : String(err) }),
         {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleStopKernel() },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.stopKernel(),
+          },
         },
       );
     }
@@ -449,7 +482,10 @@ function WorkspaceShell() {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('toast.modeFail', { error: msg }), {
           duration: 8000,
-          action: { label: t('common.retry'), onClick: () => void handleModeChange(nextMode) },
+          action: {
+            label: t('common.retry'),
+            onClick: () => void actionRefs.current?.modeChange(nextMode),
+          },
         });
       } finally {
         if (mountedRef.current) setModePending(false);
@@ -457,6 +493,24 @@ function WorkspaceShell() {
     },
     [mihomoConnected, t],
   );
+
+  useEffect(() => {
+    actionRefs.current = {
+      toggleSysProxy: handleToggleSysProxy,
+      recoverSysProxy: handleRecoverSysProxy,
+      toggleTun: handleToggleTun,
+      startKernel: handleStartKernel,
+      stopKernel: handleStopKernel,
+      modeChange: handleModeChange,
+    };
+  }, [
+    handleToggleSysProxy,
+    handleRecoverSysProxy,
+    handleToggleTun,
+    handleStartKernel,
+    handleStopKernel,
+    handleModeChange,
+  ]);
 
   const handleJumpToCliffSessions = useCallback(() => {
     setJumpCliffFlag(true);
@@ -804,7 +858,7 @@ function WorkspaceShell() {
                 />
 
                 {/* Legacy route redirects into Diagnostics tabs & Settings */}
-                <Route path="/connections" element={<Navigate to="/diagnostics?tab=connections" replace />} />
+                <Route path="/connections" element={<LegacyConnectionsRedirect />} />
                 <Route path="/logs" element={<Navigate to="/diagnostics?tab=logs" replace />} />
                 <Route path="/config" element={<Navigate to="/profiles" replace />} />
                 <Route path="/guide" element={<Navigate to="/settings#guide" replace />} />

@@ -94,6 +94,39 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	if snapPayload == nil {
 		snapPayload = map[string]any{}
 	}
+
+	if sinceID > 0 && sinceID > snapID {
+		if err := writeSSEDropped(w, rc, map[string]any{
+			"reason":   "stale_cursor",
+			"since_id": sinceID,
+			"last_id":  snapID,
+		}); err != nil {
+			return
+		}
+		flusher.Flush()
+	} else if sinceID > 0 && sinceID < snapID {
+		missed, gap := s.events.ReplaySince(sinceID, types...)
+		if gap {
+			if err := writeSSEDropped(w, rc, map[string]any{
+				"reason":   "replay_gap",
+				"since_id": sinceID,
+				"last_id":  snapID,
+			}); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		for _, ev := range missed {
+			if ev.ID <= sinceID || ev.ID > snapID {
+				continue
+			}
+			if err := writeSSEEvent(w, rc, ev); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+
 	snapEv := events.Event{
 		ID:   snapID,
 		Type: events.TypeSnapshot,
@@ -104,40 +137,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flusher.Flush()
-
 	lastSentID := snapID
-	if sinceID > 0 && sinceID > snapID {
-		if err := writeSSEDropped(w, rc, map[string]any{
-			"reason":   "stale_cursor",
-			"since_id": sinceID,
-			"last_id":  snapID,
-		}); err != nil {
-			return
-		}
-		flusher.Flush()
-	} else if sinceID > 0 {
-		lastSentID = sinceID
-		missed, gap := s.events.ReplaySince(sinceID, types...)
-		if gap {
-			if err := writeSSEDropped(w, rc, map[string]any{
-				"reason":   "replay_gap",
-				"since_id": sinceID,
-			}); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-		for _, ev := range missed {
-			if ev.ID <= lastSentID {
-				continue
-			}
-			if err := writeSSEEvent(w, rc, ev); err != nil {
-				return
-			}
-			flusher.Flush()
-			lastSentID = ev.ID
-		}
-	}
 
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()

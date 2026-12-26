@@ -284,3 +284,46 @@ func TestRunnerStopDrainsActiveProbes(t *testing.T) {
 		t.Fatalf("expected ErrRunnerStopped after Stop, got %v", err)
 	}
 }
+
+func TestNormalizeParamsRejectsLocalSuffixes(t *testing.T) {
+	for _, host := range []string{"api.localhost", "foo.bar.localhost", "router.home.arpa", "svc.internal", "printer.local"} {
+		if _, _, err := NormalizeParams(60, host); err == nil {
+			t.Errorf("NormalizeParams(%q) succeeded, want error", host)
+		}
+	}
+}
+
+func TestRunnerDoesNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/secret", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	st := openTestStore(t)
+	r, err := NewRunner(context.Background(), "", st, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer r.Stop()
+	r.dialTargetURL = func(string) string { return redirector.URL + "/generate_204" }
+
+	p, err := r.Start(context.Background(), 10, "example.com")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Immediately cancel once the initial redirect response has settled so the test is fast.
+	time.Sleep(80 * time.Millisecond)
+	r.Cancel(p.ID)
+	_ = waitForProbeStatus(t, st, p.ID, 3*time.Second)
+
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("expected idle probe not to follow redirects, target got %d hits", hits)
+	}
+}

@@ -33,10 +33,10 @@ func TestParseNodeLabel_Empty(t *testing.T) {
 
 func TestParseNodeLabel_FlagsBracketsAndCleanup(t *testing.T) {
 	tests := []struct {
-		name     string
-		rawName  string
-		rawType  string
-		want     ParsedNode
+		name    string
+		rawName string
+		rawType string
+		want    ParsedNode
 	}{
 		{
 			name:    "flag emoji + duplicate region code + multiplier + protocol suffix",
@@ -472,4 +472,24 @@ rules:
 			t.Errorf("expected minimal NOT suggesting managed rules when RuleCount==20, got %+v", got)
 		}
 	})
+}
+
+func TestParseNodeLabel_UnicodeExpansionNoPanic(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"ŉŉŉŉ-HK", "HK"},
+		{"ǰǰ-US", "US"},
+		{"ﬁﬁ-JP", "JP"},
+		{"ﬀ-SG-01", "SG"},
+		{"ŉŉŉŉ-IN-01", "IN"},
+		{"Custom ŉ Node", ""},
+	}
+	for _, tc := range cases {
+		got := ParseNodeLabel(tc.raw, "ss")
+		if got.RegionCode != tc.want {
+			t.Errorf("ParseNodeLabel(%q).RegionCode = %q, want %q", tc.raw, got.RegionCode, tc.want)
+		}
+	}
 }

@@ -265,3 +265,66 @@ func TestLogTailTruncation(t *testing.T) {
 	}
 	t.Fatalf("logs/big.jsonl missing from archive")
 }
+
+func TestBuildRecordsSkippedLogsAndRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.jsonl")
+	if err := os.WriteFile(outside, []byte(`{"msg":"outside-secret"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "sym.jsonl")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "good.jsonl"), []byte(`{"msg":"hello"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(dir, "locked.jsonl")
+	if os.Geteuid() != 0 {
+		if err := os.WriteFile(unreadable, []byte(`{"msg":"nope"}`+"\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+	}
+
+	data, err := Build(Input{
+		Version: "1.0.0",
+		LogDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make(map[string]string, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[f.Name] = string(b)
+	}
+	if _, leaked := entries["logs/sym.jsonl"]; leaked {
+		t.Fatal("symlink log entry must not be included")
+	}
+	if strings.Contains(entries[EntryManifest], "outside-secret") {
+		t.Fatal("outside secret leaked into manifest")
+	}
+	var m Manifest
+	if err := json.Unmarshal([]byte(entries[EntryManifest]), &m); err != nil {
+		t.Fatalf("manifest unmarshal: %v", err)
+	}
+	joined := strings.Join(m.SkippedLogs, "\n")
+	if !strings.Contains(joined, "sym.jsonl") {
+		t.Fatalf("expected sym.jsonl in skipped_logs, got %v", m.SkippedLogs)
+	}
+	if os.Geteuid() != 0 && !strings.Contains(joined, "locked.jsonl") {
+		t.Fatalf("expected locked.jsonl in skipped_logs, got %v", m.SkippedLogs)
+	}
+}

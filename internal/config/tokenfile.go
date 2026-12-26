@@ -3,14 +3,30 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
+const maxTokenFileBytes = 8192
+
+func shouldRestrictExistingTokenDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	if clean == "." || clean == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+		return false
+	}
+	if tmp := os.TempDir(); tmp != "" && strings.EqualFold(clean, filepath.Clean(tmp)) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(clean))
+	return base == "run" || base == "starline"
+}
+
 // WriteTokenFile creates the parent directory (0700 if newly created), writes
 // token atomically to path with restrictive permissions (0600 on Unix; current
-// user SID + SYSTEM only on Windows), and syncs before renaming.
+// user SID + SYSTEM only on Windows via explicit SECURITY_ATTRIBUTES), and syncs
+// before renaming.
 func WriteTokenFile(path, token string) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -24,22 +40,25 @@ func WriteTokenFile(path, token string) error {
 	dir := filepath.Dir(path)
 	dirCreated := false
 	if dir != "" && dir != "." {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return fmt.Errorf("create token dir: %w", err)
 			}
 			dirCreated = true
 		} else if err != nil {
 			return fmt.Errorf("stat token dir: %w", err)
+		} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("token dir %q must be a regular directory", dir)
 		}
-		if dirCreated {
+		if dirCreated || shouldRestrictExistingTokenDir(dir) {
 			if err := restrictDirACL(dir); err != nil {
 				return fmt.Errorf("restrict token dir permissions: %w", err)
 			}
 		}
 	}
 
-	tmp, err := os.CreateTemp(dir, ".control.token.*")
+	tmp, err := createRestrictedTempFile(dir)
 	if err != nil {
 		return fmt.Errorf("create temp token file: %w", err)
 	}
@@ -87,15 +106,37 @@ func WriteTokenFile(path, token string) error {
 	return nil
 }
 
-// ReadTokenFile reads and trims the bearer token from path.
+// ReadTokenFile reads and trims the bearer token from a regular, non-symlink path.
 func ReadTokenFile(path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return "", errors.New("token file path is empty")
 	}
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("token file %s must be a regular non-symlink file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(info, fInfo) || !fInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("token file %s changed or is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxTokenFileBytes {
+		return "", fmt.Errorf("token file %s exceeds maximum size of %d bytes", path, maxTokenFileBytes)
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {

@@ -27,7 +27,9 @@ type ProxyPoller struct {
 	interval time.Duration
 	logs     *logging.Manager
 
+	pollMu          sync.Mutex // serializes tick() across Run() and concurrent PollOnce()
 	mu              sync.RWMutex
+	clientEpoch     uint64 // guarded by mu; bumped whenever client changes or clears
 	lastNow         map[string]string
 	lastExpectedAt  map[string]time.Time
 	lastHealthState map[string]healthState
@@ -58,6 +60,7 @@ func (p *ProxyPoller) SetClient(c *mihomo.Client) {
 	changed := p.client != c
 	p.client = c
 	if c == nil || changed {
+		p.clientEpoch++
 		p.latest = make(map[string]mihomo.ProxyInfo)
 		p.lastNow = make(map[string]string)
 		p.lastExpectedAt = make(map[string]time.Time)
@@ -67,10 +70,15 @@ func (p *ProxyPoller) SetClient(c *mihomo.Client) {
 }
 
 func (p *ProxyPoller) getClient() *mihomo.Client {
-	p.mu.RLock()
-	c := p.client
-	p.mu.RUnlock()
+	c, _ := p.getClientAndEpoch()
 	return c
+}
+
+func (p *ProxyPoller) getClientAndEpoch() (*mihomo.Client, uint64) {
+	p.mu.RLock()
+	c, epoch := p.client, p.clientEpoch
+	p.mu.RUnlock()
+	return c, epoch
 }
 
 // PollOnce triggers a single /proxies snapshot immediately (no-op when client is nil).
@@ -120,7 +128,10 @@ func (p *ProxyPoller) Run(ctx context.Context) {
 }
 
 func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
-	client := p.getClient()
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
+
+	client, epoch := p.getClientAndEpoch()
 	if client == nil {
 		return
 	}
@@ -129,12 +140,18 @@ func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
 	startedAt := time.Now().UTC()
 	proxies, err := client.Proxies(reqCtx)
 	if err != nil {
+		p.mu.RLock()
+		stale := p.clientEpoch != epoch
+		p.mu.RUnlock()
+		if stale {
+			return
+		}
 		msg := fmt.Sprintf("mihomo /proxies poll failed: %s", redact.Text(err.Error()))
 		p.emitLog("warn", msg, "")
 		return
 	}
 
-	records, switches := p.ingestProxies(proxies, startedAt, now)
+	records, switches := p.ingestProxiesForEpoch(proxies, startedAt, now, epoch, true)
 
 	if p.store != nil {
 		if len(records) > 0 {
@@ -157,10 +174,18 @@ func (p *ProxyPoller) tick(ctx context.Context, now time.Time) {
 // ingestProxies updates in-memory snapshots and returns health records and detected external switches.
 // Kept separate from tick() for deterministic unit testing of RecordExpectedSwitch deduplication.
 func (p *ProxyPoller) ingestProxies(proxies map[string]mihomo.ProxyInfo, pollStartedAt, now time.Time) ([]store.ProxyHealthRecord, []store.ProxySwitchRecord) {
+	return p.ingestProxiesForEpoch(proxies, pollStartedAt, now, 0, false)
+}
+
+func (p *ProxyPoller) ingestProxiesForEpoch(proxies map[string]mihomo.ProxyInfo, pollStartedAt, now time.Time, expectedEpoch uint64, checkEpoch bool) ([]store.ProxyHealthRecord, []store.ProxySwitchRecord) {
 	records := make([]store.ProxyHealthRecord, 0, len(proxies))
 	switches := make([]store.ProxySwitchRecord, 0)
 
 	p.mu.Lock()
+	if checkEpoch && p.clientEpoch != expectedEpoch {
+		p.mu.Unlock()
+		return nil, nil
+	}
 	for name, info := range proxies {
 		isGroup := mihomo.IsGroupType(info.Type)
 		if isGroup {

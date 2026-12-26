@@ -10,46 +10,7 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='32' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%23162033'/%3E%3Cstop offset='1' stop-color='%230A0E18'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1' y='1' width='30' height='30' rx='7.2' fill='url(%23bg)' stroke='%23A8C6F0' stroke-opacity='0.65' stroke-width='1.1'/%3E%3Cellipse cx='16' cy='16' rx='11.6' ry='4.4' transform='rotate(-40 16 16)' stroke='%239EC5FF' stroke-opacity='0.82' stroke-width='1.5'/%3E%3Cpath d='M16 4.6Q17.5 14.5 27.4 16Q17.5 17.5 16 27.4Q14.5 17.5 4.6 16Q14.5 14.5 16 4.6Z' fill='%23EAF3FF'/%3E%3Ccircle cx='23' cy='8.8' r='1.85' fill='%23FFFFFF'/%3E%3C/svg%3E"
     />
     <title>Starline</title>
-    <script>
-      (function () {
-        try {
-          var root = document.documentElement;
-          var safe = false;
-          try {
-            safe = new URLSearchParams(location.search).get('safe-theme') === '1';
-          } catch (e) {}
-          var t = localStorage.getItem('starline:theme');
-          if (t === 'light' || t === 'dark') {
-            root.dataset.theme = t;
-            root.classList.toggle('dark', t === 'dark');
-          } else if (t === 'system' && window.matchMedia) {
-            var sys = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-            root.dataset.theme = sys;
-            root.classList.toggle('dark', sys === 'dark');
-          }
-          var d = localStorage.getItem('starline:density');
-          if (d === 'compact' || d === 'comfortable') {
-            root.dataset.density = d;
-          }
-          var s = safe ? 'solid' : localStorage.getItem('starline:surface');
-          if (s === 'glass' || s === 'solid') {
-            root.dataset.surface = s;
-          }
-          var p = safe ? 'obsidian' : localStorage.getItem('starline:preset');
-          if (p === 'obsidian' || p === 'arctic' || p === 'graphite') {
-            root.dataset.preset = p;
-          }
-          var a = safe ? 'starlight' : localStorage.getItem('starline:accent');
-          if (a === 'starlight' || a === 'teal' || a === 'violet' || a === 'amber') {
-            root.dataset.accent = a;
-          }
-          var l = localStorage.getItem('starline:locale');
-          if (l === 'zh-CN' || l === 'en-US') {
-            root.lang = l;
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-boot.js"></script>
   </head>
   <body class="bg-canvas text-text antialiased">
     <div id="root"></div>

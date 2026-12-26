@@ -97,14 +97,14 @@ export function CommandPalette({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[4px]" />
+        <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-[18%] z-modal w-[calc(100vw-24px)] max-w-[540px] -translate-x-1/2 overflow-hidden rounded-xl border starline-glass-overlay focus:outline-none isolate"
+          className="fixed left-1/2 top-[18%] z-modal flex max-h-[min(480px,calc(100dvh-18vh-16px))] w-[calc(100vw-24px)] max-w-[540px] -translate-x-1/2 flex-col overflow-hidden rounded-xl border starline-glass-overlay focus:outline-none isolate"
         >
           <Dialog.Title className="sr-only">{t('cmd.title')}</Dialog.Title>
-          <Command label={t('cmd.label')} className="flex flex-col">
-            <div className="flex items-center gap-2 border border-transparent border-b-line-subtle px-3.5 h-11 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-inset focus-within:ring-focus">
+          <Command label={t('cmd.label')} className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center gap-2 border border-transparent border-b-line-subtle px-3.5 h-11 shrink-0 transition-colors focus-within:border-focus focus-within:ring-1 focus-within:ring-inset focus-within:ring-focus">
               <Search className="h-4 w-4 text-text-3 shrink-0" />
               <Command.Input
                 value={search}
@@ -117,7 +117,7 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            <Command.List className="max-h-[380px] overflow-y-auto overscroll-contain p-2 space-y-2">
+            <Command.List className="min-h-0 flex-1 max-h-[380px] overflow-y-auto overscroll-contain p-2 space-y-2">
               <Command.Empty className="py-8 text-center text-xs text-text-3">
                 {t('cmd.empty')}
               </Command.Empty>

@@ -227,3 +227,74 @@ func TestValidateRegularSourceFileRejectsParentSymlink(t *testing.T) {
 		t.Fatalf("expected regular path %q to pass, got %v", realExe, err)
 	}
 }
+
+func TestPendingPromotePartialFailureRollsBackPriorPairs(t *testing.T) {
+	srcDir := t.TempDir()
+	srcSvc := filepath.Join(srcDir, "starline-svc.exe")
+	srcKernel := filepath.Join(srcDir, "mihomo.exe")
+	if err := os.WriteFile(srcSvc, []byte("svc-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcKernel, []byte("kernel-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	runDir := filepath.Join(base, "run")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dstSvc := filepath.Join(binDir, stagedServiceExeName)
+	dstKernel := filepath.Join(binDir, stagedKernelExeName)
+	if err := os.WriteFile(dstSvc, []byte("svc-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstKernel, []byte("kernel-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pending, err := stageServiceAssetsToPending(srcSvc, srcKernel, binDir, runDir, nil)
+	if err != nil {
+		t.Fatalf("stageServiceAssetsToPending: %v", err)
+	}
+	pending.renameFn = func(src, dst string) error {
+		// Fail when promoting kernel .new -> final after svc was already replaced.
+		if src == dstKernel+".new" && dst == dstKernel {
+			return os.ErrPermission
+		}
+		return os.Rename(src, dst)
+	}
+
+	if err := pending.promote(); err == nil {
+		t.Fatal("expected promote() to fail on kernel rename")
+	}
+	if got, _ := os.ReadFile(dstSvc); string(got) != "svc-v1" {
+		t.Fatalf("expected svc rolled back to svc-v1, got %q", got)
+	}
+	if got, _ := os.ReadFile(dstKernel); string(got) != "kernel-v1" {
+		t.Fatalf("expected kernel preserved as kernel-v1, got %q", got)
+	}
+	for _, leftover := range []string{dstSvc + ".new", dstKernel + ".new", dstSvc + ".old", dstKernel + ".old"} {
+		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover %q cleaned up after rollback", leftover)
+		}
+	}
+}
+
+func TestCopyAndValidateFileRejectsSymlinkSource(t *testing.T) {
+	base := t.TempDir()
+	realFile := filepath.Join(base, "real.bin")
+	if err := os.WriteFile(realFile, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(base, "sym.bin")
+	if err := os.Symlink(realFile, sym); err != nil {
+		t.Skipf("symlink creation not permitted: %v", err)
+	}
+	dst := filepath.Join(base, "dst.bin")
+	if err := copyAndValidateFile(sym, dst, dst+".new", 0o600); err == nil {
+		t.Fatal("expected copyAndValidateFile to reject symlink source")
+	}
+}
+

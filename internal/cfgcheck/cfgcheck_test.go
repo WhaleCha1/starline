@@ -369,3 +369,29 @@ func TestCheckMihomoDiagnosticSnippetBoundedAndRedacted(t *testing.T) {
 		t.Fatalf("snippet exceeds %d bytes: len=%d", maxMihomoSyntaxSnippet, len(snippet))
 	}
 }
+
+func TestExtractDNSBoundGroupsIgnoresParamsAndAllowsBuiltins(t *testing.T) {
+	got := ExtractDNSBoundGroups([]string{
+		"https://1.1.1.1/dns-query#h3=true",
+		"https://1.1.1.1/dns-query#ecs=1.2.3.0/24&ecs-override=true",
+		"https://1.1.1.1/dns-query#ProxyGroup&h3=true",
+		"https://1.1.1.1/dns-query#RULES",
+		"https://1.1.1.1/dns-query#GLOBAL",
+	})
+	want := []string{"GLOBAL", "ProxyGroup", "RULES"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ExtractDNSBoundGroups = %v, want %v", got, want)
+	}
+
+	meta := config.PolicyMeta{
+		DNSNameserver: []string{
+			"https://1.1.1.1/dns-query#h3=true",
+			"https://1.1.1.1/dns-query#RULES",
+			"https://1.1.1.1/dns-query#GLOBAL",
+		},
+	}
+	invs := EvaluateInvariantsWithDNS(meta, nil, nil)
+	if invs[0].ID != "dns_no_loop" || invs[0].Status != "pass" {
+		t.Fatalf("expected dns_no_loop pass for DoH params and RULES/GLOBAL builtins, got %+v", invs[0])
+	}
+}

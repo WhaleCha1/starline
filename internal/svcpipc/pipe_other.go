@@ -26,6 +26,11 @@ func BuildPipeSDDL(string) (string, error) {
 	return "", ErrUnsupportedPlatform
 }
 
+// BuildPipeSDDLForMode returns ErrUnsupportedPlatform on non-Windows platforms.
+func BuildPipeSDDLForMode(string, bool) (string, error) {
+	return "", ErrUnsupportedPlatform
+}
+
 // CurrentProcessUserSID returns ErrUnsupportedPlatform on non-Windows platforms.
 func CurrentProcessUserSID() (string, error) {
 	return "", ErrUnsupportedPlatform

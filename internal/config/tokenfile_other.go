@@ -11,3 +11,7 @@ func restrictDirACL(path string) error {
 func restrictFileACL(path string) error {
 	return os.Chmod(path, 0o600)
 }
+
+func createRestrictedTempFile(dir string) (*os.File, error) {
+	return os.CreateTemp(dir, ".control.token.*")
+}

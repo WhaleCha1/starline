@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"syscall"
 
 	"starline/internal/svcproto"
 )
@@ -26,6 +28,10 @@ func defaultRunDir() string {
 
 func isReparsePoint(string) (bool, error) {
 	return false, nil
+}
+
+func openRegularNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 }
 
 func ensureExclusiveRunDir(dir string) error {

@@ -12,8 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
-
 	"starline/internal/apply"
 	"starline/internal/compiler"
 	"starline/internal/events"
@@ -22,6 +20,7 @@ import (
 	"starline/internal/redact"
 	"starline/internal/rulesets"
 	"starline/internal/store"
+	"starline/internal/yamlguard"
 )
 
 const (
@@ -43,8 +42,68 @@ func normalizeRulePayloadKey(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
 }
 
+func splitCompoundRuleExpr(s string) (expr string, target string, ok bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "(") {
+		return "", "", false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				expr = s[:i+1]
+				tail := strings.TrimSpace(s[i+1:])
+				if !strings.HasPrefix(tail, ",") {
+					return "", "", false
+				}
+				tail = strings.TrimSpace(tail[1:])
+				rawParts := strings.Split(tail, ",")
+				cleaned := make([]string, 0, len(rawParts))
+				for _, p := range rawParts {
+					cleaned = append(cleaned, strings.TrimSpace(p))
+				}
+				for len(cleaned) > 0 {
+					last := strings.ToLower(cleaned[len(cleaned)-1])
+					if cleaned[len(cleaned)-1] == "" || last == "no-resolve" || last == "src" {
+						cleaned = cleaned[:len(cleaned)-1]
+						continue
+					}
+					break
+				}
+				if len(cleaned) != 1 || cleaned[0] == "" {
+					return "", "", false
+				}
+				return expr, cleaned[0], true
+			}
+		}
+	}
+	return "", "", false
+}
+
 func parseRuleSig(line string) (ruleSig, bool) {
-	parts := strings.Split(strings.TrimSpace(line), ",")
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return ruleSig{}, false
+	}
+	upper := strings.ToUpper(s)
+	for _, op := range []string{"AND,", "OR,", "NOT,"} {
+		if strings.HasPrefix(upper, op) {
+			expr, target, ok := splitCompoundRuleExpr(s[len(op):])
+			if !ok {
+				return ruleSig{}, false
+			}
+			return ruleSig{
+				ruleType: strings.TrimSuffix(op, ","),
+				payload:  normalizeRulePayloadKey(expr),
+				proxy:    target,
+			}, true
+		}
+	}
+	parts := strings.Split(s, ",")
 	if len(parts) < 2 {
 		return ruleSig{}, false
 	}
@@ -207,21 +266,34 @@ func validateUserRuleLines(lines []string) ([]string, error) {
 		if !utf8.ValidString(line) {
 			return nil, fmt.Errorf("rule at index %d must be valid UTF-8", i)
 		}
-		parts := strings.Split(line, ",")
-		if len(parts) < 2 {
-			return nil, fmt.Errorf("rule at index %d is malformed: expected TYPE,PAYLOAD,TARGET (or MATCH,TARGET)", i)
-		}
-		rType := strings.ToUpper(strings.TrimSpace(parts[0]))
-		if rType == "" {
-			return nil, fmt.Errorf("rule at index %d has empty rule type", i)
-		}
-		if rType == "MATCH" {
-			if strings.TrimSpace(parts[1]) == "" {
-				return nil, fmt.Errorf("rule at index %d MATCH target must not be empty", i)
+		upper := strings.ToUpper(line)
+		isCompound := false
+		for _, op := range []string{"AND,", "OR,", "NOT,"} {
+			if strings.HasPrefix(upper, op) {
+				isCompound = true
+				if _, _, ok := splitCompoundRuleExpr(line[len(op):]); !ok {
+					return nil, fmt.Errorf("rule at index %d is malformed: expected %s(expr),TARGET[,no-resolve|src]", i, strings.TrimSuffix(op, ","))
+				}
+				break
 			}
-		} else {
-			if len(parts) < 3 || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
-				return nil, fmt.Errorf("rule at index %d is malformed: expected TYPE,PAYLOAD,TARGET", i)
+		}
+		if !isCompound {
+			parts := strings.Split(line, ",")
+			if len(parts) < 2 {
+				return nil, fmt.Errorf("rule at index %d is malformed: expected TYPE,PAYLOAD,TARGET (or MATCH,TARGET)", i)
+			}
+			rType := strings.ToUpper(strings.TrimSpace(parts[0]))
+			if rType == "" {
+				return nil, fmt.Errorf("rule at index %d has empty rule type", i)
+			}
+			if rType == "MATCH" {
+				if strings.TrimSpace(parts[1]) == "" {
+					return nil, fmt.Errorf("rule at index %d MATCH target must not be empty", i)
+				}
+			} else {
+				if len(parts) < 3 || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
+					return nil, fmt.Errorf("rule at index %d is malformed: expected TYPE,PAYLOAD,TARGET", i)
+				}
 			}
 		}
 		key := strings.ToLower(line)
@@ -234,7 +306,7 @@ func validateUserRuleLines(lines []string) ([]string, error) {
 	return cleaned, nil
 }
 
-func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPattern string) (reloaded bool, status int, err error) {
+func (s *Server) applyCompiledYAMLWithCommit(ctx context.Context, yamlBytes []byte, commit func(context.Context) error) (reloaded bool, status int, err error) {
 	kernelRunning := false
 	if s.kernel != nil {
 		st, _ := s.kernel.Status(ctx)
@@ -243,17 +315,28 @@ func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPa
 
 	if s.kernel != nil && kernelRunning && s.kernel.Capabilities().ReloadConfig {
 		cfgDir := s.resolveConfigDir()
+		var commitErr error
 		res, err := s.apply.ApplyYAMLLocked(ctx, apply.StagedRequest{
 			YAML:      yamlBytes,
 			ConfigDir: cfgDir,
 			Kernel:    s.kernel,
-			OnApplied: func(ctx context.Context, res apply.Result) {
+			Commit: func(cctx context.Context) error {
+				if commit == nil {
+					return nil
+				}
+				commitErr = commit(cctx)
+				return commitErr
+			},
+			OnApplied: func(actx context.Context, res apply.Result) {
 				if res.Reloaded {
-					s.refreshCollectorsFromKernel(ctx)
+					s.refreshCollectorsFromKernel(actx)
 				}
 			},
 		})
 		if err != nil {
+			if commitErr != nil {
+				return false, http.StatusInternalServerError, err
+			}
 			var portErr kernel.ErrPortInUse
 			if errors.As(err, &portErr) {
 				return false, http.StatusConflict, portErr
@@ -265,8 +348,18 @@ func (s *Server) applyCompiledYAML(ctx context.Context, yamlBytes []byte, tempPa
 
 	cfgDir := s.resolveConfigDir()
 	activePath := filepath.Join(cfgDir, "active.yaml")
+	prevBytes, prevErr := yamlguard.ReadFileLimited(activePath, yamlguard.DefaultMaxBytes)
+	hadPrev := prevErr == nil
 	if err := atomicWriteFile(activePath, yamlBytes, 0o600); err != nil {
 		return false, http.StatusInternalServerError, fmt.Errorf("failed to write active.yaml: %w", err)
+	}
+	if commit != nil {
+		if err := commit(ctx); err != nil {
+			if hadPrev {
+				_ = atomicWriteFile(activePath, prevBytes, 0o600)
+			}
+			return false, http.StatusInternalServerError, err
+		}
 	}
 	s.publishEvent(events.TypeConfigReloaded, map[string]any{"reloaded": false})
 	return false, http.StatusOK, nil
@@ -437,7 +530,7 @@ func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store
 	gotDangling := false
 	if len(globalRules) > 0 && len(compiledYAML) > 0 {
 		var doc map[string]any
-		if err := yaml.Unmarshal(compiledYAML, &doc); err == nil {
+		if err := yamlguard.UnmarshalSafe(compiledYAML, &doc, yamlguard.Options{}); err == nil {
 			dangling = compiler.AuditDanglingRules(doc, globalRules)
 			if len(dangling) > 0 {
 				resp.DanglingGlobalRules = cloneDanglingRules(dangling)
@@ -478,7 +571,7 @@ func (s *Server) auditGlobalRulesForProfile(ctx context.Context, active store.Pr
 		return compiler.CompileResult{}, nil, nil, err
 	}
 	var doc map[string]any
-	if err := yaml.Unmarshal(compiled.YAML, &doc); err != nil {
+	if err := yamlguard.UnmarshalSafe(compiled.YAML, &doc, yamlguard.Options{}); err != nil {
 		return compiler.CompileResult{}, nil, nil, fmt.Errorf("parse compiled YAML: %w", err)
 	}
 	dangling := compiler.AuditDanglingRules(doc, globalRules)
@@ -560,13 +653,13 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 			GlobalRules:    repairedRules,
 			DanglingBefore: dangling,
 			Reloaded:       false,
-			Warnings:       compiled.Warnings,
-			Invariants:     compiled.Invariants,
+			Warnings:       redactWarnings(compiled.Warnings),
+			Invariants:     redactCheckResult(compiled.Invariants),
 		}
 		if repairedCount > 0 {
 			if previewCompiled, cerr := s.compileProfileWithGlobalRules(ctx, active, ov, repairedRules); cerr == nil {
-				resp.Warnings = previewCompiled.Warnings
-				resp.Invariants = previewCompiled.Invariants
+				resp.Warnings = redactWarnings(previewCompiled.Warnings)
+				resp.Invariants = redactCheckResult(previewCompiled.Invariants)
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -581,8 +674,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 			GlobalRules:    prevGlobal,
 			DanglingBefore: dangling,
 			Reloaded:       false,
-			Warnings:       compiled.Warnings,
-			Invariants:     compiled.Invariants,
+			Warnings:       redactWarnings(compiled.Warnings),
+			Invariants:     redactCheckResult(compiled.Invariants),
 		}
 		stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, prevGlobal, compiled.YAML)
 		resp.Stack = &stack
@@ -597,18 +690,22 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	saved, err := s.store.SetGlobalRules(ctx, repairedRules)
-	if err != nil {
-		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget}, "err", started, err.Error())
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.bumpGlobalRulesRev()
-
-	reloaded, status, applyErr := s.applyCompiledYAML(ctx, newCompiled.YAML, ".globalrepair-*.yaml")
-	if applyErr != nil {
-		_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+	var saved []string
+	var saveErr error
+	reloaded, status, applyErr := s.applyCompiledYAMLWithCommit(ctx, newCompiled.YAML, func(cctx context.Context) error {
+		sg, serr := s.store.SetGlobalRules(cctx, repairedRules)
+		if serr != nil {
+			saveErr = serr
+			return serr
+		}
+		saved = sg
 		s.bumpGlobalRulesRev()
+		return nil
+	})
+	if applyErr != nil {
+		if saveErr != nil {
+			status = http.StatusBadRequest
+		}
 		errMsg := redact.Text(applyErr.Error())
 		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": false}, "err", started, errMsg)
 		writeJSON(w, status, RepairGlobalRulesResponse{
@@ -619,8 +716,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 			DanglingBefore: dangling,
 			Reloaded:       false,
 			ReloadError:    errMsg,
-			Warnings:       newCompiled.Warnings,
-			Invariants:     newCompiled.Invariants,
+			Warnings:       redactWarnings(newCompiled.Warnings),
+			Invariants:     redactCheckResult(newCompiled.Invariants),
 		})
 		return
 	}
@@ -632,8 +729,8 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		GlobalRules:    saved,
 		DanglingBefore: dangling,
 		Reloaded:       reloaded,
-		Warnings:       newCompiled.Warnings,
-		Invariants:     newCompiled.Invariants,
+		Warnings:       redactWarnings(newCompiled.Warnings),
+		Invariants:     redactCheckResult(newCompiled.Invariants),
 	}
 	stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, saved, newCompiled.YAML)
 	resp.Stack = &stack
@@ -674,9 +771,9 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apply := true
+	applyChanges := true
 	if req.Apply != nil {
-		apply = *req.Apply
+		applyChanges = *req.Apply
 	}
 
 	ctx := r.Context()
@@ -717,42 +814,55 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		hasCompiled = true
 	}
 
-	saved, err := s.store.SetGlobalRules(ctx, validated)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.bumpGlobalRulesRev()
-
+	var saved []string
 	resp := UpdateGlobalRulesResponse{
 		OK:            true,
-		Rules:         saved,
-		GlobalRules:   saved,
-		Warnings:      compiled.Warnings,
-		Invariants:    compiled.Invariants,
+		Warnings:      redactWarnings(compiled.Warnings),
+		Invariants:    redactCheckResult(compiled.Invariants),
 		FilteredCount: compiled.FilteredCount,
 	}
-	if hasCompiled && apply {
-		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".globalrules-*.yaml")
-		if applyErr != nil {
-			_, _ = s.store.SetGlobalRules(ctx, prevGlobal)
+	if hasCompiled && applyChanges {
+		var saveErr error
+		reloaded, status, applyErr := s.applyCompiledYAMLWithCommit(ctx, compiled.YAML, func(cctx context.Context) error {
+			sg, serr := s.store.SetGlobalRules(cctx, validated)
+			if serr != nil {
+				saveErr = serr
+				return serr
+			}
+			saved = sg
 			s.bumpGlobalRulesRev()
+			return nil
+		})
+		if applyErr != nil {
+			if saveErr != nil {
+				status = http.StatusBadRequest
+			}
 			errMsg := redact.Text(applyErr.Error())
-			s.writeAudit(ctx, r, "rules.global.update", active.ID, nil, map[string]any{"count": len(saved), "reloaded": false}, "err", started, errMsg)
+			s.writeAudit(ctx, r, "rules.global.update", active.ID, nil, map[string]any{"count": len(validated), "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, UpdateGlobalRulesResponse{
 				OK:            false,
 				Rules:         prevGlobal,
 				GlobalRules:   prevGlobal,
 				Reloaded:      false,
 				ReloadError:   errMsg,
-				Warnings:      compiled.Warnings,
-				Invariants:    compiled.Invariants,
+				Warnings:      redactWarnings(compiled.Warnings),
+				Invariants:    redactCheckResult(compiled.Invariants),
 				FilteredCount: compiled.FilteredCount,
 			})
 			return
 		}
 		resp.Reloaded = reloaded
+	} else {
+		sg, serr := s.store.SetGlobalRules(ctx, validated)
+		if serr != nil {
+			writeError(w, http.StatusBadRequest, serr.Error())
+			return
+		}
+		saved = sg
+		s.bumpGlobalRulesRev()
 	}
+	resp.Rules = saved
+	resp.GlobalRules = saved
 	if hasCompiled {
 		stack := s.buildRuleStackFromCompiled(active, activeOV, hasActiveOV, saved, compiled.YAML)
 		resp.Stack = &stack
@@ -909,15 +1019,9 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.invalidateProfileMeta(target.ID)
-
-	apply := true
+	applyChanges := true
 	if req.Apply != nil {
-		apply = *req.Apply
+		applyChanges = *req.Apply
 	}
 
 	resp := UpdateRuleTemplateResponse{
@@ -925,17 +1029,20 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		ProfileID:      target.ID,
 		RuleTemplate:   tpl,
 		TemplateConfig: templateConfigFromPatch(patch),
-		Warnings:       compiled.Warnings,
-		Invariants:     compiled.Invariants,
+		Warnings:       redactWarnings(compiled.Warnings),
+		Invariants:     redactCheckResult(compiled.Invariants),
 		FilteredCount:  compiled.FilteredCount,
 	}
 
-	if target.Active && apply {
-		reloaded, status, applyErr := s.applyCompiledYAML(ctx, compiled.YAML, ".ruletemplate-*.yaml")
-		if applyErr != nil {
-			rollbackOV.UpdatedAt = time.Now().UTC()
-			_ = s.store.UpsertProfileOverride(ctx, rollbackOV)
+	if target.Active && applyChanges {
+		reloaded, status, applyErr := s.applyCompiledYAMLWithCommit(ctx, compiled.YAML, func(cctx context.Context) error {
+			if uerr := s.store.UpsertProfileOverride(cctx, ov); uerr != nil {
+				return uerr
+			}
 			s.invalidateProfileMeta(target.ID)
+			return nil
+		})
+		if applyErr != nil {
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "rules.template.update", target.ID, nil, map[string]any{"rule_template": tpl, "reloaded": false}, "err", started, errMsg)
 			writeJSON(w, status, UpdateRuleTemplateResponse{
@@ -945,13 +1052,19 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 				TemplateConfig: templateConfigFromOV(rollbackOV),
 				Reloaded:       false,
 				ReloadError:    errMsg,
-				Warnings:       compiled.Warnings,
-				Invariants:     compiled.Invariants,
+				Warnings:       redactWarnings(compiled.Warnings),
+				Invariants:     redactCheckResult(compiled.Invariants),
 				FilteredCount:  compiled.FilteredCount,
 			})
 			return
 		}
 		resp.Reloaded = reloaded
+	} else {
+		if err := s.store.UpsertProfileOverride(ctx, ov); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.invalidateProfileMeta(target.ID)
 	}
 	if target.Active {
 		stack := s.buildRuleStackFromCompiled(target, ov, true, globalRules, compiled.YAML)

@@ -48,7 +48,27 @@ func newValidateCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := opts.client()
 			if err != nil {
-				return err
+				if live {
+					return err
+				}
+				var ce *apiclient.CLIError
+				if !errors.As(err, &ce) || ce.Code != apiclient.ExitAuthFail {
+					return err
+				}
+				probeClient, perr := apiclient.NewWithToken(opts.addr, opts.timeout, "")
+				if perr != nil {
+					return err
+				}
+				_, _, _, probeAPIErr := callConfigCheck(cmd.Context(), probeClient)
+				var pce *apiclient.CLIError
+				if !errors.As(probeAPIErr, &pce) || pce.Code != apiclient.ExitUnreachable {
+					return err
+				}
+				offline, offErr := runOfflineValidate(cmd.Context(), opts.serveCfg.cfg)
+				if offErr != nil {
+					return offErr
+				}
+				return handleCheckOutput(opts, offline, nil, false)
 			}
 			res, raw, cooldown, apiErr := callConfigCheck(cmd.Context(), c)
 			if apiErr == nil {
@@ -141,8 +161,9 @@ func runOfflineValidate(ctx context.Context, cfg config.Config) (map[string]any,
 func handleCheckOutput(opts *cliOptions, res map[string]any, raw []byte, cooldown bool) error {
 	syntaxOK := apiclient.AsBool(res, "mihomo_syntax_ok")
 	validatorOK := apiclient.AsBool(res, "validator_ok")
+	validatorSkipped := strings.EqualFold(apiclient.AsString(res, "validator_status"), "skipped")
 	failCount := apiclient.AsInt(res, "fail_count")
-	passed := syntaxOK && validatorOK && failCount == 0
+	passed := syntaxOK && (validatorOK || validatorSkipped) && failCount == 0
 
 	var err error
 	if opts.jsonOut && len(raw) > 0 {

@@ -1,6 +1,8 @@
 package events
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -77,5 +79,151 @@ func TestBusSnapshotAndClose(t *testing.T) {
 	b.Close()
 	if _, ok := <-sub.C(); ok {
 		t.Fatal("expected subscriber channel closed on Bus.Close")
+	}
+}
+
+func TestBusConcurrentPublishSubscribeReplayAndClose(t *testing.T) {
+	b := NewBus(32)
+	b.SetSnapshotFunc(func() any { return map[string]uint64{"last": b.LastID()} })
+
+	const (
+		publishers  = 6
+		perPub      = 120
+		subscribers = 8
+		readers     = 4
+	)
+	eventTypes := []string{TypeKernelState, TypeRoutingMode, TypeProxySwitched, TypeHealthHeartbeat}
+
+	var (
+		wg             sync.WaitGroup
+		monotoneFailed atomic.Bool
+		closedSubs     atomic.Int64
+	)
+
+	// Fast and filtered subscribers churning subscribe/unsubscribe while events flow.
+	for i := 0; i < subscribers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for round := 0; round < 5; round++ {
+				var sub *Subscriber
+				var unsub func()
+				if idx%2 == 0 {
+					sub, unsub = b.Subscribe(TypeRoutingMode, TypeProxySwitched)
+				} else {
+					sub, unsub = b.Subscribe()
+				}
+				var lastID uint64
+				seen := 0
+				for ev := range sub.C() {
+					if ev.ID <= lastID {
+						monotoneFailed.Store(true)
+					}
+					lastID = ev.ID
+					seen++
+					if round < 4 && seen >= 15 {
+						break
+					}
+				}
+				_ = sub.TakeDropped()
+				unsub()
+				unsub() // idempotent concurrent-safe double cancel
+				if round == 4 {
+					closedSubs.Add(1)
+				}
+			}
+		}(i)
+	}
+
+	// Slow subscriber kept open until Close() to verify drop accounting under contention.
+	slowSub, slowUnsub := b.Subscribe()
+	defer slowUnsub()
+
+	// Concurrent Snapshot / ReplaySince / LastID readers.
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		readerWG.Add(1)
+		go func(idx int) {
+			defer readerWG.Done()
+			var cursor uint64
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				snapID, _ := b.Snapshot()
+				evs, _ := b.ReplaySince(cursor, eventTypes[idx%len(eventTypes)])
+				var prev uint64
+				for _, ev := range evs {
+					if ev.ID <= prev || ev.ID <= cursor {
+						monotoneFailed.Store(true)
+					}
+					prev = ev.ID
+				}
+				if snapID > cursor {
+					cursor = snapID / 2
+				}
+			}
+		}(i)
+	}
+
+	// Concurrent publishers.
+	var pubWG sync.WaitGroup
+	for p := 0; p < publishers; p++ {
+		pubWG.Add(1)
+		go func(pid int) {
+			defer pubWG.Done()
+			for n := 0; n < perPub; n++ {
+				b.Publish(eventTypes[(pid+n)%len(eventTypes)], n)
+			}
+		}(p)
+	}
+	pubWG.Wait()
+
+	// Close concurrently from two goroutines to verify idempotency.
+	var closeWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			b.Close()
+		}()
+	}
+	closeWG.Wait()
+
+	close(stopReaders)
+	readerWG.Wait()
+	wg.Wait()
+
+	if monotoneFailed.Load() {
+		t.Fatal("observed non-monotonic event IDs under concurrent publish/replay/subscribe")
+	}
+
+	// Post-close Subscribe must return an already-closed channel; Publish must be a no-op.
+	postID := b.LastID()
+	if postID == 0 || postID > publishers*perPub {
+		t.Fatalf("unexpected LastID=%d (max %d)", postID, publishers*perPub)
+	}
+	if ev := b.Publish(TypeRoutingMode, "after-close"); ev.ID != 0 {
+		t.Fatalf("expected post-close Publish to be a no-op with ID=0, got %d", ev.ID)
+	}
+	postSub, postUnsub := b.Subscribe()
+	defer postUnsub()
+	if _, ok := <-postSub.C(); ok {
+		t.Fatal("expected post-close Subscribe channel to be closed immediately")
+	}
+
+	// Drain slowSub and confirm it terminated cleanly with drop accounting intact.
+	drained := 0
+	for range slowSub.C() {
+		drained++
+	}
+	if got := uint64(drained) + slowSub.TakeDropped(); got != postID {
+		t.Fatalf("slow subscriber drained (%d) + dropped != LastID (%d)", drained, postID)
+	}
+	if closedSubs.Load() != subscribers {
+		t.Fatalf("expected all %d subscribers to exit cleanly, got %d", subscribers, closedSubs.Load())
 	}
 }

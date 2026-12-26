@@ -615,7 +615,7 @@ func TestQ2WindowAccountingScopeAndCleanup(t *testing.T) {
 	noCSRFReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/system/cleanup", strings.NewReader("{}"))
 	noCSRFReq.Header.Set("Origin", "http://localhost:5173")
 	noCSRFReq.Header.Set("Content-Type", "application/json")
-	noCSRFReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.csrfToken})
+	noCSRFReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.srv.csrfToken})
 	noCSRFRes, err := http.DefaultClient.Do(noCSRFReq)
 	if err != nil {
 		t.Fatalf("cleanup no-csrf: %v", err)
@@ -628,7 +628,7 @@ func TestQ2WindowAccountingScopeAndCleanup(t *testing.T) {
 	okReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/system/cleanup", strings.NewReader("{}"))
 	okReq.Header.Set("Origin", "http://localhost:5173")
 	okReq.Header.Set("Content-Type", "application/json")
-	okReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.csrfToken})
+	okReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.srv.csrfToken})
 	okReq.Header.Set("X-Starline-CSRF", env.csrfToken)
 	okRes, err := http.DefaultClient.Do(okReq)
 	if err != nil {
@@ -877,7 +877,7 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	badPresetReq.Header.Set("Origin", "http://localhost:5173")
 	badPresetReq.Header.Set("Content-Type", "application/json")
 	badPresetReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: srv.csrfToken})
-	badPresetReq.Header.Set("X-Starline-CSRF", srv.csrfToken)
+	badPresetReq.Header.Set("X-Starline-CSRF", srv.csrfHeaderValue())
 	badPresetRes, err := http.DefaultClient.Do(badPresetReq)
 	if err != nil {
 		t.Fatalf("quick probe bad preset: %v", err)
@@ -891,7 +891,7 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	ssrfReq.Header.Set("Origin", "http://localhost:5173")
 	ssrfReq.Header.Set("Content-Type", "application/json")
 	ssrfReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: srv.csrfToken})
-	ssrfReq.Header.Set("X-Starline-CSRF", srv.csrfToken)
+	ssrfReq.Header.Set("X-Starline-CSRF", srv.csrfHeaderValue())
 	ssrfRes, err := http.DefaultClient.Do(ssrfReq)
 	if err != nil {
 		t.Fatalf("quick probe ssrf field: %v", err)
@@ -906,7 +906,7 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	okReq.Header.Set("Origin", "http://localhost:5173")
 	okReq.Header.Set("Content-Type", "application/json")
 	okReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: srv.csrfToken})
-	okReq.Header.Set("X-Starline-CSRF", srv.csrfToken)
+	okReq.Header.Set("X-Starline-CSRF", srv.csrfHeaderValue())
 	okRes, err := http.DefaultClient.Do(okReq)
 	if err != nil {
 		t.Fatalf("quick probe ok: %v", err)
@@ -948,7 +948,7 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	offReq.Header.Set("Origin", "http://localhost:5173")
 	offReq.Header.Set("Content-Type", "application/json")
 	offReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: offlineSrv.csrfToken})
-	offReq.Header.Set("X-Starline-CSRF", offlineSrv.csrfToken)
+	offReq.Header.Set("X-Starline-CSRF", offlineSrv.csrfHeaderValue())
 	offRes, err := http.DefaultClient.Do(offReq)
 	if err != nil {
 		t.Fatalf("offline quick probe: %v", err)

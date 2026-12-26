@@ -17,12 +17,13 @@ type Watcher struct {
 	maxWait  time.Duration
 	onChange func()
 
-	mu       sync.Mutex
-	running  bool
-	notifyCh chan struct{}
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	cancelOS func()
+	mu           sync.Mutex
+	running      bool
+	notifyCh     chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	cancelOS     func()
+	registerOSFn func() (func(), error) // nil uses w.registerOS (test hook)
 }
 
 // New constructs a Watcher with the given debounce duration and change callback.
@@ -63,13 +64,17 @@ func (w *Watcher) Start() error {
 	notifyCh := make(chan struct{}, 1)
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
+	regFn := w.registerOSFn
 	w.notifyCh = notifyCh
 	w.stopCh = stopCh
 	w.doneCh = doneCh
 	w.running = true
 	w.mu.Unlock()
 
-	cancelOS, err := w.registerOS()
+	if regFn == nil {
+		regFn = w.registerOS
+	}
+	cancelOS, err := regFn()
 	if err != nil {
 		w.mu.Lock()
 		w.running = false
@@ -90,6 +95,7 @@ func (w *Watcher) Start() error {
 		if cancelOS != nil {
 			cancelOS()
 		}
+		close(doneCh)
 		return nil
 	}
 	w.cancelOS = cancelOS

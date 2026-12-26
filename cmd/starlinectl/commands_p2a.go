@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -362,6 +363,12 @@ func newOverrideGetCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
+				etag := apiclient.AsString(res, "etag")
+				if etag != "" {
+					fmt.Fprintf(opts.out, "profile_id=%s preset=%s updated_at=%s etag=%s\n",
+						apiclient.AsString(res, "profile_id"), apiclient.AsString(res, "preset"), apiclient.AsString(res, "updated_at"), etag)
+					return nil
+				}
 				fmt.Fprintf(opts.out, "profile_id=%s preset=%s updated_at=%s\n",
 					apiclient.AsString(res, "profile_id"), apiclient.AsString(res, "preset"), apiclient.AsString(res, "updated_at"))
 				return nil
@@ -371,7 +378,7 @@ func newOverrideGetCmd(opts *cliOptions) *cobra.Command {
 }
 
 func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
-	var preset, patchJSON, customYAMLFile string
+	var preset, patchJSON, customYAMLFile, ifMatch string
 	var apply bool
 	cmd := &cobra.Command{
 		Use:   "set <profile_id>",
@@ -380,6 +387,8 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := strings.TrimSpace(args[0])
 			body := map[string]any{"apply": apply}
+			hasPatch := cmd.Flags().Changed("patch")
+			hasCustomYAML := cmd.Flags().Changed("custom-yaml")
 			if cmd.Flags().Changed("preset") {
 				p := strings.ToLower(strings.TrimSpace(preset))
 				if p != "balanced" && p != "long_conn" {
@@ -387,23 +396,36 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 				}
 				body["preset"] = p
 			}
-			if cmd.Flags().Changed("patch") {
+			if hasPatch {
 				var parsed map[string]any
 				if err := json.Unmarshal([]byte(patchJSON), &parsed); err != nil {
 					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "invalid --patch JSON", err)
 				}
 				body["patch"] = parsed
 			}
-			if cmd.Flags().Changed("custom-yaml") {
+			if hasCustomYAML {
 				data, err := os.ReadFile(customYAMLFile)
 				if err != nil {
 					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "read --custom-yaml file", err)
 				}
 				body["custom_yaml"] = string(data)
 			}
+			ifMatchVal := strings.TrimSpace(ifMatch)
 			if opts.dryRun {
-				return opts.writeObj(map[string]any{"dry_run": true, "action": "override.set", "profile_id": id, "preset": preset, "apply": apply}, func() error {
-					fmt.Fprintf(opts.out, "[dry-run] PUT /api/profiles/%s/overrides (apply=%v)\n", id, apply)
+				preview := map[string]any{
+					"dry_run":         true,
+					"action":          "override.set",
+					"profile_id":      id,
+					"preset":          preset,
+					"has_patch":       hasPatch,
+					"has_custom_yaml": hasCustomYAML,
+					"apply":           apply,
+				}
+				if ifMatchVal != "" {
+					preview["if_match"] = ifMatchVal
+				}
+				return opts.writeObj(preview, func() error {
+					fmt.Fprintf(opts.out, "[dry-run] PUT /api/profiles/%s/overrides (apply=%v, has_patch=%v, has_custom_yaml=%v)\n", id, apply, hasPatch, hasCustomYAML)
 					return nil
 				})
 			}
@@ -411,12 +433,21 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var hdr http.Header
+			if ifMatchVal != "" {
+				hdr = http.Header{"If-Match": []string{ifMatchVal}}
+			}
 			var res map[string]any
-			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPut, "/api/profiles/"+url.PathEscape(id)+"/overrides", nil, body, &res)
+			_, raw, respHdr, err := c.DoJSONWithHeaders(cmd.Context(), http.MethodPut, "/api/profiles/"+url.PathEscape(id)+"/overrides", nil, hdr, body, &res)
 			if err != nil {
 				return err
 			}
 			return opts.writeJSONOr(raw, func() error {
+				etag := respHdr.Get("ETag")
+				if etag != "" {
+					fmt.Fprintf(opts.out, "updated overrides for %s (applied=%v etag=%s)\n", id, apiclient.AsBool(res, "applied"), etag)
+					return nil
+				}
 				fmt.Fprintf(opts.out, "updated overrides for %s (applied=%v)\n", id, apiclient.AsBool(res, "applied"))
 				return nil
 			})
@@ -425,6 +456,7 @@ func newOverrideSetCmd(opts *cliOptions) *cobra.Command {
 	cmd.Flags().StringVar(&preset, "preset", "", "override preset (balanced|long_conn)")
 	cmd.Flags().StringVar(&patchJSON, "patch", "", "typed patch JSON object")
 	cmd.Flags().StringVar(&customYAMLFile, "custom-yaml", "", "path to custom YAML merge file")
+	cmd.Flags().StringVar(&ifMatch, "if-match", "", "optional ETag value for optimistic concurrency (If-Match header)")
 	cmd.Flags().BoolVar(&apply, "apply", true, "recompile and reload if active")
 	return cmd
 }
@@ -684,23 +716,34 @@ func newExportDiagCmd(opts *cliOptions) *cobra.Command {
 					return nil
 				})
 			}
-			if _, err := os.Stat(target); err == nil && !opts.yes {
-				return apiclient.ExitErr(apiclient.ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
+			if fi, err := os.Lstat(target); err == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return apiclient.ExitErr(apiclient.ExitBadArgs, "output path %s must not be a symlink", target)
+				}
+				if !opts.yes {
+					return apiclient.ExitErr(apiclient.ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "stat output file", err)
 			}
 			c, err := opts.client()
 			if err != nil {
 				return err
 			}
-			if dir := filepath.Dir(target); dir != "" && dir != "." {
+			dir := filepath.Dir(target)
+			if dir == "" {
+				dir = "."
+			}
+			if dir != "." {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "create output directory", err)
 				}
 			}
-			tmpPath := target + ".tmp"
-			f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			f, err := os.CreateTemp(dir, ".starline-diag-*.tmp")
 			if err != nil {
 				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "create temp zip file", err)
 			}
+			tmpPath := f.Name()
 			n, _, dlErr := c.DownloadZIP(cmd.Context(), http.MethodPost, "/api/diag/export", map[string]any{}, f)
 			closeErr := f.Close()
 			if dlErr != nil {
@@ -710,6 +753,19 @@ func newExportDiagCmd(opts *cliOptions) *cobra.Command {
 			if closeErr != nil {
 				_ = os.Remove(tmpPath)
 				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "close diagnostic zip file", closeErr)
+			}
+			if fi, err := os.Lstat(target); err == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					_ = os.Remove(tmpPath)
+					return apiclient.ExitErr(apiclient.ExitBadArgs, "output path %s must not be a symlink", target)
+				}
+				if !opts.yes {
+					_ = os.Remove(tmpPath)
+					return apiclient.ExitErr(apiclient.ExitConfirmRefused, "output file %s already exists; re-run with --yes to overwrite", target)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				_ = os.Remove(tmpPath)
+				return apiclient.WrapExitErr(apiclient.ExitRuntimeErr, "stat output file", err)
 			}
 			if err := os.Rename(tmpPath, target); err != nil {
 				_ = os.Remove(tmpPath)

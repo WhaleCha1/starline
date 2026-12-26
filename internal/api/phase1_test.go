@@ -420,7 +420,7 @@ func (e *mockAPIEnv) doReq(method, path string, body any, headers map[string]str
 	}
 	if !hasAuth {
 		if hasOrigin {
-			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: e.csrfToken})
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: e.srv.csrfToken})
 		} else {
 			req.Header.Set("Authorization", "Bearer "+e.srv.AuthToken())
 		}

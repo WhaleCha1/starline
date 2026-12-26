@@ -10,7 +10,11 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"starline/internal/yamlguard"
 )
+
+const maxScriptReadBytes int64 = 1 << 20
 
 var (
 	errEmptyYAML = errors.New("empty YAML document")
@@ -168,23 +172,66 @@ func isNoopJSTemplate(data []byte) bool {
 	return noopMainJSRe.MatchString(stripped)
 }
 
-func resolveScriptFile(baseDir, ref string) (string, bool) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
+func isPathWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isContainedSymlinkFreeTarget(evalBase, candidate string) (string, bool) {
+	if evalBase == "" {
 		return "", false
 	}
-	candidates := make([]string, 0, 2)
-	if filepath.IsAbs(ref) {
-		candidates = append(candidates, ref)
-	} else {
-		rel := filepath.FromSlash(strings.ReplaceAll(ref, "\\", "/"))
-		candidates = append(candidates, filepath.Join(baseDir, "profiles", rel))
-		candidates = append(candidates, filepath.Join(baseDir, rel))
+	evalCand, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", false
+	}
+	if !isPathWithin(evalBase, evalCand) {
+		return "", false
+	}
+	info, err := os.Stat(evalCand)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return evalCand, true
+}
+
+func resolveScriptFile(baseDir, ref string) (string, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.ContainsRune(ref, 0) {
+		return "", false
+	}
+	if filepath.IsAbs(ref) || strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "\\") || filepath.VolumeName(ref) != "" || hasWindowsDrivePrefix(ref) {
+		return "", false
+	}
+	normalized := strings.ReplaceAll(ref, "\\", "/")
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	evalBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return "", false
+	}
+	rel := filepath.FromSlash(normalized)
+	candidates := []string{
+		filepath.Join(evalBase, "profiles", rel),
+		filepath.Join(evalBase, rel),
 	}
 	for _, cand := range candidates {
-		info, err := os.Stat(cand)
-		if err == nil && !info.IsDir() {
-			return cand, true
+		if resolved, ok := isContainedSymlinkFreeTarget(evalBase, cand); ok {
+			return resolved, true
 		}
 	}
 	return "", false
@@ -296,7 +343,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		base := filepath.Base(absPath)
 		switch {
 		case isScriptExt(ext):
-			data, err := os.ReadFile(absPath)
+			data, err := yamlguard.ReadFileLimited(absPath, maxScriptReadBytes)
 			if err != nil {
 				return ImportedBundle{}, fmt.Errorf("read script %s: %w", base, err)
 			}
@@ -326,6 +373,11 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		}
 	}
 
+	evalRoot, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return ImportedBundle{}, fmt.Errorf("resolve import directory: %w", err)
+	}
+
 	// Read directory entries strictly within the user-provided directory.
 	entries, err := os.ReadDir(absPath)
 	if err != nil {
@@ -342,9 +394,14 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			continue
 		}
 		if strings.EqualFold(entry.Name(), "profiles.yaml") || strings.EqualFold(entry.Name(), "profiles.yml") {
-			hasProfilesIndex = true
 			indexPath := filepath.Join(absPath, entry.Name())
-			metaNames, activeFile, scriptRefs, warns, err := inspectProfilesIndex(indexPath)
+			safeIdx, ok := isContainedSymlinkFreeTarget(evalRoot, indexPath)
+			if !ok {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped symlink/escaping index %s", entry.Name()))
+				continue
+			}
+			hasProfilesIndex = true
+			metaNames, activeFile, scriptRefs, warns, err := inspectProfilesIndex(safeIdx, evalRoot)
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("failed to parse %s: %v", entry.Name(), err))
 				continue
@@ -382,11 +439,15 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	profilesSub := filepath.Join(absPath, "profiles")
 	hasProfilesSub := false
 	if subInfo, err := os.Stat(profilesSub); err == nil && subInfo.IsDir() {
-		hasProfilesSub = true
-		scanDirs = append(scanDirs, struct {
-			dir    string
-			prefix string
-		}{dir: profilesSub, prefix: "profiles/"})
+		if evalSub, errE := filepath.EvalSymlinks(profilesSub); errE == nil && isPathWithin(evalRoot, evalSub) {
+			hasProfilesSub = true
+			scanDirs = append(scanDirs, struct {
+				dir    string
+				prefix string
+			}{dir: evalSub, prefix: "profiles/"})
+		} else {
+			bundle.Warnings = append(bundle.Warnings, "skipped symlink/escaping profiles directory")
+		}
 	}
 
 	for _, sd := range scanDirs {
@@ -413,7 +474,12 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			ext := filepath.Ext(name)
 
 			if isScriptExt(ext) {
-				data, rErr := os.ReadFile(fullPath)
+				safeScript, ok := isContainedSymlinkFreeTarget(evalRoot, fullPath)
+				if !ok {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped symlink/escaping script %s", relName))
+					continue
+				}
+				data, rErr := yamlguard.ReadFileLimited(safeScript, maxScriptReadBytes)
 				if rErr == nil && isNoopJSTemplate(data) {
 					continue
 				}
@@ -434,11 +500,16 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 				continue
 			}
 
+			safeYAML, ok := isContainedSymlinkFreeTarget(evalRoot, fullPath)
+			if !ok {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped symlink/escaping YAML %s", relName))
+				continue
+			}
 			displayName := nameByFile[strings.ToLower(name)]
 			if displayName == "" {
 				displayName = nameByFile[strings.ToLower(relName)]
 			}
-			prof, isMihomo, err := loadImportedYAMLChecked(fullPath, relName, displayName)
+			prof, isMihomo, err := loadImportedYAMLChecked(safeYAML, relName, displayName)
 			if err != nil {
 				if errors.Is(err, errEmptyYAML) {
 					continue
@@ -483,12 +554,12 @@ func loadImportedYAML(fullPath, relName, displayName string) (ImportedProfile, e
 }
 
 func loadImportedYAMLChecked(fullPath, relName, displayName string) (ImportedProfile, bool, error) {
-	data, err := os.ReadFile(fullPath)
+	data, err := yamlguard.ReadFileLimited(fullPath, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return ImportedProfile{}, false, fmt.Errorf("read %s: %w", relName, err)
 	}
-	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
+	root, err := yamlguard.ParseNodeSafe(data, yamlguard.Options{})
+	if err != nil {
 		return ImportedProfile{}, false, fmt.Errorf("parse YAML %s: %w", relName, err)
 	}
 	if len(root.Content) == 0 {
@@ -566,8 +637,8 @@ func detectScriptKeys(node *yaml.Node, prefix string) []string {
 	return hits
 }
 
-func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
-	data, err := os.ReadFile(indexPath)
+func inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
+	data, err := yamlguard.ReadFileLimited(indexPath, 1<<20)
 	if err != nil {
 		return nil, "", nil, nil, err
 	}
@@ -580,10 +651,9 @@ func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activ
 			Type string `yaml:"type"`
 		} `yaml:"items"`
 	}
-	if err := yaml.Unmarshal(data, &idx); err != nil {
+	if err := yamlguard.UnmarshalSafe(data, &idx, yamlguard.Options{MaxBytes: 1 << 20}); err != nil {
 		return nil, "", nil, nil, err
 	}
-	baseDir := filepath.Dir(indexPath)
 	currentUID := strings.TrimSpace(idx.Current)
 	nameByFile = make(map[string]string, len(idx.Items))
 	for _, it := range idx.Items {
@@ -601,7 +671,7 @@ func inspectProfilesIndex(indexPath string) (nameByFile map[string]string, activ
 		if typ == "script" || isScriptExt(filepath.Ext(file)) {
 			if file != "" {
 				if resolved, ok := resolveScriptFile(baseDir, file); ok {
-					if scriptData, rErr := os.ReadFile(resolved); rErr == nil && isNoopJSTemplate(scriptData) {
+					if scriptData, rErr := yamlguard.ReadFileLimited(resolved, maxScriptReadBytes); rErr == nil && isNoopJSTemplate(scriptData) {
 						continue
 					}
 				}

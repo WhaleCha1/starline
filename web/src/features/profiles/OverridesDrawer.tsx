@@ -345,6 +345,18 @@ export function OverridesDrawer({
 
   const handleSave = async (applyNow: boolean) => {
     if (!profile) return;
+    if (
+      patch.mixed_port !== undefined &&
+      (!Number.isInteger(patch.mixed_port) || patch.mixed_port < 1024 || patch.mixed_port > 65535)
+    ) {
+      setError(
+        tr(
+          '本地代理端口须为 1024–65535 之间的整数（留空沿用默认）。',
+          'Local proxy port must be an integer between 1024 and 65535 (or leave blank for default).',
+        ),
+      );
+      return;
+    }
     setSavingAction(applyNow ? 'apply' : 'save');
     setError(null);
     try {
@@ -391,6 +403,12 @@ export function OverridesDrawer({
     } catch (err) {
       const conflictPort = extractPortInUse(err);
       if (conflictPort) {
+        setError(
+          tr(
+            `端口 ${conflictPort} 已被其他程序占用，请更换端口或处理冲突后重试。`,
+            `Port ${conflictPort} is already in use; choose another port or resolve the conflict and retry.`,
+          ),
+        );
         onPortConflict?.(conflictPort);
         return;
       }

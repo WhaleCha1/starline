@@ -43,6 +43,19 @@ func TestIsBlockedIP(t *testing.T) {
 		{"224.0.0.1", false, true},
 		{"ff02::1", false, true},
 		{"255.255.255.255", false, true},
+		// RFC 6890 special-purpose & IPv4-embedding IPv6 transition prefixes.
+		{"192.0.0.1", false, true},
+		{"192.0.2.1", false, true},
+		{"198.51.100.1", false, true},
+		{"203.0.113.1", false, true},
+		{"240.0.0.1", false, true},
+		{"::127.0.0.1", false, true},
+		{"::10.0.0.1", false, true},
+		{"64:ff9b::127.0.0.1", false, true},
+		{"64:ff9b::169.254.169.254", false, true},
+		{"64:ff9b:1::1", false, true},
+		{"2001::1", false, true},
+		{"2002:7f00:0001::", false, true},
 		// Public documentation / routable IPs.
 		{"93.184.216.34", false, false},
 		{"1.1.1.1", false, false},
@@ -57,6 +70,32 @@ func TestIsBlockedIP(t *testing.T) {
 		if got != tc.wantBlocked {
 			t.Errorf("IsBlockedIP(%s, allowLoopback=%v) = %v, want %v", tc.ip, tc.allowLoopback, got, tc.wantBlocked)
 		}
+	}
+}
+
+func TestNewSafeHTTPClientBlocksHTTPSDowngrade(t *testing.T) {
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("plaintext"))
+	}))
+	defer httpSrv.Close()
+
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpSrv.URL, http.StatusFound)
+	}))
+	defer httpsSrv.Close()
+
+	client := NewSafeHTTPClient(Options{AllowLoopbackForTest: true})
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		if srcTr, ok := httpsSrv.Client().Transport.(*http.Transport); ok {
+			tr.TLSClientConfig = srcTr.TLSClientConfig.Clone()
+		}
+	}
+	_, err := client.Get(httpsSrv.URL)
+	if err == nil {
+		t.Fatal("expected HTTPS -> HTTP redirect downgrade to be blocked")
+	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected ErrBlocked, got %v", err)
 	}
 }
 
