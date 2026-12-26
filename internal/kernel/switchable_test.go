@@ -7,6 +7,51 @@ import (
 	"testing"
 )
 
+type gatedPolicyManager struct {
+	Manager
+	entered chan struct{}
+	resume  chan struct{}
+	port    int
+}
+
+func (m *gatedPolicyManager) SetPortPolicy(_ string, port int) {
+	if port == 7901 {
+		close(m.entered)
+		<-m.resume
+	}
+	m.port = port
+}
+
+func (m *gatedPolicyManager) PortPolicy() (string, int, bool) {
+	return PortStrategyStrict, m.port, false
+}
+
+func TestSwapPublishesConfiguredManager(t *testing.T) {
+	sw := NewSwitchableManager(nil)
+	sw.SetPortPolicy(PortStrategyStrict, 7901)
+	next := &gatedPolicyManager{entered: make(chan struct{}), resume: make(chan struct{})}
+	swapped := make(chan struct{})
+	go func() {
+		sw.Swap(next)
+		close(swapped)
+	}()
+	<-next.entered
+	if sw.Current() != nil {
+		t.Error("manager visible before its retained policy was applied")
+	}
+	updated := make(chan struct{})
+	go func() {
+		sw.SetPortPolicy(PortStrategyStrict, 7902)
+		close(updated)
+	}()
+	close(next.resume)
+	<-swapped
+	<-updated
+	if _, port, _ := sw.PortPolicy(); sw.Current() != next || port != 7902 {
+		t.Fatalf("expected swapped manager with latest policy, got port %d", port)
+	}
+}
+
 func TestSwitchableManagerHotSwapAndPassthrough(t *testing.T) {
 	ctx := context.Background()
 

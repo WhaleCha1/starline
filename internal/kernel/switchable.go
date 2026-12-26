@@ -71,6 +71,8 @@ var ErrNoKernelManager = errors.New("kernel manager is not configured")
 // callers can hot-swap between ManagedMihomoAdapter and ServiceMihomoAdapter
 // at runtime without restarting the daemon. The lock is never held across I/O.
 type SwitchableManager struct {
+	// Serialize policy writes and swaps without blocking Current on adapter locks.
+	policyMu      sync.Mutex
 	mu            sync.RWMutex
 	cur           Manager
 	hasPortPolicy bool
@@ -95,18 +97,17 @@ func (s *SwitchableManager) Current() Manager {
 
 // Swap atomically replaces the underlying Manager with next and returns the previous one.
 func (s *SwitchableManager) Swap(next Manager) (prev Manager) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if s.hasPortPolicy {
+		if c, ok := next.(portPolicyController); ok {
+			c.SetPortPolicy(s.portStrategy, s.preferredPort)
+		}
+	}
 	s.mu.Lock()
 	prev = s.cur
 	s.cur = next
-	hasPolicy := s.hasPortPolicy
-	strategy := s.portStrategy
-	preferred := s.preferredPort
 	s.mu.Unlock()
-	if hasPolicy && next != nil {
-		if c, ok := next.(portPolicyController); ok {
-			c.SetPortPolicy(strategy, preferred)
-		}
-	}
 	return prev
 }
 
@@ -281,6 +282,8 @@ func (s *SwitchableManager) SupportsUpgradeKernel() bool {
 
 // SetPortPolicy retains the port policy on SwitchableManager and forwards it to the current Manager if supported.
 func (s *SwitchableManager) SetPortPolicy(strategy string, preferredPort int) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
 	normStrategy := NormalizePortStrategy(strategy)
 	s.mu.Lock()
 	s.hasPortPolicy = true
