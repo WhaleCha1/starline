@@ -334,6 +334,7 @@ if ($SkipNSIS) {
       throw "Missing NSIS script: $NsiScript"
     }
     & $MakeNSIS `
+      /INPUTCHARSET UTF8 `
       "/DVERSION=$Version" `
       "/DVI_VERSION=$VIVersion" `
       "/DDIST_DIR=$StageInstaller" `

@@ -1,0 +1,140 @@
+name: Windows installer
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ''
+    outputs:
+      version:
+        value: ${{ jobs.package.outputs.version }}
+  pull_request:
+    paths:
+      - '.github/workflows/installer.yml'
+      - '.github/workflows/release.yml'
+      - 'scripts/*.ps1'
+      - 'packaging/**'
+      - 'assets/starline.ico'
+      - 'cmd/starline-svc/**'
+      - 'cmd/starline/resource_windows*'
+      - 'internal/svcpipc/**'
+      - 'internal/svcproto/**'
+      - 'internal/config/config.go'
+      - 'go.mod'
+      - 'go.sum'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/installer.yml'
+      - '.github/workflows/release.yml'
+      - 'scripts/*.ps1'
+      - 'packaging/**'
+      - 'assets/starline.ico'
+      - 'cmd/starline-svc/**'
+      - 'cmd/starline/resource_windows*'
+      - 'internal/svcpipc/**'
+      - 'internal/svcproto/**'
+      - 'internal/config/config.go'
+      - 'go.mod'
+      - 'go.sum'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    env:
+      CGO_ENABLED: '0'
+      NSIS_VERSION: '3.13.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Install pinned NSIS and verify the compiler
+        shell: pwsh
+        run: |
+          choco install nsis.install --version="$env:NSIS_VERSION" --allow-downgrade -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Chocolatey failed ($LASTEXITCODE)" }
+          $dir = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          $actual = (& "$dir\makensis.exe" /VERSION | Out-String).Trim().TrimStart('v')
+          if ($LASTEXITCODE -ne 0 -or $env:NSIS_VERSION -notin @($actual, "$actual.0")) {
+            throw "Expected NSIS $env:NSIS_VERSION, found '$actual'"
+          }
+          $dir >> $env:GITHUB_PATH
+
+      # Regular pushes and PRs already run the full Go suite in ci.yml.
+      - name: Verify Go release
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 ./...
+
+      - name: Build Windows package
+        id: build
+        shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          ./scripts/build-release.ps1 -Version "$env:REQUESTED_VERSION" -RequireNSIS -KeepStaging
+          $setup = @(Get-ChildItem -LiteralPath dist/release -Filter '*-setup.exe' -File)
+          if ($setup.Count -ne 1 -or $setup[0].Name -notmatch '^starline-v(.+)-windows-amd64-setup\.exe$') {
+            throw 'Expected exactly one Windows amd64 installer'
+          }
+          $version = $Matches[1]
+          if ($setup[0].VersionInfo.ProductVersion -ne $version) { throw 'Installer version mismatch' }
+          $archive = [IO.Compression.ZipFile]::OpenRead("$PWD/dist/release/starline-v$version-windows-amd64-portable.zip")
+          try {
+            $names = $archive.Entries.FullName
+            foreach ($file in 'portable.flag', 'starline.exe', 'starlinectl.exe', 'web/dist/index.html') {
+              if ($file -notin $names) { throw "Portable ZIP missing $file" }
+            }
+            if ($archive.Entries.Name -contains 'starline-svc.exe') { throw 'Portable ZIP contains a service' }
+          } finally {
+            $archive.Dispose()
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Exercise clean install, in-place upgrade and silent uninstall
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ steps.build.outputs.version }}
+        run: ./scripts/test-installer.ps1 -Version $env:PACKAGE_VERSION
+
+      - name: Collect verified release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/upload | Out-Null
+          Copy-Item -Path 'dist/release/bin-windows-amd64/*.exe' -Destination dist/upload
+          Get-ChildItem -LiteralPath dist/release -File | Copy-Item -Destination dist/upload
+      - name: Verify checksums
+        shell: bash
+        working-directory: dist/upload
+        run: sha256sum --strict -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-check
+          path: dist/upload/*
+          retention-days: 3
+          if-no-files-found: error

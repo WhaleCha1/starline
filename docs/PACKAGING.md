@@ -66,7 +66,13 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/re
 - **第三方声明与 GPL-3.0 校验**：脚本自动生成 `THIRD_PARTY_NOTICES.txt`（声明 Starline MIT 许可、外部 `mihomo` GPL-3.0 独立进程边界及可选 Geo 数据库/MaxMind GeoLite2 EULA 说明），将其纳入便携 zip、NSIS 安装包与 `SHA256SUMS.txt`。若显式传入 `-MihomoPath` 捆绑外部 `mihomo.exe`，脚本强制要求同时提供 `-MihomoLicensePath` 并将 GPL-3.0 许可与源码获取说明复制为 `core\LICENSE-mihomo-GPL-3.0.txt`。
 - **ARM64 提示**：`windows/arm64` 可交叉编译（WebView2 `putBounds` 已拆分 `amd64`/`arm64` ABI），但当前仓库仅提交 `cmd/starline/resource_windows_amd64.syso`；当 `-GoArch arm64` 且缺失 `resource_windows_arm64.syso` 时脚本会发出警告（ARM64 产物将缺少内嵌图标、`PerMonitorV2` 清单与 `VERSIONINFO`）。
 
-CI 发布工作流见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，推送 `v*` tag 自动执行 `go vet`、`go test`，以 `-RequireNSIS` 构建 3 二进制、便携 zip、NSIS 安装包、`THIRD_PARTY_NOTICES.txt` 与可选 Ed25519 自签 `manifest.json`，校验 `SHA256SUMS.txt` 后发布 GitHub Release。
+### GitHub Actions 打包与发布
+
+- 涉及安装脚本、服务、IPC、版本资源或构建依赖的 PR 和 `main` 推送会触发 [Windows installer](../.github/workflows/installer.yml)。工作流在 GitHub 托管的 Windows 2025 上固定使用 Chocolatey 包 `nsis.install 3.13.0`，并核验编译器版本。日常开发无需安装 NSIS。
+- 测试包可在 Actions → Release → Run workflow 手动构建。版本留空时读取仓库版本，显式输入必须与源码一致。下载 `starline-windows-amd64` 获取正式格式的构建产物。手动运行不会发布 GitHub Release。
+- 推送 `v*` 标签才会触发自动发布。[Release](../.github/workflows/release.yml) 复用同一套打包和冒烟测试，额外运行 Go 检查。独立任务校验通过后可按配置签署 `manifest.json`，最终发布任务再次核验 `SHA256SUMS.txt`。只有发布任务具有写入权限。
+
+工作流检查安装包版本、便携包内容和校验和。[冒烟测试](../scripts/test-installer.ps1) 在干净的托管虚拟机上静默安装 `0.0.0-ci`，验证错误 SID 被拒绝，再覆盖升级到目标版本。它检查服务重启、文件修复、注册表及静默卸载后的用户数据保留。基线包复用当前二进制，仅修改安装器版本信息，不能验证历史版本的数据迁移。基线包不会上传。通过检查的 `windows-installer-check` 产物保留 3 天。
 
 ### 复现 `cmd/starline/resource_windows_amd64.syso`
 
