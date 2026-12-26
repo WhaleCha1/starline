@@ -203,30 +203,45 @@ func findRuleTargetSpan(line string) (target string, start int, end int, ok bool
 	return spans[2].trimmed, spans[2].start, spans[2].end, true
 }
 
-// AuditDanglingRules inspects rules against valid targets (builtins, proxies,
-// proxy-groups) in doc and returns every rule pointing to a missing target.
-// It never mutates doc or rules.
+// RuleTargets is a request-local index of names, not the full subscription.
+type RuleTargets struct {
+	valid     map[string]struct{}
+	suggested string
+}
+
+func indexRuleTargets(doc map[string]any) RuleTargets {
+	valid, groups, names := collectValidRuleTargets(doc)
+	return RuleTargets{valid: valid, suggested: pickSuggestedGroup(doc, valid, groups, names)}
+}
+
+func (t RuleTargets) IsValid(target string) bool {
+	return isValidTargetInSet(t.valid, target)
+}
+
+// AuditDanglingRules checks rules without modifying the compiled document.
 func AuditDanglingRules(doc map[string]any, rules []string) []DanglingRule {
 	if len(rules) == 0 {
 		return nil
 	}
-	valid, groupSet, groupNames := collectValidRuleTargets(doc)
-	suggested := pickSuggestedGroup(doc, valid, groupSet, groupNames)
+	return indexRuleTargets(doc).Audit(rules)
+}
 
+// Audit uses the supplied rule order, including any deduplication during save.
+func (t RuleTargets) Audit(rules []string) []DanglingRule {
 	var out []DanglingRule
 	for i, raw := range rules {
 		target, _, _, ok := findRuleTargetSpan(raw)
 		if !ok {
 			continue
 		}
-		if isValidTargetInSet(valid, target) {
+		if t.IsValid(target) {
 			continue
 		}
 		out = append(out, DanglingRule{
 			Index:          i,
 			Rule:           raw,
 			MissingTarget:  target,
-			SuggestedGroup: suggested,
+			SuggestedGroup: t.suggested,
 		})
 	}
 	return out

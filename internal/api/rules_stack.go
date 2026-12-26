@@ -465,8 +465,8 @@ func (s *Server) buildRuleStack(ctx context.Context) (RuleStackResponse, error) 
 						if ovErr != nil && !errors.Is(ovErr, sql.ErrNoRows) {
 							ovForAudit = store.ProfileOverrideRecord{}
 						}
-						if _, _, d, aerr := s.auditGlobalRulesForProfile(ctx, active, ovForAudit, globalRules); aerr == nil {
-							dangling = d
+						if compiled, aerr := s.compileProfileWithGlobalRules(ctx, active, ovForAudit, globalRules); aerr == nil {
+							dangling = compiled.RuleTargets.Audit(globalRules)
 							if len(dangling) > 0 {
 								resp.DanglingGlobalRules = cloneDanglingRules(dangling)
 							}
@@ -504,7 +504,7 @@ func (s *Server) buildRuleStack(ctx context.Context) (RuleStackResponse, error) 
 	return resp, nil
 }
 
-func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store.ProfileOverrideRecord, hasOv bool, globalRules []string, compiledYAML []byte) RuleStackResponse {
+func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store.ProfileOverrideRecord, hasOv bool, globalRules []string, targets compiler.RuleTargets) RuleStackResponse {
 	if globalRules == nil {
 		globalRules = []string{}
 	}
@@ -538,19 +538,9 @@ func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store
 			gotShape = true
 		}
 	}
-	var dangling []compiler.DanglingRule
-	gotDangling := false
-	if len(globalRules) > 0 && len(compiledYAML) > 0 {
-		var doc map[string]any
-		if err := yamlguard.UnmarshalSafe(compiledYAML, &doc, yamlguard.Options{}); err == nil {
-			dangling = compiler.AuditDanglingRules(doc, globalRules)
-			if len(dangling) > 0 {
-				resp.DanglingGlobalRules = cloneDanglingRules(dangling)
-			}
-			gotDangling = true
-		}
-	} else {
-		gotDangling = true
+	dangling := targets.Audit(globalRules)
+	if len(dangling) > 0 {
+		resp.DanglingGlobalRules = cloneDanglingRules(dangling)
 	}
 	rev := s.globalRulesRev.Load()
 	s.updateProfileMetaCache(active.ID, func(e *profileMetaCacheEntry) {
@@ -561,33 +551,16 @@ func (s *Server) buildRuleStackFromCompiled(active store.ProfileRecord, ov store
 			e.hasShape = true
 			e.shape = *cloneProfileShape(&shape)
 		}
-		if gotDangling {
-			e.hasOverride = hasOv
-			if hasOv {
-				e.overrideUpdatedAt = ov.UpdatedAt
-			} else {
-				e.overrideUpdatedAt = time.Time{}
-			}
-			e.globalRulesRev = rev
-			e.hasDangling = true
-			e.dangling = cloneDanglingRules(dangling)
+		e.hasOverride = hasOv
+		if hasOv {
+			e.overrideUpdatedAt = ov.UpdatedAt
 		}
+		e.globalRulesRev = rev
+		e.hasDangling = true
+		e.dangling = cloneDanglingRules(dangling)
 	})
 	resp.ManagedModules = buildManagedModules(resp.TemplateConfig)
 	return resp
-}
-
-func (s *Server) auditGlobalRulesForProfile(ctx context.Context, active store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, map[string]any, []compiler.DanglingRule, error) {
-	compiled, err := s.compileProfileWithGlobalRules(ctx, active, ov, globalRules)
-	if err != nil {
-		return compiler.CompileResult{}, nil, nil, err
-	}
-	var doc map[string]any
-	if err := yamlguard.UnmarshalSafe(compiled.YAML, &doc, yamlguard.Options{}); err != nil {
-		return compiler.CompileResult{}, nil, nil, fmt.Errorf("parse compiled YAML: %w", err)
-	}
-	dangling := compiler.AuditDanglingRules(doc, globalRules)
-	return compiled, doc, dangling, nil
 }
 
 // POST /api/rules/global/repair
@@ -632,17 +605,18 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	compiled, doc, dangling, err := s.auditGlobalRulesForProfile(ctx, active, ov, prevGlobal)
+	compiled, err := s.compileProfileWithGlobalRules(ctx, active, ov, prevGlobal)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
 		return
 	}
+	dangling := compiled.RuleTargets.Audit(prevGlobal)
 	if dangling == nil {
 		dangling = []compiler.DanglingRule{}
 	}
 
 	overrideTarget := strings.TrimSpace(req.TargetGroup)
-	if overrideTarget != "" && !compiler.IsValidRuleTarget(doc, overrideTarget) {
+	if overrideTarget != "" && !compiled.RuleTargets.IsValid(overrideTarget) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("target_group %q does not exist in active profile", overrideTarget))
 		return
 	}
@@ -689,7 +663,7 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 			Warnings:       redactWarnings(compiled.Warnings),
 			Invariants:     redactCheckResult(compiled.Invariants),
 		}
-		stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, prevGlobal, compiled.YAML)
+		stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, prevGlobal, compiled.RuleTargets)
 		resp.Stack = &stack
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -744,7 +718,7 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 		Warnings:       redactWarnings(newCompiled.Warnings),
 		Invariants:     redactCheckResult(newCompiled.Invariants),
 	}
-	stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, saved, newCompiled.YAML)
+	stack := s.buildRuleStackFromCompiled(active, ov, ovErr == nil, saved, newCompiled.RuleTargets)
 	resp.Stack = &stack
 
 	s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": reloaded}, "ok", started, "")
@@ -883,7 +857,7 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 	resp.Rules = saved
 	resp.GlobalRules = saved
 	if hasCompiled {
-		stack := s.buildRuleStackFromCompiled(active, activeOV, hasActiveOV, saved, compiled.YAML)
+		stack := s.buildRuleStackFromCompiled(active, activeOV, hasActiveOV, saved, compiled.RuleTargets)
 		resp.Stack = &stack
 	} else if stack, serr := s.buildRuleStack(ctx); serr == nil {
 		resp.Stack = &stack
@@ -1086,7 +1060,7 @@ func (s *Server) handlePutRuleTemplate(w http.ResponseWriter, r *http.Request) {
 		s.invalidateProfileMeta(target.ID)
 	}
 	if target.Active {
-		stack := s.buildRuleStackFromCompiled(target, ov, true, globalRules, compiled.YAML)
+		stack := s.buildRuleStackFromCompiled(target, ov, true, globalRules, compiled.RuleTargets)
 		resp.Stack = &stack
 	} else if stack, serr := s.buildRuleStack(ctx); serr == nil {
 		resp.Stack = &stack

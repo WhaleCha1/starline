@@ -86,11 +86,30 @@ type Options struct {
 	ControllerAddr     string
 	Secret             string
 	Isolation          []config.IsolationRule
+	// InspectRules requests an index even when there are no prepend rules.
+	InspectRules bool
+	// Preview requests a selective decode from the independently checked output.
+	Preview *Preview `json:"-"`
+}
+
+// Preview contains unredacted rule text for the caller to truncate and redact.
+// Inspection errors do not change whether the configuration itself compiles.
+type Preview struct {
+	ProxyGroupCount int   `yaml:"-"`
+	Rules           []any `yaml:"rules"`
+	DNS             struct {
+		Enable bool `yaml:"enable"`
+	} `yaml:"dns"`
+	Sniffer struct {
+		Enable bool `yaml:"enable"`
+	} `yaml:"sniffer"`
+	Err error `yaml:"-"`
 }
 
 // CompileResult holds compiled YAML bytes alongside warnings, invariant checks,
 // and the count of distinct proxy nodes matched by generic exclusion filters.
 type CompileResult struct {
+	RuleTargets   RuleTargets           `json:"-"`
 	YAML          []byte                `json:"-"`
 	Warnings      []string              `json:"warnings,omitempty"`
 	Invariants    *cfgcheck.CheckResult `json:"invariants,omitempty"`
@@ -224,8 +243,12 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	warnings = append(warnings, warnNonIntegerGRPCPingIntervals(doc)...)
 
 	// Audit L1 (global) and L1b (profile patch) prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
+	var targets RuleTargets
+	if opts.InspectRules || len(opts.GlobalPrependRules) > 0 || len(opts.Patch.PrependRules) > 0 {
+		targets = indexRuleTargets(doc)
+	}
 	warnedRules := make(map[string]struct{})
-	for _, d := range AuditDanglingRules(doc, opts.GlobalPrependRules) {
+	for _, d := range targets.Audit(opts.GlobalPrependRules) {
 		key := strings.TrimSpace(d.Rule)
 		if _, dup := warnedRules[key]; dup {
 			continue
@@ -233,7 +256,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 		warnedRules[key] = struct{}{}
 		warnings = append(warnings, fmt.Sprintf("global rule #%d references missing target %q (suggested: %s): %s", d.Index+1, d.MissingTarget, d.SuggestedGroup, d.Rule))
 	}
-	for _, d := range AuditDanglingRules(doc, opts.Patch.PrependRules) {
+	for _, d := range targets.Audit(opts.Patch.PrependRules) {
 		key := strings.TrimSpace(d.Rule)
 		if _, dup := warnedRules[key]; dup {
 			continue
@@ -249,7 +272,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	}
 
 	// Layer 6: Universal & isolation invariant checks via cfgcheck.EvaluateInvariantsWithDNS
-	meta, err := parsePolicyMetaBytes(outBytes)
+	meta, err := parsePolicyMetaBytes(outBytes, opts.Preview)
 	if err != nil {
 		return CompileResult{}, fmt.Errorf("parse compiled policy metadata: %w", err)
 	}
@@ -273,6 +296,7 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 	}
 
 	return CompileResult{
+		RuleTargets:   targets,
 		YAML:          outBytes,
 		Warnings:      warnings,
 		Invariants:    checkRes,
@@ -915,7 +939,7 @@ func mergeRegexTerms(existing, added string) string {
 	return strings.Join(out, "|")
 }
 
-func parsePolicyMetaBytes(data []byte) (config.PolicyMeta, error) {
+func parsePolicyMetaBytes(data []byte, preview *Preview) (config.PolicyMeta, error) {
 	var raw struct {
 		ProxyGroups []struct {
 			Name          string   `yaml:"name"`
@@ -942,8 +966,16 @@ func parsePolicyMetaBytes(data []byte) (config.PolicyMeta, error) {
 			StoreSelected bool `yaml:"store-selected"`
 		} `yaml:"profile"`
 	}
-	if err := yamlguard.UnmarshalSafe(data, &raw, yamlguard.Options{}); err != nil {
+	root, err := yamlguard.ParseNodeSafe(data, yamlguard.Options{})
+	if err != nil {
 		return config.PolicyMeta{}, err
+	}
+	if err := root.Decode(&raw); err != nil {
+		return config.PolicyMeta{}, err
+	}
+	if preview != nil {
+		*preview = Preview{ProxyGroupCount: len(raw.ProxyGroups)}
+		preview.Err = root.Decode(preview)
 	}
 	meta := config.PolicyMeta{
 		ProxyGroups:   make([]config.ProxyGroupMeta, 0, len(raw.ProxyGroups)),

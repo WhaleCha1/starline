@@ -27,7 +27,6 @@ import (
 	"starline/internal/profile"
 	"starline/internal/redact"
 	"starline/internal/store"
-	"starline/internal/yamlguard"
 )
 
 const (
@@ -344,6 +343,10 @@ func (s *Server) resolveConfigDir() string {
 }
 
 func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord) (compiler.CompileResult, error) {
+	return s.compileProfileWithPreview(ctx, rec, ov, nil)
+}
+
+func (s *Server) compileProfileWithPreview(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, preview *compiler.Preview) (compiler.CompileResult, error) {
 	var globalRules []string
 	if s.store != nil {
 		var err error
@@ -352,7 +355,7 @@ func (s *Server) compileProfile(ctx context.Context, rec store.ProfileRecord, ov
 			return compiler.CompileResult{}, fmt.Errorf("load global rules: %w", err)
 		}
 	}
-	return s.compileProfileWithGlobalRules(ctx, rec, ov, globalRules)
+	return s.compileProfileWithOptions(rec, ov, compiler.Options{GlobalPrependRules: globalRules, Preview: preview})
 }
 
 func controllerAddrFromURL(rawURL string) string {
@@ -380,6 +383,10 @@ func redactWarnings(in []string) []string {
 }
 
 func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, error) {
+	return s.compileProfileWithOptions(rec, ov, compiler.Options{GlobalPrependRules: globalRules, InspectRules: true})
+}
+
+func (s *Server) compileProfileWithOptions(rec store.ProfileRecord, ov store.ProfileOverrideRecord, opts compiler.Options) (compiler.CompileResult, error) {
 	if len(rec.ContentYAMLEnc) == 0 {
 		return compiler.CompileResult{}, errors.New("profile has no YAML content yet; refresh or upload content first")
 	}
@@ -402,14 +409,12 @@ func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.Prof
 		// Preserve kernel's configured mixed-port if patch didn't override it.
 		patch.MixedPort = s.kernel.MixedPort()
 	}
-	return compiler.Compile(baseYAML, compiler.Options{
-		Preset:             preset,
-		Patch:              patch,
-		GlobalPrependRules: globalRules,
-		CustomYAML:         []byte(ov.CustomYAML),
-		ControllerAddr:     ctrlAddr,
-		Isolation:          s.profile.Isolation,
-	})
+	opts.Preset = preset
+	opts.Patch = patch
+	opts.CustomYAML = []byte(ov.CustomYAML)
+	opts.ControllerAddr = ctrlAddr
+	opts.Isolation = s.profile.Isolation
+	return compiler.Compile(baseYAML, opts)
 }
 
 func (s *Server) compileAndApplyProfile(ctx context.Context, rec store.ProfileRecord) (ProfileActivateResponse, int, error) {
@@ -1311,23 +1316,13 @@ func (s *Server) handleCompilePreview(w http.ResponseWriter, r *http.Request) {
 		ov.CustomYAML = *req.CustomYAML
 	}
 
-	compiled, err := s.compileProfile(ctx, rec, ov)
+	var parsed compiler.Preview
+	compiled, err := s.compileProfileWithPreview(ctx, rec, ov, &parsed)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, redact.Text(err.Error()))
 		return
 	}
-
-	var parsed struct {
-		ProxyGroups []any `yaml:"proxy-groups"`
-		Rules       []any `yaml:"rules"`
-		DNS         struct {
-			Enable bool `yaml:"enable"`
-		} `yaml:"dns"`
-		Sniffer struct {
-			Enable bool `yaml:"enable"`
-		} `yaml:"sniffer"`
-	}
-	if err := yamlguard.UnmarshalSafe(compiled.YAML, &parsed, yamlguard.Options{}); err != nil {
+	if parsed.Err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to inspect compiled output")
 		return
 	}
@@ -1353,7 +1348,7 @@ func (s *Server) handleCompilePreview(w http.ResponseWriter, r *http.Request) {
 		Invariants:      redactCheckResult(compiled.Invariants),
 		FilteredCount:   compiled.FilteredCount,
 		RuleCount:       len(parsed.Rules),
-		ProxyGroupCount: len(parsed.ProxyGroups),
+		ProxyGroupCount: parsed.ProxyGroupCount,
 		DNSEnabled:      parsed.DNS.Enable,
 		SnifferEnabled:  parsed.Sniffer.Enable,
 		RulesPreview:    rulesPreview,
