@@ -28,7 +28,8 @@ const STATE_STYLES: Record<StatusPillState, string> = {
 };
 
 const DOT_STYLES: Record<StatusPillState, string> = {
-  live: 'bg-ok dot-pulse',
+  // This indicator stays mounted across pages. Keep an idle WebView2 static.
+  live: 'bg-ok',
   degraded: 'bg-warn',
   offline: 'bg-err',
   reconnecting: 'bg-warn',
