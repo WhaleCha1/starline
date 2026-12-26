@@ -29,9 +29,20 @@ func startInMemoryServer(t *testing.T, tr Transport, srv *Server) <-chan error {
 	return errCh
 }
 
+func callerFixture(t *testing.T, dir, name string) string {
+	t.Helper()
+	// EvalSymlinks expands Windows short names only when the file exists.
+	// Model a real process image so both paths resolve on hosted runners.
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestInMemoryPipeRoundTripAndGuards(t *testing.T) {
 	allowedDir := t.TempDir()
-	exePath := filepath.Join(allowedDir, "starline.exe")
+	exePath := callerFixture(t, allowedDir, "starline.exe")
 	tr := NewInMemoryTransport(PeerInfo{PID: 4242, ImagePath: exePath, Verified: true})
 
 	var logs []string
@@ -153,12 +164,12 @@ func TestInMemoryPipeRoundTripAndGuards(t *testing.T) {
 func TestCallerDirRejection(t *testing.T) {
 	allowed := t.TempDir()
 	other := t.TempDir()
-	peer := PeerInfo{PID: 77, ImagePath: filepath.Join(other, "rogue.exe"), Verified: true}
+	peer := PeerInfo{PID: 77, ImagePath: callerFixture(t, other, "rogue.exe"), Verified: true}
 	if err := ValidateCallerDir(peer, allowed); err == nil {
 		t.Fatal("expected caller outside allowed dir to be rejected")
 	}
 
-	okPeer := PeerInfo{PID: 78, ImagePath: filepath.Join(allowed, "starline.exe"), Verified: true}
+	okPeer := PeerInfo{PID: 78, ImagePath: callerFixture(t, allowed, "starline.exe"), Verified: true}
 	if err := ValidateCallerDir(okPeer, allowed); err != nil {
 		t.Fatalf("expected caller inside allowed dir to pass: %v", err)
 	}
@@ -387,7 +398,7 @@ func TestServerUnauthEchoFrameCappedAt4KiB(t *testing.T) {
 	rogueDir := t.TempDir()
 	tr := NewInMemoryTransport(PeerInfo{
 		PID:       2001,
-		ImagePath: filepath.Join(rogueDir, "rogue.exe"),
+		ImagePath: callerFixture(t, rogueDir, "rogue.exe"),
 		Verified:  true,
 	})
 
