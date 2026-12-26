@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePageQuery, usePageVisible } from '../lib/pageQuery';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
@@ -14,14 +15,11 @@ import { api } from '../api';
 import { useI18n } from '../i18n';
 import type {
   ActiveConnection,
-  DetectionConfig,
   DiagScope,
-  HistogramBucket,
   NodeReliability,
   ProbeRecord,
   ProxyGroup,
   TimeWindow,
-  TimelineEvent,
 } from '../types';
 import {
   cn,
@@ -40,10 +38,7 @@ import {
   PanelHeader,
   SegmentedSwitch,
 } from '../components/ui';
-import {
-  DurationHistogram,
-  type SelectedBucket,
-} from '../components/DurationHistogram';
+import type { SelectedBucket } from '../components/DurationHistogram';
 import { IdleProbeCard } from '../components/IdleProbeCard';
 import {
   CorrelationTimeline,
@@ -52,6 +47,10 @@ import {
 import { ConnectionsPage } from './ConnectionsPage';
 import { RulesPage } from './RulesPage';
 import { LogsPage } from './LogsPage';
+
+const DurationHistogram = lazy(() =>
+  import('../components/DurationHistogram').then((module) => ({ default: module.DurationHistogram })),
+);
 
 export type DiagnosticsTab = 'drops' | 'connections' | 'rules' | 'logs';
 
@@ -124,12 +123,13 @@ export function DiagnosticsPage({
   initialCliffOnly = false,
 }: DiagnosticsPageProps) {
   const navigate = useNavigate();
-  const localNowMs = useNowTicker(1000, nowMs === undefined);
-  const effectiveNowMs = nowMs ?? localNowMs;
   const { locale, t } = useI18n();
   const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = parseTab(searchParams.get('tab'));
+  const visible = usePageVisible();
+  const localNowMs = useNowTicker(1000, visible && nowMs === undefined && (activeTab === 'drops' || activeTab === 'connections'));
+  const effectiveNowMs = nowMs ?? localNowMs;
   const urlCliffOnly = searchParams.get('cliff') === '1';
   const [cliffOnly, setCliffOnly] = useState(initialCliffOnly || urlCliffOnly);
 
@@ -152,20 +152,6 @@ export function DiagnosticsPage({
   );
 
   const [scope, setScope] = useState<DiagScope>('proxy');
-  const [detectionConfig, setDetectionConfig] = useState<DetectionConfig | null>(null);
-
-  const [histogram, setHistogram] = useState<HistogramBucket[]>([]);
-  const [histogramLoading, setHistogramLoading] = useState(true);
-  const [histogramError, setHistogramError] = useState<string | null>(null);
-
-  const [reliability, setReliability] = useState<NodeReliability[]>([]);
-  const [reliabilityLoading, setReliabilityLoading] = useState(true);
-  const [reliabilityError, setReliabilityError] = useState<string | null>(null);
-
-  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
-  const [availableProcesses, setAvailableProcesses] = useState<string[]>([]);
-  const [timelineLoading, setTimelineLoading] = useState(true);
-  const [timelineError, setTimelineError] = useState<string | null>(null);
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [selectedProcess, setSelectedProcess] = useState('');
   const [selectedBucket, setSelectedBucket] = useState<SelectedBucket | null>(null);
@@ -234,99 +220,53 @@ export function DiagnosticsPage({
     return { groupName: head.name, chain };
   }, [proxyGroups, defaultGroup]);
 
+  const drops = { enabled: activeTab === 'drops', interval: 10_000, refreshTick };
+  const histogramQuery = usePageQuery({
+    ...drops,
+    queryKey: ['histogram', windowRange, scope],
+    read: (signal) => api.histogram({ window: windowRange, scope }, signal),
+  });
+  const reliabilityQuery = usePageQuery({
+    ...drops,
+    queryKey: ['reliability', windowRange, scope],
+    read: (signal) => api.reliability(windowRange, signal, scope),
+  });
+  const detectionQuery = usePageQuery({
+    ...drops,
+    queryKey: ['detection-settings'],
+    read: (signal) => api.detectionSettings(signal),
+    interval: 60_000,
+  });
+  const timelineParams = {
+    window: windowRange,
+    host: timelineFilter !== 'all' && timelineFilter !== 'anomaly_only' ? timelineFilter : undefined,
+    scope,
+    limit: 200,
+    process: selectedProcess || undefined,
+    min_s: selectedBucket?.min_s,
+    max_s: selectedBucket?.max_s ?? undefined,
+  };
+  const timelineQuery = usePageQuery({
+    ...drops,
+    queryKey: ['timeline', timelineParams],
+    read: (signal) => api.timeline(timelineParams, signal),
+  });
+
+  const detectionConfig = detectionQuery.data?.effective ?? null;
+  const histogram = histogramQuery.data?.buckets ?? [];
+  const histogramLoading = histogramQuery.isPending;
+  const histogramError = histogramQuery.error?.message ?? null;
+  const reliability = reliabilityQuery.data?.nodes ?? [];
+  const reliabilityLoading = reliabilityQuery.isPending;
+  const reliabilityError = reliabilityQuery.error?.message ?? null;
+  const timeline = timelineQuery.data?.events ?? [];
+  const timelineLoading = timelineQuery.isPending;
+  const timelineError = timelineQuery.error?.message ?? null;
+  const availableProcesses = timelineQuery.data?.processes;
   const totalAnomalyDrops = useMemo(
     () => reliability.reduce((acc, n) => acc + (n.anomaly_drops ?? n.cliff_drops ?? 0), 0),
     [reliability],
   );
-
-  useEffect(() => {
-    if (activeTab !== 'drops') return;
-    let cancelled = false;
-    const ctrl = new AbortController();
-
-    const fetchSlow = async () => {
-      const [hRes, rRes, dRes] = await Promise.allSettled([
-        api.histogram({ window: windowRange, scope }, ctrl.signal),
-        api.reliability(windowRange, ctrl.signal, scope),
-        api.detectionSettings(ctrl.signal),
-      ]);
-      if (cancelled) return;
-      if (hRes.status === 'fulfilled') {
-        setHistogram(hRes.value.buckets ?? []);
-        setHistogramError(null);
-      } else {
-        setHistogramError(hRes.reason instanceof Error ? hRes.reason.message : String(hRes.reason));
-      }
-      setHistogramLoading(false);
-
-      if (rRes.status === 'fulfilled') {
-        setReliability(rRes.value.nodes ?? []);
-        setReliabilityError(null);
-      } else {
-        setReliabilityError(rRes.reason instanceof Error ? rRes.reason.message : String(rRes.reason));
-      }
-      setReliabilityLoading(false);
-
-      if (dRes.status === 'fulfilled') {
-        setDetectionConfig(dRes.value.effective ?? null);
-      }
-    };
-
-    void fetchSlow();
-    const timer = window.setInterval(() => void fetchSlow(), 10_000);
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      window.clearInterval(timer);
-    };
-  }, [activeTab, windowRange, scope, refreshTick]);
-
-  useEffect(() => {
-    if (activeTab !== 'drops') return;
-    let cancelled = false;
-    const ctrl = new AbortController();
-    const hostParam =
-      timelineFilter !== 'all' && timelineFilter !== 'anomaly_only'
-        ? timelineFilter
-        : undefined;
-
-    const fetchTimeline = async () => {
-      try {
-        const res = await api.timeline(
-          {
-            window: windowRange,
-            host: hostParam,
-            scope,
-            limit: 200,
-            process: selectedProcess || undefined,
-            min_s: selectedBucket ? selectedBucket.min_s : undefined,
-            max_s: selectedBucket ? selectedBucket.max_s : undefined,
-          },
-          ctrl.signal,
-        );
-        if (cancelled) return;
-        setTimeline(res.events ?? []);
-        if (Array.isArray(res.processes)) {
-          setAvailableProcesses(res.processes);
-        }
-        setTimelineError(null);
-      } catch (err) {
-        if (cancelled || ctrl.signal.aborted) return;
-        setTimelineError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (!cancelled) setTimelineLoading(false);
-      }
-    };
-
-    setTimelineLoading(true);
-    void fetchTimeline();
-    const timer = window.setInterval(() => void fetchTimeline(), 10_000);
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      window.clearInterval(timer);
-    };
-  }, [activeTab, windowRange, timelineFilter, scope, selectedProcess, selectedBucket, refreshTick]);
 
   const handleStartProbe = useCallback(
     async (waitSeconds: number, targetHost: string) => {
@@ -620,16 +560,18 @@ export function DiagnosticsPage({
           {/* Histogram + Idle Probe */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             <div className="xl:col-span-7 min-w-0 h-full">
-              <DurationHistogram
-                buckets={histogram}
-                loading={histogramLoading}
-                error={histogramError}
-                onSelectDanger={handleSelectDangerBucket}
-                windowLabel={windowRange}
-                detectionConfig={detectionConfig}
-                selectedBucket={selectedBucket}
-                onSelectBucket={setSelectedBucket}
-              />
+              <Suspense fallback={<div role="status" className="min-h-64 p-4 text-sm text-text-3">{t('common.loading')}</div>}>
+                <DurationHistogram
+                  buckets={histogram}
+                  loading={histogramLoading}
+                  error={histogramError}
+                  onSelectDanger={handleSelectDangerBucket}
+                  windowLabel={windowRange}
+                  detectionConfig={detectionConfig}
+                  selectedBucket={selectedBucket}
+                  onSelectBucket={setSelectedBucket}
+                />
+              </Suspense>
             </div>
             <div className="xl:col-span-5 min-w-0 h-full">
               <IdleProbeCard

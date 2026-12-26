@@ -43,6 +43,9 @@ export default defineConfig({
           if (id.includes('/node_modules/lucide-react/')) {
             return 'vendor-icons';
           }
+          if (id.includes('/node_modules/@tanstack/react-query/') || id.includes('/node_modules/@tanstack/query-core/')) {
+            return 'vendor-query';
+          }
           if (id.includes('/node_modules/@tanstack/')) {
             return 'vendor-table';
           }

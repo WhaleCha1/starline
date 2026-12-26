@@ -47,6 +47,7 @@ export interface SessionResponse {
 }
 
 export interface HealthResponse {
+  probe_running?: boolean;
   ok: boolean;
   mihomo_connected: boolean;
   db_path: string;

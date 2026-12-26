@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { usePageQuery } from '../lib/pageQuery';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -27,11 +28,8 @@ import { ApiError, api } from '../api';
 import { useI18n } from '../i18n';
 import { usePreferences } from '../lib/preferences';
 import type {
-  ActiveConnection,
-  CoexistenceStatusResponse,
   HealthResponse,
   KernelStatusResponse,
-  OverviewResponse,
   ProfileItem,
   ProxyGroup,
   ProxyMode,
@@ -102,7 +100,6 @@ export interface HomePageProps {
   onToggleTun?: (enabled: boolean) => Promise<void>;
   profiles: ProfileItem[];
   proxyGroups: ProxyGroup[];
-  activeConns?: ActiveConnection[];
   runtimeConfig: RuntimeConfigResponse | null;
   mode: ProxyMode;
   refreshTick: number;
@@ -141,9 +138,6 @@ export function HomePage({
   const isEn = locale === 'en-US';
   const l = (zh: string, en: string) => (isEn ? en : zh);
 
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [overviewError, setOverviewError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [probePending, setProbePending] = useState(false);
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -152,60 +146,28 @@ export function HomePage({
   const [actionBusy, setActionBusy] = useState(false);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [stopBusy, setStopBusy] = useState(false);
-  const [coexistence, setCoexistence] = useState<CoexistenceStatusResponse | null>(null);
   const [parallelBusy, setParallelBusy] = useState(false);
   const [restorePortBusy, setRestorePortBusy] = useState(false);
 
-  useEffect(() => {
-    if (mihomoConnected || profiles.length === 0) {
-      setCoexistence(null);
-      return;
-    }
-    let cancelled = false;
-    const ctrl = new AbortController();
+  const overviewQuery = usePageQuery({
+    queryKey: ['overview', '24h'],
+    read: (signal) => api.overview('24h', signal),
+    interval: 6_000,
+    refreshTick,
+  });
+  const overview = overviewQuery.data;
+  const overviewError = overviewQuery.error?.message;
+  const loading = overviewQuery.isPending;
 
-    const loadCoexistence = async () => {
-      try {
-        const res = await api.coexistenceStatus(ctrl.signal);
-        if (!cancelled) setCoexistence(res);
-      } catch {
-        if (!cancelled) setCoexistence(null);
-      }
-    };
-
-    void loadCoexistence();
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-    };
-  }, [mihomoConnected, profiles.length, refreshTick]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const ctrl = new AbortController();
-
-    const fetchOverview = async () => {
-      try {
-        const res = await api.overview('24h', ctrl.signal);
-        if (cancelled) return;
-        setOverview(res);
-        setOverviewError(null);
-      } catch (err) {
-        if (cancelled || ctrl.signal.aborted) return;
-        setOverviewError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    void fetchOverview();
-    const timer = window.setInterval(() => void fetchOverview(), 6000);
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      window.clearInterval(timer);
-    };
-  }, [refreshTick]);
+  const checkCoexistence = !mihomoConnected && profiles.length > 0;
+  const coexistenceQuery = usePageQuery({
+    queryKey: ['coexistence', profiles.length],
+    read: (signal) => api.coexistenceStatus(signal),
+    interval: false,
+    enabled: checkCoexistence,
+    refreshTick,
+  });
+  const coexistence = checkCoexistence && !coexistenceQuery.isError ? coexistenceQuery.data : null;
 
   const handleRunQuickProbe = async () => {
     setProbePending(true);

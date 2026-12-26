@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/api/client.test.ts src/lib/preferences.test.ts src/lib/format.test.ts src/lib/proxyDisplay.test.ts",
+    "test": "node --test src/api/client.test.ts src/hooks/pollDemand.test.ts src/lib/pageQuery.test.ts src/lib/preferences.test.ts src/lib/format.test.ts src/lib/proxyDisplay.test.ts",
     "lint:tokens": "node scripts/check-tokens.mjs",
     "check": "pnpm run lint:tokens && pnpm test && pnpm exec tsc --noEmit && pnpm build"
   },
@@ -16,6 +16,7 @@
     "@radix-ui/react-select": "^2.5.1",
     "@radix-ui/react-switch": "^1.4.6",
     "@radix-ui/react-tooltip": "^1.5.1",
+    "@tanstack/react-query": "^5.108.10",
     "@tanstack/react-table": "^8.21.3",
     "@tanstack/react-virtual": "^3.15.4",
     "class-variance-authority": "^0.7.1",

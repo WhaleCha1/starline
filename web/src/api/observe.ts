@@ -91,7 +91,8 @@ export const observeApi = {
       `/api/reliability${buildQuery({ window, scope })}`,
       { signal },
     ),
-  proxies: (signal?: AbortSignal) => fetchJson<ProxiesResponse>('/api/proxies', { signal }),
+  proxies: (signal?: AbortSignal, compact = false) =>
+    fetchJson<ProxiesResponse>(compact ? '/api/proxies?compact=1' : '/api/proxies', { signal }),
   probes: (signal?: AbortSignal) => fetchJson<ProbesResponse>('/api/probes', { signal }),
   startProbe: (body: StartProbeRequest) =>
     fetchJson<StartProbeResponse>('/api/probe/idle', {

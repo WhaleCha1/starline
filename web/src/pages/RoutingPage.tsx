@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { usePageQuery } from '../lib/pageQuery';
 import { useSearchParams } from 'react-router-dom';
 import { Calendar, History, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, type DelayPreset, type RoutingResponse } from '../api';
+import { api, type DelayPreset } from '../api';
 import { useI18n } from '../i18n';
 import type { ActiveConnection, ProxyGroup, TimeWindow } from '../types';
 import {
@@ -82,9 +84,6 @@ export function RoutingPage({
   }, [searchParams]);
   const [scrubberMode, setScrubberMode] = useState<ScrubberMode>('live');
   const [customDate, setCustomDate] = useState<string>(() => isoDateOffset(2));
-  const [routingState, setRoutingState] = useState<{ key: string; data: RoutingResponse } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [delayPendingTarget, setDelayPendingTarget] = useState<string | null>(null);
   const [unpinPending, setUnpinPending] = useState(false);
 
@@ -96,10 +95,6 @@ export function RoutingPage({
   } | null>(null);
   const [switchPending, setSwitchPending] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
-
-  // Track rationale announcement only when selection or chain changes (avoid 1s polling noise)
-  const lastRationaleRef = useRef<string>('');
-  const [liveRationale, setLiveRationale] = useState<string>('');
 
   // Auto-pick default group and reconcile if a profile switch removes the selected group
   useEffect(() => {
@@ -129,61 +124,28 @@ export function RoutingPage({
   }, [scrubberMode, customDate]);
 
   const isReplay = scrubberMode !== 'live';
-  const requestKey = `${selectionMode}:${selectionMode === 'group' ? selectedGroup : selectedConnId}:${windowRange}:${queryDate ?? 'live'}`;
-  const routing = routingState?.key === requestKey ? routingState.data : null;
-
-  useEffect(() => {
-    if (selectionMode === 'group' && !selectedGroup) return;
-    if (selectionMode === 'conn' && !selectedConnId) return;
-
-    let cancelled = false;
-    const ctrl = new AbortController();
-
-    const fetchRouting = async () => {
-      try {
-        const res = await api.routing(
-          {
-            group: selectionMode === 'group' ? selectedGroup : undefined,
-            conn_id: selectionMode === 'conn' ? selectedConnId : undefined,
-            window: windowRange,
-            date: queryDate,
-          },
-          ctrl.signal,
-        );
-        if (cancelled) return;
-        setRoutingState({ key: requestKey, data: res });
-        setError(null);
-        const key = `${requestKey}:${res.group?.now ?? ''}:${res.rationale}`;
-        if (lastRationaleRef.current !== key) {
-          lastRationaleRef.current = key;
-          setLiveRationale(res.rationale || '');
-        }
-      } catch (err) {
-        if (cancelled || ctrl.signal.aborted) return;
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    setError(null);
-    lastRationaleRef.current = '';
-    setLiveRationale('');
-    setLoading(true);
-    void fetchRouting();
-    if (isReplay) {
-      return () => {
-        cancelled = true;
-        ctrl.abort();
-      };
-    }
-    const timer = window.setInterval(() => void fetchRouting(), 2500);
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      window.clearInterval(timer);
-    };
-  }, [selectionMode, selectedGroup, selectedConnId, windowRange, queryDate, isReplay, requestKey]);
+  const params = {
+    group: selectionMode === 'group' ? selectedGroup : undefined,
+    conn_id: selectionMode === 'conn' ? selectedConnId : undefined,
+    window: windowRange,
+    date: queryDate,
+    history_cache: isReplay ? undefined : 1 as const,
+  };
+  const queryClient = useQueryClient();
+  const routingQuery = usePageQuery({
+    queryKey: ['routing', isReplay ? 'replay' : 'live', params],
+    read: (signal) => api.routing(params, signal),
+    enabled: Boolean(params.group || params.conn_id) && (!isReplay || Boolean(queryDate)),
+    interval: isReplay ? false : 2_500,
+  });
+  const routing = routingQuery.data ?? null;
+  const error = routingQuery.error?.message;
+  const loading = routingQuery.isLoading;
+  const liveRationale = routing?.rationale;
+  const refreshLive = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['routing', 'live'] });
+    onRefreshGlobal();
+  }, [queryClient, onRefreshGlobal]);
 
   const executeSwitch = useCallback(
     async (group: string, target: string) => {
@@ -198,7 +160,7 @@ export function RoutingPage({
           })}${res.fixed ? t('routing.switchedFixedSuffix') : ''}`,
         );
         setConfirmSwitch(null);
-        onRefreshGlobal();
+        refreshLive();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setSwitchError(msg);
@@ -207,7 +169,7 @@ export function RoutingPage({
         setSwitchPending(false);
       }
     },
-    [onRefreshGlobal, t],
+    [refreshLive, t],
   );
 
   const handleRequestSwitch = useCallback(
@@ -230,7 +192,7 @@ export function RoutingPage({
       try {
         await api.unpinProxy(group);
         toast.success(t('routing.unpinned', { group }));
-        onRefreshGlobal();
+        refreshLive();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('routing.unpinFailed', { error: msg }), { duration: 8000 });
@@ -238,7 +200,7 @@ export function RoutingPage({
         setUnpinPending(false);
       }
     },
-    [onRefreshGlobal, t],
+    [refreshLive, t],
   );
 
   const handleTestDelay = useCallback(
@@ -261,7 +223,7 @@ export function RoutingPage({
             elapsed: res.elapsed_ms,
           }),
         );
-        onRefreshGlobal();
+        refreshLive();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t('routing.delayFailed', { error: msg }), { duration: 8000 });
@@ -269,7 +231,7 @@ export function RoutingPage({
         setDelayPendingTarget(null);
       }
     },
-    [onRefreshGlobal, t],
+    [refreshLive, t],
   );
 
   const chainForCrumb = useMemo(() => {

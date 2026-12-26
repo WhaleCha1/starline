@@ -231,7 +231,7 @@ function WorkspaceShell() {
     probesLoading,
     probesError,
     refreshAll,
-  } = useTieredPolling();
+  } = useTieredPolling(location.pathname, location.search);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -573,12 +573,12 @@ function WorkspaceShell() {
 
   const navBadges = useMemo<Partial<Record<string, NavBadgeState>>>(() => {
     const out: Partial<Record<string, NavBadgeState>> = {};
-    if (probes.some((p) => p.status === 'running')) out['/diagnostics'] = 'running';
+    if (health?.probe_running ?? probes.some((p) => p.status === 'running')) out['/diagnostics'] = 'running';
     if (proxyBadgeSummary.hasIssue) out['/proxies'] = 'warn';
     if (profiles.some((p) => p.has_unsupported_scripts || p.last_error)) out['/profiles'] = 'warn';
     if (statusState === 'offline') out['/'] = 'error';
     return out;
-  }, [probes, proxyBadgeSummary.hasIssue, profiles, statusState]);
+  }, [health?.probe_running, probes, proxyBadgeSummary.hasIssue, profiles, statusState]);
 
   const zashboardUrl = runtimeUi?.zashboard_url || DEFAULT_ZASHBOARD_URL;
   const mixedProxyUrl =
@@ -745,7 +745,6 @@ function WorkspaceShell() {
                       onToggleTun={handleToggleTun}
                       profiles={profiles}
                       proxyGroups={proxyGroups}
-                      activeConns={activeConns}
                       runtimeConfig={runtimeConfig}
                       mode={mode}
                       refreshTick={refreshTick}

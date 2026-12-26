@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { EventStream, api, type DomainEvent, type EventStreamStatus } from '../api';
+import { fetchResource, pollDemand, type PollDemand } from './pollDemand';
 import type {
   ActiveConnection,
   HealthResponse,
@@ -14,7 +15,7 @@ import type {
   SysProxyStatusResponse,
 } from '../types';
 
-export type PollTier = 'fast' | 'medium' | 'slow';
+export type PollTier = 'fast' | 'medium' | 'slow' | 'active' | 'proxies' | 'probes';
 
 export interface TrafficRateState {
   upBps: number;
@@ -26,36 +27,45 @@ const POLL_INTERVAL_MS: Record<PollTier, number> = {
   fast: 3_000,
   medium: 8_000,
   slow: 25_000,
+  active: 3_000,
+  proxies: 8_000,
+  probes: 25_000,
 };
 
 const TRAFFIC_HISTORY_POINTS = 60;
+const EMPTY_GROUPS: ProxyGroup[] = [];
 
 const EVENT_DEBOUNCE_MS = 150;
 
+const TIER_ORDER: readonly PollTier[] = ['fast', 'medium', 'slow', 'active', 'proxies', 'probes'];
+
 const EVENT_TIER_MAP: Record<DomainEvent['type'], readonly PollTier[]> = {
-  snapshot: ['fast', 'medium', 'slow'],
-  kernel_state: ['fast', 'medium', 'slow'],
-  routing_mode: ['medium', 'slow'],
+  snapshot: TIER_ORDER,
+  kernel_state: TIER_ORDER,
+  routing_mode: ['medium', 'slow', 'proxies'],
   sysproxy_state: ['medium'],
   service_state: ['slow'],
-  profile_changed: ['medium', 'slow'],
-  config_reloaded: ['medium', 'slow'],
-  proxy_switched: ['fast', 'medium'],
-  recovery: ['fast', 'medium'],
-  probe_finished: ['slow'],
+  profile_changed: ['medium', 'slow', 'proxies'],
+  config_reloaded: ['medium', 'slow', 'proxies'],
+  proxy_switched: ['fast', 'medium', 'active', 'proxies'],
+  recovery: ['fast', 'medium', 'active', 'proxies'],
+  probe_finished: ['fast', 'probes'],
   health: ['fast'],
 };
-
-const TIER_ORDER: readonly PollTier[] = ['fast', 'medium', 'slow'];
 
 const SNAPSHOT_DEDUPE_WINDOW_MS = 1_500;
 
 interface TierPollState {
   timer: number | null;
+  eventTimer: number | null;
   inFlight: boolean;
   gen: number;
   ctrl: AbortController | null;
   lastFinishedAt: number;
+}
+
+function newTier(): TierPollState {
+  return { timer: null, eventTimer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 };
 }
 
 export interface TieredPollingState {
@@ -96,11 +106,10 @@ function errorMessage(reason: unknown): string {
 }
 
 /**
- * Wave A 3-tier polling hook with per-tier in-flight guards, generation counters,
- * AbortController cancellation, recursive setTimeout scheduling, and
- * document.visibilityState pause + single-flight catchup on resume.
+ * Poll common data at three cadences. Route-specific resources use independent
+ * timers so changing tabs never restarts shared requests or the event stream.
  */
-export function useTieredPolling(): TieredPollingState {
+export function useTieredPolling(pathname: string, search: string): TieredPollingState {
   const [lastSyncMs, setLastSyncMs] = useState(0);
   const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>('connecting');
 
@@ -122,7 +131,7 @@ export function useTieredPolling(): TieredPollingState {
   const [profilesLoading, setProfilesLoading] = useState(true);
   const [profilesError, setProfilesError] = useState<string | null>(null);
 
-  const [proxyGroups, setProxyGroups] = useState<ProxyGroup[]>([]);
+  const [proxySnapshot, setProxySnapshot] = useState<{ groups: ProxyGroup[]; compact: boolean } | null>(null);
   const [proxiesLoading, setProxiesLoading] = useState(true);
   const [proxiesError, setProxiesError] = useState<string | null>(null);
 
@@ -136,30 +145,46 @@ export function useTieredPolling(): TieredPollingState {
   const [probesError, setProbesError] = useState<string | null>(null);
 
   const refreshAllRef = useRef<((force: boolean) => void) | null>(null);
+  const legacyProbeBadge = health !== null && typeof health.probe_running !== 'boolean';
+  const demand = useMemo(() => pollDemand(pathname, search, legacyProbeBadge), [pathname, search, legacyProbeBadge]);
+  const demandRef = useRef(demand);
+  const onDemandChange = useRef<((previous: PollDemand, next: PollDemand) => void) | null>(null);
+
+  useLayoutEffect(() => {
+    const previous = demandRef.current;
+    demandRef.current = demand;
+    onDemandChange.current?.(previous, demand);
+  }, [demand]);
 
   useEffect(() => {
     let cancelled = false;
     const tiers: Record<PollTier, TierPollState> = {
-      fast: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
-      medium: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
-      slow: { timer: null, inFlight: false, gen: 0, ctrl: null, lastFinishedAt: 0 },
+      fast: newTier(), medium: newTier(), slow: newTier(),
+      active: newTier(), proxies: newTier(), probes: newTier(),
     };
+
+    const enabled = (tier: PollTier) =>
+      (tier !== 'active' && tier !== 'probes') || demandRef.current[tier];
 
     const isHidden = () =>
       typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
-    const clearTimer = (tier: PollTier) => {
+    const clearTimers = (tier: PollTier) => {
       const state = tiers[tier];
       if (state.timer !== null) {
         window.clearTimeout(state.timer);
         state.timer = null;
+      }
+      if (state.eventTimer !== null) {
+        window.clearTimeout(state.eventTimer);
+        state.eventTimer = null;
       }
     };
 
     const abortTier = (tier: PollTier) => {
       const state = tiers[tier];
       state.gen += 1;
-      clearTimer(tier);
+      clearTimers(tier);
       if (state.ctrl) {
         state.ctrl.abort();
         state.ctrl = null;
@@ -168,51 +193,30 @@ export function useTieredPolling(): TieredPollingState {
     };
 
     const scheduleNext = (tier: PollTier) => {
-      clearTimer(tier);
-      if (cancelled || isHidden()) return;
+      if (cancelled || isHidden() || !enabled(tier)) return;
       tiers[tier].timer = window.setTimeout(() => void runTier(tier), POLL_INTERVAL_MS[tier]);
     };
 
-    const fetchFast = async (signal: AbortSignal, myGen: number) => {
-      const [hRes, aRes] = await Promise.allSettled([
-        api.health(signal),
-        api.active(signal),
-      ]);
-      if (cancelled || myGen !== tiers.fast.gen) return;
-
-      if (hRes.status === 'fulfilled') {
-        setHealth(hRes.value);
-        const upBps = Number.isFinite(hRes.value.current_up_bps)
-          ? Math.max(0, Number(hRes.value.current_up_bps))
+    const fetchFast = (signal: AbortSignal) =>
+      fetchResource(signal, api.health(signal), (value) => {
+        setHealth(value);
+        const upBps = Number.isFinite(value.current_up_bps)
+          ? Math.max(0, Number(value.current_up_bps))
           : 0;
-        const downBps = Number.isFinite(hRes.value.current_down_bps)
-          ? Math.max(0, Number(hRes.value.current_down_bps))
+        const downBps = Number.isFinite(value.current_down_bps)
+          ? Math.max(0, Number(value.current_down_bps))
           : 0;
         setTrafficRate((prev) => {
           const nextSamples = [...(prev?.samples ?? []), { up: upBps, down: downBps }].slice(-TRAFFIC_HISTORY_POINTS);
           return { upBps, downBps, samples: nextSamples };
         });
-        setDaemonOffline(null);
         setLastSyncMs(Date.now());
-      } else {
-        setDaemonOffline(errorMessage(hRes.reason));
-      }
-
-      if (aRes.status === 'fulfilled') {
-        setActiveConns(aRes.value.connections ?? []);
-        setActiveError(null);
-        setLastActiveFetchMs(Date.now());
-      } else {
-        setActiveError(errorMessage(aRes.reason));
-      }
-      setActiveLoading(false);
-    };
+      }, setDaemonOffline);
 
     const fetchMedium = async (signal: AbortSignal, myGen: number) => {
-      const [kRes, spRes, pRes] = await Promise.allSettled([
+      const [kRes, spRes] = await Promise.allSettled([
         api.kernelStatus(signal),
         api.sysProxy(signal),
-        api.proxies(signal),
       ]);
       if (cancelled || myGen !== tiers.medium.gen) return;
 
@@ -223,22 +227,13 @@ export function useTieredPolling(): TieredPollingState {
       if (spRes.status === 'fulfilled') {
         setSysProxy(spRes.value);
       }
-
-      if (pRes.status === 'fulfilled') {
-        setProxyGroups(pRes.value.groups ?? []);
-        setProxiesError(null);
-      } else {
-        setProxiesError(errorMessage(pRes.reason));
-      }
-      setProxiesLoading(false);
     };
 
     const fetchSlow = async (signal: AbortSignal, myGen: number) => {
-      const [rRes, pfRes, svcRes, prRes] = await Promise.allSettled([
+      const [rRes, pfRes, svcRes] = await Promise.allSettled([
         api.runtimeConfig(signal),
         api.profiles(signal),
         api.serviceStatus(signal),
-        api.probes(signal),
       ]);
       if (cancelled || myGen !== tiers.slow.gen) return;
 
@@ -265,24 +260,16 @@ export function useTieredPolling(): TieredPollingState {
         setServiceStatus(null);
         setServiceError(errorMessage(svcRes.reason));
       }
-
-      if (prRes.status === 'fulfilled') {
-        setProbes(prRes.value.probes ?? []);
-        setProbesError(null);
-      } else {
-        setProbesError(errorMessage(prRes.reason));
-      }
-      setProbesLoading(false);
     };
 
     const runTier = async (tier: PollTier, force = false) => {
-      if (cancelled) return;
+      if (cancelled || isHidden() || !enabled(tier)) return;
       const state = tiers[tier];
       if (state.inFlight && !force) return;
       if (state.ctrl) {
         state.ctrl.abort();
       }
-      clearTimer(tier);
+      clearTimers(tier);
       const myGen = ++state.gen;
       const ctrl = new AbortController();
       state.ctrl = ctrl;
@@ -290,11 +277,25 @@ export function useTieredPolling(): TieredPollingState {
 
       try {
         if (tier === 'fast') {
-          await fetchFast(ctrl.signal, myGen);
+          await fetchFast(ctrl.signal);
         } else if (tier === 'medium') {
           await fetchMedium(ctrl.signal, myGen);
-        } else {
+        } else if (tier === 'slow') {
           await fetchSlow(ctrl.signal, myGen);
+        } else if (tier === 'active') {
+          await fetchResource(ctrl.signal, api.active(ctrl.signal), (value) => {
+            setActiveConns(value.connections ?? []);
+            setLastActiveFetchMs(Date.now());
+          }, setActiveError, setActiveLoading);
+        } else if (tier === 'probes') {
+          await fetchResource(ctrl.signal, api.probes(ctrl.signal), (value) => {
+            setProbes(value.probes ?? []);
+          }, setProbesError, setProbesLoading);
+        } else {
+          const { compact } = demandRef.current;
+          await fetchResource(ctrl.signal, api.proxies(ctrl.signal, compact), (value) => {
+            setProxySnapshot({ groups: value.groups ?? [], compact });
+          }, setProxiesError, setProxiesLoading);
         }
       } finally {
         if (myGen === state.gen) {
@@ -314,18 +315,28 @@ export function useTieredPolling(): TieredPollingState {
 
     refreshAllRef.current = runAll;
 
-    const eventDebounceTimers: Record<PollTier, number | null> = {
-      fast: null,
-      medium: null,
-      slow: null,
-    };
-
-    const clearEventTimers = () => {
-      for (const tier of TIER_ORDER) {
-        if (eventDebounceTimers[tier] !== null) {
-          window.clearTimeout(eventDebounceTimers[tier]!);
-          eventDebounceTimers[tier] = null;
-        }
+    onDemandChange.current = (previous, next) => {
+      if (previous.active !== next.active) {
+        abortTier('active');
+        setActiveConns([]);
+        setActiveError(null);
+        setLastActiveFetchMs(0);
+        setActiveLoading(true);
+        if (next.active) void runTier('active');
+      }
+      if (previous.probes !== next.probes) {
+        abortTier('probes');
+        setProbes([]);
+        setProbesError(null);
+        setProbesLoading(true);
+        if (next.probes) void runTier('probes');
+      }
+      // A detailed result also serves compact consumers until the next normal tick.
+      if (previous.compact && !next.compact) {
+        abortTier('proxies');
+        setProxiesLoading(true);
+        setProxiesError(null);
+        void runTier('proxies');
       }
     };
 
@@ -333,17 +344,18 @@ export function useTieredPolling(): TieredPollingState {
       if (cancelled || isHidden()) return;
       const now = Date.now();
       for (const tier of tierList) {
+        if (!enabled(tier)) continue;
+        const st = tiers[tier];
         if (skipIfFresh) {
-          const st = tiers[tier];
           if (st.inFlight || (st.lastFinishedAt > 0 && now - st.lastFinishedAt < SNAPSHOT_DEDUPE_WINDOW_MS)) {
             continue;
           }
         }
-        if (eventDebounceTimers[tier] !== null) {
-          window.clearTimeout(eventDebounceTimers[tier]!);
+        if (st.eventTimer !== null) {
+          window.clearTimeout(st.eventTimer);
         }
-        eventDebounceTimers[tier] = window.setTimeout(() => {
-          eventDebounceTimers[tier] = null;
+        st.eventTimer = window.setTimeout(() => {
+          st.eventTimer = null;
           if (!cancelled && !isHidden()) {
             void runTier(tier, false);
           }
@@ -369,7 +381,6 @@ export function useTieredPolling(): TieredPollingState {
     const onVisibilityChange = () => {
       if (cancelled) return;
       if (isHidden()) {
-        clearEventTimers();
         eventStream.close();
         for (const tier of TIER_ORDER) {
           abortTier(tier);
@@ -390,8 +401,8 @@ export function useTieredPolling(): TieredPollingState {
     return () => {
       cancelled = true;
       refreshAllRef.current = null;
+      onDemandChange.current = null;
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      clearEventTimers();
       eventStream.close();
       for (const tier of TIER_ORDER) {
         abortTier(tier);
@@ -423,7 +434,7 @@ export function useTieredPolling(): TieredPollingState {
     profilesLoaded,
     profilesLoading,
     profilesError,
-    proxyGroups,
+    proxyGroups: !demand.compact && proxySnapshot?.compact ? EMPTY_GROUPS : proxySnapshot?.groups ?? EMPTY_GROUPS,
     proxiesLoading,
     proxiesError,
     activeConns,

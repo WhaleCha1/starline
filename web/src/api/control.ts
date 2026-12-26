@@ -30,6 +30,7 @@ export const controlApi = {
       conn_id?: string;
       window?: TimeWindow;
       date?: string;
+      history_cache?: 1;
     },
     signal?: AbortSignal,
   ) => fetchJson<RoutingResponse>(`/api/routing${buildQuery(params)}`, { signal }),
