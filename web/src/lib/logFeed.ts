@@ -3,6 +3,7 @@ import type { LogEnvelope, LogsResponse } from '../types';
 
 const MAX_BUFFER = 2000;
 const MAX_PAUSED = 500;
+const BATCH_MS = 75;
 
 interface LogFeedOptions {
   load: (signal: AbortSignal) => Promise<LogsResponse>;
@@ -20,31 +21,60 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
   let paused = false;
   let entries: LogEnvelope[] = [];
   let pending: LogEnvelope[] = [];
+  let head = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let dropped = 0;
   let overflow = 0;
+  let reportedDrops = 0;
 
-  function append(rows: LogEnvelope[]) {
-    if (!rows.length) return;
-    if (paused) {
-      pending.push(...rows);
-      if (pending.length > MAX_PAUSED) {
-        overflow += pending.length - MAX_PAUSED;
-        pending = pending.slice(-MAX_PAUSED);
-        onDropped(dropped + overflow);
-      }
-    } else {
-      entries = entries.concat(rows);
-      if (entries.length > MAX_BUFFER) entries = entries.slice(-MAX_BUFFER);
-      onEntries(entries);
+  function cancelTimer() {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  }
+
+  function flush() {
+    cancelTimer();
+    if (dropped + overflow !== reportedDrops) {
+      reportedDrops = dropped + overflow;
+      onDropped(reportedDrops);
     }
+    if (paused || !pending.length) return;
+    const batch = head ? pending.slice(head).concat(pending.slice(0, head)) : pending;
+    pending = [];
+    head = 0;
+    entries = batch.length === MAX_BUFFER
+      ? batch
+      : entries.slice(batch.length - MAX_BUFFER).concat(batch);
+    onEntries(entries);
+  }
+
+  function scheduleFlush() {
+    if (timer === undefined) timer = setTimeout(flush, BATCH_MS);
+  }
+
+  // Bound memory even when a backgrounded WebView delays timers. Overwriting
+  // the oldest slot avoids shifting the whole queue on every overflow.
+  function enqueue(entry: LogEnvelope) {
+    const capacity = paused ? MAX_PAUSED : MAX_BUFFER;
+    if (pending.length < capacity) {
+      pending.push(entry);
+    } else {
+      pending[head] = entry;
+      head = (head + 1) % capacity;
+      if (paused) overflow++;
+    }
+    if (!paused || dropped + overflow !== reportedDrops) scheduleFlush();
   }
 
   function clear() {
+    cancelTimer();
     request?.abort();
     request = undefined;
     pending = [];
+    head = 0;
     entries = [];
     overflow = 0;
+    reportedDrops = dropped;
     onEntries(entries);
     onDropped(dropped);
   }
@@ -56,12 +86,12 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
       onStatus,
       onDropped: (count) => {
         dropped = count;
-        onDropped(dropped + overflow);
+        scheduleFlush();
       },
       onEntry: (entry) => {
         if (entry.id <= cursor) return;
         cursor = entry.id;
-        append([entry]);
+        enqueue(entry);
       },
       onCursorReset: (lastId) => {
         dropped = 0;
@@ -85,15 +115,13 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
       const snapshot = await load(ctrl.signal);
       if (ctrl.signal.aborted) return;
       cursor = 0;
-      const rows: LogEnvelope[] = [];
       for (const row of snapshot.logs ?? []) {
         if (row.id <= cursor) continue;
         cursor = row.id;
-        rows.push(row);
+        enqueue(row);
       }
       dropped = snapshot.dropped_count ?? 0;
-      onDropped(dropped + overflow);
-      append(rows);
+      flush();
     } catch {
       // If the snapshot fails, resume from the daemon's reset cursor.
     } finally {
@@ -113,6 +141,7 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
       if (next === visible) return;
       visible = next;
       if (!visible) {
+        flush();
         stream?.close();
         stream = undefined;
       } else if (!cursor && !request) {
@@ -123,11 +152,11 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
       }
     },
     setPaused(next: boolean) {
+      if (next === paused) return;
+      // Publish everything received before the pause. Keep later entries queued until resume.
+      if (next) flush();
       paused = next;
-      if (!paused) {
-        append(pending);
-        pending = [];
-      }
+      if (!paused) flush();
     },
     clear() {
       clear();
@@ -135,6 +164,8 @@ export function createLogFeed({ load, onEntries, onDropped, onStatus }: LogFeedO
     },
     dispose() {
       visible = false;
+      cancelTimer();
+      pending = [];
       request?.abort();
       stream?.close();
       stream = undefined;

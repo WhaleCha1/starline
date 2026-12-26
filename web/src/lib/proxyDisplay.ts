@@ -1,4 +1,4 @@
-import type { ProxyChainHop, ProxyChainHopKind, ProxyGroup } from '../types';
+import type { ProxyChainHop, ProxyChainHopKind, ProxyGroup, ProxyMemberMeta } from '../types';
 
 export interface ParsedProxyLabel {
   /** Exact untouched raw name — ALWAYS pass this to API calls and `title` tooltips. */
@@ -432,6 +432,75 @@ export function parseProxyLabelWithMeta(
     multiplier: meta?.multiplier?.trim() || undefined,
     isInfoNode: meta?.is_info_node || undefined,
   };
+}
+
+export type ProxySortMode = 'original' | 'delay' | 'name';
+
+export interface NodeDelaySnapshot {
+  delay_ms: number;
+  alive: boolean;
+  error?: string;
+}
+
+interface MemberRow {
+  rawMember: string;
+  nodeKey: string;
+  parsed: ParsedProxyLabel;
+  meta?: ProxyMemberMeta;
+  displayDelayMs: number;
+  showTimeout: boolean;
+  isFav: boolean;
+}
+
+let nameCollator: Intl.Collator | undefined;
+
+/** Build only the displayed rows, sharing each parsed label and delay with the renderer. */
+export function buildProxyMemberRows(group: ProxyGroup, options: {
+  pinned: readonly string[];
+  pinnedOnly: boolean;
+  hideUnavailable: boolean;
+  sortMode: ProxySortMode;
+  nodeDelays: Readonly<Record<string, NodeDelaySnapshot>>;
+}): MemberRow[] {
+  const pinOrder = new Map(options.pinned.map((name, index) => [name, index]));
+  const favorites: MemberRow[] = [];
+  const rest: MemberRow[] = [];
+  for (const rawMember of group.all ?? []) {
+    const isFav = pinOrder.has(rawMember);
+    if (options.pinnedOnly && !isFav) continue;
+    const nodeKey = `${group.name}::${rawMember}`;
+    const snap = options.nodeDelays[nodeKey];
+    const meta = group.member_meta?.[rawMember];
+    if (
+      options.hideUnavailable &&
+      rawMember !== group.now &&
+      !BUILTIN_NAMES.has(rawMember.trim().toUpperCase()) &&
+      (snap ? !snap.alive : meta?.alive === false && !meta.is_group)
+    ) continue;
+    const delay = snap ? (snap.alive ? snap.delay_ms : 0) : (meta?.delay_ms ?? 0);
+    (isFav ? favorites : rest).push({
+      rawMember, nodeKey, isFav, meta,
+      parsed: parseProxyLabelWithMeta(rawMember, meta),
+      displayDelayMs: delay > 0 ? delay : 0,
+      showTimeout: Boolean(snap && !snap.alive),
+    });
+  }
+
+  const compare = (a: MemberRow, b: MemberRow) => {
+    if (options.sortMode === 'name') {
+      nameCollator ??= new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+      return nameCollator.compare(a.parsed.cleanName, b.parsed.cleanName);
+    }
+    if (options.sortMode === 'delay' && a.displayDelayMs !== b.displayDelayMs) {
+      return (a.displayDelayMs || Infinity) - (b.displayDelayMs || Infinity);
+    }
+    return 0;
+  };
+  favorites.sort((a, b) =>
+    compare(a, b) || pinOrder.get(a.rawMember)! - pinOrder.get(b.rawMember)!,
+  );
+  if (options.sortMode !== 'original') rest.sort(compare);
+  return favorites.length ? favorites.concat(rest) : rest;
 }
 
 /**

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ProxyGroup } from '../types';
 import {
+  buildProxyMemberRows,
   deriveResolvedChainFallback,
   formatGroupTypeLabel,
   getEffectiveChain,
@@ -26,6 +27,54 @@ function makeGroup(overrides: Partial<ProxyGroup>): ProxyGroup {
 }
 
 describe('lib/proxyDisplay.ts', () => {
+  it('parses each displayed name once, preserving numeric order and pinned tie breaks', () => {
+    let labelReads = 0;
+    const meta = (cleanName: string) => ({
+      type: 'ss', alive: true, delay_ms: 10, is_group: false,
+      get clean_name() { labelReads++; return cleanName; },
+    });
+    const group = makeGroup({
+      all: ['a', 'b', 'c', 'd', '日本JP-10', '日本JP-2'],
+      member_meta: { a: meta('Node 10'), b: meta('Node 2'), c: meta('node 2'), d: meta('Node 1') },
+    });
+    const options = {
+      pinned: ['a', 'c', 'b'], pinnedOnly: false, sortMode: 'name' as const,
+      hideUnavailable: false, nodeDelays: {},
+    };
+    const rows = buildProxyMemberRows(group, options);
+    assert.equal(labelReads, 4);
+    assert.deepEqual(rows.slice(0, 3).map((r) => r.rawMember), ['c', 'b', 'a']);
+    assert.deepEqual(rows.filter((r) => !r.isFav).map((r) => r.parsed.cleanName),
+      ['Node 1', '日本-10', '日本-2'].sort((a, b) =>
+        a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })));
+    const pins = buildProxyMemberRows(group, { ...options, pinnedOnly: true, sortMode: 'original' });
+    assert.deepEqual(pins.map((r) => r.rawMember), ['a', 'c', 'b']);
+    assert.equal(labelReads, 7);
+    assert.deepEqual(group.all, ['a', 'b', 'c', 'd', '日本JP-10', '日本JP-2']);
+  });
+
+  it('uses measured delays ahead of metadata and keeps selected, group and builtin rows', () => {
+    const dead = { type: 'ss', alive: false, delay_ms: 0, is_group: false };
+    const group = makeGroup({
+      now: 'current',
+      all: ['current', 'DIRECT', 'offline', 'subgroup', 'slow', 'fast', 'unknown'],
+      member_meta: {
+        current: dead, DIRECT: dead, offline: dead, subgroup: { ...dead, is_group: true },
+        slow: { ...dead, alive: true, delay_ms: 10 }, fast: dead,
+      },
+    });
+    const rows = buildProxyMemberRows(group, {
+      pinned: [], pinnedOnly: false, hideUnavailable: true, sortMode: 'delay',
+      nodeDelays: {
+        'Group::fast': { delay_ms: 5, alive: true },
+        'Group::current': { delay_ms: 99, alive: false },
+      },
+    });
+    assert.deepEqual(rows.map((row) => row.rawMember), ['fast', 'slow', 'current', 'DIRECT', 'subgroup', 'unknown']);
+    assert.deepEqual(rows.map((row) => row.displayDelayMs), [5, 10, 0, 0, 0, 0]);
+    assert.equal(rows[2].showTimeout, true);
+  });
+
   it('parses noisy proxy labels into region, provider, multiplier, protocol, and clean name', () => {
     const parsed = parseProxyLabel('🇬🇧 [VIP] 英国GB-01 0.5x HY2');
     assert.equal(parsed.raw, '🇬🇧 [VIP] 英国GB-01 0.5x HY2');

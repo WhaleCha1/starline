@@ -238,7 +238,72 @@ describe('api/client.ts', () => {
     es.close();
   });
 
-  it('resets paused logs, backfills reused IDs, and resumes at the new daemon cursor', async () => {
+  it('batches bursts, bounds paused logs and drops pending work on clear, reset and dispose', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let shown: LogEnvelope[] = [];
+    let deliveries = 0;
+    let overflow = 0;
+    let dropUpdates = 0;
+    const feed = createLogFeed({
+      load: async () => ({ logs: [] }),
+      onEntries: (rows) => { shown = rows; deliveries++; },
+      onDropped: (count) => { overflow = count; dropUpdates++; },
+      onStatus: () => {},
+    });
+    await feed.start(true);
+    const emit = (id: number) => MockEventSource.instances.at(-1)!.emit(
+      'message', JSON.stringify({ id, message: String(id), level: 'info' }),
+    );
+    for (let i = 1; i <= 10_001; i++) emit(i);
+    assert.equal(deliveries, 0);
+    t.mock.timers.tick(100);
+    assert.equal(deliveries, 1);
+    assert.deepEqual(shown.map((row) => row.id), Array.from({ length: 2000 }, (_, i) => 8002 + i));
+    emit(10_002);
+    feed.setPaused(true);
+    assert.equal(shown.at(-1)?.id, 10_002);
+    const beforePause = dropUpdates;
+    for (let i = 10_003; i <= 11_106; i++) emit(i);
+    t.mock.timers.tick(100);
+    assert.equal(deliveries, 2);
+    assert.equal(dropUpdates, beforePause + 1);
+    assert.equal(overflow, 604);
+    feed.setPaused(false);
+    assert.equal(shown.length, 2000);
+    assert.equal(shown.at(-501)?.id, 10_002);
+    assert.equal(shown.at(-500)?.id, 10_607);
+    assert.equal(shown.at(-1)?.id, 11_106);
+
+    const beforeServerDrops = dropUpdates;
+    for (let i = 1; i <= 10; i++) {
+      MockEventSource.instances[0].emit('dropped', JSON.stringify({ reason: 'overflow', dropped_count: i }));
+    }
+    t.mock.timers.tick(100);
+    assert.equal(dropUpdates, beforeServerDrops + 1);
+    assert.equal(overflow, 614);
+
+    emit(11_107);
+    feed.clear();
+    feed.setVisible(false);
+    feed.setVisible(true);
+    const resumed = MockEventSource.instances.at(-1)!;
+    assert.equal(resumed.url, '/api/logs/stream?since_id=11107');
+    t.mock.timers.tick(100);
+    assert.deepEqual(shown, []);
+    emit(11_108);
+    resumed.emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 0 }));
+    emit(1);
+    t.mock.timers.tick(100);
+    assert.deepEqual(shown.map((row) => row.id), [1]);
+    emit(2);
+    const beforeDispose = deliveries;
+    feed.dispose();
+    t.mock.timers.tick(100);
+    assert.equal(deliveries, beforeDispose);
+  });
+
+  it('resets paused logs, backfills reused IDs, and resumes at the new daemon cursor', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const row = (id: number, message: string): LogEnvelope =>
       ({ id, message, source: 'system', level: 'info', ts: '' });
     let resolveReload!: (snapshot: LogsResponse) => void;
@@ -281,6 +346,7 @@ describe('api/client.ts', () => {
     assert.equal(resumed.url, '/api/logs/stream?since_id=3');
     resumed.emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 0 }));
     resumed.emit('message', JSON.stringify(row(1, 'after-empty-reset')));
+    t.mock.timers.tick(100);
     assert.deepEqual(shown, ['after-empty-reset']);
     assert.equal(loads, 2);
     feed.dispose();

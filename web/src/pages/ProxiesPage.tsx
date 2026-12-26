@@ -27,12 +27,15 @@ import {
   resolveDelayHealth,
 } from '../lib/format';
 import {
+  buildProxyMemberRows,
   formatGroupTypeLabel,
   getEffectiveChain,
   isGroupChained,
   isGroupDialerChained,
   parseProxyLabel,
   parseProxyLabelWithMeta,
+  type NodeDelaySnapshot,
+  type ProxySortMode,
 } from '../lib/proxyDisplay';
 import {
   Badge,
@@ -58,7 +61,6 @@ const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
 type ProxySectionId = ProxyTier | 'reject';
 type ProxyViewFilter = 'all' | 'chain' | 'pinned';
-type ProxySortMode = 'original' | 'delay' | 'name';
 
 const BUILTIN_SKIP_DELAY = new Set(['REJECT', 'REJECT-DROP', 'DIRECT', 'PASS', 'COMPATIBLE']);
 
@@ -84,12 +86,6 @@ function classifySection(g: ProxyGroup): ProxySectionId {
     return g.tier;
   }
   return 'business';
-}
-
-interface NodeDelaySnapshot {
-  delay_ms: number;
-  alive: boolean;
-  error?: string;
 }
 
 export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPageProps) {
@@ -705,8 +701,13 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                     const kernelLocked = Boolean(g.fixed && g.fixed.trim() !== '');
                     const rawMembers = g.all ?? [];
                     const groupPinnedList = pinnedNodes[g.name] ?? [];
-                    const groupPinnedSet = new Set(groupPinnedList);
-                    const groupPinnedCount = rawMembers.filter((m) => groupPinnedSet.has(m)).length;
+                    let groupPinnedCount = 0;
+                    if (groupPinnedList.length) {
+                      const groupPinnedSet = new Set(groupPinnedList);
+                      for (const member of rawMembers) {
+                        if (groupPinnedSet.has(member)) groupPinnedCount++;
+                      }
+                    }
 
                     const isExpanded = isPinnedView || expandedGroups.has(g.name);
                     const isAuto = AUTO_GROUP_TYPES.has(g.type);
@@ -740,67 +741,15 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                       activeHopGroup.fixed && activeHopGroup.fixed.trim() !== '',
                     );
                     const activeHopIsAuto = AUTO_GROUP_TYPES.has(activeHopGroup.type);
-                    const activeHopMeta = activeHopGroup.member_meta ?? {};
-                    const activeHopPinnedList = pinnedNodes[activeHopGroup.name] ?? [];
-                    const activeHopPinnedSet = new Set(activeHopPinnedList);
-                    const activeHopPinnedOrder = new Map(
-                      activeHopPinnedList.map((name, idx) => [name, idx]),
-                    );
-                    const activeHopRawMembers = activeHopGroup.all ?? [];
-                    const getMemberDelayMs = (rawMember: string): number => {
-                      const snap = nodeDelays[`${activeHopGroup.name}::${rawMember}`];
-                      if (snap) {
-                        return snap.alive && snap.delay_ms > 0 ? snap.delay_ms : 0;
-                      }
-                      const meta = activeHopMeta[rawMember];
-                      return meta && meta.delay_ms > 0 ? meta.delay_ms : 0;
-                    };
-                    const isMemberUnavailable = (rawMember: string): boolean => {
-                      if (rawMember === activeHopGroup.now) return false;
-                      if (isBuiltinDelayTarget(rawMember)) return false;
-                      const snap = nodeDelays[`${activeHopGroup.name}::${rawMember}`];
-                      if (snap) return !snap.alive;
-                      const meta = activeHopMeta[rawMember];
-                      if (!meta) return false;
-                      return meta.alive === false && !meta.is_group;
-                    };
-                    const compareMembers = (a: string, b: string): number => {
-                      if (sortMode === 'delay') {
-                        const da = getMemberDelayMs(a);
-                        const db = getMemberDelayMs(b);
-                        const aValid = da > 0;
-                        const bValid = db > 0;
-                        if (aValid && bValid && da !== db) return da - db;
-                        if (aValid !== bValid) return aValid ? -1 : 1;
-                      } else if (sortMode === 'name') {
-                        const na = parseProxyLabelWithMeta(a, activeHopMeta[a]).cleanName;
-                        const nb = parseProxyLabelWithMeta(b, activeHopMeta[b]).cleanName;
-                        return na.localeCompare(nb, undefined, { numeric: true, sensitivity: 'base' });
-                      }
-                      return 0;
-                    };
-                    const sortedMembers = (() => {
-                      const visiblePool = hideUnavailable
-                        ? activeHopRawMembers.filter((m) => !isMemberUnavailable(m))
-                        : activeHopRawMembers;
-                      const favs = visiblePool
-                        .filter((m) => activeHopPinnedOrder.has(m))
-                        .sort((a, b) => {
-                          if (sortMode !== 'original') {
-                            const cmp = compareMembers(a, b);
-                            if (cmp !== 0) return cmp;
-                          }
-                          return (
-                            (activeHopPinnedOrder.get(a) ?? 0) -
-                            (activeHopPinnedOrder.get(b) ?? 0)
-                          );
-                        });
-                      const rest = visiblePool.filter((m) => !activeHopPinnedOrder.has(m));
-                      if (sortMode !== 'original') {
-                        rest.sort(compareMembers);
-                      }
-                      return isPinnedView && !isEditingSubHop ? favs : [...favs, ...rest];
-                    })();
+                    const sortedMembers = isExpanded
+                      ? buildProxyMemberRows(activeHopGroup, {
+                          pinned: pinnedNodes[activeHopGroup.name] ?? [],
+                          pinnedOnly: isPinnedView && !isEditingSubHop,
+                          hideUnavailable,
+                          sortMode,
+                          nodeDelays,
+                        })
+                      : [];
                     const switchableHopCount = effectiveChain.filter(
                       (h) => h.switchable && groupByName.has(h.name),
                     ).length;
@@ -1017,7 +966,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                   ) : (
                                     <span className="text-text-faint tabular-nums">
                                       {t('proxies.memberCountTitle', {
-                                        count: activeHopRawMembers.length,
+                                        count: activeHopGroup.all?.length ?? 0,
                                       })}
                                     </span>
                                   )}
@@ -1061,22 +1010,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
                               {sortedMembers.length > 0 && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                                  {sortedMembers.map((rawMember) => {
+                                  {sortedMembers.map((row) => {
+                                    const { rawMember, nodeKey, isFav, meta, parsed, displayDelayMs, showTimeout } = row;
                                     const selected = rawMember === activeHopGroup.now;
-                                    const isFav = activeHopPinnedSet.has(rawMember);
-                                    const meta = activeHopMeta[rawMember];
-                                    const parsed = parseProxyLabelWithMeta(rawMember, meta);
-                                    const nodeKey = `${activeHopGroup.name}::${rawMember}`;
                                     const isTestingNode = testingNodeKey === nodeKey;
-                                    const nodeSnap = nodeDelays[nodeKey];
-                                    const displayDelayMs = nodeSnap
-                                      ? nodeSnap.alive && nodeSnap.delay_ms > 0
-                                        ? nodeSnap.delay_ms
-                                        : 0
-                                      : meta && meta.delay_ms > 0
-                                        ? meta.delay_ms
-                                        : 0;
-                                    const showTimeout = Boolean(nodeSnap && !nodeSnap.alive);
                                     const hasMemberRelay = Boolean(meta?.dialer_proxy?.trim());
 
                                     const titleParts = [rawMember];
