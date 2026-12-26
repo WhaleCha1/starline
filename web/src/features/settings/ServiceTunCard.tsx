@@ -494,69 +494,83 @@ export function ServiceTunCard({
       </Panel>
 
       <Panel id="kernel-upgrade" padding="md" className="h-auto space-y-3">
-        <PanelHeader
-          icon={<ArrowUpCircle className="h-4 w-4" />}
-          title={tr('内核升级', 'Kernel upgrade')}
-          subtitle={tr(
-            '仅支持锁定版本号，经增强服务执行签名校验与自动回滚。',
-            'Pinned version tags only; verified via Ed25519 signature with automatic rollback.',
-          )}
-          meta={
-            <Badge tone={serviceAvailable ? 'accent' : 'neutral'} size="xs">
-              {serviceAvailable
-                ? tr('签名校验与自动回滚', 'Signed & rollback-safe')
-                : tr('安装服务后可用', 'Requires service')}
-            </Badge>
-          }
-        />
+        {(() => {
+          const canUpgradeKernel = serviceStatus?.can_upgrade_kernel === true;
+          return (
+            <>
+              <PanelHeader
+                icon={<ArrowUpCircle className="h-4 w-4" />}
+                title={tr('内核升级', 'Kernel upgrade')}
+                subtitle={tr(
+                  '仅支持锁定版本号，经增强服务执行签名校验与自动回滚。',
+                  'Pinned version tags only; verified via Ed25519 signature with automatic rollback.',
+                )}
+                meta={
+                  <Badge tone={canUpgradeKernel ? 'accent' : 'neutral'} size="xs">
+                    {canUpgradeKernel
+                      ? tr('签名校验与自动回滚', 'Signed & rollback-safe')
+                      : serviceAvailable
+                        ? tr('当前构建未启用', 'Not enabled in this build')
+                        : tr('安装服务后可用', 'Requires service')}
+                  </Badge>
+                }
+              />
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
-          <p className="text-xs text-text-3 leading-relaxed flex-1 min-w-[220px] max-w-[68ch]">
-            {tr(
-              '不支持传入自定义地址或本地文件路径。预检或启动失败时将自动回滚至升级前版本。',
-              'Custom URLs and local paths are rejected. Failed upgrades roll back automatically.',
-            )}
-          </p>
-          <div className="flex items-center gap-2 shrink-0">
-            <input
-              type="text"
-              value={upgradeVersion}
-              disabled={!serviceAvailable || upgradePending}
-              onChange={(e) => {
-                setUpgradeVersion(e.target.value);
-                if (upgradeError) setUpgradeError(null);
-              }}
-              placeholder={tr('例如 v1.19.35', 'e.g. v1.19.35')}
-              aria-label={tr('目标内核版本号', 'Target kernel version')}
-              className="h-8 w-36 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint disabled:opacity-50"
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={upgradePending}
-              disabled={!serviceAvailable || !upgradeVersion.trim()}
-              onClick={handleOpenUpgradeConfirm}
-            >
-              {tr('校验并升级', 'Verify & upgrade')}
-            </Button>
-          </div>
-        </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
+                <p className="text-xs text-text-3 leading-relaxed flex-1 min-w-[220px] max-w-[68ch]">
+                  {canUpgradeKernel
+                    ? tr(
+                        '不支持传入自定义地址或本地文件路径。预检或启动失败时将自动回滚至升级前版本。',
+                        'Custom URLs and local paths are rejected. Failed upgrades roll back automatically.',
+                      )
+                    : serviceAvailable
+                      ? tr(
+                          '当前增强服务未配置签名更新清单公钥，在线升级已禁用；请通过新版安装包或手动替换内核升级。',
+                          'Online kernel upgrade is disabled because no signed manifest key is configured in this service build. Update via installer release.',
+                        )
+                      : tr(
+                          '安装增强服务并启用签名更新配置后可用。',
+                          'Available after installing a privileged service build with signed updates enabled.',
+                        )}
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    type="text"
+                    value={upgradeVersion}
+                    disabled={!canUpgradeKernel || upgradePending}
+                    onChange={(e) => {
+                      setUpgradeVersion(e.target.value);
+                      if (upgradeError) setUpgradeError(null);
+                    }}
+                    placeholder={tr('例如 v1.19.35', 'e.g. v1.19.35')}
+                    aria-label={tr('目标内核版本号', 'Target kernel version')}
+                    className="h-8 w-36 rounded-md border border-line bg-sunken px-2.5 font-mono text-xs text-text placeholder:text-text-faint disabled:opacity-50"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={upgradePending}
+                    disabled={!canUpgradeKernel || !upgradeVersion.trim()}
+                    onClick={handleOpenUpgradeConfirm}
+                  >
+                    {tr('校验并升级', 'Verify & upgrade')}
+                  </Button>
+                </div>
+              </div>
 
-        {!serviceAvailable && (
-          <p className="text-xs text-text-faint max-w-[68ch]">
-            {tr('安装服务后可用。', 'Available after installing the privileged service.')}
-          </p>
-        )}
-        {upgradeError && (
-          <div className="rounded-md bg-err-soft/70 px-3 py-2 text-xs text-err">
-            {upgradeError}
-          </div>
-        )}
-        {upgradeSuccess && (
-          <div className="rounded-md bg-ok-soft/60 px-3 py-2 text-xs text-ok">
-            {upgradeSuccess}
-          </div>
-        )}
+              {upgradeError && (
+                <div role="alert" className="rounded-md bg-err-soft/70 px-3 py-2 text-xs text-err">
+                  {upgradeError}
+                </div>
+              )}
+              {upgradeSuccess && (
+                <div className="rounded-md bg-ok-soft/60 px-3 py-2 text-xs text-ok">
+                  {upgradeSuccess}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </Panel>
 
       <ConfirmAction

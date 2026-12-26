@@ -366,3 +366,72 @@ func TestSwitchableManagerRetainsPortPolicyAcrossSwaps(t *testing.T) {
 		t.Fatalf("managed adapter lost policy set while in service mode: %q %d %v", strat, pref, shifted)
 	}
 }
+
+func TestServiceAdapterProtocolAndUpgradeKernelCapability(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeServiceClient{
+		statusResp: ServiceStatus{
+			Running:         false,
+			State:           StateStopped,
+			ServiceVersion:  "0.2.0",
+			ProtocolVersion: 1,
+			Capabilities:    []string{"status", "start", "stop"},
+		},
+	}
+	svc := NewServiceMihomoAdapter(fake, ServiceAdapterOptions{MixedPort: 7897})
+	sw := NewSwitchableManager(svc)
+
+	// Before Status, capability fails closed.
+	if sw.SupportsUpgradeKernel() || sw.ProtocolVersion() != 0 {
+		t.Fatalf("expected fail-closed capability before Status, got cap=%v proto=%d", sw.SupportsUpgradeKernel(), sw.ProtocolVersion())
+	}
+
+	// Status without upgrade_kernel keeps SupportsUpgradeKernel false.
+	if _, err := sw.Status(ctx); err != nil {
+		t.Fatalf("Status (no upgrade_kernel): %v", err)
+	}
+	if sw.SupportsUpgradeKernel() || sw.ProtocolVersion() != 1 || sw.ServiceVersion() != "0.2.0" {
+		t.Fatalf("unexpected metadata without upgrade_kernel: cap=%v proto=%d ver=%q", sw.SupportsUpgradeKernel(), sw.ProtocolVersion(), sw.ServiceVersion())
+	}
+
+	// Start/Reload status omitting Capabilities/ProtocolVersion must preserve previously advertised values.
+	fake.mu.Lock()
+	fake.startResp = ServiceStatus{Running: false, State: StateStopped}
+	fake.mu.Unlock()
+	if err := sw.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if sw.ProtocolVersion() != 1 || sw.SupportsUpgradeKernel() {
+		t.Fatalf("expected Start without capability slice to preserve proto=1/cap=false, got proto=%d cap=%v", sw.ProtocolVersion(), sw.SupportsUpgradeKernel())
+	}
+
+	// Status advertising upgrade_kernel enables SupportsUpgradeKernel true.
+	fake.mu.Lock()
+	fake.statusResp.ProtocolVersion = 2
+	fake.statusResp.Capabilities = []string{"status", "start", "stop", "upgrade_kernel"}
+	fake.mu.Unlock()
+	if _, err := sw.Status(ctx); err != nil {
+		t.Fatalf("Status (with upgrade_kernel): %v", err)
+	}
+	if !sw.SupportsUpgradeKernel() || sw.ProtocolVersion() != 2 {
+		t.Fatalf("expected SupportsUpgradeKernel=true proto=2, got cap=%v proto=%d", sw.SupportsUpgradeKernel(), sw.ProtocolVersion())
+	}
+
+	// Explicitly empty non-nil Capabilities revokes upgrade_kernel.
+	fake.mu.Lock()
+	fake.statusResp.Capabilities = []string{}
+	fake.mu.Unlock()
+	if _, err := sw.Status(ctx); err != nil {
+		t.Fatalf("Status (empty caps): %v", err)
+	}
+	if sw.SupportsUpgradeKernel() {
+		t.Fatal("expected explicit empty Capabilities slice to clear SupportsUpgradeKernel")
+	}
+
+	// Swapping back to ManagedMihomoAdapter reports false/0.
+	managed := NewManagedMihomoAdapter(ManagedOptions{DataDir: t.TempDir()})
+	sw.Swap(managed)
+	if sw.SupportsUpgradeKernel() || sw.ProtocolVersion() != 0 || sw.ServiceVersion() != "" {
+		t.Fatalf("expected managed adapter capability defaults (false/0/\"\"), got cap=%v proto=%d ver=%q", sw.SupportsUpgradeKernel(), sw.ProtocolVersion(), sw.ServiceVersion())
+	}
+}

@@ -100,9 +100,9 @@ export function RulesSimulateTab({
         title={pick('域名路由模拟（零 DNS 副作用）', 'Domain route simulator (no DNS side effects)')}
         actions={
           <span className="text-micro text-text-3">
-            {pick('前置存在无法离线求值规则时降级为 ', 'Falls back to ')}
+            {pick('前置规则需运行时 DNS/IP 时降级为 ', 'Falls back to ')}
             <span className="font-mono text-warn">ambiguous</span>
-            {pick('', ' when earlier rules need runtime DNS/IP')}
+            {pick('（无法离线确定）', ' when earlier rules need runtime DNS/IP')}
           </span>
         }
       />

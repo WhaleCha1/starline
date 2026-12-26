@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -328,11 +329,15 @@ func NewKillCmd(env *Env) *cobra.Command {
 					return err
 				}
 				return env.WriteJSONOr(raw, func() error {
+					matched := apiclient.AsInt(res, "matched_count")
 					if env.Compact {
-						fmt.Fprintf(env.out(), "[dry-run] matched_count=%d\n", apiclient.AsInt(res, "matched_count"))
-						return nil
+						fmt.Fprintf(env.out(), "[dry-run] matched_count=%d\n", matched)
+					} else {
+						fmt.Fprintf(env.out(), "[dry-run] scope=%s value=%q matched_count=%d\n", scope, value, matched)
 					}
-					fmt.Fprintf(env.out(), "[dry-run] scope=%s value=%q matched_count=%d\n", scope, value, apiclient.AsInt(res, "matched_count"))
+					if scope == "group" && matched == 0 {
+						printGroupMatchHint(cmd.Context(), env, c, value)
+					}
 					return nil
 				})
 			}
@@ -363,20 +368,60 @@ func NewKillCmd(env *Env) *cobra.Command {
 				return err
 			}
 			return env.WriteJSONOr(raw, func() error {
+				closed := apiclient.AsInt(res, "closed_count")
 				if env.Compact {
-					fmt.Fprintf(env.out(), "closed %d connection(s)\n", apiclient.AsInt(res, "closed_count"))
-					return nil
+					fmt.Fprintf(env.out(), "closed %d connection(s)\n", closed)
+				} else {
+					fmt.Fprintf(env.out(), "closed %d connection(s) (scope=%s, value=%q)\n", closed, scope, value)
 				}
-				fmt.Fprintf(env.out(), "closed %d connection(s) (scope=%s, value=%q)\n", apiclient.AsInt(res, "closed_count"), scope, value)
+				if scope == "group" && closed == 0 {
+					printGroupMatchHint(cmd.Context(), env, c, value)
+				}
 				return nil
 			})
 		},
 	}
 	cmd.Flags().StringVar(&scope, "scope", "", "bulk close scope (host|group|process|all)")
 	cmd.Flags().StringVar(&value, "value", "", pickStr(env.Compact,
-		"match value for scope",
-		"match value for host/group/process scope"))
+		"match value (exact case-sensitive chain hop for group; substring for host/process)",
+		"match value (exact case-sensitive chain hop for group; case-insensitive substring for host/process)"))
 	return cmd
+}
+
+func printGroupMatchHint(ctx context.Context, env *Env, c *apiclient.Client, target string) {
+	needle := strings.ToLower(strings.TrimSpace(target))
+	if needle == "" {
+		return
+	}
+	var activeResp map[string]any
+	if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/active", nil, nil, &activeResp); err != nil {
+		return
+	}
+	seen := make(map[string]struct{})
+	var suggestions []string
+	for _, it := range apiclient.AsSlice(activeResp, "connections") {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, hop := range apiclient.AsStringSlice(m, "chain") {
+			if hop == target || !strings.Contains(strings.ToLower(hop), needle) {
+				continue
+			}
+			if _, exists := seen[hop]; !exists {
+				seen[hop] = struct{}{}
+				suggestions = append(suggestions, hop)
+			}
+		}
+	}
+	if len(suggestions) == 0 {
+		return
+	}
+	sort.Strings(suggestions)
+	if len(suggestions) > 5 {
+		suggestions = suggestions[:5]
+	}
+	fmt.Fprintf(env.errOut(), "hint: --scope group requires exact case-sensitive chain hop match (unlike active --group); similar active hops: %s\n", strings.Join(suggestions, ", "))
 }
 
 // NewProbeCmd returns the shared `probe` command.

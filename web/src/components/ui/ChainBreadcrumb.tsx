@@ -2,6 +2,7 @@ import { useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { ChevronRight } from 'lucide-react';
 import type { IsolationStatus } from '../../types';
+import { useI18n, type TranslationKey } from '../../i18n';
 import { cn, collapseChain } from '../../lib/format';
 
 export interface ChainBreadcrumbProps {
@@ -15,22 +16,22 @@ export interface ChainBreadcrumbProps {
 
 const ISOLATION_META: Record<
   IsolationStatus,
-  { label: string; className: string }
+  { labelKey: TranslationKey; className: string }
 > = {
   isolated: {
-    label: '策略隔离',
+    labelKey: 'ui.chain.isolated',
     className: 'bg-ok-soft text-ok border-ok-border',
   },
   mixed: {
-    label: '混流链路',
+    labelKey: 'ui.chain.mixed',
     className: 'bg-warn-soft text-warn border-warn-border',
   },
   direct: {
-    label: '直连',
+    labelKey: 'ui.chain.direct',
     className: 'bg-info-soft text-info border-info-border',
   },
   unknown: {
-    label: '未判定',
+    labelKey: 'ui.chain.unknown',
     className: 'bg-sunken text-text-3 border-line-subtle',
   },
 };
@@ -42,6 +43,7 @@ export function ChainBreadcrumb({
   defaultExpanded = false,
   className,
 }: ChainBreadcrumbProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const hops = chain ?? [];
 
@@ -68,7 +70,7 @@ export function ChainBreadcrumb({
             isoMeta.className,
           )}
         >
-          {isoMeta.label}
+          {t(isoMeta.labelKey)}
         </span>
       )}
       {shown.map((hop, idx) => {
@@ -89,7 +91,7 @@ export function ChainBreadcrumb({
                   e.stopPropagation();
                   setExpanded(true);
                 }}
-                aria-label={`展开完整代理链（${hops.length} 跳）`}
+                aria-label={t('ui.chain.expandAria', { count: hops.length })}
                 className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-sm bg-sunken border border-line-subtle px-1.5 font-mono text-text-3 hover:text-text hover:border-line-strong cursor-pointer shrink-0"
               >
                 …
@@ -116,7 +118,7 @@ export function ChainBreadcrumb({
           }}
           className="ml-1 text-micro text-text-faint hover:text-text-2 cursor-pointer shrink-0"
         >
-          收起
+          {t('ui.chain.collapse')}
         </button>
       )}
     </span>

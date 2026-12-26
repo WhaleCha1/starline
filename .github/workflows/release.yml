@@ -72,8 +72,10 @@ jobs:
         shell: pwsh
         run: choco install nsis -y --no-progress
 
-      - name: Run Go unit tests
-        run: go test -count=1 ./...
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
 
       - name: Build 3 binaries, portable zip, NSIS installer, and SHA256SUMS.txt
         shell: pwsh
@@ -81,7 +83,8 @@ jobs:
           ./scripts/build-release.ps1 `
             -Version "$env:RELEASE_VERSION" `
             -OutDir "dist/release" `
-            -GoArch "amd64"
+            -GoArch "amd64" `
+            -RequireNSIS
 
       - name: Check signing configuration
         id: sign-config

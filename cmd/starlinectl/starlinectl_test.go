@@ -523,4 +523,10 @@ func TestStarlinectlWave2CommandsAndReloadErrors(t *testing.T) {
 	if code != apiclient.ExitValidationFail || !strings.Contains(out, "activated=false") || !strings.Contains(out, "reload_error: syntax failed") || !strings.Contains(errOut, "syntax failed") {
 		t.Fatalf("import-clash reload_error = code:%d out:%q err:%q", code, out, errOut)
 	}
+
+	// kill --help clarifies exact group match vs substring host/process match.
+	killHelp, _, code := execCtl(t, "kill", "--help")
+	if code != apiclient.ExitOK || !strings.Contains(killHelp, "exact case-sensitive") {
+		t.Fatalf("kill --help missing exact match note: code=%d out=%q", code, killHelp)
+	}
 }

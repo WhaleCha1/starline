@@ -58,12 +58,10 @@ func TestAPIContractAndCORS(t *testing.T) {
 	tr := collector.NewConnTracker(mc, st, time.Hour)
 	pp := collector.NewProxyPoller(mc, st, time.Hour)
 
-	// Run one synchronous snapshot via short-lived cancelled context after immediate tick.
-	ctx, cancel := context.WithCancel(context.Background())
-	go tr.Run(ctx)
-	go pp.Run(ctx)
-	time.Sleep(150 * time.Millisecond)
-	cancel()
+	// Run one synchronous snapshot without sleeps or teardown races.
+	ctx := context.Background()
+	tr.PollOnce(ctx)
+	pp.PollOnce(ctx)
 
 	srv := NewServerWithDeps(Deps{
 		Store:   st,

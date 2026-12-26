@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, extractPortInUse } from '../../api';
+import { api, ApiError, extractPortInUse } from '../../api';
 import { useI18n } from '../../i18n';
 import type { LogLevel, OverridePreset, ProfileItem, ProfileTypedPatch } from '../../types';
 import { cn } from '../../lib/format';
@@ -49,18 +49,14 @@ const PROTOCOL_CHIPS = [
   { id: 'anytls', label: 'AnyTLS' },
 ] as const;
 
-interface ExtendedTypedPatch extends ProfileTypedPatch {
-  filter_target_groups?: string[];
-}
-
 interface OverrideSnapshot {
   preset: OverridePreset;
-  patch: ExtendedTypedPatch;
+  patch: ProfileTypedPatch;
   prependRules: string[];
   customYaml: string;
 }
 
-function clonePatch(patch: ExtendedTypedPatch): ExtendedTypedPatch {
+function clonePatch(patch: ProfileTypedPatch): ProfileTypedPatch {
   return {
     ...patch,
     exclude_regions: patch.exclude_regions ? [...patch.exclude_regions] : undefined,
@@ -136,7 +132,7 @@ export function OverridesDrawer({
   const saving = savingAction !== null;
   const [error, setError] = useState<string | null>(null);
   const [preset, setPreset] = useState<OverridePreset>('balanced');
-  const [patch, setPatch] = useState<ExtendedTypedPatch>({});
+  const [patch, setPatch] = useState<ProfileTypedPatch>({});
   const [prependRules, setPrependRules] = useState<string[]>([]);
   const [newRuleInput, setNewRuleInput] = useState('');
   const [newRuleError, setNewRuleError] = useState<string | null>(null);
@@ -147,6 +143,14 @@ export function OverridesDrawer({
   const [baseline, setBaseline] = useState<OverrideSnapshot | null>(null);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [yamlExpanded, setYamlExpanded] = useState(false);
+  const etagRef = useRef<string | undefined>(undefined);
+  const discardConfirmRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (confirmDiscardOpen) {
+      window.requestAnimationFrame(() => discardConfirmRef.current?.focus());
+    }
+  }, [confirmDiscardOpen]);
 
   const logLevelOptions = useMemo(
     () => [
@@ -164,6 +168,7 @@ export function OverridesDrawer({
   useEffect(() => {
     if (!profileId) {
       setBaseline(null);
+      etagRef.current = undefined;
       setConfirmDiscardOpen(false);
       setNewRuleInput('');
       setNewRuleError(null);
@@ -177,6 +182,7 @@ export function OverridesDrawer({
     setLoading(true);
     setLoadError(null);
     setError(null);
+    etagRef.current = undefined;
     setConfirmDiscardOpen(false);
     setYamlExpanded(false);
     setAdvancedFilterExpanded(false);
@@ -189,8 +195,9 @@ export function OverridesDrawer({
       try {
         const res = await api.profileOverrides(profileId, ctrl.signal);
         if (cancelled) return;
+        etagRef.current = res.etag;
         const nextPreset: OverridePreset = res.preset || 'balanced';
-        const nextPatch = (res.patch ?? {}) as ExtendedTypedPatch;
+        const nextPatch: ProfileTypedPatch = res.patch ?? {};
         const nextPrepend = Array.isArray(nextPatch.prepend_rules)
           ? [...nextPatch.prepend_rules]
           : [];
@@ -373,18 +380,25 @@ export function OverridesDrawer({
       }
       if (src.ruleset_mirror !== undefined) templateFields.ruleset_mirror = src.ruleset_mirror;
 
-      const nextPatch: ExtendedTypedPatch = {
+      const nextPatch: ProfileTypedPatch = {
         ...baseline?.patch,
         ...patch,
         ...templateFields,
         prepend_rules: prependRules,
       };
-      const res = await api.updateProfileOverrides(profile.id, {
-        preset,
-        patch: nextPatch as ProfileTypedPatch,
-        custom_yaml: customYaml,
-        apply: applyNow,
-      });
+      const res = await api.updateProfileOverrides(
+        profile.id,
+        {
+          preset,
+          patch: nextPatch,
+          custom_yaml: customYaml,
+          apply: applyNow,
+        },
+        { ifMatch: etagRef.current },
+      );
+      if (res.override?.etag) {
+        etagRef.current = res.override.etag;
+      }
       if (res.reload_error) {
         toast.warning(
           tr(`覆写已保存，但重载提示：${res.reload_error}`, `Overrides saved, reload warning: ${res.reload_error}`),
@@ -401,6 +415,15 @@ export function OverridesDrawer({
       onClose();
       onSaved();
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 412 || err.code === 'etag_mismatch')) {
+        setError(
+          tr(
+            '覆写配置已被其他窗口或命令行修改，请关闭并重新打开此抽屉以加载最新配置后重试。',
+            'Overrides were modified elsewhere. Close and reopen this drawer to load the latest version before saving.',
+          ),
+        );
+        return;
+      }
       const conflictPort = extractPortInUse(err);
       if (conflictPort) {
         setError(
@@ -1080,7 +1103,10 @@ export function OverridesDrawer({
 
           <div className="border-t border-line-subtle bg-sunken/70 px-5 py-3 shrink-0 space-y-2.5">
             {confirmDiscardOpen ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/60 px-3 py-2">
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-soft/60 px-3 py-2"
+              >
                 <span className="text-xs font-medium text-warn tabular-nums">
                   {t('profiles.overridesDrawer.unsavedTitle')} ({dirtyCount})
                 </span>
@@ -1094,6 +1120,7 @@ export function OverridesDrawer({
                     {tr('继续编辑', 'Keep editing')}
                   </Button>
                   <Button
+                    ref={discardConfirmRef}
                     variant="danger"
                     size="xs"
                     onClick={() => {

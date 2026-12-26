@@ -1,5 +1,6 @@
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { HelpCircle } from 'lucide-react';
+import { useI18n, type TranslationKey } from '../../i18n';
 import { cn } from '../../lib/format';
 
 export interface GlossaryTerm {
@@ -45,6 +46,14 @@ export const GLOSSARY: Record<
   },
 };
 
+const GLOSSARY_SUMMARY_KEYS = new Map<string, TranslationKey>([
+  [GLOSSARY.cliff_drop.summary, 'ui.glossary.cliff_drop.summary'],
+  [GLOSSARY.fixed_lock.summary, 'ui.glossary.fixed_lock.summary'],
+  [GLOSSARY.store_selected.summary, 'ui.glossary.store_selected.summary'],
+  [GLOSSARY.compatible.summary, 'ui.glossary.compatible.summary'],
+  [GLOSSARY.over_60s_survival.summary, 'ui.glossary.over_60s_survival.summary'],
+]);
+
 export interface HelpTipProps {
   text: string;
   label?: string;
@@ -54,16 +63,21 @@ export interface HelpTipProps {
 
 export function HelpTip({
   text,
-  label = '查看说明',
+  label,
   side = 'top',
   className,
 }: HelpTipProps) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t('ui.help.label');
+  const summaryKey = GLOSSARY_SUMMARY_KEYS.get(text);
+  const resolvedText = summaryKey ? t(summaryKey) : text;
+
   return (
     <Tooltip.Root delayDuration={120}>
       <Tooltip.Trigger asChild>
         <button
           type="button"
-          aria-label={label}
+          aria-label={resolvedLabel}
           onClick={(e) => e.stopPropagation()}
           className={cn(
             'inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full text-text-faint hover:text-accent focus-visible:text-accent cursor-help transition-colors align-middle',
@@ -79,7 +93,7 @@ export function HelpTip({
           sideOffset={6}
           className="z-tooltip max-w-[260px] rounded-lg border border-line bg-overlay px-2.5 py-2 text-micro leading-relaxed text-text shadow-float"
         >
-          {text}
+          {resolvedText}
           <Tooltip.Arrow className="fill-line" />
         </Tooltip.Content>
       </Tooltip.Portal>

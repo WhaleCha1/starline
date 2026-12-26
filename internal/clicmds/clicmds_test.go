@@ -347,3 +347,38 @@ func TestStatusPartialErrorsAndCompactJSON(t *testing.T) {
 		t.Fatalf("expected warnings on stderr, got %q", errBuf.String())
 	}
 }
+
+func TestKillGroupExactMatchHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/connections/close":
+			_, _ = w.Write([]byte(`{"matched_count":0,"closed_count":0,"dry_run":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/active":
+			_, _ = w.Write([]byte(`{"connections":[{"id":"1","host":"a.com","chain":["AI-Nodes","US-1"]},{"id":"2","host":"b.com","chain":["Other","HK"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	env, _, dryRun, _, _ := newTestEnv(srv.URL, true, &out)
+	env.Err = &errBuf
+	*dryRun = true
+
+	cmd := NewKillCmd(env)
+	if usage := cmd.Flags().Lookup("value").Usage; !strings.Contains(usage, "exact") {
+		t.Fatalf("expected --value usage to document exact group match, got %q", usage)
+	}
+	cmd.SetArgs([]string{"--scope", "group", "--value", "ai"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("kill dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "matched_count=0") {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+	if !strings.Contains(errBuf.String(), "exact case-sensitive") || !strings.Contains(errBuf.String(), "AI-Nodes") {
+		t.Fatalf("expected exact-match group hint with AI-Nodes on stderr, got %q", errBuf.String())
+	}
+}

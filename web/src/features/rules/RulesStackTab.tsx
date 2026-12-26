@@ -517,6 +517,7 @@ export function RulesStackTab({
             value={newRuleTarget}
             onChange={(e) => setNewRuleTarget(e.target.value)}
             placeholder={t('rules.global.targetPlaceholder')}
+            aria-label={t('rules.global.targetPlaceholder')}
             className="h-8 flex-1 min-w-[200px] rounded-md border border-line bg-overlay/25 px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
           />
           <Select

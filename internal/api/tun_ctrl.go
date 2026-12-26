@@ -169,6 +169,7 @@ func (s *Server) buildServiceStatusResponse(ctx context.Context) ServiceStatusRe
 		resp.InstalledHash = info.InstalledHash
 		resp.NeedsUpgrade = info.NeedsUpgrade
 	}
+	s.enrichServiceStatus(&resp)
 	return resp
 }
 

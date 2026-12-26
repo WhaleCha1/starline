@@ -113,8 +113,7 @@ export function Topbar({
   extraRight,
   className,
 }: TopbarProps) {
-  const { locale, t } = useI18n();
-  const isEn = locale === 'en-US';
+  const { t } = useI18n();
   const effectiveOwnership: SysProxyOwnership =
     sysProxyOwnership ?? (sysProxyEnabled ? 'self' : 'off');
   const isSelfActive = effectiveOwnership === 'self';
@@ -286,8 +285,8 @@ export function Topbar({
           <button
             type="button"
             onClick={windowControls.onMinimize}
-            aria-label={isEn ? 'Minimize window' : '最小化窗口'}
-            title={isEn ? 'Minimize' : '最小化'}
+            aria-label={t('topbar.window.minimize')}
+            title={t('topbar.window.minimizeTitle')}
             className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-hover/45 hover:text-text transition-colors cursor-pointer"
           >
             <Minus className="h-3.5 w-3.5" />
@@ -297,21 +296,13 @@ export function Topbar({
             onClick={windowControls.onToggleMaximize}
             aria-label={
               windowControls.maximized
-                ? isEn
-                  ? 'Restore window'
-                  : '还原窗口'
-                : isEn
-                  ? 'Maximize window'
-                  : '最大化窗口'
+                ? t('topbar.window.restore')
+                : t('topbar.window.maximize')
             }
             title={
               windowControls.maximized
-                ? isEn
-                  ? 'Restore'
-                  : '还原'
-                : isEn
-                  ? 'Maximize'
-                  : '最大化'
+                ? t('topbar.window.restoreTitle')
+                : t('topbar.window.maximizeTitle')
             }
             className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-hover/45 hover:text-text transition-colors cursor-pointer"
           >
@@ -324,8 +315,8 @@ export function Topbar({
           <button
             type="button"
             onClick={windowControls.onClose}
-            aria-label={isEn ? 'Close to system tray' : '关闭至系统托盘'}
-            title={isEn ? 'Close to tray' : '关闭至托盘'}
+            aria-label={t('topbar.window.closeToTray')}
+            title={t('topbar.window.closeToTrayTitle')}
             className="inline-flex h-7 w-8 items-center justify-center rounded-md text-text-2 hover:bg-err-soft/90 hover:text-err transition-colors cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />

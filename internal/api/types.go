@@ -848,7 +848,7 @@ type CreateProfileRequest struct {
 	URL               string `json:"url"`
 	ContentYAML       string `json:"content_yaml"`
 	UserAgent         string `json:"user_agent"`
-	UpdateIntervalMin int    `json:"update_interval_min"`
+	UpdateIntervalMin *int   `json:"update_interval_min,omitempty"`
 	FetchNow          *bool  `json:"fetch_now"`
 }
 

@@ -775,7 +775,6 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stResp := s.buildServiceStatusResponse(ctx)
-	s.enrichServiceStatus(&stResp)
 	s.writeAudit(ctx, r, "service.install", "starline-svc", nil, map[string]any{"installed": true, "connected": connected}, "ok", started, "")
 	writeJSON(w, http.StatusOK, ServiceInstallResponse{
 		OK:            true,
@@ -790,10 +789,18 @@ func (s *Server) enrichServiceStatus(resp *ServiceStatusResponse) {
 	if resp == nil {
 		return
 	}
-	resp.CanUpgradeKernel = resp.Available && s.resolveKernelUpgrader() != nil
-	if s.kernel != nil {
+	resp.CanUpgradeKernel = false
+	if resp.Available && s.kernel != nil {
+		if capReader, ok := s.kernel.(interface{ SupportsUpgradeKernel() bool }); ok {
+			resp.CanUpgradeKernel = capReader.SupportsUpgradeKernel()
+		}
 		if vr, ok := s.kernel.(interface{ ServiceVersion() string }); ok {
 			resp.ServiceVersion = vr.ServiceVersion()
+		}
+		if pr, ok := s.kernel.(interface{ ProtocolVersion() int }); ok {
+			if pv := pr.ProtocolVersion(); pv > 0 {
+				resp.ProtocolVersion = pv
+			}
 		}
 	}
 	if resp.Available && resp.Connected && resp.Mode == "service" && resp.ProtocolVersion == 0 {
@@ -834,18 +841,19 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Safely disable TUN and stop the service-managed kernel before elevating uninstall,
-	// remembering prior state so cancellation/missing binary restores connectivity.
+	// tracking each step separately so cancellation/missing binary restores connectivity even if Stop failed.
 	wasRunning := false
-	wasTUN := false
+	disabledTUNForUninstall := false
 	stoppedForUninstall := false
 	if s.kernel != nil && s.kernel.Mode() == "service" {
 		if st, stErr := s.kernel.Status(ctx); stErr == nil {
 			wasRunning = st.State == kernel.StateRunning || st.Connected
 		}
-		wasTUN = s.kernelTUNEnabled()
-		if wasTUN {
+		if s.kernelTUNEnabled() {
 			tunCtx, tunCancel := context.WithTimeout(ctx, defaultServiceUninstallTUNTimeout)
-			_ = s.kernel.SetTUN(tunCtx, false)
+			if tunErr := s.kernel.SetTUN(tunCtx, false); tunErr == nil {
+				disabledTUNForUninstall = true
+			}
 			tunCancel()
 		}
 		stopCtx, stopCancel := context.WithTimeout(ctx, defaultServiceUninstallStopTimeout)
@@ -855,12 +863,12 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 		stopCancel()
 	}
 	restoreServiceKernel := func() {
-		if !stoppedForUninstall || s.kernel == nil || s.kernel.Mode() != "service" {
+		if (!stoppedForUninstall && !disabledTUNForUninstall) || s.kernel == nil || s.kernel.Mode() != "service" {
 			return
 		}
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), defaultServiceUninstallStopTimeout)
 		defer rcancel()
-		if wasRunning {
+		if stoppedForUninstall && wasRunning {
 			if err := s.kernel.Start(rctx); err != nil {
 				if s.logs != nil {
 					s.logs.Warn("service", "restore kernel after cancelled uninstall failed: "+redact.Text(err.Error()))
@@ -868,7 +876,7 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-		if wasTUN {
+		if disabledTUNForUninstall {
 			if err := s.kernel.SetTUN(rctx, true); err != nil && s.logs != nil {
 				s.logs.Warn("service", "restore TUN after cancelled uninstall failed: "+redact.Text(err.Error()))
 			}
@@ -917,7 +925,6 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 	s.refreshCollectorsFromKernel(ctx)
 
 	stResp := s.buildServiceStatusResponse(ctx)
-	s.enrichServiceStatus(&stResp)
 	s.writeAudit(ctx, r, "service.uninstall", "starline-svc", nil, map[string]any{"uninstalled": true}, "ok", started, "")
 	writeJSON(w, http.StatusOK, ServiceUninstallResponse{
 		OK:            true,
@@ -951,7 +958,6 @@ func (s *Server) handleServiceReconnect(w http.ResponseWriter, r *http.Request) 
 	}
 
 	stResp := s.buildServiceStatusResponse(ctx)
-	s.enrichServiceStatus(&stResp)
 	message := "暂未检测到运行中的 starline-svc 服务管道"
 	if connected {
 		message = "已成功连接增强服务"

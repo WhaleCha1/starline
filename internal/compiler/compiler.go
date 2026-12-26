@@ -502,10 +502,23 @@ func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []st
 		}
 	}
 
-	// 2. Inject secret when provided and remove mixed-case duplicates.
+	// 2. Inject secret when provided, and always remove mixed-case duplicates.
 	if strings.TrimSpace(opts.Secret) != "" {
 		deleteKeyCI(doc, "secret")
 		doc["secret"] = opts.Secret
+	} else if rawSec, hasSec := findKeyCI(doc, "secret"); hasSec {
+		hasMixedCase := false
+		for k := range doc {
+			if k != "secret" && strings.EqualFold(strings.TrimSpace(k), "secret") {
+				hasMixedCase = true
+				break
+			}
+		}
+		deleteKeyCI(doc, "secret")
+		doc["secret"] = rawSec
+		if hasMixedCase {
+			warns = append(warns, "normalized mixed-case secret key to canonical \"secret\"")
+		}
 	}
 
 	// 3. Strip direct self-loops in proxy dialer-proxy and proxy-groups.

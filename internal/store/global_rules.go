@@ -3,10 +3,14 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 )
+
+// ErrInvalidGlobalRule marks validation failures returned by SetGlobalRules.
+var ErrInvalidGlobalRule = errors.New("invalid global rule")
 
 const (
 	// AppSettingGlobalRulesKey stores user-defined global prepend rule lines in app_settings.
@@ -64,10 +68,10 @@ func (s *Store) SetGlobalRules(ctx context.Context, rules []string) ([]string, e
 			continue
 		}
 		if containsControlChar(line) {
-			return nil, fmt.Errorf("global rule at index %d contains control characters", i)
+			return nil, fmt.Errorf("%w: global rule at index %d contains control characters", ErrInvalidGlobalRule, i)
 		}
 		if utf8.RuneCountInString(line) > maxGlobalRuleLen {
-			return nil, fmt.Errorf("global rule at index %d exceeds %d characters", i, maxGlobalRuleLen)
+			return nil, fmt.Errorf("%w: global rule at index %d exceeds %d characters", ErrInvalidGlobalRule, i, maxGlobalRuleLen)
 		}
 		key := strings.ToLower(line)
 		if _, dup := seen[key]; dup {
@@ -78,7 +82,7 @@ func (s *Store) SetGlobalRules(ctx context.Context, rules []string) ([]string, e
 	}
 
 	if len(cleaned) > maxGlobalRulesCount {
-		return nil, fmt.Errorf("global rule count %d exceeds maximum %d", len(cleaned), maxGlobalRulesCount)
+		return nil, fmt.Errorf("%w: global rule count %d exceeds maximum %d", ErrInvalidGlobalRule, len(cleaned), maxGlobalRulesCount)
 	}
 
 	payload, err := json.Marshal(cleaned)

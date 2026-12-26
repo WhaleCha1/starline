@@ -219,11 +219,9 @@ func newMockAPIEnv(t *testing.T) *mockAPIEnv {
 	env.tracker = collector.NewConnTracker(env.mc, st, time.Hour)
 	env.pp = collector.NewProxyPoller(env.mc, st, time.Hour)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go env.tracker.Run(ctx)
-	go env.pp.Run(ctx)
-	time.Sleep(150 * time.Millisecond)
-	cancel()
+	ctx := context.Background()
+	env.tracker.PollOnce(ctx)
+	env.pp.PollOnce(ctx)
 
 	repoDir := t.TempDir()
 	repoYAML := filepath.Join(repoDir, "repo.yaml")

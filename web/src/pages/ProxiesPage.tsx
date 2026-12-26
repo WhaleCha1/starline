@@ -530,6 +530,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              aria-label={t('proxies.searchPlaceholder')}
               placeholder={t('proxies.searchPlaceholder')}
               className="h-8 w-full rounded-md starline-glass-trough pl-8 pr-3 text-xs text-text placeholder:text-text-faint"
             />
@@ -1107,6 +1108,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                       >
                                         <button
                                           type="button"
+                                          aria-pressed={selected}
                                           disabled={selected || switchPending}
                                           onClick={() => handleSelectMember(activeHopGroup, rawMember)}
                                           title={titleParts.join(' ')}
@@ -1175,7 +1177,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                             'inline-flex h-6 w-5 items-center justify-center rounded-sm text-text-faint transition-opacity hover:text-accent cursor-pointer shrink-0',
                                             isTestingNode
                                               ? 'opacity-100'
-                                              : 'opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100',
+                                              : 'opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100',
                                           )}
                                         >
                                           {isTestingNode ? (
@@ -1202,7 +1204,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                             'inline-flex h-6 w-6 items-center justify-center rounded-r-md transition-opacity cursor-pointer shrink-0',
                                             isFav
                                               ? 'text-warn opacity-100 hover:text-warn'
-                                              : 'text-text-faint opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 hover:text-warn',
+                                              : 'text-text-faint opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:text-warn',
                                           )}
                                         >
                                           <Star

@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { refreshRuleProvider } from '../../api/client';
+import { refreshRuleProvider } from '../../api';
 import { useI18n } from '../../i18n';
 import type {
   ActiveConnection,
@@ -34,13 +34,6 @@ import {
   getRuleTypeHint,
   ruleMatchesProvider,
 } from './ruleMeta';
-
-interface LiveRuleEntry extends RuleEntry {
-  native_hit_count?: number;
-  native_miss_count?: number;
-  hit_at?: string;
-  miss_at?: string;
-}
 
 type RulesSortMode = 'default' | 'hits';
 
@@ -127,19 +120,16 @@ export function RulesLiveTab({
   );
 
   const getNativeHitCount = useCallback((r: RuleEntry): number | null => {
-    const lr = r as LiveRuleEntry;
-    return typeof lr.native_hit_count === 'number' ? lr.native_hit_count : null;
+    return typeof r.native_hit_count === 'number' ? r.native_hit_count : null;
   }, []);
 
   const hasNativeStats = useMemo(
     () =>
-      rules.some((r) => {
-        const lr = r as LiveRuleEntry;
-        return (
-          typeof lr.native_hit_count === 'number' ||
-          typeof lr.native_miss_count === 'number'
-        );
-      }),
+      rules.some(
+        (r) =>
+          typeof r.native_hit_count === 'number' ||
+          typeof r.native_miss_count === 'number',
+      ),
     [rules],
   );
 
@@ -432,12 +422,18 @@ export function RulesLiveTab({
                   type="text"
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
+                  aria-label={
+                    regexMode
+                      ? pick('正则匹配，如 ^DOMAIN|google', 'Regex, e.g. ^DOMAIN|google')
+                      : t('rules.searchPlaceholder')
+                  }
                   placeholder={
                     regexMode
                       ? pick('正则匹配，如 ^DOMAIN|google', 'Regex, e.g. ^DOMAIN|google')
                       : t('rules.searchPlaceholder')
                   }
                   aria-invalid={Boolean(compiledRegex.error)}
+                  aria-describedby={compiledRegex.error ? 'rules-live-regex-error' : undefined}
                   className={cn(
                     'h-8 w-full rounded-md border bg-sunken pl-8 pr-10 font-mono text-xs text-text placeholder:text-text-faint',
                     compiledRegex.error ? 'border-err-border focus:outline-err' : 'border-line',
@@ -561,7 +557,7 @@ export function RulesLiveTab({
           </div>
 
           {compiledRegex.error && (
-            <p role="alert" className="text-micro text-err font-mono">
+            <p id="rules-live-regex-error" role="alert" className="text-micro text-err font-mono">
               {pick(`无效正则：${compiledRegex.error}`, `Invalid regex: ${compiledRegex.error}`)}
             </p>
           )}
@@ -622,11 +618,10 @@ export function RulesLiveTab({
             >
               {rowVirtualizer.getVirtualItems().map((vr) => {
                 const r = filteredRules[vr.index];
-                const lr = r as LiveRuleEntry;
                 const hits = getHitCount(r);
                 const nativeHits = getNativeHitCount(r);
                 const nativeMiss =
-                  typeof lr.native_miss_count === 'number' ? lr.native_miss_count : null;
+                  typeof r.native_miss_count === 'number' ? r.native_miss_count : null;
                 const nativeTitleParts: string[] = [];
                 if (nativeHits !== null) {
                   nativeTitleParts.push(pick(`累计命中：${nativeHits}`, `Hits: ${nativeHits}`));
@@ -634,12 +629,12 @@ export function RulesLiveTab({
                 if (nativeMiss !== null) {
                   nativeTitleParts.push(pick(`累计未命中：${nativeMiss}`, `Misses: ${nativeMiss}`));
                 }
-                if (lr.hit_at) {
-                  nativeTitleParts.push(pick(`最近命中：${lr.hit_at}`, `Last hit: ${lr.hit_at}`));
+                if (r.hit_at) {
+                  nativeTitleParts.push(pick(`最近命中：${r.hit_at}`, `Last hit: ${r.hit_at}`));
                 }
-                if (lr.miss_at) {
+                if (r.miss_at) {
                   nativeTitleParts.push(
-                    pick(`最近未命中：${lr.miss_at}`, `Last miss: ${lr.miss_at}`),
+                    pick(`最近未命中：${r.miss_at}`, `Last miss: ${r.miss_at}`),
                   );
                 }
                 const nativeTitle = nativeTitleParts.length > 0 ? nativeTitleParts.join('\n') : undefined;

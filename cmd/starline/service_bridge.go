@@ -25,19 +25,25 @@ type svcpipcKernelClient struct {
 }
 
 func convertServiceStatus(s svcproto.StatusResult) kernel.ServiceStatus {
+	var caps []string
+	if s.Capabilities != nil {
+		caps = append([]string(nil), s.Capabilities...)
+	}
 	return kernel.ServiceStatus{
-		Running:        s.Running,
-		State:          s.State,
-		PID:            s.PID,
-		ControllerURL:  s.ControllerURL,
-		Secret:         s.Secret,
-		MixedPort:      s.MixedPort,
-		TUNEnabled:     s.TUNEnabled,
-		KernelVersion:  s.KernelVersion,
-		Meta:           s.Meta,
-		LastError:      s.LastError,
-		ServiceVersion: s.ServiceVersion,
-		Warnings:       append([]string(nil), s.Warnings...),
+		Running:         s.Running,
+		State:           s.State,
+		PID:             s.PID,
+		ControllerURL:   s.ControllerURL,
+		Secret:          s.Secret,
+		MixedPort:       s.MixedPort,
+		TUNEnabled:      s.TUNEnabled,
+		KernelVersion:   s.KernelVersion,
+		Meta:            s.Meta,
+		LastError:       s.LastError,
+		ServiceVersion:  s.ServiceVersion,
+		ProtocolVersion: s.ProtocolVersion,
+		Capabilities:    caps,
+		Warnings:        append([]string(nil), s.Warnings...),
 	}
 }
 

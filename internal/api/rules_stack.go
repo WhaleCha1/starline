@@ -752,7 +752,7 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 }
 
 func globalRulesSaveErrorStatus(err error) int {
-	if err != nil && strings.HasPrefix(err.Error(), "global rule") {
+	if errors.Is(err, store.ErrInvalidGlobalRule) {
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError

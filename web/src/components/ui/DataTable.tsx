@@ -9,6 +9,7 @@ import {
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react';
+import { useI18n } from '../../i18n';
 import { cn } from '../../lib/format';
 
 const VIRTUALIZE_THRESHOLD = 40;
@@ -42,7 +43,7 @@ export function DataTable<TData>({
   skeletonRows = 5,
   error = null,
   onRetry,
-  emptyTitle = '暂无数据',
+  emptyTitle,
   emptyHint,
   emptyAction,
   selectedRowId,
@@ -53,6 +54,8 @@ export function DataTable<TData>({
   maxHeightClass,
   className,
 }: DataTableProps<TData>) {
+  const { t } = useI18n();
+  const resolvedEmptyTitle = emptyTitle ?? t('ui.table.empty');
   const [sorting, setSorting] = useState<SortingState>(initialSorting);
   const [estimatedRowHeight, setEstimatedRowHeight] = useState(DEFAULT_ESTIMATED_ROW_HEIGHT);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -127,7 +130,7 @@ export function DataTable<TData>({
       >
         <div className="inline-flex items-center gap-1.5 text-sm font-medium text-err">
           <span className="fail-cross text-err" aria-hidden="true" />
-          <span>加载失败</span>
+          <span>{t('ui.table.errorTitle')}</span>
         </div>
         <p className="max-w-[460px] text-xs text-text-2">{error}</p>
         {onRetry && (
@@ -136,7 +139,7 @@ export function DataTable<TData>({
             onClick={onRetry}
             className="mt-1 inline-flex h-7 items-center rounded-md border border-err-border bg-raised px-3 text-xs font-medium text-text hover:bg-hover cursor-pointer"
           >
-            重试
+            {t('ui.table.retry')}
           </button>
         )}
       </div>
@@ -169,7 +172,7 @@ export function DataTable<TData>({
           className,
         )}
       >
-        <div className="text-sm font-medium text-text-2">{emptyTitle}</div>
+        <div className="text-sm font-medium text-text-2">{resolvedEmptyTitle}</div>
         {emptyHint && <p className="text-xs text-text-3">{emptyHint}</p>}
         {emptyAction && <div className="mt-2">{emptyAction}</div>}
       </div>

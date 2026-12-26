@@ -77,6 +77,45 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
 !insertmacro MUI_LANGUAGE "English"
 
 ; ---------------------------------------------------------------------------
+; Helpers / Macros
+; ---------------------------------------------------------------------------
+!macro BestEffortRecoverSysProxy
+  ${If} ${FileExists} "$INSTDIR\${CTL_EXE}"
+    DetailPrint "正在尝试还原残留系统代理设置..."
+    nsExec::ExecToLog '"$INSTDIR\${CTL_EXE}" sysproxy recover'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "提示：sysproxy recover 未能连接运行中的守护进程（退出码 $0），可忽略。"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro WaitForServiceStopped
+  DetailPrint "正在等待 ${SVC_NAME} 服务完全停止..."
+  StrCpy $R9 0
+  ${Do}
+    nsExec::ExecToStack 'sc.exe query ${SVC_NAME}'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      ; Service does not exist or cannot be queried.
+      ${ExitDo}
+    ${EndIf}
+    nsExec::ExecToLog '"$SYSDIR\cmd.exe" /c ""$SYSDIR\sc.exe" query ${SVC_NAME} | "$SYSDIR\findstr.exe" /I /C:"STOPPED" >nul"'
+    Pop $0
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R9 $R9 + 1
+    ${If} $R9 >= 30
+      DetailPrint "提示：等待 ${SVC_NAME} 停止超时（15s），继续执行后续步骤。"
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+  ${Loop}
+!macroend
+
+; ---------------------------------------------------------------------------
 ; Initialization
 ; ---------------------------------------------------------------------------
 Function LaunchStarlineUnelevated
@@ -100,10 +139,17 @@ FunctionEnd
 Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   SectionIn RO
 
+  ; Best-effort restore of residual system proxy before stopping any running daemon
+  !insertmacro BestEffortRecoverSysProxy
+
   ; Stop any running instance cleanly before overwriting binaries (best-effort)
-  IfFileExists "$INSTDIR\${SVC_EXE}" 0 +3
+  ${If} ${FileExists} "$INSTDIR\${SVC_EXE}"
     DetailPrint "正在停止已有 ${SVC_NAME} 服务..."
     nsExec::ExecToLog 'sc.exe stop ${SVC_NAME}'
+    !insertmacro WaitForServiceStopped
+  ${EndIf}
+  ; Note: WM_CLOSE hides the main window to tray; /F ensures exit if still alive.
+  ; Proxy recovery was attempted above and RecoverIfDirty() also runs on next launch.
   nsExec::ExecToLog 'taskkill.exe /IM ${APP_EXE} /T'
   Sleep 500
   nsExec::ExecToLog 'taskkill.exe /F /IM ${APP_EXE} /T'
@@ -113,6 +159,7 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   File "${DIST_DIR}\${CTL_EXE}"
   File "${DIST_DIR}\${SVC_EXE}"
   File "${DIST_DIR}\LICENSE"
+  File "${DIST_DIR}\THIRD_PARTY_NOTICES.txt"
 
   ; Bundled web frontend dist
   SetOutPath "$INSTDIR\web\dist"
@@ -127,9 +174,24 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Register (or upgrade existing) and start privileged helper service (best-effort; do not leave broken install)
+  ; Register (or upgrade existing) and start privileged helper service (best-effort; do not leave broken install).
+  ; Under RequestExecutionLevel admin with separate-admin UAC credentials, CurrentProcessUserSID()
+  ; resolves to the elevated admin account. Callers deploying for a non-admin interactive user may
+  ; pass /USER_SID=S-1-... to bind the Named Pipe DACL to that user SID explicitly.
+  ${GetParameters} $R1
+  StrCpy $R2 ""
+  ClearErrors
+  ${GetOptions} $R1 "/USER_SID=" $R2
+  ${If} ${Errors}
+    StrCpy $R2 ""
+  ${EndIf}
   DetailPrint "正在注册并启动 Windows 服务 ${SVC_NAME}..."
-  nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall'
+  ${If} $R2 != ""
+    nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall --allowed-user-sid "$R2"'
+  ${Else}
+    DetailPrint "提示：若通过独立管理员账户提权安装，请在普通用户登录后的「设置 → 服务与 TUN」中一键修复管道权限，或使用 /USER_SID=S-1-... 重新安装。"
+    nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall'
+  ${EndIf}
   Pop $0
   ${If} $0 != 0
     DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
@@ -161,6 +223,8 @@ Section "桌面快捷方式" SEC_DESKTOP
 SectionEnd
 
 Section /o "开机自动启动（当前用户）" SEC_AUTOSTART
+  ; Note: writes to the elevated installer token's HKCU Run key; when elevating via
+  ; a separate admin account, toggle launch-at-login from Starline Settings instead.
   WriteRegStr HKCU "${AUTOSTART_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --silent'
 SectionEnd
 
@@ -175,14 +239,7 @@ SectionEnd
 ; ---------------------------------------------------------------------------
 Section "Uninstall"
   ; 1. Best-effort restore of residual system proxy while daemon may still accept CLI call
-  IfFileExists "$INSTDIR\${CTL_EXE}" 0 skip_recover
-    DetailPrint "正在尝试还原残留系统代理设置..."
-    nsExec::ExecToLog '"$INSTDIR\${CTL_EXE}" sysproxy recover'
-    Pop $0
-    ${If} $0 != 0
-      DetailPrint "提示：sysproxy recover 未能连接运行中的守护进程（退出码 $0），可忽略。"
-    ${EndIf}
-  skip_recover:
+  !insertmacro BestEffortRecoverSysProxy
 
   ; 2. Stop running Starline GUI/daemon cleanly, then force-terminate if stuck
   DetailPrint "正在停止运行中的 ${APP_EXE}..."
@@ -190,21 +247,20 @@ Section "Uninstall"
   Sleep 800
   nsExec::ExecToLog 'taskkill.exe /F /IM ${APP_EXE} /T'
 
-  ; 3. Stop and uninstall StarlineService cleanly
+  ; 3. Stop and uninstall StarlineService cleanly (wait until STOPPED before removing binaries)
   DetailPrint "正在停止并卸载 Windows 服务 ${SVC_NAME}..."
   nsExec::ExecToLog 'sc.exe stop ${SVC_NAME}'
-  Sleep 1000
-  IfFileExists "$INSTDIR\${SVC_EXE}" 0 svc_fallback_delete
+  !insertmacro WaitForServiceStopped
+  ${If} ${FileExists} "$INSTDIR\${SVC_EXE}"
     nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" uninstall'
     Pop $0
     ${If} $0 != 0
       DetailPrint "提示：${SVC_EXE} uninstall 返回退出码 $0，尝试 sc.exe delete 清理..."
       nsExec::ExecToLog 'sc.exe delete ${SVC_NAME}'
     ${EndIf}
-    Goto svc_done
-  svc_fallback_delete:
+  ${Else}
     nsExec::ExecToLog 'sc.exe delete ${SVC_NAME}'
-  svc_done:
+  ${EndIf}
 
   ; 4. Remove shortcuts and optional autostart entry
   Delete "$DESKTOP\${APP_NAME}.lnk"
@@ -218,6 +274,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${CTL_EXE}"
   Delete "$INSTDIR\${SVC_EXE}"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\web"
   Delete "$INSTDIR\core\README-core.txt"
@@ -230,7 +287,8 @@ Section "Uninstall"
   ; 7. Ask whether to remove per-user data (%LOCALAPPDATA%\starline); default KEEP (No)
   ;    In silent uninstall (/S), always preserve user data to avoid accidental data loss.
   IfSilent keep_user_data
-    ; Note: with SetShellVarContext all, $LOCALAPPDATA still points to the launching user's AppData\Local.
+    ; Note: $LOCALAPPDATA refers to the elevated uninstaller token's AppData\Local.
+    ; If uninstalled using a separate admin credential, standard users' data is untouched.
     StrCpy $R0 "$LOCALAPPDATA\starline"
     IfFileExists "$R0\*.*" 0 keep_user_data
       MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \

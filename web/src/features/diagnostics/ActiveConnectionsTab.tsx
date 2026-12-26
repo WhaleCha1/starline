@@ -321,7 +321,7 @@ export function ActiveConnectionsTab({
                   void handleCloseOne(c.id);
                 }}
                 title={pick('中断此连接', 'Close this connection')}
-                aria-label={t('connections.closeOne')}
+                aria-label={`${t('connections.closeOne')}: ${c.host || `${c.dst_ip}:${c.dst_port}`}`}
                 className="h-6 px-1.5 hover:border-err-border hover:bg-err-soft hover:text-err"
               >
                 <XCircle className="h-3 w-3" />

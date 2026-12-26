@@ -119,3 +119,25 @@ proxy-groups:
 		t.Fatalf("expected warning for invalid upstream exclude-filter, got %v", res.Warnings)
 	}
 }
+
+func TestCompileNormalizesMixedCaseSecretWithoutOverride(t *testing.T) {
+	// Case 1: Only mixed-case SECRET present with empty opts.Secret -> canonicalized to lowercase secret.
+	res1, err := Compile([]byte("SECRET: upper-secret\n"), Options{})
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	out1 := string(res1.YAML)
+	if strings.Contains(out1, "SECRET:") || !strings.Contains(out1, "secret: upper-secret") {
+		t.Fatalf("expected SECRET normalized to lowercase secret, got:\n%s", out1)
+	}
+
+	// Case 2: Both lowercase secret and mixed-case SECRET present -> lowercase wins, duplicate dropped.
+	res2, err := Compile([]byte("secret: canon\nSECRET: shadow\n"), Options{})
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	out2 := string(res2.YAML)
+	if strings.Contains(out2, "SECRET:") || strings.Contains(out2, "shadow") || !strings.Contains(out2, "secret: canon") {
+		t.Fatalf("expected lowercase secret preserved and SECRET dropped, got:\n%s", out2)
+	}
+}

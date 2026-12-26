@@ -14,12 +14,9 @@ import (
 	"testing"
 
 	"starline/internal/api"
-	"starline/internal/apply"
-	"starline/internal/config"
 	"starline/internal/kernel"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
-	"starline/internal/secret"
 	"starline/internal/store"
 	"starline/internal/svcmgr"
 	"starline/internal/svcproto"
@@ -317,44 +314,4 @@ func (k *failingReloadCommitKernel) LastGoodPath() string                       
 func (k *failingReloadCommitKernel) Rollback(context.Context) error {
 	k.rbCalled.Add(1)
 	return nil
-}
-
-func TestValidateAndApplyActiveWithCommitRollsBackOnDBFailure(t *testing.T) {
-	enc, err := secret.Protect([]byte("proxies:\n  - name: p1\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: test\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [p1]\nrules:\n  - MATCH,PROXY\n"))
-	if err != nil {
-		t.Skipf("secret.Protect unavailable on this platform: %v", err)
-	}
-	st, err := store.Open(filepath.Join(t.TempDir(), "val.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	rec := store.ProfileRecord{
-		ID:             "p-active",
-		Name:           "Active",
-		Kind:           store.ProfileKindRemote,
-		Active:         true,
-		ContentYAMLEnc: enc,
-	}
-	if err := st.UpsertProfile(context.Background(), rec); err != nil {
-		t.Fatal(err)
-	}
-
-	km := &failingReloadCommitKernel{}
-	coord := NewRuntimeCoordinator(RuntimeCoordinatorOptions{
-		Ctx:        context.Background(),
-		KernelMgr:  km,
-		ApplyCoord: apply.NewCoordinator(nil),
-	})
-	coord.SetProfileApplyDeps(st, config.Config{MihomoURL: "http://127.0.0.1:9097"}, t.TempDir())
-	commitErr := errors.New("db write fail")
-	err = coord.ValidateAndApplyActiveWithCommit(context.Background(), rec, func(context.Context) error {
-		return commitErr
-	})
-	if !errors.Is(err, commitErr) {
-		t.Fatalf("expected commitErr, got %v", err)
-	}
-	if km.rbCalled.Load() != 1 {
-		t.Fatalf("expected kernel rollback on commit failure, got %d", km.rbCalled.Load())
-	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -209,9 +210,12 @@ func TestWave2ProfilesAndOfflineRollback(t *testing.T) {
 		t.Fatalf("controllerAddrFromURL = %q, want 127.0.0.1:9098", got)
 	}
 
-	// 2. globalRulesSaveErrorStatus distinguishes validation (400) vs DB/internal (500).
-	if st := globalRulesSaveErrorStatus(errors.New("global rule count 9999 exceeds maximum 500")); st != http.StatusBadRequest {
-		t.Fatalf("expected 400 for validation error, got %d", st)
+	// 2. globalRulesSaveErrorStatus distinguishes ErrInvalidGlobalRule (400) vs DB/internal (500).
+	if st := globalRulesSaveErrorStatus(fmt.Errorf("%w: count 9999 exceeds maximum 1000", store.ErrInvalidGlobalRule)); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ErrInvalidGlobalRule, got %d", st)
+	}
+	if st := globalRulesSaveErrorStatus(errors.New("global rule: unexpected db error")); st != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for non-sentinel error, got %d", st)
 	}
 	if st := globalRulesSaveErrorStatus(errors.New("save global rules: database is locked")); st != http.StatusInternalServerError {
 		t.Fatalf("expected 500 for DB error, got %d", st)
@@ -309,5 +313,81 @@ func TestWave2ProfilesAndOfflineRollback(t *testing.T) {
 	}
 	if !hasSkipWarn {
 		t.Fatalf("expected skipped-profile warning, got %v", impResp.Warnings)
+	}
+}
+
+func TestCreateProfileInheritsDefaultUpdateIntervalMin(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := DefaultAutomationConfig()
+	cfg.DefaultUpdateIntervalMin = 360
+	if err := saveAutomationConfig(context.Background(), st, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServerWithDeps(Deps{
+		Store:   st,
+		Options: ServerOptions{AuthToken: "tok"},
+	})
+	srv.protectFn = func(b []byte) ([]byte, error) { return b, nil }
+	srv.unprotectFn = func(b []byte) ([]byte, error) { return b, nil }
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(body))
+		req.Host = "127.0.0.1:9099"
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Omitted update_interval_min on remote profile inherits 360.
+	rInherit := post(`{"name":"Auto","kind":"remote","url":"https://example.com/sub","fetch_now":false}`)
+	if rInherit.Code != http.StatusCreated {
+		t.Fatalf("inherit create status=%d body=%s", rInherit.Code, rInherit.Body.String())
+	}
+	var pInherit ProfileDTO
+	if err := json.Unmarshal(rInherit.Body.Bytes(), &pInherit); err != nil {
+		t.Fatal(err)
+	}
+	if pInherit.UpdateIntervalMin != 360 {
+		t.Fatalf("expected inherited UpdateIntervalMin=360, got %d", pInherit.UpdateIntervalMin)
+	}
+
+	// 2. Explicit 0 on remote profile stays manual-only.
+	rManual := post(`{"name":"Manual","kind":"remote","url":"https://example.com/sub2","update_interval_min":0,"fetch_now":false}`)
+	if rManual.Code != http.StatusCreated {
+		t.Fatalf("manual create status=%d body=%s", rManual.Code, rManual.Body.String())
+	}
+	var pManual ProfileDTO
+	if err := json.Unmarshal(rManual.Body.Bytes(), &pManual); err != nil {
+		t.Fatal(err)
+	}
+	if pManual.UpdateIntervalMin != 0 {
+		t.Fatalf("expected explicit manual UpdateIntervalMin=0, got %d", pManual.UpdateIntervalMin)
+	}
+
+	// 3. Negative interval rejected with 400.
+	rNeg := post(`{"name":"Neg","kind":"remote","url":"https://example.com/sub3","update_interval_min":-5,"fetch_now":false}`)
+	if rNeg.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative interval, got %d", rNeg.Code)
+	}
+
+	// 4. Local profile omitting update_interval_min stays 0.
+	rLocal := post(`{"name":"Loc","kind":"local","content_yaml":"mixed-port: 7890\n"}`)
+	if rLocal.Code != http.StatusCreated {
+		t.Fatalf("local create status=%d body=%s", rLocal.Code, rLocal.Body.String())
+	}
+	var pLocal ProfileDTO
+	if err := json.Unmarshal(rLocal.Body.Bytes(), &pLocal); err != nil {
+		t.Fatal(err)
+	}
+	if pLocal.UpdateIntervalMin != 0 {
+		t.Fatalf("expected local UpdateIntervalMin=0, got %d", pLocal.UpdateIntervalMin)
 	}
 }

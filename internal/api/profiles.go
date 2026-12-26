@@ -719,9 +719,18 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "kind must be remote or local")
 		return
 	}
-	if req.UpdateIntervalMin < 0 {
-		writeError(w, http.StatusBadRequest, "update_interval_min must be >= 0")
-		return
+	ctx := r.Context()
+	updateIntervalMin := 0
+	if req.UpdateIntervalMin != nil {
+		if *req.UpdateIntervalMin < 0 {
+			writeError(w, http.StatusBadRequest, "update_interval_min must be >= 0")
+			return
+		}
+		updateIntervalMin = *req.UpdateIntervalMin
+	} else if kind == store.ProfileKindRemote {
+		if autoCfg, aerr := LoadAutomationConfig(ctx, s.store); aerr == nil && autoCfg.DefaultUpdateIntervalMin > 0 {
+			updateIntervalMin = autoCfg.DefaultUpdateIntervalMin
+		}
 	}
 
 	rec := store.ProfileRecord{
@@ -729,11 +738,9 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		Name:              name,
 		Kind:              kind,
 		UserAgent:         strings.TrimSpace(req.UserAgent),
-		UpdateIntervalMin: req.UpdateIntervalMin,
+		UpdateIntervalMin: updateIntervalMin,
 		Warnings:          []string{},
 	}
-
-	ctx := r.Context()
 	if kind == store.ProfileKindRemote {
 		rawURL := strings.TrimSpace(req.URL)
 		if rawURL == "" {

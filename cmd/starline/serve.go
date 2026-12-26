@@ -489,6 +489,9 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		DecryptFn: secret.Unprotect,
 		EncryptFn: secret.Protect,
 		Enabled:   &autoUpdateEnabled,
+		ValidateAndApplyActiveWithCommit: func(uCtx context.Context, profileID string, yamlBody []byte, commit func(context.Context) error) error {
+			return validateAndApplyActiveProfileWithCommit(uCtx, st, coord, cfg, configDir, profileID, yamlBody, commit)
+		},
 		ValidateAndApplyActive: func(uCtx context.Context, profileID string, yamlBody []byte) error {
 			return validateAndApplyActiveProfile(uCtx, st, coord, cfg, configDir, profileID, yamlBody)
 		},
@@ -497,7 +500,6 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		},
 	})
 	coord.SetScheduler(profileScheduler)
-	coord.SetProfileApplyDeps(st, cfg, configDir)
 	webFS := embeddedWebFS()
 	srv = api.NewServerWithDeps(api.Deps{
 		Store:                st,

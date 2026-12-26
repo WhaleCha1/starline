@@ -127,3 +127,31 @@ func TestShouldRedactDstIP(t *testing.T) {
 		t.Fatalf("non-relay chain with host should not force redaction")
 	}
 }
+
+func TestSetBlacklistBounds(t *testing.T) {
+	t.Cleanup(func() { SetBlacklist(nil) })
+
+	// 1. Entry count cap.
+	many := make([]string, 0, maxBlacklistEntries+500)
+	for i := 0; i < maxBlacklistEntries+500; i++ {
+		many = append(many, "secret-entry-"+strings.Repeat("x", 4)+string(rune('a'+(i%26)))+string(rune('a'+((i/26)%26)))+string(rune('a'+((i/676)%26)))+string(rune('a'+((i/17576)%26))))
+	}
+	SetBlacklist(many)
+	if got := BlacklistCount(); got != maxBlacklistEntries {
+		t.Fatalf("expected count capped at %d, got %d", maxBlacklistEntries, got)
+	}
+
+	// 2. Per-entry size cap and total pattern bytes cap.
+	oversized := strings.Repeat("Z", maxBlacklistEntryBytes+10)
+	chunks := []string{oversized}
+	for i := 0; i < 40; i++ {
+		chunks = append(chunks, "k"+string(rune('a'+(i%26)))+string(rune('a'+(i/26)))+"-"+strings.Repeat("q", 2500))
+	}
+	SetBlacklist(chunks)
+	if got := BlacklistCount(); got == 0 || got >= len(chunks) {
+		t.Fatalf("expected bounded partial acceptance (0 < count < %d), got %d", len(chunks), got)
+	}
+	if strings.Contains(Text(oversized), "[REDACTED]") {
+		t.Fatalf("expected oversized single entry (>%d bytes) to be skipped", maxBlacklistEntryBytes)
+	}
+}

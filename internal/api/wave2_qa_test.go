@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,9 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"starline/internal/cfgcheck"
+	"starline/internal/collector"
 	"starline/internal/config"
+	"starline/internal/logging"
 	"starline/internal/mihomo"
 )
 
@@ -170,4 +174,196 @@ func TestCacheFlushBoundaries(t *testing.T) {
 func toStr(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func TestRulesFilterAndPaginationBoundaries(t *testing.T) {
+	mockMihomo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rules":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rules": []map[string]any{
+					{"type": "DomainSuffix", "payload": "alpha.example", "proxy": "AI-Primary"},
+					{"type": "DomainSuffix", "payload": "beta.example", "proxy": "DIRECT"},
+					{"type": "DomainSuffix", "payload": "gamma.example", "proxy": "AI-Primary"},
+					{"type": "DomainSuffix", "payload": "delta.example", "proxy": "AI-Primary"},
+					{"type": "Match", "payload": "", "proxy": "Proxy"},
+				},
+			})
+		case "/providers/rules":
+			_ = json.NewEncoder(w).Encode(map[string]any{"providers": map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockMihomo.Close()
+
+	srv := NewServerWithDeps(Deps{
+		Mihomo:  mihomo.NewClient(mockMihomo.URL, ""),
+		Options: ServerOptions{AuthToken: "tok"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Invalid limit and offset return 400.
+	for _, qs := range []string{"limit=0", "limit=-1", "limit=10001", "limit=abc", "offset=-1", "offset=xyz"} {
+		res, _ := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/rules?"+qs, nil)
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET /api/rules?%s: status=%d, want 400", qs, res.StatusCode)
+		}
+	}
+
+	// Filtered + paginated query returns accurate total_count, offset, limit, truncated.
+	res, raw := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/rules?q=ai-primary&limit=2&offset=1", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/rules paged: status=%d body=%s", res.StatusCode, raw)
+	}
+	var paged struct {
+		Rules      []RuleEntry `json:"rules"`
+		TotalCount int         `json:"total_count"`
+		Offset     int         `json:"offset"`
+		Limit      int         `json:"limit"`
+		Truncated  bool        `json:"truncated"`
+	}
+	if err := json.Unmarshal(raw, &paged); err != nil {
+		t.Fatalf("decode paged rules: %v", err)
+	}
+	if paged.TotalCount != 3 || paged.Offset != 1 || paged.Limit != 2 || paged.Truncated || len(paged.Rules) != 2 {
+		t.Fatalf("unexpected paged rules: %+v", paged)
+	}
+	if paged.Rules[0].Payload != "gamma.example" || paged.Rules[1].Payload != "delta.example" {
+		t.Fatalf("unexpected rule slice: %+v", paged.Rules)
+	}
+
+	// Truncation flag is true when more rules remain.
+	resT, rawT := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/rules?q=ai-primary&limit=2&offset=0", nil)
+	if resT.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/rules truncated: status=%d body=%s", resT.StatusCode, rawT)
+	}
+	_ = json.Unmarshal(rawT, &paged)
+	if !paged.Truncated || len(paged.Rules) != 2 || paged.TotalCount != 3 {
+		t.Fatalf("expected truncated=true len=2 total=3, got %+v", paged)
+	}
+
+	// Offset past end returns empty slice.
+	resE, rawE := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/rules?offset=99", nil)
+	if resE.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/rules high offset: status=%d body=%s", resE.StatusCode, rawE)
+	}
+	_ = json.Unmarshal(rawE, &paged)
+	if len(paged.Rules) != 0 || paged.TotalCount != 5 {
+		t.Fatalf("expected empty slice with total_count=5, got %+v", paged)
+	}
+}
+
+func TestLogsBeforeIDPagination(t *testing.T) {
+	logs, err := logging.NewManager(t.TempDir(), "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+
+	var ids []int64
+	for i := 1; i <= 5; i++ {
+		e := logs.Emit("system", "info", fmt.Sprintf("msg-%d", i))
+		ids = append(ids, e.ID)
+	}
+
+	srv := NewServerWithDeps(Deps{
+		Logs:    logs,
+		Options: ServerOptions{AuthToken: "tok"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Invalid before_id and before_id <= since_id return 400.
+	for _, qs := range []string{"before_id=0", "before_id=-5", "before_id=abc", fmt.Sprintf("since_id=%d&before_id=%d", ids[2], ids[2])} {
+		res, _ := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/logs?"+qs, nil)
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET /api/logs?%s: status=%d, want 400", qs, res.StatusCode)
+		}
+	}
+
+	// Page backwards before ids[4] with limit=2 -> returns ids[2], ids[3], has_more=true, next_before_id=ids[2].
+	res, raw := doAuthJSON(t, ts, "tok", http.MethodGet, fmt.Sprintf("/api/logs?before_id=%d&limit=2", ids[4]), nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/logs before_id: status=%d body=%s", res.StatusCode, raw)
+	}
+	var p1 logsPagedResponse
+	if err := json.Unmarshal(raw, &p1); err != nil {
+		t.Fatalf("decode p1: %v", err)
+	}
+	if !p1.HasMore || p1.NextBeforeID != ids[2] || len(p1.Logs) != 2 || p1.Logs[0].ID != ids[2] || p1.Logs[1].ID != ids[3] {
+		t.Fatalf("unexpected page 1: %+v (ids=%v)", p1, ids)
+	}
+
+	// Next page before next_before_id -> returns ids[0], ids[1], has_more=false.
+	res2, raw2 := doAuthJSON(t, ts, "tok", http.MethodGet, fmt.Sprintf("/api/logs?before_id=%d&limit=2", p1.NextBeforeID), nil)
+	if res2.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/logs page 2: status=%d body=%s", res2.StatusCode, raw2)
+	}
+	var p2 logsPagedResponse
+	if err := json.Unmarshal(raw2, &p2); err != nil {
+		t.Fatalf("decode p2: %v", err)
+	}
+	if p2.HasMore || p2.NextBeforeID != 0 || len(p2.Logs) != 2 || p2.Logs[0].ID != ids[0] || p2.Logs[1].ID != ids[1] {
+		t.Fatalf("unexpected page 2: %+v (ids=%v)", p2, ids)
+	}
+}
+
+func TestProxiesCompactAndGroupFilters(t *testing.T) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	mockMihomo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/proxies" {
+			_ = json.NewEncoder(w).Encode(mihomo.ProxiesResponse{
+				Proxies: map[string]mihomo.ProxyInfo{
+					"AI-Primary": {Name: "AI-Primary", Type: "Selector", Now: "Node-A", All: []string{"Node-A"}, Alive: true},
+					"Dev-Pool":   {Name: "Dev-Pool", Type: "URLTest", Now: "Node-B", All: []string{"Node-B"}, Alive: true},
+					"Node-A":     {Name: "Node-A", Type: "VLESS", Alive: true, History: []mihomo.DelayHistory{{Time: nowStr, Delay: 120}}},
+					"Node-B":     {Name: "Node-B", Type: "SS", Alive: true, History: []mihomo.DelayHistory{{Time: nowStr, Delay: 85}}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockMihomo.Close()
+
+	pp := collector.NewProxyPoller(mihomo.NewClient(mockMihomo.URL, ""), nil, time.Hour)
+	pp.PollOnce(t.Context())
+	srv := NewServerWithDeps(Deps{
+		Proxies: pp,
+		Options: ServerOptions{AuthToken: "tok"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Full response includes member_meta and both groups.
+	rFull, rawFull := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/proxies", nil)
+	if rFull.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/proxies: status=%d body=%s", rFull.StatusCode, rawFull)
+	}
+	var fullResp ProxiesResponse
+	if err := json.Unmarshal(rawFull, &fullResp); err != nil {
+		t.Fatalf("decode full proxies: %v", err)
+	}
+	if len(fullResp.Groups) != 2 {
+		t.Fatalf("expected 2 groups, got %d", len(fullResp.Groups))
+	}
+
+	// compact=1 + case-insensitive group filter omits history and member_meta while preserving delay_ms.
+	rCmp, rawCmp := doAuthJSON(t, ts, "tok", http.MethodGet, "/api/proxies?compact=1&group=ai-primary", nil)
+	if rCmp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/proxies compact: status=%d body=%s", rCmp.StatusCode, rawCmp)
+	}
+	var cmpResp ProxiesResponse
+	if err := json.Unmarshal(rawCmp, &cmpResp); err != nil {
+		t.Fatalf("decode compact proxies: %v", err)
+	}
+	if len(cmpResp.Groups) != 1 || cmpResp.Groups[0].Name != "AI-Primary" {
+		t.Fatalf("expected single AI-Primary group, got %+v", cmpResp.Groups)
+	}
+	g := cmpResp.Groups[0]
+	if g.DelayMS != 120 || len(g.History) != 0 || len(g.MemberMeta) != 0 {
+		t.Fatalf("expected compact group delay=120 with empty history/member_meta, got %+v", g)
+	}
 }

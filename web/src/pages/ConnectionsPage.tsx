@@ -340,6 +340,11 @@ export function ConnectionsPage({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              aria-label={
+                tab === 'sessions'
+                  ? pick('过滤 host，例如 api.example.com', 'Filter host, e.g. api.example.com')
+                  : t('connections.searchPlaceholder')
+              }
               placeholder={
                 tab === 'sessions'
                   ? pick('过滤 host，例如 api.example.com', 'Filter host, e.g. api.example.com')

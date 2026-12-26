@@ -127,10 +127,12 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 				return apiclient.ValidateArgsErr("--kind must be remote or local")
 			}
 			body := map[string]any{
-				"name":                strings.TrimSpace(name),
-				"kind":                kind,
-				"user_agent":          userAgent,
-				"update_interval_min": intervalMin,
+				"name":       strings.TrimSpace(name),
+				"kind":       kind,
+				"user_agent": userAgent,
+			}
+			if cmd.Flags().Changed("interval-min") {
+				body["update_interval_min"] = intervalMin
 			}
 			if kind == "remote" {
 				if strings.TrimSpace(subURL) == "" {

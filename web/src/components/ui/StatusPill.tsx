@@ -1,3 +1,4 @@
+import { useI18n, type TranslationKey } from '../../i18n';
 import { cn } from '../../lib/format';
 
 export type StatusPillState = 'live' | 'degraded' | 'offline' | 'reconnecting' | 'replay';
@@ -10,12 +11,12 @@ export interface StatusPillProps {
   className?: string;
 }
 
-const DEFAULT_LABELS: Record<StatusPillState, string> = {
-  live: 'Mihomo 实时',
-  degraded: '控制口断开',
-  offline: '守护进程离线',
-  reconnecting: '重连中',
-  replay: '历史回放',
+const DEFAULT_LABEL_KEYS: Record<StatusPillState, TranslationKey> = {
+  live: 'ui.status.live',
+  degraded: 'ui.status.degraded',
+  offline: 'ui.status.offline',
+  reconnecting: 'ui.status.reconnecting',
+  replay: 'ui.status.replay',
 };
 
 const STATE_STYLES: Record<StatusPillState, string> = {
@@ -37,13 +38,19 @@ const DOT_STYLES: Record<StatusPillState, string> = {
 export function StatusPill({
   state,
   label,
-  reserveLabels = ['Mihomo 实时', '控制口断开', '守护进程离线'],
+  reserveLabels,
   className,
 }: StatusPillProps) {
-  const activeLabel = label ?? DEFAULT_LABELS[state];
-  const allLabels = reserveLabels.includes(activeLabel)
-    ? reserveLabels
-    : [...reserveLabels, activeLabel];
+  const { t } = useI18n();
+  const activeLabel = label ?? t(DEFAULT_LABEL_KEYS[state]);
+  const resolvedReserve = reserveLabels ?? [
+    t('ui.status.live'),
+    t('ui.status.degraded'),
+    t('ui.status.offline'),
+  ];
+  const allLabels = resolvedReserve.includes(activeLabel)
+    ? resolvedReserve
+    : [...resolvedReserve, activeLabel];
 
   return (
     <span

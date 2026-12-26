@@ -47,21 +47,74 @@ func toLogDTO(e logging.Entry) LogEnvelopeDTO {
 	}
 }
 
+type logsPagedResponse struct {
+	LogsResponse
+	HasMore      bool  `json:"has_more"`
+	NextBeforeID int64 `json:"next_before_id,omitempty"`
+}
+
 // GET /api/logs
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if s.logs == nil {
 		writeJSON(w, http.StatusOK, LogsResponse{Logs: []LogEnvelopeDTO{}, DroppedCount: 0, Level: "info"})
 		return
 	}
-	entries := s.logs.Query(parseLogFilter(r))
-	out := make([]LogEnvelopeDTO, 0, len(entries))
-	for _, e := range entries {
+	var beforeID int64
+	if rawBefore := strings.TrimSpace(r.URL.Query().Get("before_id")); rawBefore != "" {
+		v, err := strconv.ParseInt(rawBefore, 10, 64)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid before_id parameter (must be a positive integer)")
+			return
+		}
+		beforeID = v
+	}
+	filter := parseLogFilter(r)
+	if beforeID > 0 && filter.SinceID > 0 && beforeID <= filter.SinceID {
+		writeError(w, http.StatusBadRequest, "before_id must be greater than since_id")
+		return
+	}
+	if beforeID == 0 {
+		entries := s.logs.Query(filter)
+		out := make([]LogEnvelopeDTO, 0, len(entries))
+		for _, e := range entries {
+			out = append(out, toLogDTO(e))
+		}
+		writeJSON(w, http.StatusOK, LogsResponse{
+			Logs:         out,
+			DroppedCount: s.logs.DroppedCount(),
+			Level:        s.logs.Level(),
+		})
+		return
+	}
+
+	limit := filter.Limit
+	filter.Limit = logging.RingBufferCapacity
+	all := s.logs.Query(filter)
+	filtered := make([]logging.Entry, 0, len(all))
+	for _, e := range all {
+		if e.ID < beforeID {
+			filtered = append(filtered, e)
+		}
+	}
+	hasMore := false
+	var nextBeforeID int64
+	if len(filtered) > limit {
+		hasMore = true
+		filtered = filtered[len(filtered)-limit:]
+		nextBeforeID = filtered[0].ID
+	}
+	out := make([]LogEnvelopeDTO, 0, len(filtered))
+	for _, e := range filtered {
 		out = append(out, toLogDTO(e))
 	}
-	writeJSON(w, http.StatusOK, LogsResponse{
-		Logs:         out,
-		DroppedCount: s.logs.DroppedCount(),
-		Level:        s.logs.Level(),
+	writeJSON(w, http.StatusOK, logsPagedResponse{
+		LogsResponse: LogsResponse{
+			Logs:         out,
+			DroppedCount: s.logs.DroppedCount(),
+			Level:        s.logs.Level(),
+		},
+		HasMore:      hasMore,
+		NextBeforeID: nextBeforeID,
 	})
 }
 
@@ -425,19 +478,7 @@ func (s *Server) handleConfigPublish(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		var ce *cfgcheck.CooldownError
-		if errors.As(err, &ce) {
-			cooldownS := int(ce.RetryAfter.Seconds())
-			if cooldownS < 1 {
-				cooldownS = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(cooldownS))
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{
-				"error": redact.Text(err.Error()),
-				"code":  "cooldown",
-			})
-			return
-		}
+		// Checker.Publish executes runCheck directly without cooldown gating; keep 429 out unless Publish gains cooldown checks.
 		errSummary := redact.Text(pubRes.ErrorSummary)
 		errMsg := errSummary
 		if errMsg == "" {

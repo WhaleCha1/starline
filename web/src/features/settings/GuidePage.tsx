@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useI18n, type TranslationKey } from '../../i18n';
 import type { RuntimeConfigResponse } from '../../types';
 import { Button, Panel, PanelHeader } from '../../components/ui';
-import { writeOnboardingDismissed } from '../../components/OnboardingCard';
+import { writeOnboardingDismissed } from '../../lib/preferences';
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
 
 export interface GuidePageProps {

@@ -9,6 +9,7 @@ Starline 便携版使用说明（Portable Edition）
 - core\                外部 mihomo 内核放置目录（详见 core\README-core.txt）
 - portable.flag        便携模式标记文件（存在时数据写入当前目录 .\data\ 与 .\logs\）
 - LICENSE              Starline 主仓许可证（MIT License）
+- THIRD_PARTY_NOTICES.txt  第三方组件与外部 mihomo 内核许可声明
 
 注意：便携版不包含也不安装 starline-svc.exe Windows 特权服务，
 因此不会弹出 UAC 提权提示，也不写入 %LOCALAPPDATA%\starline\。

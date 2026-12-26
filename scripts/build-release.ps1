@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 <#
 .SYNOPSIS
   Build Starline Windows release artifacts (3 binaries + portable zip + optional NSIS installer + SHA256SUMS.txt).
@@ -24,8 +24,10 @@ param(
   [string]$GoArch = "amd64",
   [switch]$SkipWebBuild,
   [switch]$SkipNSIS,
+  [switch]$RequireNSIS,
   [switch]$SkipPortable,
   [string]$MihomoPath = "",
+  [string]$MihomoLicensePath = "",
   [string]$SignKeyFile = "",
   [string]$ManifestAssetsJson = "",
   [switch]$KeepStaging
@@ -95,12 +97,22 @@ function Invoke-GoBuild([string]$OutputPath, [string]$Package, [string]$LdFlags)
 # ---------------------------------------------------------------------------
 # 1. Resolve version & output directories
 # ---------------------------------------------------------------------------
+$RepoVersion = Get-RepoVersion -Root $RepoRoot
 if ([string]::IsNullOrWhiteSpace($Version)) {
-  $Version = Get-RepoVersion -Root $RepoRoot
+  $Version = $RepoVersion
 }
 $Version = $Version.Trim() -replace '^v', ''
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+.][0-9A-Za-z.\-]+)?$') {
   throw "Invalid version string '$Version'. Expected semver like 0.2.0 or 0.2.0-rc.1."
+}
+if ($Version -ne $RepoVersion) {
+  throw "Version mismatch: requested '$Version', but internal/config/config.go declares '$RepoVersion'. Bump internal/config/config.go, cmd/starline-svc/handler.go, packaging/windows/starline.{rc,manifest}, packaging/nsis/starline.nsi, and regenerate cmd/starline/resource_windows_amd64.syso before releasing."
+}
+if ($GoArch -eq "arm64") {
+  $Arm64Syso = Join-Path $RepoRoot "cmd\starline\resource_windows_arm64.syso"
+  if (-not (Test-Path -LiteralPath $Arm64Syso)) {
+    Write-Warning "cmd/starline/resource_windows_arm64.syso is missing: windows/arm64 starline.exe will lack embedded icon, PerMonitorV2 DPI manifest, and VERSIONINFO."
+  }
 }
 $VIVersion = ConvertTo-VIVersion -Ver $Version
 
@@ -228,8 +240,9 @@ Optional runtime-downloaded Geo databases and rule sets (NOT bundled):
   Subject to the MaxMind GeoLite2 End User License Agreement.
 "@
 
+$ThirdPartyNoticesPath = Join-Path $AbsOutDir "THIRD_PARTY_NOTICES.txt"
 [System.IO.File]::WriteAllText(
-  (Join-Path $AbsOutDir "THIRD_PARTY_NOTICES.txt"),
+  $ThirdPartyNoticesPath,
   ($ThirdPartyNotices.Trim() + "`n"),
   (New-Object System.Text.UTF8Encoding($false))
 )
@@ -238,6 +251,7 @@ $Artifacts = New-Object System.Collections.Generic.List[string]
 $Artifacts.Add($ExeGui)
 $Artifacts.Add($ExeCtl)
 $Artifacts.Add($ExeSvc)
+$Artifacts.Add($ThirdPartyNoticesPath)
 
 function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
   New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -247,7 +261,7 @@ function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
     Copy-Item -LiteralPath $ExeSvc -Destination (Join-Path $StageDir "starline-svc.exe")
   }
   Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $StageDir "LICENSE")
-  Copy-Item -LiteralPath (Join-Path $AbsOutDir "THIRD_PARTY_NOTICES.txt") -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
+  Copy-Item -LiteralPath $ThirdPartyNoticesPath -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
 
   $stageWeb = Join-Path $StageDir "web\dist"
   New-Item -ItemType Directory -Force -Path $stageWeb | Out-Null
@@ -265,8 +279,11 @@ function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
     if (-not (Test-Path -LiteralPath $MihomoPath -PathType Leaf)) {
       throw "Specified -MihomoPath does not exist: $MihomoPath"
     }
-    Write-Warning "Bundling external GPL-3.0 mihomo.exe: ensure you redistribute its corresponding GPL-3.0 license text, version, and source offer alongside this package."
+    if ([string]::IsNullOrWhiteSpace($MihomoLicensePath) -or -not (Test-Path -LiteralPath $MihomoLicensePath -PathType Leaf)) {
+      throw "Bundling external GPL-3.0 mihomo.exe (-MihomoPath) requires -MihomoLicensePath pointing to a file containing the GPL-3.0 license text, version, and corresponding source offer."
+    }
     Copy-Item -LiteralPath $MihomoPath -Destination (Join-Path $stageCore "mihomo.exe")
+    Copy-Item -LiteralPath $MihomoLicensePath -Destination (Join-Path $stageCore "LICENSE-mihomo-GPL-3.0.txt")
   }
 }
 
@@ -305,6 +322,9 @@ if ($SkipNSIS) {
 } else {
   $MakeNSIS = Find-MakeNSIS
   if (-not $MakeNSIS) {
+    if ($RequireNSIS) {
+      throw "makensis not found in PATH or standard Program Files paths (-RequireNSIS was specified)."
+    }
     Write-Warning "makensis not found in PATH or standard Program Files paths. Skipping NSIS installer (portable zip and binaries still built)."
   } else {
     Write-Step "Building NSIS installer using $MakeNSIS"

@@ -7,9 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/api/client.test.ts src/lib/preferences.test.ts",
+    "test": "node --test src/api/client.test.ts src/lib/preferences.test.ts src/lib/format.test.ts src/lib/proxyDisplay.test.ts",
     "lint:tokens": "node scripts/check-tokens.mjs",
-    "check": "pnpm run lint:tokens && pnpm exec tsc --noEmit && pnpm build"
+    "check": "pnpm run lint:tokens && pnpm test && pnpm exec tsc --noEmit && pnpm build"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.3.6",

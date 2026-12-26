@@ -12,6 +12,7 @@ import {
   formatTimeShort,
   resolveDelayHealth,
 } from '../lib/format';
+import { parseProxyLabel } from '../lib/proxyDisplay';
 import {
   Button,
   ChainBreadcrumb,
@@ -191,9 +192,10 @@ export function RoutingPage({
       try {
         const res = await api.switchProxy(group, { target, close_conns: false });
         toast.success(
-          `${t('routing.switched', { group: res.group, target: res.now })}${
-            res.fixed ? t('routing.switchedFixedSuffix') : ''
-          }`,
+          `${t('routing.switched', {
+            group: parseProxyLabel(res.group).cleanName,
+            target: parseProxyLabel(res.now).cleanName,
+          })}${res.fixed ? t('routing.switchedFixedSuffix') : ''}`,
         );
         setConfirmSwitch(null);
         onRefreshGlobal();
@@ -593,14 +595,17 @@ export function RoutingPage({
             ) : (
               clusteredMarks.map((c, idx) => {
                 const retryBarH = Math.min(22, 8 + Math.round(Math.log2(c.count + 1) * 3.5));
+                const markTitle = `${formatDateTimeShort(c.ts)} · ${c.labels.join('；')}${
+                  c.count > 1 ? t('routing.scrubber.clusterCount', { count: c.count }) : ''
+                }`;
                 return (
-                <span
+                <button
                   key={`${c.ts}-${c.kind}-${idx}`}
-                  title={`${formatDateTimeShort(c.ts)} · ${c.labels.join('；')}${
-                    c.count > 1 ? t('routing.scrubber.clusterCount', { count: c.count }) : ''
-                  }`}
+                  type="button"
+                  title={markTitle}
+                  aria-label={markTitle}
                   style={{ left: `${c.leftPct}%` }}
-                  className="absolute -translate-x-1/2 flex items-center justify-center cursor-default"
+                  className="absolute -translate-x-1/2 flex h-7 min-w-3 items-center justify-center rounded-sm cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus"
                 >
                   {c.kind === 'conn_drop' ? (
                     <span className="fail-cross text-drift" aria-hidden="true" />
@@ -613,7 +618,7 @@ export function RoutingPage({
                       aria-hidden="true"
                     />
                   )}
-                </span>
+                </button>
                 );
               })
             )}

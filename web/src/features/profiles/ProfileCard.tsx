@@ -149,7 +149,14 @@ export function ProfileCard({
             </span>
             <span>{pct}%</span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full starline-glass-trough">
+          <div
+            role="progressbar"
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`${profile.name} ${t('profiles.traffic')}`}
+            className="h-1.5 w-full overflow-hidden rounded-full starline-glass-trough"
+          >
             <div
               className={cn(
                 'h-full rounded-full transition-all',

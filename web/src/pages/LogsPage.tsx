@@ -328,7 +328,9 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t('logs.searchPlaceholder')}
+            aria-label={t('logs.searchPlaceholder')}
             aria-invalid={Boolean(regexError)}
+            aria-describedby={regexError ? 'logs-regex-error' : undefined}
             className={cn(
               'h-8 w-full rounded-md border bg-sunken pl-8 pr-10 font-mono text-xs text-text placeholder:text-text-faint',
               regexError ? 'border-err-border focus:border-err' : 'border-line',
@@ -368,7 +370,7 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
         </Button>
 
         {regexError && (
-          <div role="alert" className="w-full text-micro font-mono text-err leading-snug">
+          <div id="logs-regex-error" role="alert" className="w-full text-micro font-mono text-err leading-snug">
             {t('logs.regexInvalid', { error: regexError })}
           </div>
         )}

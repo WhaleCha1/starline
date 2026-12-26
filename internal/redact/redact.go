@@ -63,14 +63,21 @@ func SetRelayKeywords(keywords []string) {
 	relayMu.Unlock()
 }
 
+const (
+	maxBlacklistEntries      = 2048
+	maxBlacklistEntryBytes   = 4096
+	maxBlacklistPatternBytes = 64 << 10 // 64 KiB cap on quoted alternation regex body
+)
+
 // SetBlacklist updates the in-memory secret/host redaction list.
-// Entries are never persisted, logged, or returned.
+// Entries are never persisted, logged, or returned. Entry count, per-entry size,
+// and total compiled pattern size are bounded to prevent regex bloat DoS.
 func SetBlacklist(entries []string) {
-	seen := make(map[string]struct{}, len(entries))
-	cleaned := make([]string, 0, len(entries))
+	seen := make(map[string]struct{})
+	cleaned := make([]string, 0, min(len(entries), maxBlacklistEntries))
 	for _, raw := range entries {
 		v := strings.TrimSpace(raw)
-		if len(v) < 4 {
+		if len(v) < 4 || len(v) > maxBlacklistEntryBytes {
 			continue
 		}
 		lower := strings.ToLower(v)
@@ -92,17 +99,34 @@ func SetBlacklist(entries []string) {
 	})
 
 	var compiled *regexp.Regexp
+	kept := 0
 	if len(cleaned) > 0 {
-		parts := make([]string, len(cleaned))
-		for i, item := range cleaned {
-			parts[i] = regexp.QuoteMeta(item)
+		parts := make([]string, 0, min(len(cleaned), maxBlacklistEntries))
+		totalBytes := 0
+		for _, item := range cleaned {
+			if kept >= maxBlacklistEntries {
+				break
+			}
+			quoted := regexp.QuoteMeta(item)
+			addBytes := len(quoted)
+			if kept > 0 {
+				addBytes++ // '|' separator
+			}
+			if totalBytes+addBytes > maxBlacklistPatternBytes {
+				continue
+			}
+			parts = append(parts, quoted)
+			totalBytes += addBytes
+			kept++
 		}
-		compiled = regexp.MustCompile("(?i)" + strings.Join(parts, "|"))
+		if len(parts) > 0 {
+			compiled = regexp.MustCompile("(?i)" + strings.Join(parts, "|"))
+		}
 	}
 
 	blacklistMu.Lock()
 	blacklistRe = compiled
-	blacklistN = len(cleaned)
+	blacklistN = kept
 	blacklistMu.Unlock()
 }
 

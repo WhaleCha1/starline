@@ -20,6 +20,14 @@ type serviceVersionReader interface {
 	ServiceVersion() string
 }
 
+type protocolVersionReader interface {
+	ProtocolVersion() int
+}
+
+type upgradeKernelCapReader interface {
+	SupportsUpgradeKernel() bool
+}
+
 type portPolicyController interface {
 	SetPortPolicy(strategy string, preferredPort int)
 	PortPolicy() (strategy string, preferredPort int, autoShifted bool)
@@ -35,19 +43,25 @@ type uwpExempter interface {
 
 // Compile-time assertions for adapter capabilities bridged by SwitchableManager.
 var (
-	_ Manager              = (*SwitchableManager)(nil)
-	_ pidReader            = (*ManagedMihomoAdapter)(nil)
-	_ pidReader            = (*ServiceMihomoAdapter)(nil)
-	_ pidReader            = (*SwitchableManager)(nil)
-	_ tunReader            = (*ServiceMihomoAdapter)(nil)
-	_ tunReader            = (*SwitchableManager)(nil)
-	_ portPolicyController = (*ManagedMihomoAdapter)(nil)
-	_ portPolicyController = (*ServiceMihomoAdapter)(nil)
-	_ portPolicyController = (*SwitchableManager)(nil)
-	_ kernelUpgrader       = (*ServiceMihomoAdapter)(nil)
-	_ kernelUpgrader       = (*SwitchableManager)(nil)
-	_ uwpExempter          = (*ServiceMihomoAdapter)(nil)
-	_ uwpExempter          = (*SwitchableManager)(nil)
+	_ Manager                = (*SwitchableManager)(nil)
+	_ pidReader              = (*ManagedMihomoAdapter)(nil)
+	_ pidReader              = (*ServiceMihomoAdapter)(nil)
+	_ pidReader              = (*SwitchableManager)(nil)
+	_ tunReader              = (*ServiceMihomoAdapter)(nil)
+	_ tunReader              = (*SwitchableManager)(nil)
+	_ serviceVersionReader   = (*ServiceMihomoAdapter)(nil)
+	_ serviceVersionReader   = (*SwitchableManager)(nil)
+	_ protocolVersionReader  = (*ServiceMihomoAdapter)(nil)
+	_ protocolVersionReader  = (*SwitchableManager)(nil)
+	_ upgradeKernelCapReader = (*ServiceMihomoAdapter)(nil)
+	_ upgradeKernelCapReader = (*SwitchableManager)(nil)
+	_ portPolicyController   = (*ManagedMihomoAdapter)(nil)
+	_ portPolicyController   = (*ServiceMihomoAdapter)(nil)
+	_ portPolicyController   = (*SwitchableManager)(nil)
+	_ kernelUpgrader         = (*ServiceMihomoAdapter)(nil)
+	_ kernelUpgrader         = (*SwitchableManager)(nil)
+	_ uwpExempter            = (*ServiceMihomoAdapter)(nil)
+	_ uwpExempter            = (*SwitchableManager)(nil)
 )
 
 // ErrNoKernelManager is returned when SwitchableManager has no active underlying Manager.
@@ -245,6 +259,24 @@ func (s *SwitchableManager) ServiceVersion() string {
 		return r.ServiceVersion()
 	}
 	return ""
+}
+
+// ProtocolVersion forwards to the current Manager if it exposes ProtocolVersion(), otherwise returns 0.
+func (s *SwitchableManager) ProtocolVersion() int {
+	cur := s.Current()
+	if r, ok := cur.(protocolVersionReader); ok {
+		return r.ProtocolVersion()
+	}
+	return 0
+}
+
+// SupportsUpgradeKernel forwards to the current Manager if it exposes SupportsUpgradeKernel(), otherwise returns false.
+func (s *SwitchableManager) SupportsUpgradeKernel() bool {
+	cur := s.Current()
+	if r, ok := cur.(upgradeKernelCapReader); ok {
+		return r.SupportsUpgradeKernel()
+	}
+	return false
 }
 
 // SetPortPolicy retains the port policy on SwitchableManager and forwards it to the current Manager if supported.

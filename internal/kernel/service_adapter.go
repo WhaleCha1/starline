@@ -19,18 +19,20 @@ import (
 // ServiceStatus mirrors the status payload returned by the privileged helper service.
 // Secret is an ephemeral per-start credential kept strictly in memory and never logged or serialized.
 type ServiceStatus struct {
-	Running        bool     `json:"running"`
-	State          string   `json:"state"`
-	PID            int      `json:"pid,omitempty"`
-	ControllerURL  string   `json:"controller_url,omitempty"`
-	Secret         string   `json:"-"`
-	MixedPort      int      `json:"mixed_port,omitempty"`
-	TUNEnabled     bool     `json:"tun_enabled"`
-	KernelVersion  string   `json:"kernel_version,omitempty"`
-	Meta           bool     `json:"meta,omitempty"`
-	LastError      string   `json:"last_error,omitempty"`
-	ServiceVersion string   `json:"service_version,omitempty"`
-	Warnings       []string `json:"warnings,omitempty"`
+	Running         bool     `json:"running"`
+	State           string   `json:"state"`
+	PID             int      `json:"pid,omitempty"`
+	ControllerURL   string   `json:"controller_url,omitempty"`
+	Secret          string   `json:"-"`
+	MixedPort       int      `json:"mixed_port,omitempty"`
+	TUNEnabled      bool     `json:"tun_enabled"`
+	KernelVersion   string   `json:"kernel_version,omitempty"`
+	Meta            bool     `json:"meta,omitempty"`
+	LastError       string   `json:"last_error,omitempty"`
+	ServiceVersion  string   `json:"service_version,omitempty"`
+	ProtocolVersion int      `json:"protocol_version,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // ServiceUpgradeResult mirrors the outcome of a signed kernel upgrade request.
@@ -96,6 +98,8 @@ type ServiceMihomoAdapter struct {
 	kernelVersion    string
 	meta             bool
 	serviceVersion   string
+	protocolVersion  int
+	capabilities     []string
 	lastError        string
 	warnings         []string
 }
@@ -196,11 +200,33 @@ func (a *ServiceMihomoAdapter) PID() int {
 	return a.pid
 }
 
+const serviceMethodUpgradeKernel = "upgrade_kernel"
+
 // ServiceVersion returns the last observed starline-svc version string.
 func (a *ServiceMihomoAdapter) ServiceVersion() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.serviceVersion
+}
+
+// ProtocolVersion returns the last observed starline-svc IPC protocol revision.
+func (a *ServiceMihomoAdapter) ProtocolVersion() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.protocolVersion
+}
+
+// SupportsUpgradeKernel reports whether the connected starline-svc advertises
+// the upgrade_kernel capability in its IPC status response.
+func (a *ServiceMihomoAdapter) SupportsUpgradeKernel() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, capName := range a.capabilities {
+		if capName == serviceMethodUpgradeKernel {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *ServiceMihomoAdapter) Client() *mihomo.Client {
@@ -767,6 +793,12 @@ func (a *ServiceMihomoAdapter) applyServiceStatusLocked(checkGen bool, reqGen ui
 	a.meta = svcSt.Meta
 	if svcSt.ServiceVersion != "" {
 		a.serviceVersion = svcSt.ServiceVersion
+	}
+	if svcSt.ProtocolVersion > 0 {
+		a.protocolVersion = svcSt.ProtocolVersion
+	}
+	if svcSt.Capabilities != nil {
+		a.capabilities = append([]string(nil), svcSt.Capabilities...)
 	}
 	if svcSt.MixedPort > 0 && svcSt.MixedPort <= 65535 {
 		a.mixedPort = svcSt.MixedPort

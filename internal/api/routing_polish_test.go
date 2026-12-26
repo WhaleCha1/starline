@@ -724,11 +724,8 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	mc := mihomo.NewClient(mockMihomo.URL, "secret-must-not-leak")
 	tr := collector.NewConnTracker(mc, st, time.Hour)
 	pp := collector.NewProxyPoller(mc, st, time.Hour)
-	pctx, cancel := context.WithCancel(context.Background())
-	go tr.Run(pctx)
-	go pp.Run(pctx)
-	time.Sleep(150 * time.Millisecond)
-	cancel()
+	tr.PollOnce(ctx)
+	pp.PollOnce(ctx)
 
 	pr, err := probe.NewRunner(ctx, mockProxy.URL, st, nil)
 	if err != nil {

@@ -1207,14 +1207,28 @@ func buildProxyMemberMeta(
 }
 
 func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	compactStr := strings.ToLower(strings.TrimSpace(q.Get("compact")))
+	compact := compactStr == "1" || compactStr == "true" || compactStr == "yes"
+	groupFilter := strings.TrimSpace(q.Get("group"))
+
 	proxyMap := s.proxies.Snapshot()
 	groupMetaMap, nodeMetaMap, storeSelected := s.proxyMetaMap()
 	graph := s.buildGroupGraph(r.Context(), proxyMap, groupMetaMap, nodeMetaMap)
 	names := s.sortedGroupNamesWithGraph(proxyMap, groupMetaMap, &graph, false)
+	if groupFilter != "" {
+		filtered := make([]string, 0, 1)
+		for _, n := range names {
+			if strings.EqualFold(n, groupFilter) {
+				filtered = append(filtered, n)
+			}
+		}
+		names = filtered
+	}
 	det := s.effectiveDetection(r.Context()).Effective
 
 	var batchHist map[string][]store.DelayPoint
-	if s.store != nil && len(names) > 0 {
+	if !compact && s.store != nil && len(names) > 0 {
 		batchHist, _ = s.store.QueryProxyHistoryBatch(r.Context(), names, 60)
 	}
 
@@ -1225,12 +1239,23 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		if all == nil {
 			all = []string{}
 		}
-		hist := mergeProxyHistory(proxyMap, name, batchHist[name])
+		var hist []ProxyHistoryPoint
 		delay := 0
-		for i := len(hist) - 1; i >= 0; i-- {
-			if hist[i].Delay > 0 {
-				delay = hist[i].Delay
-				break
+		if compact {
+			eff := mihomo.EffectiveHistory(proxyMap, name)
+			for i := len(eff) - 1; i >= 0; i-- {
+				if eff[i].Delay > 0 {
+					delay = eff[i].Delay
+					break
+				}
+			}
+		} else {
+			hist = mergeProxyHistory(proxyMap, name, batchHist[name])
+			for i := len(hist) - 1; i >= 0; i-- {
+				if hist[i].Delay > 0 {
+					delay = hist[i].Delay
+					break
+				}
 			}
 		}
 		gm := groupMetaMap[name]
@@ -1238,7 +1263,10 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		delayHealth := classifyDelayHealthWithConfig(info.Alive, delay, det)
 		cacheDiverged, attentionReasons := proxyAttention(info, gm, delay, delayHealth)
 		resolvedChain, isChained, hasDialerChain := resolveProxyChainHops(proxyMap, nodeMetaMap, name, delay)
-		memberMeta := buildProxyMemberMeta(proxyMap, nodeMetaMap, all)
+		var memberMeta map[string]ProxyMemberMetaDTO
+		if !compact {
+			memberMeta = buildProxyMemberMeta(proxyMap, nodeMetaMap, all)
+		}
 		groups = append(groups, ProxyGroupDTO{
 			Name:             name,
 			Type:             info.Type,
