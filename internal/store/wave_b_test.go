@@ -290,8 +290,8 @@ PRAGMA user_version = 2;
 
 	ctx := context.Background()
 	ver, err := st.schemaVersion(ctx)
-	if err != nil || ver != 3 {
-		t.Fatalf("got user_version=%d err=%v, want 3", ver, err)
+	if err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("got user_version=%d err=%v, want %d", ver, err, CurrentSchemaVersion)
 	}
 
 	rows, err := st.reader().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='conn_sessions'`)

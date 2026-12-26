@@ -244,6 +244,9 @@ export interface ServiceStatusResponse {
   svc_exe_found?: boolean;
   kernel_exe_found?: boolean;
   can_one_click_install?: boolean;
+  can_upgrade_kernel?: boolean;
+  service_version?: string;
+  protocol_version?: number;
 }
 
 export interface ServiceInstallResponse {

@@ -421,7 +421,7 @@ function SidebarContent({
                 type="button"
                 aria-expanded={proExpanded}
                 onClick={() => setProExpanded((v) => !v)}
-                className="flex w-full items-center justify-between px-3 pb-1 text-micro font-medium text-text-faint hover:text-text-2 transition-colors cursor-pointer cjk-label"
+                className="flex w-full items-center justify-between px-3 pb-1 text-xs font-medium text-text-faint hover:text-text-2 transition-colors cursor-pointer cjk-label"
               >
                 <span>{t('nav.section.pro')}</span>
                 {proExpanded ? (

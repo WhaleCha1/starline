@@ -165,6 +165,22 @@ func TestClampWindowRect(t *testing.T) {
 			minH: 640,
 			want: WindowRect{Left: 10, Top: 20, Right: 510, Bottom: 420},
 		},
+		{
+			name: "negative-origin secondary monitor with left taskbar clamps cleanly",
+			rect: WindowRect{Left: -2200, Top: -40, Right: -920, Bottom: 800},
+			work: WindowRect{Left: -1860, Top: 0, Right: 0, Bottom: 1080},
+			minW: 960,
+			minH: 640,
+			want: WindowRect{Left: -1860, Top: 0, Right: -580, Bottom: 840},
+		},
+		{
+			name: "scaled 150pct min size honored when fitting work area",
+			rect: WindowRect{Left: 100, Top: 100, Right: 1060, Bottom: 740},
+			work: WindowRect{Left: 0, Top: 0, Right: 2560, Bottom: 1400},
+			minW: 1440,
+			minH: 960,
+			want: WindowRect{Left: 100, Top: 100, Right: 1540, Bottom: 1060},
+		},
 	}
 
 	for _, tc := range cases {

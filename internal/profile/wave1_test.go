@@ -218,3 +218,30 @@ func TestSchedulerRefreshOneNoResurrectionOrStaleClobber(t *testing.T) {
 		t.Fatalf("expected ETag v3 committed after reload despite canceled ctx, got %q", stCancel.records["p1"].ETag)
 	}
 }
+
+func TestSchedulerValidateAndApplyActiveWithCommit(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	st := &getterFakeStore{records: map[string]store.ProfileRecord{
+		"p1": {ID: "p1", Name: "Act", Kind: store.ProfileKindRemote, URLEnc: []byte("https://a.example"), ETag: `"v1"`, UpdateIntervalMin: 60, Active: true},
+	}}
+	commitCalled := false
+	sched := NewScheduler(SchedulerOptions{
+		Store: st,
+		Fetcher: hookFetcher{fn: func(context.Context, string, string, string) (FetchResult, error) {
+			return FetchResult{Body: []byte("mixed-port: 7890\n"), ETag: `"v2"`, FetchedAt: now}, nil
+		}},
+		ValidateAndApplyActiveWithCommit: func(ctx context.Context, id string, body []byte, commit func(context.Context) error) error {
+			commitCalled = true
+			return commit(ctx)
+		},
+		DecryptFn: func(b []byte) ([]byte, error) { return b, nil },
+		EncryptFn: func(b []byte) ([]byte, error) { return b, nil },
+		NowFn:     func() time.Time { return now },
+	})
+	if err := sched.TriggerNow(context.Background()); err != nil {
+		t.Fatalf("TriggerNow failed: %v", err)
+	}
+	if !commitCalled || st.records["p1"].ETag != `"v2"` {
+		t.Fatalf("expected commit hook to persist v2, commitCalled=%v rec=%+v", commitCalled, st.records["p1"])
+	}
+}

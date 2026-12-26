@@ -11,6 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { useI18n } from '../i18n';
 import type { DetectionConfig, HistogramBucket } from '../types';
 import { cn } from '../lib/format';
 import { Badge, Panel, SegmentedSwitch } from './ui';
@@ -49,11 +50,6 @@ const DEFAULT_BUCKETS: HistogramBucket[] = [
   { label: '115-125s', min_s: 115, max_s: 125, count: 0, cliff_danger: false, band_kind: 'recycle' },
   { label: '125-185s', min_s: 125, max_s: 185, count: 0, cliff_danger: false, band_kind: 'recycle' },
   { label: '185s+', min_s: 185, max_s: null, count: 0, cliff_danger: false, band_kind: 'normal' },
-];
-
-const SCALE_OPTIONS: Array<{ value: ScaleMode; label: string }> = [
-  { value: 'linear', label: '线性' },
-  { value: 'log', label: '对数' },
 ];
 
 function bucketOverlapsWindow(
@@ -140,8 +136,17 @@ export function DurationHistogram({
   selectedBucket,
   onSelectBucket,
 }: DurationHistogramProps) {
+  const { t } = useI18n();
   const [scaleMode, setScaleMode] = useState<ScaleMode>('linear');
   const prefersReducedMotion = usePrefersReducedMotion();
+
+  const scaleOptions = useMemo<Array<{ value: ScaleMode; label: string }>>(
+    () => [
+      { value: 'linear', label: t('hist.scale.linear') },
+      { value: 'log', label: t('hist.scale.log') },
+    ],
+    [t],
+  );
 
   const displayBuckets = buckets.length > 0 ? buckets : DEFAULT_BUCKETS;
   const totalCount = displayBuckets.reduce((acc, b) => acc + b.count, 0);
@@ -213,7 +218,7 @@ export function DurationHistogram({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <BarChart3 className="h-4 w-4 text-accent shrink-0" />
-            <h2 className="text-base font-semibold text-text cjk-label">连接时长分布</h2>
+            <h2 className="text-base font-semibold text-text cjk-label">{t('hist.title')}</h2>
             <Badge tone="neutral" size="xs" mono>
               {windowLabel}
             </Badge>
@@ -223,24 +228,23 @@ export function DurationHistogram({
               <>
                 {anomalyLabelList && (
                   <>
-                    斜纹红带为异常断连窗（
+                    {t('hist.descAnomaly')}
                     <span className="font-mono text-err">{anomalyLabelList}</span>
                     {typeof tolS === 'number' && tolS > 0 ? ` ±${tolS}s` : ''}
-                    ）
+                    {t('flow.closeParen')}
                   </>
                 )}
-                {anomalyLabelList && recycleLabelList ? '；' : ''}
+                {anomalyLabelList && recycleLabelList ? ' · ' : ''}
                 {recycleLabelList && (
                   <>
-                    淡蓝灰带为连接池回收窗（
+                    {t('hist.descRecycle')}
                     <span className="font-mono text-info">{recycleLabelList}</span>
-                    ）
+                    {t('flow.closeParen')}
                   </>
                 )}
-                。
               </>
             ) : (
-              '斜纹红带标识异常断连窗口，淡蓝灰带标识常规连接池空闲回收窗口。'
+              t('hist.descFallback')
             )}
           </p>
         </div>
@@ -248,25 +252,25 @@ export function DurationHistogram({
         <div className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums shrink-0">
           <div className="flex items-center gap-1.5 text-text-2">
             <span className="inline-block h-2.5 w-2.5 rounded-sm bg-accent" />
-            <span>常规</span>
+            <span>{t('hist.legend.normal')}</span>
           </div>
           <div className="flex items-center gap-1.5 text-err">
             <span className="fail-cross text-err" aria-hidden="true" />
             <span>
-              异常中断 {anomalyTotal}
+              {t('hist.legend.anomaly', { count: anomalyTotal })}
               {totalCount > 0 && anomalyTotal > 0 ? ` (${anomalyRatio.toFixed(1)}%)` : ''}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-info">
             <span className="inline-block h-2.5 w-2.5 rounded-sm bg-info/45 border border-info-border" />
-            <span>空闲回收 {recycleTotal}</span>
+            <span>{t('hist.legend.recycle', { count: recycleTotal })}</span>
           </div>
           <SegmentedSwitch<ScaleMode>
             value={scaleMode}
             onChange={setScaleMode}
             size="sm"
-            ariaLabel="直方图纵轴比例"
-            options={SCALE_OPTIONS}
+            ariaLabel={t('hist.scaleAria')}
+            options={scaleOptions}
           />
           {onSelectDanger && anomalyTotal > 0 && (
             <button
@@ -275,7 +279,7 @@ export function DurationHistogram({
               className="inline-flex items-center gap-1.5 rounded-md border border-err-border bg-err-soft px-2 py-0.5 text-micro font-medium text-err hover:bg-drift-soft transition-colors cursor-pointer"
             >
               <span className="fail-cross text-err" aria-hidden="true" />
-              仅看异常中断
+              {t('hist.onlyAnomaly')}
             </button>
           )}
         </div>
@@ -283,7 +287,7 @@ export function DurationHistogram({
 
       {error ? (
         <div className="flex flex-1 min-h-[220px] items-center justify-center rounded-lg bg-sunken px-4 text-sm text-err">
-          无法加载分布数据：{error}
+          {t('hist.loadError', { error })}
         </div>
       ) : loading && buckets.length === 0 ? (
         <div className="flex flex-1 min-h-[220px] items-end gap-2 sm:gap-3 rounded-lg bg-sunken px-4 py-6">
@@ -465,47 +469,47 @@ export function DurationHistogram({
                           <span className="font-semibold">{bucket.label}</span>
                           {kind === 'anomaly' ? (
                             <Badge tone="err" size="xs">
-                              异常窗口
+                              {t('hist.band.anomaly')}
                             </Badge>
                           ) : kind === 'recycle' ? (
                             <Badge tone="info" size="xs">
-                              回收窗口
+                              {t('hist.band.recycle')}
                             </Badge>
                           ) : (
                             <Badge tone="neutral" size="xs">
-                              常规
+                              {t('hist.band.normal')}
                             </Badge>
                           )}
                         </div>
                         <div className="text-text-3 font-mono">
-                          区间：{formatRangeMeta(bucket)}
+                          {t('hist.tooltip.range', { range: formatRangeMeta(bucket) })}
                         </div>
                         <div className="text-text-2 font-mono">
-                          {bucket.count} 次 · 占比 {share.toFixed(1)}%
+                          {t('hist.tooltip.count', { count: bucket.count, share: share.toFixed(1) })}
                         </div>
                         {(aCnt > 0 || rCnt > 0) && (
                           <div className="border-t border-line-subtle pt-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-2 font-mono">
                               <span className={aCnt > 0 ? 'text-err' : 'text-text-faint'}>
-                                异常 {aCnt}
+                                {t('hist.tooltip.anomaly', { count: aCnt })}
                               </span>
                               <span className={rCnt > 0 ? 'text-info' : 'text-text-faint'}>
-                                回收 {rCnt}
+                                {t('hist.tooltip.recycle', { count: rCnt })}
                               </span>
                               <span className={normalCnt > 0 ? 'text-text-2' : 'text-text-faint'}>
-                                常规 {normalCnt}
+                                {t('hist.tooltip.normal', { count: normalCnt })}
                               </span>
                             </div>
                             {hasMixedReasons && (
-                              <div className="text-text-faint">含边界重叠 / 多种关闭原因</div>
+                              <div className="text-text-faint">{t('hist.tooltip.mixed')}</div>
                             )}
                           </div>
                         )}
                         {onSelectBucket && (
                           <div className="text-text-faint pt-0.5">
                             {selectedBucket?.label === bucket.label
-                              ? '再次点击取消筛选'
-                              : '点击柱条筛选时间线'}
+                              ? t('hist.tooltip.clickClear')
+                              : t('hist.tooltip.clickFilter')}
                           </div>
                         )}
                       </div>
@@ -558,30 +562,32 @@ export function DurationHistogram({
             )}
           >
             <div className="flex flex-wrap items-center gap-2">
-              <span className="tabular-nums font-mono">总采样会话：{totalCount}</span>
+              <span className="tabular-nums font-mono">
+                {t('hist.footer.total', { count: totalCount })}
+              </span>
               {selectedBucket && onSelectBucket && (
                 <button
                   type="button"
                   onClick={() => onSelectBucket(null)}
                   className="inline-flex items-center gap-1 rounded-sm border border-accent-border bg-accent-soft px-1.5 py-0.5 font-mono text-micro text-accent hover:bg-selected cursor-pointer"
                 >
-                  <span>已筛选区间 {selectedBucket.label}</span>
+                  <span>{t('hist.footer.filtered', { label: selectedBucket.label })}</span>
                   <X className="h-3 w-3" />
                 </button>
               )}
             </div>
             <span>
               {totalCount === 0
-                ? '等待已关闭连接写入本地历史数据后生成分布'
+                ? t('hist.footer.empty')
                 : onSelectBucket
                   ? selectedBucket
-                    ? '下方时间线已限定至所选时长区间'
+                    ? t('hist.footer.scoped')
                     : scaleMode === 'log'
-                      ? '对数缩放展示 · 悬停查看真实次数'
-                      : '点击柱条可筛选下方时间线'
+                      ? t('hist.footer.logHint')
+                      : t('hist.footer.clickHint')
                   : anomalyTotal > 0
-                    ? '请结合下方时间线区分「异常中断」与无报错的「空闲回收」'
-                    : '当前窗口内未见明显异常断连尖峰'}
+                    ? t('hist.footer.anomalyHint')
+                    : t('hist.footer.calmHint')}
             </span>
           </div>
         </div>

@@ -105,7 +105,7 @@ export function AddProfileDialog({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
         <Dialog.Content
           aria-describedby={undefined}
           className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong p-5 shadow-overlay focus:outline-none space-y-4"

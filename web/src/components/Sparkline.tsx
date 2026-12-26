@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { useI18n } from '../i18n';
 import type { ProxyHistoryPoint } from '../types';
 import { formatTimeShort } from '../lib/format';
 
@@ -10,6 +11,7 @@ interface SparklineProps {
 }
 
 export function Sparkline({ points, width = 124, height = 30, alive = true }: SparklineProps) {
+  const { t } = useI18n();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const gradId = useId();
 
@@ -19,8 +21,8 @@ export function Sparkline({ points, width = 124, height = 30, alive = true }: Sp
       <div
         className="flex items-center justify-end text-micro text-text-faint/60 font-mono"
         style={{ width, height }}
-        title="暂无延迟历史采样"
-        aria-label="暂无延迟历史采样"
+        title={t('sparkline.noHistory')}
+        aria-label={t('sparkline.noHistory')}
       >
         —
       </div>
@@ -71,7 +73,7 @@ export function Sparkline({ points, width = 124, height = 30, alive = true }: Sp
         viewBox={`0 0 ${width} ${height}`}
         className="overflow-visible"
         role="img"
-        aria-label="延迟历史曲线"
+        aria-label={t('sparkline.aria')}
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -140,7 +142,7 @@ export function Sparkline({ points, width = 124, height = 30, alive = true }: Sp
       {activePoint && (
         <div className="pointer-events-none absolute -top-8 right-0 z-popover whitespace-nowrap rounded-md border border-line-strong bg-overlay px-2 py-0.5 text-micro font-mono text-text shadow-float tabular-nums">
           {formatTimeShort(activePoint.p.time)} ·{' '}
-          {activePoint.isDead ? '超时' : `${activePoint.p.delay} ms`}
+          {activePoint.isDead ? t('sparkline.timeout') : `${activePoint.p.delay} ms`}
         </div>
       )}
     </div>

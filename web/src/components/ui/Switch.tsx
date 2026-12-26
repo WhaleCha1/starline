@@ -39,7 +39,7 @@ export function Switch({
         disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
         checked
           ? 'border-accent-border bg-accent'
-          : 'border-line-strong bg-sunken hover:border-text-faint',
+          : 'border-line-control bg-sunken hover:border-text-faint',
         className,
       )}
     >

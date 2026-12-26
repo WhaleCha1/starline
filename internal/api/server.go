@@ -49,28 +49,27 @@ type ServerOptions struct {
 
 // Deps bundles optional Phase 1 dependencies for NewServerWithDeps.
 type Deps struct {
-	Store               *store.Store
-	Tracker             *collector.ConnTracker
-	Proxies             *collector.ProxyPoller
-	ProbeRunner         *probe.Runner
-	WebDistDir          string
-	WebFS               fs.FS
-	Mihomo              *mihomo.Client
-	MihomoURL           string
-	Kernel              kernel.Manager
-	Logs                *logging.Manager
-	PolicyMeta          *config.PolicyMeta
-	RepoRules           []string
-	RuleMatcher         *rules.Matcher
-	Checker             *cfgcheck.Checker
-	Profile             *config.Profile
-	ProfileLoaded       bool
-	SysProxy            *sysproxy.Manager
-	Assets              *assets.Manager
-	Fetcher             *profile.Fetcher
-	DataDir             string
-	ConfigDir           string
-	OnSwitchPort        func(ctx context.Context, port int) error
+	Store                *store.Store
+	Tracker              *collector.ConnTracker
+	Proxies              *collector.ProxyPoller
+	ProbeRunner          *probe.Runner
+	WebDistDir           string
+	WebFS                fs.FS
+	Mihomo               *mihomo.Client
+	MihomoURL            string
+	Kernel               kernel.Manager
+	Logs                 *logging.Manager
+	PolicyMeta           *config.PolicyMeta
+	RepoRules            []string
+	RuleMatcher          *rules.Matcher
+	Checker              *cfgcheck.Checker
+	Profile              *config.Profile
+	ProfileLoaded        bool
+	SysProxy             *sysproxy.Manager
+	Assets               *assets.Manager
+	Fetcher              *profile.Fetcher
+	DataDir              string
+	ConfigDir            string
 	ServiceAvailable     *bool
 	ServiceAvailableFn   func() bool
 	SetServiceAvailable  func(bool)
@@ -140,7 +139,6 @@ type Server struct {
 	fetcher                *profile.Fetcher
 	dataDir                string
 	configDir              string
-	onSwitchPort           func(ctx context.Context, port int) error
 	serviceAvailMu         sync.RWMutex
 	serviceAvailSet        bool
 	serviceAvailable       bool
@@ -214,37 +212,36 @@ func NewServerWithDeps(deps Deps) *Server {
 		applyCoord = apply.NewCoordinator(deps.EventBus)
 	}
 	s := &Server{
-		startedAt:           time.Now().UTC(),
-		csrfToken:           generateCSRFToken(),
-		authToken:           authToken,
-		allowDevCORS:        deps.Options.AllowDevCORS,
-		store:               deps.Store,
-		tracker:             deps.Tracker,
-		proxies:             deps.Proxies,
-		probeRun:            deps.ProbeRunner,
-		mihomo:              deps.Mihomo,
-		mihomoURL:           deps.MihomoURL,
-		kernel:              deps.Kernel,
-		logs:                deps.Logs,
-		policyMeta:          deps.PolicyMeta,
-		repoRules:           deps.RepoRules,
-		ruleMatcher:         deps.RuleMatcher,
-		checker:             deps.Checker,
-		profile:             prof,
-		profileLoaded:       deps.ProfileLoaded,
-		sysProxy:            deps.SysProxy,
-		assets:              deps.Assets,
-		fetcher:             deps.Fetcher,
-		dataDir:             deps.DataDir,
-		configDir:           deps.ConfigDir,
-		onSwitchPort:        deps.OnSwitchPort,
-		kernelUpgrader:      deps.KernelUpgrader,
-		uwpExempter:         deps.UWPExempter,
-		serviceInstaller:    deps.ServiceInstaller,
-		serviceConnectFn:    deps.ServiceConnectFn,
-		serviceDisconnectFn: deps.ServiceDisconnectFn,
-		servicePollTimeout:  deps.ServicePollTimeout,
-		servicePollInterval: deps.ServicePollInterval,
+		startedAt:              time.Now().UTC(),
+		csrfToken:              generateCSRFToken(),
+		authToken:              authToken,
+		allowDevCORS:           deps.Options.AllowDevCORS,
+		store:                  deps.Store,
+		tracker:                deps.Tracker,
+		proxies:                deps.Proxies,
+		probeRun:               deps.ProbeRunner,
+		mihomo:                 deps.Mihomo,
+		mihomoURL:              deps.MihomoURL,
+		kernel:                 deps.Kernel,
+		logs:                   deps.Logs,
+		policyMeta:             deps.PolicyMeta,
+		repoRules:              deps.RepoRules,
+		ruleMatcher:            deps.RuleMatcher,
+		checker:                deps.Checker,
+		profile:                prof,
+		profileLoaded:          deps.ProfileLoaded,
+		sysProxy:               deps.SysProxy,
+		assets:                 deps.Assets,
+		fetcher:                deps.Fetcher,
+		dataDir:                deps.DataDir,
+		configDir:              deps.ConfigDir,
+		kernelUpgrader:         deps.KernelUpgrader,
+		uwpExempter:            deps.UWPExempter,
+		serviceInstaller:       deps.ServiceInstaller,
+		serviceConnectFn:       deps.ServiceConnectFn,
+		serviceDisconnectFn:    deps.ServiceDisconnectFn,
+		servicePollTimeout:     deps.ServicePollTimeout,
+		servicePollInterval:    deps.ServicePollInterval,
 		autostart:              deps.Autostart,
 		profileScheduler:       deps.ProfileScheduler,
 		exePath:                deps.ExePath,
@@ -461,7 +458,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	winLabel, dur := parseWindow(r.URL.Query().Get("window"), "24h", 24*time.Hour)
+	winLabel, dur, err := parseWindowStrict(r.URL.Query().Get("window"), "24h", 24*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	now := time.Now().UTC()
 	since := now.Add(-dur)
 	ctx := r.Context()
@@ -611,8 +612,16 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
-	limit := parseLimit(q.Get("limit"), 200, 1000)
+	_, dur, err := parseWindowStrict(q.Get("window"), "24h", 24*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit, err := parseLimitStrict(q.Get("limit"), 200, 1000)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	cliffStr := strings.ToLower(strings.TrimSpace(q.Get("cliff_only")))
 	cliffOnly := cliffStr == "1" || cliffStr == "true" || cliffStr == "yes"
 	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
@@ -669,7 +678,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
+	_, dur, err := parseWindowStrict(q.Get("window"), "24h", 24*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 	det := s.effectiveDetection(r.Context()).Effective
 	bins, err := s.store.QueryHistogramWithDetection(r.Context(), time.Now().UTC().Add(-dur), q.Get("host"), scope, det)
@@ -695,8 +708,16 @@ func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	_, dur := parseWindow(q.Get("window"), "6h", 6*time.Hour)
-	limit := parseLimit(q.Get("limit"), 200, 500)
+	_, dur, err := parseWindowStrict(q.Get("window"), "6h", 6*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit, err := parseLimitStrict(q.Get("limit"), 200, 500)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	host := strings.TrimSpace(q.Get("host"))
 	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 	processFilter := strings.TrimSpace(q.Get("process"))
@@ -851,7 +872,11 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReliability(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	_, dur := parseWindow(q.Get("window"), "24h", 24*time.Hour)
+	_, dur, err := parseWindowStrict(q.Get("window"), "24h", 24*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 	det := s.effectiveDetection(r.Context()).Effective
 	aggs, err := s.store.QueryReliabilityWithDetection(r.Context(), time.Now().UTC().Add(-dur), time.Time{}, scope, det)
@@ -1331,6 +1356,27 @@ func (s *Server) handleListProbes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ProbesResponse{Probes: out})
 }
 
+func resolveStaticPath(baseDir, rel string) (string, bool) {
+	realBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return "", false
+	}
+	target := filepath.Join(baseDir, rel)
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", false
+	}
+	relReal, err := filepath.Rel(realBase, realTarget)
+	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
+		return "", false
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return realTarget, true
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, "unknown API endpoint")
@@ -1350,18 +1396,16 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), string(filepath.Separator))
-	target := filepath.Join(s.webDistDir, rel)
-	if info, err := os.Stat(target); err == nil && !info.IsDir() {
-		if strings.EqualFold(filepath.Base(target), "index.html") {
-			s.serveIndexHTML(w, r, target)
+	if realTarget, ok := resolveStaticPath(s.webDistDir, rel); ok {
+		if strings.EqualFold(filepath.Base(realTarget), "index.html") {
+			s.serveIndexHTML(w, r, realTarget)
 			return
 		}
-		http.ServeFile(w, r, target)
+		http.ServeFile(w, r, realTarget)
 		return
 	}
-	indexPath := filepath.Join(s.webDistDir, "index.html")
-	if _, err := os.Stat(indexPath); err == nil {
-		s.serveIndexHTML(w, r, indexPath)
+	if realIndex, ok := resolveStaticPath(s.webDistDir, "index.html"); ok {
+		s.serveIndexHTML(w, r, realIndex)
 		return
 	}
 	writeError(w, http.StatusNotFound, "frontend index.html not found")
@@ -1413,48 +1457,70 @@ func (s *Server) serveIndexBytes(w http.ResponseWriter, r *http.Request, data []
 	}
 }
 
+const maxParsedWindowDuration = 365 * 24 * time.Hour
+
 func parseWindow(raw, defaultLabel string, defaultDur time.Duration) (string, time.Duration) {
+	label, dur, err := parseWindowStrict(raw, defaultLabel, defaultDur)
+	if err != nil {
+		return defaultLabel, defaultDur
+	}
+	return label, dur
+}
+
+func parseWindowStrict(raw, defaultLabel string, defaultDur time.Duration) (string, time.Duration, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
-		return defaultLabel, defaultDur
+		return defaultLabel, defaultDur, nil
 	}
 	switch s {
 	case "15m":
-		return "15m", 15 * time.Minute
+		return "15m", 15 * time.Minute, nil
 	case "1h":
-		return "1h", time.Hour
+		return "1h", time.Hour, nil
 	case "6h":
-		return "6h", 6 * time.Hour
+		return "6h", 6 * time.Hour, nil
 	case "24h":
-		return "24h", 24 * time.Hour
+		return "24h", 24 * time.Hour, nil
 	case "7d":
-		return "7d", 7 * 24 * time.Hour
+		return "7d", 7 * 24 * time.Hour, nil
 	case "30d":
-		return "30d", 30 * 24 * time.Hour
+		return "30d", 30 * 24 * time.Hour, nil
 	}
 	if strings.HasSuffix(s, "d") {
-		if days, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil && days > 0 && days <= 365 {
-			return s, time.Duration(days) * 24 * time.Hour
+		days, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || days <= 0 || days > 365 {
+			return "", 0, fmt.Errorf("invalid window %q (max 365d)", raw)
 		}
+		return s, time.Duration(days) * 24 * time.Hour, nil
 	}
-	if d, err := time.ParseDuration(s); err == nil && d > 0 {
-		return s, d
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 || d > maxParsedWindowDuration {
+		return "", 0, fmt.Errorf("invalid window %q (must be positive duration <= 365d)", raw)
 	}
-	return defaultLabel, defaultDur
+	return s, d, nil
 }
 
 func parseLimit(raw string, def, max int) int {
-	if raw == "" {
+	n, err := parseLimitStrict(raw, def, max)
+	if err != nil {
 		return def
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n <= 0 {
-		return def
-	}
-	if n > max {
-		return max
 	}
 	return n
+}
+
+func parseLimitStrict(raw string, def, max int) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid limit %q (must be positive integer)", raw)
+	}
+	if n > max {
+		return max, nil
+	}
+	return n, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

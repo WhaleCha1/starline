@@ -5,11 +5,19 @@ package winapp
 import (
 	"log"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
 	wpfRestoreToMaximized = 0x0002
 	swShowMinimized       = 2
+	mdtEffectiveDPI       = 0
+)
+
+var (
+	modShcore            = windows.NewLazySystemDLL("shcore.dll")
+	procGetDpiForMonitor = modShcore.NewProc("GetDpiForMonitor")
 )
 
 // windowPlacement matches Win32 WINDOWPLACEMENT (44 bytes on 32-bit and 64-bit Windows).
@@ -22,17 +30,52 @@ type windowPlacement struct {
 	RcNormalPosition winRect
 }
 
-func monitorInfoForRect(rc winRect, flag uintptr) (monitorInfo, bool) {
+func monitorInfoForRect(rc winRect, flag uintptr) (uintptr, monitorInfo, bool) {
 	hMon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), flag)
 	if hMon == 0 {
-		return monitorInfo{}, false
+		return 0, monitorInfo{}, false
 	}
 	mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
 	r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
 	if r == 0 {
-		return monitorInfo{}, false
+		return 0, monitorInfo{}, false
 	}
-	return mi, true
+	return hMon, mi, true
+}
+
+func primaryMonitorInfo() (monitorInfo, bool) {
+	origin := winRect{Left: 0, Top: 0, Right: 1, Bottom: 1}
+	_, mi, ok := monitorInfoForRect(origin, monitorDefaultToPrimary)
+	return mi, ok
+}
+
+func monitorEffectiveDPI(hMon uintptr, fallbackHWND uintptr) uint32 {
+	if hMon != 0 && procGetDpiForMonitor.Find() == nil {
+		var dpiX, dpiY uint32
+		hr, _, _ := procGetDpiForMonitor.Call(
+			hMon,
+			mdtEffectiveDPI,
+			uintptr(unsafe.Pointer(&dpiX)),
+			uintptr(unsafe.Pointer(&dpiY)),
+		)
+		if int32(hr) >= 0 && dpiX > 0 {
+			return dpiX
+		}
+	}
+	return windowDPI(fallbackHWND)
+}
+
+// workspaceRectToScreen converts Win32 WINDOWPLACEMENT.rcNormalPosition workspace
+// coordinates (relative to the primary monitor's work area) to virtual-screen coordinates.
+func workspaceRectToScreen(rc, primaryMon, primaryWork WindowRect) WindowRect {
+	offX := primaryWork.Left - primaryMon.Left
+	offY := primaryWork.Top - primaryMon.Top
+	return WindowRect{
+		Left:   rc.Left + offX,
+		Top:    rc.Top + offY,
+		Right:  rc.Right + offX,
+		Bottom: rc.Bottom + offY,
+	}
 }
 
 func captureWindowState(hwnd uintptr) (WindowState, bool) {
@@ -61,22 +104,20 @@ func captureWindowState(hwnd uintptr) (WindowState, bool) {
 		}
 	}
 	if !rect.valid() {
-		rc := wp.RcNormalPosition
-		// Convert workspace coordinates from WINDOWPLACEMENT into screen coordinates.
-		if mi, ok := monitorInfoForRect(rc, monitorDefaultToNearest); ok {
-			offX := mi.RcWork.Left - mi.RcMonitor.Left
-			offY := mi.RcWork.Top - mi.RcMonitor.Top
-			rc.Left += offX
-			rc.Right += offX
-			rc.Top += offY
-			rc.Bottom += offY
+		rc := WindowRect{
+			Left:   wp.RcNormalPosition.Left,
+			Top:    wp.RcNormalPosition.Top,
+			Right:  wp.RcNormalPosition.Right,
+			Bottom: wp.RcNormalPosition.Bottom,
 		}
-		rect = WindowRect{
-			Left:   rc.Left,
-			Top:    rc.Top,
-			Right:  rc.Right,
-			Bottom: rc.Bottom,
+		if mi, ok := primaryMonitorInfo(); ok {
+			rc = workspaceRectToScreen(
+				rc,
+				WindowRect{Left: mi.RcMonitor.Left, Top: mi.RcMonitor.Top, Right: mi.RcMonitor.Right, Bottom: mi.RcMonitor.Bottom},
+				WindowRect{Left: mi.RcWork.Left, Top: mi.RcWork.Top, Right: mi.RcWork.Right, Bottom: mi.RcWork.Bottom},
+			)
 		}
+		rect = rc
 	}
 	if !rect.valid() {
 		return WindowState{}, false
@@ -116,14 +157,14 @@ func restoreWindowState(hwnd uintptr, statePath string) (restored bool, maximize
 		Bottom: st.NormalRect.Bottom,
 	}
 	target := st.NormalRect
-	if mi, hasMon := monitorInfoForRect(raw, monitorDefaultToNearest); hasMon {
+	if hMon, mi, hasMon := monitorInfoForRect(raw, monitorDefaultToNearest); hasMon {
 		work := WindowRect{
 			Left:   mi.RcWork.Left,
 			Top:    mi.RcWork.Top,
 			Right:  mi.RcWork.Right,
 			Bottom: mi.RcWork.Bottom,
 		}
-		dpi := windowDPI(hwnd)
+		dpi := monitorEffectiveDPI(hMon, hwnd)
 		target = clampWindowRect(
 			st.NormalRect,
 			work,
@@ -155,4 +196,36 @@ func restoreWindowState(hwnd uintptr, statePath string) (restored bool, maximize
 		swpNoZOrder|swpNoActivate,
 	)
 	return true, st.Maximized
+}
+
+func clampWindowToNearestMonitor(hwnd uintptr) {
+	if hwnd == 0 || isWindowZoomed(hwnd) || isWindowIconic(hwnd) {
+		return
+	}
+	var wr winRect
+	if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); r == 0 {
+		return
+	}
+	cur := WindowRect{Left: wr.Left, Top: wr.Top, Right: wr.Right, Bottom: wr.Bottom}
+	if !cur.valid() {
+		return
+	}
+	hMon, mi, ok := monitorInfoForRect(wr, monitorDefaultToNearest)
+	if !ok {
+		return
+	}
+	work := WindowRect{Left: mi.RcWork.Left, Top: mi.RcWork.Top, Right: mi.RcWork.Right, Bottom: mi.RcWork.Bottom}
+	dpi := monitorEffectiveDPI(hMon, hwnd)
+	clamped := clampWindowRect(cur, work, scaleDPI(windowMinWidth, dpi), scaleDPI(windowMinHeight, dpi))
+	if clamped == cur {
+		return
+	}
+	procSetWindowPos.Call(
+		hwnd, 0,
+		uintptr(clamped.Left),
+		uintptr(clamped.Top),
+		uintptr(clamped.Right-clamped.Left),
+		uintptr(clamped.Bottom-clamped.Top),
+		swpNoZOrder|swpNoActivate,
+	)
 }

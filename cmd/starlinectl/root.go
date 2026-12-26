@@ -13,13 +13,14 @@ import (
 )
 
 type cliOptions struct {
-	addr      string
-	tokenFile string
-	jsonOut   bool
-	window    string
-	dryRun    bool
-	yes       bool
-	timeout   time.Duration
+	addr        string
+	tokenFile   string
+	jsonOut     bool
+	compactJSON bool
+	window      string
+	dryRun      bool
+	yes         bool
+	timeout     time.Duration
 
 	out io.Writer
 	err io.Writer
@@ -56,6 +57,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	pf.StringVar(&opts.addr, "addr", envDefault("STARLINE_ADDR", "http://127.0.0.1:9099"), "starline daemon HTTP address")
 	pf.StringVar(&opts.tokenFile, "token-file", envDefault("STARLINE_TOKEN_FILE", ""), "path to starline auth token file (overridden by STARLINE_AUTH_TOKEN)")
 	pf.BoolVar(&opts.jsonOut, "json", false, "output structured JSON")
+	pf.BoolVar(&opts.compactJSON, "compact", false, "emit single-line compact JSON when --json is set")
 	pf.StringVar(&opts.window, "window", "24h", "observation window (e.g. 1h, 6h, 24h, 7d)")
 	pf.BoolVar(&opts.dryRun, "dry-run", false, "preview action without mutating state")
 	pf.BoolVar(&opts.yes, "yes", false, "confirm potentially disruptive actions")
@@ -90,6 +92,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		newRulesCmd(opts),
 		kernelCmd,
 		newSysproxyCmd(opts),
+		newCoexistenceCmd(opts),
 		newRollbackCmd(opts),
 		newExportDiagCmd(opts),
 		newAssetsCmd(opts),
@@ -103,15 +106,16 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 
 func (o *cliOptions) cmdEnv() *clicmds.Env {
 	return &clicmds.Env{
-		Client:  o.client,
-		Window:  &o.window,
-		DryRun:  &o.dryRun,
-		Yes:     &o.yes,
-		JSONOut: &o.jsonOut,
-		Timeout: &o.timeout,
-		Out:     o.out,
-		Err:     o.err,
-		Compact: true,
+		Client:      o.client,
+		Window:      &o.window,
+		DryRun:      &o.dryRun,
+		Yes:         &o.yes,
+		JSONOut:     &o.jsonOut,
+		CompactJSON: &o.compactJSON,
+		Timeout:     &o.timeout,
+		Out:         o.out,
+		Err:         o.err,
+		Compact:     true,
 	}
 }
 
@@ -125,6 +129,9 @@ func (o *cliOptions) client() (*apiclient.Client, error) {
 
 func (o *cliOptions) writeJSONOr(raw []byte, human func() error) error {
 	if o.jsonOut {
+		if o.compactJSON {
+			return apiclient.PrintRawJSONCompact(o.out, raw)
+		}
 		return apiclient.PrintRawJSON(o.out, raw)
 	}
 	return human()
@@ -132,6 +139,9 @@ func (o *cliOptions) writeJSONOr(raw []byte, human func() error) error {
 
 func (o *cliOptions) writeObj(v any, human func() error) error {
 	if o.jsonOut {
+		if o.compactJSON {
+			return apiclient.PrintJSONCompact(o.out, v)
+		}
 		return apiclient.PrintJSON(o.out, v)
 	}
 	return human()

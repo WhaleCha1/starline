@@ -16,6 +16,19 @@ import (
 	"starline/internal/svcproto"
 )
 
+func startInMemoryServer(t *testing.T, tr Transport, srv *Server) <-chan error {
+	t.Helper()
+	ln, err := tr.Listen(srv.opts.PipeName)
+	if err != nil {
+		t.Fatalf("Listen(%s): %v", srv.opts.PipeName, err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ServeListener(context.Background(), ln)
+	}()
+	return errCh
+}
+
 func TestInMemoryPipeRoundTripAndGuards(t *testing.T) {
 	allowedDir := t.TempDir()
 	exePath := filepath.Join(allowedDir, "starline.exe")
@@ -64,12 +77,7 @@ func TestInMemoryPipeRoundTripAndGuards(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.Serve(ctx)
-	}()
-
-	time.Sleep(30 * time.Millisecond)
+	errCh := startInMemoryServer(t, tr, srv)
 
 	cli := NewClient(ClientOptions{
 		PipeName:      "test-pipe",
@@ -194,12 +202,15 @@ func TestWindowsNamedPipeLoopback(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	tr := newDefaultTransport(sid)
+	ln, err := tr.Listen(pipeName)
+	if err != nil {
+		t.Fatalf("Listen(%s): %v", pipeName, err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- srv.Serve(ctx)
+		done <- srv.ServeListener(ctx, ln)
 	}()
-
-	time.Sleep(50 * time.Millisecond)
 
 	cli := NewClient(ClientOptions{
 		PipeName: pipeName,
@@ -221,7 +232,6 @@ func TestWindowsNamedPipeLoopback(t *testing.T) {
 	}
 
 	// Verify FILE_FLAG_FIRST_PIPE_INSTANCE blocks squatting on the same pipe name.
-	tr := newDefaultTransport(sid)
 	if ln2, err2 := tr.Listen(pipeName); err2 == nil {
 		_ = ln2.Close()
 		t.Fatal("expected second Listen on same pipe name to fail due to FILE_FLAG_FIRST_PIPE_INSTANCE")
@@ -250,11 +260,7 @@ func TestServerCloseTerminatesActiveConnAndCancelsReqCtx(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(context.Background())
-	}()
-	time.Sleep(20 * time.Millisecond)
+	serveDone := startInMemoryServer(t, tr, srv)
 
 	cliConn, err := tr.Dial(context.Background(), "close-cancel-pipe")
 	if err != nil {
@@ -309,11 +315,7 @@ func TestServerCancelsReqCtxOnClientDisconnect(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(context.Background())
-	}()
-	time.Sleep(20 * time.Millisecond)
+	serveDone := startInMemoryServer(t, tr, srv)
 
 	cliConn, err := tr.Dial(context.Background(), "drop-cancel-pipe")
 	if err != nil {
@@ -361,11 +363,7 @@ func TestServerRequestTimeoutCancelsHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(context.Background())
-	}()
-	time.Sleep(20 * time.Millisecond)
+	serveDone := startInMemoryServer(t, tr, srv)
 
 	cli := NewClient(ClientOptions{PipeName: "timeout-pipe", Transport: tr, Timeout: 2 * time.Second})
 	if _, err := cli.Status(context.Background()); err == nil {
@@ -406,11 +404,7 @@ func TestServerUnauthEchoFrameCappedAt4KiB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(context.Background())
-	}()
-	time.Sleep(20 * time.Millisecond)
+	serveDone := startInMemoryServer(t, tr, srv)
 
 	cliConn, err := tr.Dial(context.Background(), "unauth-cap-pipe")
 	if err != nil {

@@ -119,17 +119,6 @@ func (c *wvController) asEdge() *edge.ICoreWebView2Controller {
 	return (*edge.ICoreWebView2Controller)(unsafe.Pointer(c))
 }
 
-func (c *wvController) putBounds(r winRect) error {
-	hr, _, _ := c.vtbl.putBounds.Call(
-		uintptr(unsafe.Pointer(c)),
-		uintptr(unsafe.Pointer(&r)),
-	)
-	if int32(hr) < 0 {
-		return syscall.Errno(hr)
-	}
-	return nil
-}
-
 func (c *wvController) putIsVisible(visible bool) error {
 	var v uintptr
 	if visible {

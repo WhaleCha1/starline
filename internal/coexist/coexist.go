@@ -41,6 +41,7 @@ type Status struct {
 	SuggestedParallelPort  int      `json:"suggested_parallel_port"`
 	ExternalSysProxy       bool     `json:"external_sysproxy"`
 	ExternalSysProxyServer string   `json:"external_sysproxy_server,omitempty"`
+	ExternalAutoConfigURL  string   `json:"external_auto_config_url,omitempty"`
 	ExternalKernels        []string `json:"external_kernels,omitempty"`
 	HasWintunAdapter       bool     `json:"has_wintun_adapter"`
 	ConflictDetected       bool     `json:"conflict_detected"`
@@ -57,10 +58,11 @@ type DetectOptions struct {
 	OwnAdapterNames     []string
 	MaxPortProbe        int
 
-	PortChecker    func(port int) bool
-	ProcessLister  func() ([]ProcessInfo, error)
-	AdapterLister  func() ([]string, error)
-	SysProxyReader func() (enabled bool, server string, err error)
+	PortChecker         func(port int) bool
+	ProcessLister       func() ([]ProcessInfo, error)
+	AdapterLister       func() ([]string, error)
+	SysProxyReader      func() (enabled bool, server string, err error)
+	AutoConfigURLReader func() (string, error)
 }
 
 type detectCacheKey struct {
@@ -171,7 +173,7 @@ var tunAdapterKeywords = []string{"wintun", "clash", "mihomo"}
 // It never writes registry keys, binds ports persistently, starts TUN, or signals processes.
 // Default OS-backed calls are cached for 2.5s to avoid repeated process/interface/registry polling.
 func Detect(opts DetectOptions) Status {
-	useCache := opts.PortChecker == nil && opts.ProcessLister == nil && opts.AdapterLister == nil && opts.SysProxyReader == nil
+	useCache := opts.PortChecker == nil && opts.ProcessLister == nil && opts.AdapterLister == nil && opts.SysProxyReader == nil && opts.AutoConfigURLReader == nil
 	if useCache {
 		return detectWithCache(opts, &defaultDetectCache, defaultDetectCacheTTL, time.Now)
 	}
@@ -237,10 +239,6 @@ func detectUncached(opts DetectOptions) Status {
 	if adapterLister == nil {
 		adapterLister = defaultListAdapters
 	}
-	sysProxyReader := opts.SysProxyReader
-	if sysProxyReader == nil {
-		sysProxyReader = defaultReadSysProxy
-	}
 
 	st := Status{
 		DefaultPort: defaultPort,
@@ -259,13 +257,37 @@ func detectUncached(opts DetectOptions) Status {
 		}
 	}
 
-	// Read-only system proxy inspection.
-	if enabled, server, err := sysProxyReader(); err == nil && enabled {
-		trimmed := strings.TrimSpace(server)
+	// Read-only system proxy inspection (explicit server and PAC AutoConfigURL).
+	var (
+		proxyEnabled bool
+		proxyServer  string
+		proxyPAC     string
+		proxyErr     error
+	)
+	if opts.SysProxyReader == nil && opts.AutoConfigURLReader == nil {
+		proxyEnabled, proxyServer, proxyPAC, proxyErr = defaultReadSysProxyFull()
+	} else {
+		if opts.SysProxyReader != nil {
+			proxyEnabled, proxyServer, proxyErr = opts.SysProxyReader()
+		} else {
+			proxyEnabled, proxyServer, proxyErr = defaultReadSysProxy()
+		}
+		if opts.AutoConfigURLReader != nil {
+			if pac, pacErr := opts.AutoConfigURLReader(); pacErr == nil {
+				proxyPAC = pac
+			}
+		}
+	}
+	if proxyErr == nil && proxyEnabled {
+		trimmed := strings.TrimSpace(proxyServer)
 		if trimmed != "" && !sameLoopbackServer(trimmed, opts.ExpectedProxyServer) {
 			st.ExternalSysProxy = true
 			st.ExternalSysProxyServer = trimmed
 		}
+	}
+	if trimmedPAC := strings.TrimSpace(proxyPAC); trimmedPAC != "" {
+		st.ExternalSysProxy = true
+		st.ExternalAutoConfigURL = trimmedPAC
 	}
 
 	// Read-only process inspection excluding own and managed child PIDs.
@@ -333,8 +355,11 @@ func buildConflictSummary(st Status) string {
 	if st.PortInUse {
 		reasons = append(reasons, fmt.Sprintf("默认端口 %d 已被占用", st.DefaultPort))
 	}
-	if st.ExternalSysProxy {
+	if st.ExternalSysProxyServer != "" {
 		reasons = append(reasons, fmt.Sprintf("系统代理指向外部地址 %s", st.ExternalSysProxyServer))
+	}
+	if st.ExternalAutoConfigURL != "" {
+		reasons = append(reasons, fmt.Sprintf("系统代理使用外部 PAC 脚本 %s", st.ExternalAutoConfigURL))
 	}
 	if st.SuggestedParallelPort > 0 {
 		return fmt.Sprintf("%s。建议以并行试用端口 %d 启动且暂不开启 TUN。", strings.Join(reasons, "；"), st.SuggestedParallelPort)
@@ -434,15 +459,20 @@ func defaultListAdapters() ([]string, error) {
 }
 
 func defaultReadSysProxy() (bool, string, error) {
+	enabled, server, _, err := defaultReadSysProxyFull()
+	return enabled, server, err
+}
+
+func defaultReadSysProxyFull() (bool, string, string, error) {
 	b := sysproxy.DefaultBackend()
 	if b == nil || !b.Supported() {
-		return false, "", nil
+		return false, "", "", nil
 	}
 	cur, err := b.Read()
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
-	return cur.Enabled, cur.Server, nil
+	return cur.Enabled, cur.Server, cur.AutoConfigURL, nil
 }
 
 func sameLoopbackServer(a, b string) bool {

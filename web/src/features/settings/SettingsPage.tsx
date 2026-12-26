@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import { api } from '../../api';
@@ -160,6 +160,8 @@ export function SettingsPage({
     }
   }, [location.hash]);
 
+  const tabRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
+
   return (
     <div className="space-y-4 w-full min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle pb-2.5">
@@ -173,6 +175,9 @@ export function SettingsPage({
             return (
               <button
                 key={sec.id}
+                ref={(el) => {
+                  tabRefs.current[sec.id] = el;
+                }}
                 id={`settings-tab-${sec.id}`}
                 type="button"
                 role="tab"
@@ -181,18 +186,16 @@ export function SettingsPage({
                 tabIndex={active ? 0 : -1}
                 onClick={() => selectTab(sec.id)}
                 onKeyDown={(e) => {
-                  if (e.key === 'ArrowRight') {
+                  let nextIdx = -1;
+                  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % sections.length;
+                  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + sections.length) % sections.length;
+                  else if (e.key === 'Home') nextIdx = 0;
+                  else if (e.key === 'End') nextIdx = sections.length - 1;
+                  if (nextIdx >= 0) {
                     e.preventDefault();
-                    selectTab(sections[(idx + 1) % sections.length].id);
-                  } else if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    selectTab(sections[(idx - 1 + sections.length) % sections.length].id);
-                  } else if (e.key === 'Home') {
-                    e.preventDefault();
-                    selectTab(sections[0].id);
-                  } else if (e.key === 'End') {
-                    e.preventDefault();
-                    selectTab(sections[sections.length - 1].id);
+                    const nextId = sections[nextIdx].id;
+                    selectTab(nextId);
+                    tabRefs.current[nextId]?.focus();
                   }
                 }}
                 className={cn(

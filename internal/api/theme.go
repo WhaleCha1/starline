@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -28,6 +28,9 @@ const (
 	maxThemeAssetJSONBody = 6 << 20   // base64 overhead envelope for 4 MiB asset
 	maxThemeAssetFormBody = maxThemeAssetBytes + (256 << 10)
 	maxAssetStemLen       = 96
+	maxSVGDepth           = 64
+	maxSVGElements        = 20000
+	maxSVGStyleBytes      = 64 << 10
 	svgSandboxCSP         = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 )
 
@@ -44,8 +47,8 @@ var (
 	reCSSHexEscape      = regexp.MustCompile(`\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?`)
 	reCSSImportStmt     = regexp.MustCompile(`(?is)@import\b[^;]*`)
 	reCSSURLFunc        = regexp.MustCompile(`(?is)url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\)`)
-	reCSSImageSet       = regexp.MustCompile(`(?is)(?:-webkit-)?image-set\s*\(([^)]*)\)`)
 	reCSSExternalTarget = regexp.MustCompile(`(?i)(?:https?:|//|javascript:|vbscript:|data:|file:|ftp:)`)
+	reCSSImageSetStart  = regexp.MustCompile(`(?i)(?:-webkit-)?image-set\s*\(`)
 	reCSSDangerPatterns = []struct {
 		re     *regexp.Regexp
 		reason string
@@ -60,22 +63,20 @@ var (
 		{regexp.MustCompile(`(?i)data\s*:\s*(?:text/html|image/svg\+xml)`), "unsafe data: URI is not allowed in custom CSS"},
 	}
 
-	reSVGDangerPatterns = []struct {
-		re     *regexp.Regexp
-		reason string
-	}{
-		{regexp.MustCompile(`(?i)<\s*script\b`), "SVG must not contain <script>"},
-		{regexp.MustCompile(`(?i)<\s*foreignobject\b`), "SVG must not contain <foreignObject>"},
-		{regexp.MustCompile(`(?i)<\s*iframe\b`), "SVG must not contain <iframe>"},
-		{regexp.MustCompile(`(?i)<\s*object\b`), "SVG must not contain <object>"},
-		{regexp.MustCompile(`(?i)<\s*embed\b`), "SVG must not contain <embed>"},
-		{regexp.MustCompile(`(?i)<!\s*(?:doctype|entity)\b`), "SVG must not contain DOCTYPE or ENTITY declarations"},
-		{regexp.MustCompile(`(?i)javascript\s*:`), "SVG must not contain javascript: URLs"},
-		{regexp.MustCompile(`(?i)vbscript\s*:`), "SVG must not contain vbscript: URLs"},
-		{regexp.MustCompile(`(?i)data\s*:\s*text/html`), "SVG must not contain HTML data: URIs"},
-		{regexp.MustCompile(`(?i)\bon[a-z]+\s*=`), "SVG must not contain inline event handler attributes"},
+	reSVGRawForbidden = regexp.MustCompile(`(?i)<!\s*(?:doctype|entity|\[cdata\[)`)
+	reSVGForbiddenURL = regexp.MustCompile(`(?i)(?:javascript|vbscript|data\s*:\s*text/html|data\s*:\s*image/svg\+xml)`)
+
+	allowedSVGElements = map[string]struct{}{
+		"svg": {}, "g": {}, "path": {}, "circle": {}, "ellipse": {}, "rect": {},
+		"line": {}, "polyline": {}, "polygon": {}, "defs": {},
+		"lineargradient": {}, "radialgradient": {}, "stop": {},
+		"clippath": {}, "mask": {}, "pattern": {}, "filter": {},
+		"fegaussianblur": {}, "feoffset": {}, "feblend": {}, "fecolormatrix": {},
+		"fecomponenttransfer": {}, "fefuncr": {}, "fefuncg": {}, "fefuncb": {}, "fefunca": {},
+		"fecomposite": {}, "feflood": {}, "femerge": {}, "femergenode": {}, "fedropshadow": {},
+		"title": {}, "desc": {}, "metadata": {}, "text": {}, "tspan": {},
+		"marker": {}, "symbol": {}, "view": {}, "style": {},
 	}
-	reSVGTag = regexp.MustCompile(`(?i)<\s*svg(?:\s|>|/)`)
 )
 
 // ThemeAssetDTO describes a stored local theme asset.
@@ -196,6 +197,153 @@ func isAllowedCSSURL(raw string) bool {
 	return false
 }
 
+func extractImageSetBodies(css string) ([]string, error) {
+	var bodies []string
+	searchFrom := 0
+	for searchFrom < len(css) {
+		loc := reCSSImageSetStart.FindStringIndex(css[searchFrom:])
+		if loc == nil {
+			break
+		}
+		openIdx := searchFrom + loc[1] - 1
+		depth := 0
+		var quote byte
+		escaped := false
+		closeIdx := -1
+		for i := openIdx; i < len(css); i++ {
+			ch := css[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote != 0 {
+				if ch == '\\' {
+					escaped = true
+				} else if ch == quote {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				quote = ch
+				continue
+			}
+			if ch == '(' {
+				depth++
+			} else if ch == ')' {
+				depth--
+				if depth == 0 {
+					closeIdx = i
+					break
+				}
+			}
+		}
+		if closeIdx < 0 {
+			return nil, errors.New("unclosed image-set() in custom CSS")
+		}
+		bodies = append(bodies, css[openIdx+1:closeIdx])
+		searchFrom = closeIdx + 1
+	}
+	return bodies, nil
+}
+
+func splitTopLevelCSV(s string) []string {
+	var out []string
+	start := 0
+	depth := 0
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			continue
+		}
+		if ch == '(' {
+			depth++
+		} else if ch == ')' && depth > 0 {
+			depth--
+		} else if ch == ',' && depth == 0 {
+			out = append(out, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func validateImageSetBody(body string) error {
+	for _, item := range splitTopLevelCSV(body) {
+		if item == "" {
+			continue
+		}
+		lower := strings.ToLower(item)
+		if strings.HasPrefix(lower, "url(") || strings.HasPrefix(lower, "url ") || strings.HasPrefix(lower, "url\t") {
+			if m := reCSSURLFunc.FindStringSubmatch(item); m != nil {
+				target := m[1]
+				if target == "" {
+					target = m[2]
+				}
+				if target == "" {
+					target = m[3]
+				}
+				if !isAllowedCSSURL(target) {
+					return errors.New("external or non-asset image-set() URL is not allowed in custom CSS")
+				}
+				continue
+			}
+			return errors.New("malformed url() in image-set() is not allowed in custom CSS")
+		}
+		if item[0] == '"' || item[0] == '\'' {
+			q := item[0]
+			end := -1
+			escaped := false
+			for i := 1; i < len(item); i++ {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if item[i] == '\\' {
+					escaped = true
+					continue
+				}
+				if item[i] == q {
+					end = i
+					break
+				}
+			}
+			if end < 0 {
+				return errors.New("unclosed string in image-set() is not allowed in custom CSS")
+			}
+			cand := item[1:end]
+			if !isAllowedCSSURL(cand) {
+				return errors.New("external or non-asset image-set() URL is not allowed in custom CSS")
+			}
+			continue
+		}
+		tok := item
+		if idx := strings.IndexAny(item, " \t\r\n"); idx >= 0 {
+			tok = item[:idx]
+		}
+		if !isAllowedCSSURL(tok) {
+			return errors.New("external or non-asset image-set() URL is not allowed in custom CSS")
+		}
+	}
+	return nil
+}
+
 func validateCustomCSS(css string) error {
 	if len(css) > maxCustomCSSBytes {
 		return errors.New("custom CSS exceeds 256 KiB limit")
@@ -245,9 +393,13 @@ func validateCustomCSS(css string) error {
 				return errors.New("external or non-asset url() is not allowed in custom CSS; only /api/theme/assets/... and #fragments are permitted")
 			}
 		}
-		for _, m := range reCSSImageSet.FindAllStringSubmatch(v, -1) {
-			if reCSSExternalTarget.MatchString(m[1]) {
-				return errors.New("external image-set() URL is not allowed in custom CSS")
+		bodies, err := extractImageSetBodies(v)
+		if err != nil {
+			return err
+		}
+		for _, body := range bodies {
+			if err := validateImageSetBody(body); err != nil {
+				return err
 			}
 		}
 	}
@@ -361,6 +513,48 @@ func sanitizeAssetFilename(raw string) (safeName, ext, contentType string, err e
 	return safeName, ext, ct, nil
 }
 
+func validateSVGStyleText(css string) error {
+	if len(css) > maxSVGStyleBytes {
+		return errors.New("SVG style block exceeds size limit")
+	}
+	noCommentsEmpty := stripCSSComments(css, "")
+	noCommentsSpace := stripCSSComments(css, " ")
+	views := []string{
+		css,
+		noCommentsEmpty,
+		noCommentsSpace,
+		unescapeCSSForScan(noCommentsEmpty),
+		unescapeCSSForScan(noCommentsSpace),
+	}
+	for _, v := range views {
+		for _, p := range reCSSDangerPatterns {
+			if p.re.MatchString(v) {
+				return errors.New("SVG style contains disallowed CSS")
+			}
+		}
+		if reCSSImportStmt.MatchString(v) {
+			return errors.New("SVG style must not contain @import")
+		}
+		if reCSSImageSetStart.MatchString(v) {
+			return errors.New("SVG style must not contain image-set()")
+		}
+		for _, m := range reCSSURLFunc.FindAllStringSubmatch(v, -1) {
+			target := m[1]
+			if target == "" {
+				target = m[2]
+			}
+			if target == "" {
+				target = m[3]
+			}
+			trimmed := strings.TrimSpace(target)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+				return errors.New("SVG style url() must reference only local #fragments")
+			}
+		}
+	}
+	return nil
+}
+
 func validateSVGContent(data []byte) error {
 	if !utf8.Valid(data) {
 		return errors.New("SVG must be valid UTF-8")
@@ -369,16 +563,124 @@ func validateSVGContent(data []byte) error {
 	if strings.ContainsRune(raw, 0) {
 		return errors.New("SVG must not contain null bytes")
 	}
-	if !reSVGTag.MatchString(raw) {
-		return errors.New("invalid SVG content: missing <svg> root element")
+	if reSVGRawForbidden.MatchString(raw) {
+		return errors.New("SVG must not contain DOCTYPE, ENTITY, or CDATA declarations")
 	}
-	unescaped := html.UnescapeString(raw)
-	for _, view := range []string{raw, unescaped} {
-		for _, p := range reSVGDangerPatterns {
-			if p.re.MatchString(view) {
-				return errors.New(p.reason)
+
+	dec := xml.NewDecoder(strings.NewReader(raw))
+	dec.Strict = true
+
+	rootSeen := false
+	depth := 0
+	elemCount := 0
+	inStyleDepth := 0
+	var styleBuf strings.Builder
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return errors.New("invalid SVG XML syntax")
+		}
+		switch t := tok.(type) {
+		case xml.Directive:
+			return errors.New("SVG must not contain XML directives")
+		case xml.ProcInst:
+			if !strings.EqualFold(t.Target, "xml") {
+				return errors.New("SVG must not contain processing instructions")
+			}
+		case xml.StartElement:
+			elemCount++
+			if elemCount > maxSVGElements {
+				return errors.New("SVG exceeds maximum element count")
+			}
+			depth++
+			if depth > maxSVGDepth {
+				return errors.New("SVG exceeds maximum nesting depth")
+			}
+			local := strings.ToLower(strings.TrimSpace(t.Name.Local))
+			if !rootSeen {
+				if local != "svg" {
+					return errors.New("invalid SVG content: root element must be <svg>")
+				}
+				rootSeen = true
+			}
+			if _, ok := allowedSVGElements[local]; !ok {
+				return fmt.Errorf("SVG element <%s> is not allowed", t.Name.Local)
+			}
+			for _, attr := range t.Attr {
+				attrLocal := strings.ToLower(strings.TrimSpace(attr.Name.Local))
+				val := strings.TrimSpace(attr.Value)
+				if strings.HasPrefix(attrLocal, "on") {
+					return errors.New("SVG must not contain inline event handler attributes")
+				}
+				if attrLocal == "xmlns" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(attr.Name.Space)), "xmlns") {
+					continue
+				}
+				if attrLocal == "href" || attrLocal == "src" || attrLocal == "formaction" || attrLocal == "action" {
+					if val != "" && (!strings.HasPrefix(val, "#") || strings.ContainsAny(val, " \t\r\n")) {
+						return errors.New("SVG href attributes must reference only local #fragments")
+					}
+					continue
+				}
+				if attrLocal == "style" {
+					if err := validateSVGStyleText(attr.Value); err != nil {
+						return err
+					}
+					continue
+				}
+				if reSVGForbiddenURL.MatchString(val) {
+					return errors.New("SVG attribute contains disallowed URL scheme")
+				}
+				if strings.Contains(strings.ToLower(val), "url(") || strings.Contains(strings.ToLower(val), "url ") {
+					for _, m := range reCSSURLFunc.FindAllStringSubmatch(val, -1) {
+						target := m[1]
+						if target == "" {
+							target = m[2]
+						}
+						if target == "" {
+							target = m[3]
+						}
+						trimmed := strings.TrimSpace(target)
+						if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+							return errors.New("SVG attribute url() must reference only local #fragments")
+						}
+					}
+				}
+			}
+			if local == "style" {
+				inStyleDepth++
+				if inStyleDepth == 1 {
+					styleBuf.Reset()
+				}
+			}
+		case xml.EndElement:
+			local := strings.ToLower(strings.TrimSpace(t.Name.Local))
+			if local == "style" && inStyleDepth > 0 {
+				inStyleDepth--
+				if inStyleDepth == 0 {
+					if err := validateSVGStyleText(styleBuf.String()); err != nil {
+						return err
+					}
+					styleBuf.Reset()
+				}
+			}
+			if depth > 0 {
+				depth--
+			}
+		case xml.CharData:
+			if inStyleDepth > 0 {
+				if styleBuf.Len()+len(t) > maxSVGStyleBytes {
+					return errors.New("SVG style block exceeds size limit")
+				}
+				styleBuf.Write(t)
 			}
 		}
+	}
+	if !rootSeen {
+		return errors.New("invalid SVG content: missing <svg> root element")
 	}
 	return nil
 }

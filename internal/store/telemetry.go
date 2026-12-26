@@ -340,6 +340,8 @@ func (s *Store) queryProxyDelayStats(ctx context.Context, start, end time.Time) 
 	return s.queryProxyDelayStatsQ(ctx, s.reader(), start, end)
 }
 
+const maxDelayStatsSamplesPerNode = 2048
+
 func (s *Store) queryProxyDelayStatsQ(ctx context.Context, q sqlQuerier, start, end time.Time) (map[string]delayStats, error) {
 	dClauses := []string{"ts >= ?", "delay_ms > 0"}
 	dArgs := []any{FormatTime(start)}
@@ -347,37 +349,89 @@ func (s *Store) queryProxyDelayStatsQ(ctx context.Context, q sqlQuerier, start, 
 		dClauses = append(dClauses, "ts <= ?")
 		dArgs = append(dArgs, FormatTime(end))
 	}
-	dQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, strings.Join(dClauses, " AND "))
-	dRows, err := q.QueryContext(ctx, dQuery, dArgs...)
+	whereSQL := strings.Join(dClauses, " AND ")
+
+	// 1. Exact COUNT and AVG directly in SQL using covering index idx_proxy_health_ts_delay_node.
+	aggQuery := fmt.Sprintf(`SELECT node_name, COUNT(*), AVG(delay_ms) FROM proxy_health WHERE %s GROUP BY node_name`, whereSQL)
+	aggRows, err := q.QueryContext(ctx, aggQuery, dArgs...)
 	if err != nil {
 		return nil, err
 	}
-	defer dRows.Close()
+	type nodeAgg struct {
+		count  int64
+		avg    float64
+		stride int64
+		seen   int64
+	}
+	stats := make(map[string]*nodeAgg)
+	for aggRows.Next() {
+		var node string
+		var count int64
+		var avg float64
+		if err := aggRows.Scan(&node, &count, &avg); err != nil {
+			aggRows.Close()
+			return nil, err
+		}
+		if count <= 0 {
+			continue
+		}
+		stride := int64(1)
+		if count > maxDelayStatsSamplesPerNode {
+			stride = (count + maxDelayStatsSamplesPerNode - 1) / maxDelayStatsSamplesPerNode
+		}
+		stats[node] = &nodeAgg{
+			count:  count,
+			avg:    math.Round(avg*10) / 10,
+			stride: stride,
+		}
+	}
+	aggErr := aggRows.Err()
+	aggRows.Close()
+	if aggErr != nil {
+		return nil, aggErr
+	}
+	if len(stats) == 0 {
+		return map[string]delayStats{}, nil
+	}
 
-	delays := make(map[string][]int)
+	// 2. Bounded P95 sampling over the same covering index (exact when count <= 2048).
+	sampleQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, whereSQL)
+	dRows, err := q.QueryContext(ctx, sampleQuery, dArgs...)
+	if err != nil {
+		return nil, err
+	}
+	delays := make(map[string][]int, len(stats))
 	for dRows.Next() {
 		var node string
 		var delay int
 		if err := dRows.Scan(&node, &delay); err != nil {
+			dRows.Close()
 			return nil, err
 		}
-		delays[node] = append(delays[node], delay)
+		na := stats[node]
+		if na == nil {
+			continue
+		}
+		idx := na.seen
+		na.seen++
+		if na.stride == 1 || (idx%na.stride == 0 && len(delays[node]) < maxDelayStatsSamplesPerNode) {
+			delays[node] = append(delays[node], delay)
+		}
 	}
-	if err := dRows.Err(); err != nil {
-		return nil, err
+	dErr := dRows.Err()
+	dRows.Close()
+	if dErr != nil {
+		return nil, dErr
 	}
 
-	out := make(map[string]delayStats, len(delays))
-	for node, vals := range delays {
+	out := make(map[string]delayStats, len(stats))
+	for node, na := range stats {
+		vals := delays[node]
 		if len(vals) == 0 {
+			out[node] = delayStats{avg: na.avg}
 			continue
 		}
 		sort.Ints(vals)
-		var sum int64
-		for _, v := range vals {
-			sum += int64(v)
-		}
-		avg := math.Round((float64(sum)/float64(len(vals)))*10) / 10
 		p95Idx := int(math.Ceil(0.95*float64(len(vals)))) - 1
 		if p95Idx < 0 {
 			p95Idx = 0
@@ -385,7 +439,7 @@ func (s *Store) queryProxyDelayStatsQ(ctx context.Context, q sqlQuerier, start, 
 		if p95Idx >= len(vals) {
 			p95Idx = len(vals) - 1
 		}
-		out[node] = delayStats{avg: avg, p95: float64(vals[p95Idx])}
+		out[node] = delayStats{avg: na.avg, p95: float64(vals[p95Idx])}
 	}
 	return out, nil
 }
@@ -526,6 +580,8 @@ LIMIT ?`, nodeName, limit)
 	return tmp, nil
 }
 
+const proxyHistoryFastLookback = 48 * time.Hour
+
 // QueryProxyHistoryBatch fetches recent delay history for multiple nodes in a single SQL query.
 // Results per node are ordered chronologically (ascending), matching QueryProxyHistory.
 func (s *Store) QueryProxyHistoryBatch(ctx context.Context, nodeNames []string, limitPerNode int) (map[string][]DelayPoint, error) {
@@ -549,40 +605,80 @@ func (s *Store) QueryProxyHistoryBatch(ctx context.Context, nodeNames []string, 
 		return out, nil
 	}
 
-	placeholders := make([]string, len(unique))
-	args := make([]any, 0, len(unique)+1)
-	for i, n := range unique {
-		placeholders[i] = "?"
-		args = append(args, n)
-	}
-	args = append(args, limitPerNode)
+	queryBatch := func(q sqlQuerier, nodes []string, since string) (map[string][]DelayPoint, error) {
+		placeholders := make([]string, len(nodes))
+		args := make([]any, 0, len(nodes)+2)
+		for i, n := range nodes {
+			placeholders[i] = "?"
+			args = append(args, n)
+		}
+		tsClause := ""
+		if since != "" {
+			tsClause = " AND ts >= ?"
+			args = append(args, since)
+		}
+		args = append(args, limitPerNode)
 
-	query := fmt.Sprintf(`
+		query := fmt.Sprintf(`
 SELECT node_name, ts, delay_ms
 FROM (
 	SELECT node_name, ts, delay_ms,
 	       ROW_NUMBER() OVER (PARTITION BY node_name ORDER BY ts DESC, id DESC) AS rn
 	FROM proxy_health
-	WHERE node_name IN (%s) AND delay_ms > 0
+	WHERE node_name IN (%s) AND delay_ms > 0%s
 )
 WHERE rn <= ?
-ORDER BY node_name ASC, rn DESC`, strings.Join(placeholders, ","))
+ORDER BY node_name ASC, rn DESC`, strings.Join(placeholders, ","), tsClause)
 
-	rows, err := s.reader().QueryContext(ctx, query, args...)
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		res := make(map[string][]DelayPoint, len(nodes))
+		for rows.Next() {
+			var node string
+			var dp DelayPoint
+			if err := rows.Scan(&node, &dp.Time, &dp.Delay); err != nil {
+				return nil, err
+			}
+			res[node] = append(res[node], dp)
+		}
+		return res, rows.Err()
+	}
+
+	sinceStr := FormatTime(time.Now().UTC().Add(-proxyHistoryFastLookback))
+	err := s.withReadTx(ctx, func(q sqlQuerier) error {
+		recent, err := queryBatch(q, unique, sinceStr)
+		if err != nil {
+			return err
+		}
+		var fallback []string
+		for _, n := range unique {
+			pts := recent[n]
+			if len(pts) >= limitPerNode {
+				out[n] = pts
+			} else {
+				fallback = append(fallback, n)
+			}
+		}
+		if len(fallback) == 0 {
+			return nil
+		}
+		older, err := queryBatch(q, fallback, "")
+		if err != nil {
+			return err
+		}
+		for n, pts := range older {
+			out[n] = pts
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var node string
-		var dp DelayPoint
-		if err := rows.Scan(&node, &dp.Time, &dp.Delay); err != nil {
-			return nil, err
-		}
-		out[node] = append(out[node], dp)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // QueryProxyDelaySamples returns non-timeout positive delay samples (0 < delay_ms < maxDelayMS)

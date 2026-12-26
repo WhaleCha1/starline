@@ -1117,7 +1117,19 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case 0x007E: // WM_DISPLAYCHANGE
+		clampWindowToNearestMonitor(hwnd)
+		if w != nil {
+			w.syncBounds()
+			w.mu.Lock()
+			ctrl := w.controller
+			w.mu.Unlock()
+			syncWebViewRasterizationScale(hwnd, ctrl)
+		}
+		return 0
+
 	case wmAppShow:
+		clampWindowToNearestMonitor(hwnd)
 		if isWindowIconic(hwnd) {
 			procShowWindow.Call(hwnd, swRestore)
 		} else {

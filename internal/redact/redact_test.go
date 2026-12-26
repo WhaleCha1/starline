@@ -67,6 +67,18 @@ func TestTextRedaction(t *testing.T) {
 			forb:  []string{"RELAY-NODE.EXAMPLE.NET", "my-ultra-secret-value", "sub.example.com"},
 			want:  []string{"[REDACTED]"},
 		},
+		{
+			name:  "hyphenated yaml keys pbk psk short-id and raw authorization",
+			input: `private-key: priv999 api-key: ak888 access-key: ac777 client-secret: cs666 obfs-password: ob555 short-id: sid444 pbk=pbk333 psk=psk222 Authorization: RawSecretToken123`,
+			forb:  []string{"priv999", "ak888", "ac777", "cs666", "ob555", "sid444", "pbk333", "psk222", "RawSecretToken123"},
+			want:  []string{"[REDACTED]"},
+		},
+		{
+			name:  "proxy scheme uri query redaction",
+			input: `dial vless://uuid-123@example.net:443?pbk=pubk99&sid=ab12&sni=fake.test and trojan://pass1@example.net:443?peer=x&allowInsecure=1 and hysteria2://pass2@example.net:443?obfs=salamander&obfs-password=obfpw`,
+			forb:  []string{"uuid-123", "pubk99", "ab12", "pass1", "pass2", "obfpw"},
+			want:  []string{"vless://[REDACTED]@example.net:443?[REDACTED]", "trojan://[REDACTED]@example.net:443?[REDACTED]", "hysteria2://[REDACTED]@example.net:443?[REDACTED]"},
+		},
 	}
 
 	for _, tc := range cases {

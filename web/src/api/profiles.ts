@@ -1,4 +1,6 @@
 import type {
+  CompilePreviewRequest,
+  CompilePreviewResponse,
   ConfigCheckResult,
   ConfigPublishRequest,
   ConfigPublishResult,
@@ -18,7 +20,7 @@ import type {
   UpdateProfileOverrideRequest,
   UpdateProfileRequest,
 } from '../types';
-import { fetchJson } from './client';
+import { fetchJson, fetchJsonWithMeta } from './client';
 
 export const profilesApi = {
   profileDiscover: (signal?: AbortSignal) =>
@@ -72,13 +74,47 @@ export const profilesApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  profileOverrides: (id: string, signal?: AbortSignal) =>
-    fetchJson<ProfileOverride>(`/api/profiles/${encodeURIComponent(id)}/overrides`, { signal }),
-  updateProfileOverrides: (id: string, body: UpdateProfileOverrideRequest) =>
-    fetchJson<ProfileOverrideSaveResult>(`/api/profiles/${encodeURIComponent(id)}/overrides`, {
-      method: 'PUT',
-      body: JSON.stringify(body),
-    }),
+  profileOverrides: async (id: string, signal?: AbortSignal): Promise<ProfileOverride> => {
+    const res = await fetchJsonWithMeta<ProfileOverride>(
+      `/api/profiles/${encodeURIComponent(id)}/overrides`,
+      { signal },
+    );
+    const etag = res.etag ?? res.data.etag;
+    return etag ? { ...res.data, etag } : res.data;
+  },
+  updateProfileOverrides: async (
+    id: string,
+    body: UpdateProfileOverrideRequest,
+    opts?: { ifMatch?: string; signal?: AbortSignal },
+  ): Promise<ProfileOverrideSaveResult> => {
+    const headers: Record<string, string> = {};
+    if (opts?.ifMatch) {
+      headers['If-Match'] = opts.ifMatch;
+    }
+    const res = await fetchJsonWithMeta<ProfileOverrideSaveResult>(
+      `/api/profiles/${encodeURIComponent(id)}/overrides`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(body),
+        signal: opts?.signal,
+      },
+    );
+    const etag = res.etag ?? res.data.override?.etag;
+    if (etag && res.data.override) {
+      return { ...res.data, override: { ...res.data.override, etag } };
+    }
+    return res.data;
+  },
+  compilePreview: (id: string, body: CompilePreviewRequest, signal?: AbortSignal) =>
+    fetchJson<CompilePreviewResponse>(
+      `/api/profiles/${encodeURIComponent(id)}/compile-preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+      },
+    ),
   addQuickRule: (body: QuickRuleRequest) =>
     fetchJson<QuickRuleResponse>('/api/profiles/active/quick-rule', {
       method: 'POST',

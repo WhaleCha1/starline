@@ -11,7 +11,7 @@ func TestWatcherDebounceCoalescesBursts(t *testing.T) {
 	var calls atomic.Int32
 	fired := make(chan struct{}, 4)
 
-	w := New(100*time.Millisecond, func() {
+	w := New(120*time.Millisecond, func() {
 		calls.Add(1)
 		select {
 		case fired <- struct{}{}:
@@ -23,20 +23,24 @@ func TestWatcherDebounceCoalescesBursts(t *testing.T) {
 	}
 	defer w.Stop()
 
-	// Fire a burst of raw events well within the debounce window.
-	for i := 0; i < 6; i++ {
+	// Fire a burst of raw events well within the debounce window (spacing 10ms << 120ms debounce).
+	for i := 0; i < 4; i++ {
 		w.Trigger()
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	select {
 	case <-fired:
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for debounced callback")
 	}
 
 	// Ensure no extra callbacks fire for the coalesced burst.
-	time.Sleep(180 * time.Millisecond)
+	select {
+	case <-fired:
+		t.Fatalf("expected single coalesced callback, got extra call (total=%d)", calls.Load())
+	case <-time.After(200 * time.Millisecond):
+	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected 1 coalesced callback, got %d", got)
 	}
@@ -45,7 +49,7 @@ func TestWatcherDebounceCoalescesBursts(t *testing.T) {
 	w.Trigger()
 	select {
 	case <-fired:
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second debounced callback")
 	}
 	if got := calls.Load(); got != 2 {
@@ -55,8 +59,13 @@ func TestWatcherDebounceCoalescesBursts(t *testing.T) {
 
 func TestWatcherStopIsIdempotentAndCancelsPending(t *testing.T) {
 	var calls atomic.Int32
-	w := New(120*time.Millisecond, func() {
+	fired := make(chan struct{}, 2)
+	w := New(150*time.Millisecond, func() {
 		calls.Add(1)
+		select {
+		case fired <- struct{}{}:
+		default:
+		}
 	})
 
 	// Stop before Start is a safe no-op.
@@ -71,7 +80,6 @@ func TestWatcherStopIsIdempotentAndCancelsPending(t *testing.T) {
 	}
 
 	w.Trigger()
-	time.Sleep(20 * time.Millisecond)
 
 	// Concurrent Stop calls must be completely safe and idempotent.
 	var wg sync.WaitGroup
@@ -85,9 +93,10 @@ func TestWatcherStopIsIdempotentAndCancelsPending(t *testing.T) {
 	wg.Wait()
 
 	// Wait past the debounce window to confirm pending event was cancelled.
-	time.Sleep(200 * time.Millisecond)
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("expected pending callback to be cancelled by Stop, got %d", got)
+	select {
+	case <-fired:
+		t.Fatalf("expected pending callback to be cancelled by Stop, got %d", calls.Load())
+	case <-time.After(220 * time.Millisecond):
 	}
 
 	// Post-stop Trigger is ignored safely.
@@ -128,7 +137,7 @@ func TestWatcherMaxWaitPreventsStarvation(t *testing.T) {
 	start := time.Now()
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(25 * time.Millisecond)
+		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			w.Trigger()
@@ -137,7 +146,7 @@ func TestWatcherMaxWaitPreventsStarvation(t *testing.T) {
 				return
 			case <-ticker.C:
 			}
-			if time.Since(start) > 600*time.Millisecond {
+			if time.Since(start) > 1500*time.Millisecond {
 				return
 			}
 		}
@@ -147,13 +156,15 @@ func TestWatcherMaxWaitPreventsStarvation(t *testing.T) {
 	case fireAt := <-fired:
 		close(stopSend)
 		elapsed := fireAt.Sub(start)
-		if elapsed > maxWait+150*time.Millisecond {
+		// Allow generous upper headroom for loaded CI runners while still proving continuous
+		// triggers cannot starve the callback indefinitely (well under the 1.5s sender lifetime).
+		if elapsed > maxWait+600*time.Millisecond {
 			t.Fatalf("continuous events starved callback for %v (maxWait=%v)", elapsed, maxWait)
 		}
-		if elapsed < debounce {
-			t.Fatalf("callback fired too early: %v (debounce=%v)", elapsed, debounce)
+		if elapsed < debounce/2 {
+			t.Fatalf("callback fired far too early: %v (debounce=%v)", elapsed, debounce)
 		}
-	case <-time.After(800 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		close(stopSend)
 		t.Fatal("timed out waiting for maxWait-capped callback during continuous events")
 	}

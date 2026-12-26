@@ -593,8 +593,8 @@ append-rules:
 		"DOMAIN,global.example,DIRECT",
 		"DOMAIN,profile.example,DIRECT",
 		"DOMAIN-SUFFIX,base.example,Proxy",
-		"MATCH,Proxy",
 		"DOMAIN,custom-post.example,REJECT",
+		"MATCH,Proxy",
 	}
 	gotRules := asStringSlice(doc["rules"])
 	if len(gotRules) != len(wantRules) {

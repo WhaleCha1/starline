@@ -595,8 +595,6 @@ export function HomePage({
     <div className="space-y-3.5 min-w-0">
       {/* Starline Orbital Hero Status Card (optical glass surface, graceful solid fallback) */}
       <section
-        role="status"
-        aria-live="polite"
         className={cn(
           'starline-hero-card starline-glass-panel starline-glint-strong rounded-xl border p-4 sm:px-5 sm:py-4 min-w-0 space-y-3',
           heroState.tone === 'warn' && 'border-warn-border',
@@ -614,6 +612,8 @@ export function HomePage({
                 aria-hidden="true"
               />
               <span
+                role="status"
+                aria-live="polite"
                 className={cn(
                   'font-medium',
                   heroState.tone === 'warn'
@@ -1324,7 +1324,7 @@ export function HomePage({
       {/* Terminal Proxy Env Dialog */}
       <Dialog.Root open={envModalOpen} onOpenChange={setEnvModalOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[2px]" />
+          <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
           <Dialog.Content
             aria-describedby={undefined}
             className="starline-glass-overlay fixed left-1/2 top-[20%] z-modal w-[calc(100vw-24px)] max-w-[640px] -translate-x-1/2 rounded-xl border p-5 focus:outline-none space-y-4"

@@ -253,6 +253,10 @@ export interface RuleEntry {
   proxy: string;
   size?: number;
   hit_count?: number;
+  native_hit_count?: number;
+  native_miss_count?: number;
+  hit_at?: string;
+  miss_at?: string;
   source_layer?: RuleSourceLayer;
 }
 

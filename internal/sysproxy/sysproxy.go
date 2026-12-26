@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,10 @@ const StateFileName = "sysproxy-state.json"
 
 // ErrUnsupported is returned on platforms where system proxy control is unavailable.
 var ErrUnsupported = errors.New("system proxy is not supported on this platform")
+
+// ErrExternallyModified is returned when re-Enable is attempted while dirty=true
+// but current OS proxy settings no longer match the snapshot Starline last applied.
+var ErrExternallyModified = errors.New("system proxy was modified externally; refusing to overwrite")
 
 // ProxySettings holds the OS system proxy configuration snapshot.
 type ProxySettings struct {
@@ -46,6 +52,7 @@ type Status struct {
 	Bypass        string `json:"bypass"`
 	AutoConfigURL string `json:"auto_config_url,omitempty"`
 	Dirty         bool   `json:"dirty"`
+	Owned         bool   `json:"owned,omitempty"`
 	RecoveredAt   string `json:"recovered_at,omitempty"`
 	Supported     bool   `json:"supported"`
 }
@@ -118,6 +125,9 @@ func (m *Manager) Status() (Status, error) {
 		st.Server = cur.Server
 		st.Bypass = cur.Bypass
 		st.AutoConfigURL = cur.AutoConfigURL
+		if exists && snap.Dirty {
+			st.Owned = !hasAppliedSignature(snap.Applied) || settingsMatchApplied(cur, snap.Applied)
+		}
 	}
 
 	return st, nil
@@ -149,12 +159,20 @@ func (m *Manager) Enable(server, bypass string) error {
 	}
 
 	// Preserve the pre-existing original snapshot when re-enabling while dirty
-	// (e.g., switching mixed-port) so Disable always restores the user's true baseline.
+	// (e.g., switching mixed-port), but refuse to overwrite external OS/PAC changes.
 	original := snap.Original
 	if !exists || !snap.Dirty {
 		original, err = m.backend.Read()
 		if err != nil {
 			return fmt.Errorf("snapshot original system proxy: %w", err)
+		}
+	} else if hasAppliedSignature(snap.Applied) {
+		cur, err := m.backend.Read()
+		if err != nil {
+			return fmt.Errorf("read current system proxy: %w", err)
+		}
+		if !settingsMatchApplied(cur, snap.Applied) {
+			return ErrExternallyModified
 		}
 	}
 
@@ -356,7 +374,22 @@ func normalizeServer(raw string) (string, error) {
 	if s == "" {
 		return "", errors.New("proxy server address is empty")
 	}
-	return s, nil
+	if strings.ContainsAny(s, ";= \t/@?#") {
+		return "", errors.New("proxy server address must be a single host:port endpoint")
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid proxy server address %q: must be host:port", s)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", errors.New("proxy server host is empty")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid proxy server port %q: must be 1..65535", portStr)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 func (m *Manager) readState() (stateSnapshot, bool, error) {

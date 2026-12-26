@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
@@ -535,6 +535,8 @@ export function DiagnosticsPage({
     reliability.length > 0 &&
     totalAnomalyDrops === 0;
 
+  const tabRefs = useRef<Partial<Record<DiagnosticsTab, HTMLButtonElement | null>>>({});
+
   return (
     <div className="space-y-4 min-w-0">
       {/* Compact 4-View Diagnostics Tab Bar */}
@@ -544,16 +546,35 @@ export function DiagnosticsPage({
           aria-label={pick('诊断视图', 'Diagnostics view')}
           className="inline-flex flex-wrap items-center gap-1 rounded-lg seg-track p-1"
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, idx) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
+                id={`diagnostics-tab-${tab.id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls={`diagnostics-panel-${tab.id}`}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(e) => {
+                  let nextIdx = -1;
+                  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+                  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+                  else if (e.key === 'Home') nextIdx = 0;
+                  else if (e.key === 'End') nextIdx = tabs.length - 1;
+                  if (nextIdx >= 0) {
+                    e.preventDefault();
+                    const nextId = tabs[nextIdx].id;
+                    setActiveTab(nextId);
+                    tabRefs.current[nextId]?.focus();
+                  }
+                }}
                 className={cn(
                   'inline-flex items-center gap-1.5 h-7 rounded-md px-3 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
                   active
@@ -588,6 +609,12 @@ export function DiagnosticsPage({
         )}
       </div>
 
+      <div
+        id={`diagnostics-panel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`diagnostics-tab-${activeTab}`}
+        className="min-w-0 space-y-4"
+      >
       {activeTab === 'drops' && (
         <div className="space-y-4 min-w-0">
           {/* Histogram + Idle Probe */}
@@ -726,6 +753,7 @@ export function DiagnosticsPage({
           noiseHosts={noiseHosts}
         />
       )}
+      </div>
     </div>
   );
 }

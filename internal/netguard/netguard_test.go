@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -371,4 +372,99 @@ func TestNewSafeHTTPClientPerIPSubTimeoutAndDNSCache(t *testing.T) {
 	if got := hopLookups.Load(); got != 1 {
 		t.Fatalf("expected 1 DNS lookup for cached-hop.example across CheckRedirect+DialContext, got %d", got)
 	}
+}
+
+func TestNetGuardEdgeCasesAndProxyEnvBypass(t *testing.T) {
+	// 1. Additional IPv4-mapped private IPv6 & RFC 6890 / transition prefixes.
+	for _, raw := range []string{
+		"::ffff:10.0.0.1",
+		"::ffff:0.0.0.0",
+		"::ffff:192.168.1.1",
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"240.0.0.1",
+		"64:ff9b::127.0.0.1",
+		"2002:7f00:0001::",
+		"2001::1",
+	} {
+		ip := net.ParseIP(raw)
+		if !IsBlockedIP(ip, false) {
+			t.Errorf("IsBlockedIP(%s, false) = false, want true", raw)
+		}
+	}
+
+	// 2. IPv6 zone ID, dec/hex/octal IPv4 forms, credentialed loopback URL, and valid bracketed IPv6 literal.
+	ctx := context.Background()
+	opts := Options{
+		LookupIP: func(_ context.Context, _, host string) ([]net.IP, error) {
+			switch host {
+			case "2130706433", "0x7f000001", "0177.0.0.1":
+				return []net.IP{net.ParseIP("127.0.0.1")}, nil
+			default:
+				return nil, fmt.Errorf("unexpected lookup for %s", host)
+			}
+		},
+	}
+	for _, bad := range []string{
+		"http://[fe80::1%25eth0]/",
+		"http://2130706433/",
+		"http://0x7f000001/",
+		"http://0177.0.0.1/",
+		"http://user:pass@127.0.0.1/",
+		"http://user:pass@[::1]:8080/",
+	} {
+		if err := ValidateURLWithOptions(ctx, bad, opts); err == nil {
+			t.Errorf("expected URL %q to be blocked", bad)
+		}
+	}
+	if err := ValidateURLWithOptions(ctx, "http://[2606:2800:220:1:248:1893:25c8:1946]/", opts); err != nil {
+		t.Errorf("expected public bracketed IPv6 literal allowed, got %v", err)
+	}
+
+	// 3. HTTP_PROXY / HTTPS_PROXY environment variables must NEVER bypass netguard.
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		http.Error(w, "proxy must not be used", http.StatusBadGateway)
+	}))
+	defer proxySrv.Close()
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct-ok"))
+	}))
+	defer targetSrv.Close()
+	noProxyClient := NewSafeHTTPClient(Options{
+		AllowLoopbackForTest: true,
+		Timeout:              3 * time.Second,
+	})
+	resp, err := noProxyClient.Get(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("safe client request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if proxyHits.Load() != 0 {
+		t.Fatalf("expected HTTP(S)_PROXY env vars ignored (0 hits), got %d", proxyHits.Load())
+	}
+
+	// 4. Concurrent ipCache reads/writes/evictions under -race.
+	cache := newIPCache(50*time.Millisecond, 8, time.Now)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				host := fmt.Sprintf("h-%d.example", (id*17+i)%16)
+				cache.set(host, []net.IP{net.ParseIP("93.184.216.34")})
+				_, _ = cache.get(host)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

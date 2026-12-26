@@ -62,6 +62,11 @@ func IsConfirmMessage(msg string) bool {
 
 // ReportError formats err as JSON or human-readable text and returns the mapped exit code.
 func ReportError(w io.Writer, jsonOut bool, err error) int {
+	return ReportErrorCompact(w, jsonOut, false, err)
+}
+
+// ReportErrorCompact formats err as pretty/compact JSON or human-readable text and returns the mapped exit code.
+func ReportErrorCompact(w io.Writer, jsonOut, compact bool, err error) int {
 	code := ExitRuntimeErr
 	msg := err.Error()
 	var ce *CLIError
@@ -75,11 +80,16 @@ func ReportError(w io.Writer, jsonOut bool, err error) int {
 		code = ExitBadArgs
 	}
 	if jsonOut {
-		_ = PrintJSON(w, map[string]any{
+		payload := map[string]any{
 			"ok":        false,
 			"exit_code": code,
 			"error":     msg,
-		})
+		}
+		if compact {
+			_ = PrintJSONCompact(w, payload)
+		} else {
+			_ = PrintJSON(w, payload)
+		}
 	} else {
 		_, _ = fmt.Fprintf(w, "error (exit %d): %s\n", code, msg)
 	}

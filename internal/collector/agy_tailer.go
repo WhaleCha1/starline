@@ -264,18 +264,27 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 	}
 	a.mu.RUnlock()
 
+	const (
+		maxAgyLineBytes        = 256 * 1024       // 256 KiB cap prevents OOM on malformed lines
+		maxPrefixCountFileSize = 64 * 1024 * 1024 // Avoid full linear scans on multi-GB logs
+	)
+
 	if !seen {
 		// Bounded initial backfill for very large files.
 		if a.maxBackfillKB > 0 && size > a.maxBackfillKB*1024 {
 			seekTo := size - a.maxBackfillKB*1024
 			if _, err := f.Seek(seekTo, io.SeekStart); err == nil {
-				// Advance past partial line so line numbers stay aligned.
+				// Advance past partial line without unbounded buffering.
 				r := bufio.NewReader(f)
-				discard, _ := r.ReadBytes('\n')
-				cur.offset = seekTo + int64(len(discard))
+				discarded, _ := discardLineBounded(r)
+				cur.offset = seekTo + discarded
 				// Estimate starting line number to keep unique key stable during session.
 				if cur.lineNo == 0 {
-					cur.lineNo = countLinesBefore(fullPath, cur.offset)
+					if cur.offset <= maxPrefixCountFileSize {
+						cur.lineNo = countLinesBefore(fullPath, cur.offset)
+					} else {
+						cur.lineNo = anchorLineNoFromOffset(cur.offset)
+					}
 				}
 			}
 		}
@@ -296,13 +305,13 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 	baseYear := yearFromLogFile(fileName, modTime)
 
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
+		line, consumed, complete, err := readLineBounded(reader, maxAgyLineBytes)
+		if consumed > 0 {
 			// Only consume complete lines to avoid splitting an in-flight write.
-			if len(line) > 0 && line[len(line)-1] != '\n' && err == io.EOF {
+			if !complete && err == io.EOF {
 				break
 			}
-			cur.offset += int64(len(line))
+			cur.offset += consumed
 			cur.lineNo++
 			trimmed := string(bytes.TrimRight(line, "\r\n"))
 			if ev, ok := ParseAgyLineWithOptions(fileName, cur.lineNo, trimmed, baseYear, time.Local, a.skipHosts, a.defaultHost); ok {
@@ -314,6 +323,50 @@ func (a *AgyTailer) readNewLines(fullPath, fileName string, modTime time.Time) (
 		}
 	}
 	return events, cur, truncated, nil
+}
+
+func discardLineBounded(r *bufio.Reader) (int64, error) {
+	var total int64
+	for {
+		frag, err := r.ReadSlice('\n')
+		total += int64(len(frag))
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return total, err
+	}
+}
+
+func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, consumed int64, complete bool, err error) {
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		consumed += int64(len(frag))
+		if len(line) < maxBytes {
+			remain := maxBytes - len(line)
+			if len(frag) <= remain {
+				line = append(line, frag...)
+			} else {
+				line = append(line, frag[:remain]...)
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		complete = len(frag) > 0 && frag[len(frag)-1] == '\n'
+		return line, consumed, complete, readErr
+	}
+}
+
+func anchorLineNoFromOffset(offset int64) int {
+	const maxAnchor = int64(1 << 30)
+	v := offset / 128
+	if v < 1 {
+		return 1
+	}
+	if v > maxAnchor {
+		return int(v%maxAnchor) + 1
+	}
+	return int(v)
 }
 
 // ParseAgyLine extracts relevant retry / network timeout events from a single CLI log line.
@@ -372,7 +425,8 @@ func ParseAgyLineWithOptions(sourceFile string, lineNo int, line string, default
 		if loc == nil {
 			loc = time.Local
 		}
-		ts = time.Date(defaultYear, time.Month(month), day, hour, min, sec, nsec, loc).UTC()
+		yr := resolveGlogYear(sourceFile, defaultYear, month)
+		ts = time.Date(yr, time.Month(month), day, hour, min, sec, nsec, loc).UTC()
 	}
 
 	// Skip benign EOF references outside error/retry lines (e.g. generic debug logs).
@@ -411,6 +465,20 @@ func ParseAgyLineWithOptions(sourceFile string, lineNo int, line string, default
 		Title:      title,
 		Detail:     redact.SanitizeLogLine(msg),
 	}, true
+}
+
+func resolveGlogYear(fileName string, defaultYear, lineMonth int) int {
+	if m := reLogFileYr.FindStringSubmatch(fileName); m != nil {
+		if fileMonth, err := strconv.Atoi(m[2]); err == nil {
+			if fileMonth == 12 && lineMonth == 1 {
+				return defaultYear + 1
+			}
+			if fileMonth == 1 && lineMonth == 12 {
+				return defaultYear - 1
+			}
+		}
+	}
+	return defaultYear
 }
 
 func extractHost(msg string) string {

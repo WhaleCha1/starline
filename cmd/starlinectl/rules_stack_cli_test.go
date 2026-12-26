@@ -107,6 +107,20 @@ func TestStarlinectlRulesStackAndGlobalCommands(t *testing.T) {
 				},
 				"reloaded": lastBody["apply"] != false,
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/rules/global/repair":
+			reloadErr := ""
+			reloaded := lastBody["dry_run"] != true
+			if lastBody["target_group"] == "FailReload" {
+				reloaded = false
+				reloadErr = "reload failed"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":             reloadErr == "",
+				"repaired_count": 2,
+				"target_group":   lastBody["target_group"],
+				"reloaded":       reloaded,
+				"reload_error":   reloadErr,
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unexpected route"})
@@ -263,6 +277,20 @@ func TestStarlinectlRulesStackAndGlobalCommands(t *testing.T) {
 	}
 	if _, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "remove", "DOMAIN,missing.example,DIRECT"); code != apiclient.ExitBadArgs {
 		t.Fatalf("remove missing rule = %d, want 2", code)
+	}
+
+	// rules global repair (dry-run, normal, reload_error -> exit 5).
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--dry-run", "rules", "global", "repair", "--target-group", "Proxy")
+	if code != apiclient.ExitOK || lastBody["dry_run"] != true || lastBody["target_group"] != "Proxy" || !strings.Contains(out, "[dry-run] repaired=2") {
+		t.Fatalf("rules global repair dry-run failed: code=%d body=%v out=%q", code, lastBody, out)
+	}
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "repair", "--target-group", "Proxy")
+	if code != apiclient.ExitOK || lastPath != "/api/rules/global/repair" || !strings.Contains(out, "repaired=2 target_group=Proxy reloaded=true") {
+		t.Fatalf("rules global repair failed: code=%d path=%q out=%q", code, lastPath, out)
+	}
+	out, errOut, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "rules", "global", "repair", "--target-group", "FailReload")
+	if code != apiclient.ExitValidationFail || !strings.Contains(out, "reload_error: reload failed") || !strings.Contains(errOut, "reload failed") {
+		t.Fatalf("rules global repair reload_error = code:%d out:%q err:%q", code, out, errOut)
 	}
 
 	// rules template sends ONLY explicitly changed module toggles.

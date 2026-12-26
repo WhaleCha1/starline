@@ -14,6 +14,12 @@ func PrintJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+func PrintJSONCompact(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
+
 func PrintRawJSON(w io.Writer, raw []byte) error {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -21,6 +27,15 @@ func PrintRawJSON(w io.Writer, raw []byte) error {
 		return err
 	}
 	return PrintJSON(w, parsed)
+}
+
+func PrintRawJSONCompact(w io.Writer, raw []byte) error {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		_, err = fmt.Fprintf(w, "%s\n", string(raw))
+		return err
+	}
+	return PrintJSONCompact(w, parsed)
 }
 
 func AsString(m map[string]any, key string) string {

@@ -30,9 +30,9 @@ const (
 )
 
 var (
-	modKernel32                      = windows.NewLazySystemDLL("kernel32.dll")
-	procGetNamedPipeClientProcessId  = modKernel32.NewProc("GetNamedPipeClientProcessId")
-	procWaitNamedPipeW               = modKernel32.NewProc("WaitNamedPipeW")
+	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeClientProcessId = modKernel32.NewProc("GetNamedPipeClientProcessId")
+	procWaitNamedPipeW              = modKernel32.NewProc("WaitNamedPipeW")
 )
 
 type windowsPipeTransport struct {
@@ -84,12 +84,18 @@ func isCurrentProcessPrivileged() bool {
 	if !token.IsElevated() {
 		return false
 	}
-	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	groups, err := token.GetTokenGroups()
 	if err != nil {
 		return false
 	}
-	isAdmin, err := token.IsMember(adminSID)
-	return err == nil && isAdmin
+	for _, g := range groups.AllGroups() {
+		if g.Sid != nil &&
+			g.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
+			g.Attributes&windows.SE_GROUP_ENABLED != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // CurrentProcessUserSID returns the SID string of the current process token user.

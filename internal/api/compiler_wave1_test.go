@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -199,5 +200,114 @@ func TestRefreshAndOverrideReloadFailurePreserveDBAndETag(t *testing.T) {
 	var errPayload map[string]any
 	if err := json.Unmarshal(ovResp.Body.Bytes(), &errPayload); err != nil || errPayload["error"] == "" {
 		t.Fatalf("expected structured error payload, got %s", ovResp.Body.String())
+	}
+}
+
+func TestWave2ProfilesAndOfflineRollback(t *testing.T) {
+	// 1. controllerAddrFromURL strips query and fragment.
+	if got := controllerAddrFromURL("http://127.0.0.1:9098?foo=bar#baz"); got != "127.0.0.1:9098" {
+		t.Fatalf("controllerAddrFromURL = %q, want 127.0.0.1:9098", got)
+	}
+
+	// 2. globalRulesSaveErrorStatus distinguishes validation (400) vs DB/internal (500).
+	if st := globalRulesSaveErrorStatus(errors.New("global rule count 9999 exceeds maximum 500")); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for validation error, got %d", st)
+	}
+	if st := globalRulesSaveErrorStatus(errors.New("save global rules: database is locked")); st != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for DB error, got %d", st)
+	}
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfgDir := filepath.Join(dir, "cfg")
+	sched := profile.NewScheduler(profile.SchedulerOptions{Store: st})
+	srv := NewServerWithDeps(Deps{
+		Store:            st,
+		ConfigDir:        cfgDir,
+		ProfileScheduler: sched,
+		Options:          ServerOptions{AuthToken: "tok"},
+	})
+	srv.protectFn = func(b []byte) ([]byte, error) { return b, nil }
+	srv.unprotectFn = func(b []byte) ([]byte, error) { return b, nil }
+
+	// 3. Offline active.yaml rollback removes newly created file when !hadPrev and commit fails.
+	_, code, appErr := srv.applyCompiledYAMLWithCommit(context.Background(), []byte("mixed-port: 7890\n"), func(context.Context) error {
+		return errors.New("db commit boom")
+	})
+	if appErr == nil || code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 commit error, got code=%d err=%v", code, appErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgDir, "active.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected uncommitted active.yaml removed when !hadPrev, statErr=%v", statErr)
+	}
+
+	// 4. Refresh returns 409 with code=refresh_in_progress when profile lock is held.
+	if err := st.UpsertProfile(context.Background(), store.ProfileRecord{
+		ID:     "p-busy",
+		Name:   "Busy",
+		Kind:   store.ProfileKindRemote,
+		URLEnc: []byte("https://example.com/sub"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unlock := sched.LockProfile("p-busy")
+	defer unlock()
+	req := httptest.NewRequest(http.MethodPost, "/api/profiles/p-busy/refresh", strings.NewReader("{}"))
+	req.Host = "127.0.0.1:9099"
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var busyBody map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &busyBody); err != nil || busyBody["code"] != "refresh_in_progress" {
+		t.Fatalf("expected code=refresh_in_progress, got %s", rec.Body.String())
+	}
+
+	// 5. Multi-profile Clash directory import reports ImportedCount=1 and skipped warning.
+	importDir := filepath.Join(dir, "clash-multi")
+	if err := os.MkdirAll(importDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sample := []byte("proxies:\n  - {name: N1, type: ss, server: 1.2.3.4, port: 443}\n")
+	if err := os.WriteFile(filepath.Join(importDir, "a.yaml"), sample, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(importDir, "b.yaml"), sample, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	impBody, _ := json.Marshal(map[string]any{"path": importDir})
+	impReq := httptest.NewRequest(http.MethodPost, "/api/profiles/import-clash", strings.NewReader(string(impBody)))
+	impReq.Host = "127.0.0.1:9099"
+	impReq.Header.Set("Authorization", "Bearer tok")
+	impReq.Header.Set("Content-Type", "application/json")
+	impRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(impRec, impReq)
+	if impRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on import-clash, got %d: %s", impRec.Code, impRec.Body.String())
+	}
+	var impResp ImportClashResponse
+	if err := json.Unmarshal(impRec.Body.Bytes(), &impResp); err != nil {
+		t.Fatal(err)
+	}
+	if impResp.ImportedCount != 1 {
+		t.Fatalf("expected ImportedCount=1, got %d", impResp.ImportedCount)
+	}
+	hasSkipWarn := false
+	for _, w := range impResp.Warnings {
+		if strings.Contains(w, "skipped 1 additional profile") {
+			hasSkipWarn = true
+			break
+		}
+	}
+	if !hasSkipWarn {
+		t.Fatalf("expected skipped-profile warning, got %v", impResp.Warnings)
 	}
 }

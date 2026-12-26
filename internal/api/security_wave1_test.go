@@ -169,11 +169,20 @@ func TestSecurityWave1CustomCSSAndAssetGuards(t *testing.T) {
 		`.a { background-image: url("/api/theme/assets/../secret.png"); }`,
 		`.a { background-image: url("/api/health"); }`,
 		`.a { background-image: image-set("https://evil.test/a.png" 1x); }`,
+		`.a { background-image: image-set(url(/api/theme/assets/ok.png) 1x, "https://evil.com/leak.png" 2x); }`,
+		`.a { background-image: image-set("/api/session" 1x); }`,
+		`.a { background-image: -webkit-image-set(url(/api/theme/assets/ok.png) 1x, "/api/health" 2x); }`,
 	} {
 		resp, raw := doBearerRaw(t, ts, token, http.MethodPut, "/api/theme/custom.css", "text/css", []byte(badCSS))
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("expected 400 for dangerous CSS %q, got %d (%s)", badCSS, resp.StatusCode, raw)
 		}
+	}
+
+	// Valid multi-candidate image-set() using local theme assets passes.
+	okImgSet := `.a { background-image: image-set(url("/api/theme/assets/ok.png") 1x, "/api/theme/assets/ok2.png" 2x); }`
+	if resp, raw := doBearerRaw(t, ts, token, http.MethodPut, "/api/theme/custom.css", "text/css", []byte(okImgSet)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for local image-set(), got %d (%s)", resp.StatusCode, raw)
 	}
 
 	// Oversized pre-existing asset on disk must be rejected before reading the full file.
@@ -191,10 +200,33 @@ func TestSecurityWave1CustomCSSAndAssetGuards(t *testing.T) {
 		t.Fatalf("expected 400 for oversized theme asset on disk, got %d", resp.StatusCode)
 	}
 
-	// SVG response overrides default CSP with svgSandboxCSP.
+	// SVG XML allowlist rejects disallowed elements, PIs, CDATA, external hrefs, and unsafe CSS.
+	for _, badSVG := range []string{
+		`<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" values="javascript:alert(1)"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="onload" to="alert(1)"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.test/x.svg#a"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.test/x.png"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><filter><feImage href="https://evil.test/x.png"/></filter></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.test/x.css);</style></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.test/x)"/></svg>`,
+		`<?xml-stylesheet type="text/xsl" href="https://evil.test/x.xsl"?><svg xmlns="http://www.w3.org/2000/svg"/>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[raw]]></desc></svg>`,
+	} {
+		payload, _ := json.Marshal(map[string]string{
+			"name":        "bad.svg",
+			"data_base64": base64.StdEncoding.EncodeToString([]byte(badSVG)),
+		})
+		bResp, bRaw := doBearerRaw(t, ts, token, http.MethodPost, "/api/theme/assets", "application/json", payload)
+		if bResp.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400 for disallowed SVG %s, got %d (%s)", badSVG, bResp.StatusCode, bRaw)
+		}
+	}
+
+	// Safe SVG with local style and #fragment fill succeeds and overrides default CSP with svgSandboxCSP.
+	safeSVG := `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><style>.c { fill: url(#g); }</style><circle class="c" cx="8" cy="8" r="6"/></svg>`
 	svgBody, _ := json.Marshal(map[string]string{
 		"name":        "icon.svg",
-		"data_base64": base64.StdEncoding.EncodeToString([]byte(validSVGContent)),
+		"data_base64": base64.StdEncoding.EncodeToString([]byte(safeSVG)),
 	})
 	svgResp, _ := doBearerRaw(t, ts, token, http.MethodPost, "/api/theme/assets", "application/json", svgBody)
 	if svgResp.StatusCode != http.StatusOK {

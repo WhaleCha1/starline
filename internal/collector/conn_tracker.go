@@ -453,6 +453,12 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		t.lastTotalsAt = now
 	}
 
+	aiMatcher := store.SnapshotLongConnMatcher()
+	preExistingThreshold := 2 * t.interval
+	if preExistingThreshold < 5*time.Second {
+		preExistingThreshold = 5 * time.Second
+	}
+
 	for _, c := range conns {
 		if c.ID == "" {
 			continue
@@ -510,7 +516,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				prev.rule = c.Rule
 				prev.rulePayload = c.Payload
 			}
-			prev.isAIHost = prev.isAIHost || store.IsAIHost(prev.host, prev.chain)
+			prev.isAIHost = prev.isAIHost || aiMatcher.Match(prev.host, prev.chain)
 			idleMS := now.Sub(prev.lastActiveTS).Milliseconds()
 			if idleMS < 0 {
 				idleMS = 0
@@ -523,7 +529,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 			if openTS.After(now) {
 				openTS = now
 			}
-			isAI := store.IsAIHost(host, chain)
+			isAI := aiMatcher.Match(host, chain)
 			t.active[c.ID] = &trackedConn{
 				id:           c.ID,
 				host:         host,
@@ -541,8 +547,13 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				downBytes:    c.Download,
 				isAIHost:     isAI,
 			}
+			upDelta, downDelta := c.Upload, c.Download
+			if now.Sub(openTS) > preExistingThreshold {
+				// Pre-existing connection predates our first observation; use initial counters as baseline.
+				upDelta, downDelta = 0, 0
+			}
 			if t.ring != nil {
-				t.ring.recordConnTick(c.ID, isAI, openTS, now, c.Upload, c.Download, 0, false, "", chain)
+				t.ring.recordConnTick(c.ID, isAI, openTS, now, upDelta, downDelta, 0, false, "", chain)
 			}
 		}
 	}

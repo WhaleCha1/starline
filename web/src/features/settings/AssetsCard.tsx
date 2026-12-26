@@ -48,6 +48,7 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
 
   const [assets, setAssets] = useState<AssetStatusItem[]>([]);
   const [assetsDir, setAssetsDir] = useState('');
+  const [assetsError, setAssetsError] = useState<string | null>(null);
   const [assetsSyncing, setAssetsSyncing] = useState(false);
   const [exportingDiag, setExportingDiag] = useState(false);
 
@@ -70,8 +71,9 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
       const res = await api.assetsStatus();
       setAssets(res.assets ?? []);
       setAssetsDir(res.dir || res.core_dir || '');
-    } catch {
-      // ignore when offline
+      setAssetsError(null);
+    } catch (err) {
+      setAssetsError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -189,35 +191,46 @@ export function AssetsCard({ runtime, onRuntimeChanged }: AssetsCardProps) {
             }
           />
 
-          <ul className="divide-y divide-line-subtle border-t border-line-subtle text-xs flex-1">
-            {assets.length === 0 ? (
-              <li className="py-4 text-center text-xs text-text-faint">
-                {tr('暂未读取到资产状态', 'No asset status available')}
-              </li>
-            ) : (
-              assets.map((a) => {
-                const present = Boolean(a.exists ?? a.installed);
-                return (
-                  <li key={a.name} className="flex items-center justify-between gap-2 py-2.5">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <HardDrive className="h-3.5 w-3.5 text-text-3 shrink-0" />
-                      <span className="font-mono text-text cjk-truncate">{a.name}</span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {typeof a.size_bytes === 'number' && a.size_bytes > 0 && (
-                        <span className="font-mono text-xs text-text-3 tabular-nums">
-                          {formatBytes(a.size_bytes)}
-                        </span>
-                      )}
-                      <Badge tone={present ? 'ok' : 'warn'} size="xs">
-                        {present ? tr('已就绪', 'Ready') : tr('待下载', 'Missing')}
-                      </Badge>
-                    </div>
-                  </li>
-                );
-              })
-            )}
-          </ul>
+          {assetsError ? (
+            <div className="flex flex-col items-center justify-center gap-2 border-t border-line-subtle py-5 text-center text-xs text-err">
+              <span role="alert" className="break-all">
+                {tr(`读取资产状态失败：${assetsError}`, `Failed to load assets: ${assetsError}`)}
+              </span>
+              <Button variant="secondary" size="xs" onClick={() => void loadAssets()}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : (
+            <ul className="divide-y divide-line-subtle border-t border-line-subtle text-xs flex-1">
+              {assets.length === 0 ? (
+                <li className="py-4 text-center text-xs text-text-faint">
+                  {tr('暂未读取到资产状态', 'No asset status available')}
+                </li>
+              ) : (
+                assets.map((a) => {
+                  const present = Boolean(a.exists ?? a.installed);
+                  return (
+                    <li key={a.name} className="flex items-center justify-between gap-2 py-2.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <HardDrive className="h-3.5 w-3.5 text-text-3 shrink-0" />
+                        <span className="font-mono text-text cjk-truncate">{a.name}</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {typeof a.size_bytes === 'number' && a.size_bytes > 0 && (
+                          <span className="font-mono text-xs text-text-3 tabular-nums">
+                            {formatBytes(a.size_bytes)}
+                          </span>
+                        )}
+                        <Badge tone={present ? 'ok' : 'warn'} size="xs">
+                          {present ? tr('已就绪', 'Ready') : tr('待下载', 'Missing')}
+                        </Badge>
+                      </div>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
+          )}
         </Panel>
 
         <Panel padding="md" className="gap-3">

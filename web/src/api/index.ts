@@ -5,13 +5,20 @@ export {
   EventStream,
   LogStream,
   extractPortInUse,
+  fetchJsonWithMeta,
+  flushCache,
+  refreshRuleProvider,
   resetCsrfToken,
+  type CacheFlushTarget,
   type DomainEvent,
   type DomainEventType,
   type EventStreamOptions,
   type EventStreamStatus,
+  type FetchMetaResult,
+  type FlushCacheResponse,
   type LogStreamOptions,
   type LogStreamStatus,
+  type RefreshRuleProviderResponse,
 } from './client';
 
 import { controlApi } from './control';

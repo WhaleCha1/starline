@@ -487,19 +487,22 @@ func TestProxyPollerLeafThrottlingAndPrune(t *testing.T) {
 	}
 	poller.recordExpectedSwitchAt("Temp-Group", "Leaf-Temp", t0)
 
-	// Poll 2 (+60s): small drift (+10ms < 15ms) -> AI-Group recorded, Leaf-1 skipped.
+	// Poll 2 (+60s): unchanged AI-Group & small Leaf-1 drift (+10ms < 15ms) -> both skipped.
 	// Temp-Group & Leaf-Temp removed -> pruned from internal maps!
 	t1 := t0.Add(60 * time.Second)
 	recs, _ = poller.ingestProxies(makeSnap(true, 110, false), t1, t1)
 	cnt = countByName(recs)
-	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
-		t.Fatalf("t1 expected AI-Group=1 Leaf-1=0, got %+v", cnt)
+	if cnt["AI-Group"] != 0 || cnt["Leaf-1"] != 0 {
+		t.Fatalf("t1 expected AI-Group=0 Leaf-1=0 (deduplicated within 5m), got %+v", cnt)
 	}
 	if _, ok := poller.lastNow["Temp-Group"]; ok {
 		t.Fatalf("expected deleted Temp-Group pruned from lastNow")
 	}
 	if _, ok := poller.lastExpectedAt["Temp-Group"]; ok {
 		t.Fatalf("expected deleted Temp-Group pruned from lastExpectedAt")
+	}
+	if _, ok := poller.lastHealthState["Temp-Group"]; ok {
+		t.Fatalf("expected deleted Temp-Group pruned from lastHealthState")
 	}
 	if _, ok := poller.lastHealthState["Leaf-Temp"]; ok {
 		t.Fatalf("expected deleted Leaf-Temp pruned from lastHealthState")
@@ -509,40 +512,40 @@ func TestProxyPollerLeafThrottlingAndPrune(t *testing.T) {
 	t2 := t0.Add(120 * time.Second)
 	recs, _ = poller.ingestProxies(makeSnap(true, 114, false), t2, t2)
 	cnt = countByName(recs)
-	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
-		t.Fatalf("t2 expected AI-Group=1 Leaf-1=0, got %+v", cnt)
+	if cnt["AI-Group"] != 0 || cnt["Leaf-1"] != 0 {
+		t.Fatalf("t2 expected AI-Group=0 Leaf-1=0, got %+v", cnt)
 	}
 
 	// Poll 4 (+180s): +15ms from baseline 100 -> MUST record Leaf-1 and reset baseline to (115, t3).
 	t3 := t0.Add(180 * time.Second)
 	recs, _ = poller.ingestProxies(makeSnap(true, 115, false), t3, t3)
 	cnt = countByName(recs)
-	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
-		t.Fatalf("t3 expected AI-Group=1 Leaf-1=1 (delay >=15ms), got %+v", cnt)
+	if cnt["AI-Group"] != 0 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t3 expected AI-Group=0 Leaf-1=1 (delay >=15ms), got %+v", cnt)
 	}
 
-	// Poll 5 (+240s): alive flips true -> false -> MUST record immediately.
+	// Poll 5 (+240s): alive flips true -> false -> MUST record Leaf-1 immediately.
 	t4 := t0.Add(240 * time.Second)
 	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t4, t4)
 	cnt = countByName(recs)
-	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
-		t.Fatalf("t4 expected AI-Group=1 Leaf-1=1 (alive change), got %+v", cnt)
+	if cnt["AI-Group"] != 0 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t4 expected AI-Group=0 Leaf-1=1 (alive change), got %+v", cnt)
 	}
 
-	// Poll 6 (+4m59s after t4): unchanged -> skipped.
+	// Poll 6 (+4m59s after t4 = +539s after t0): AI-Group hits 5m heartbeat since t0; Leaf-1 still skipped.
 	t5 := t4.Add(5*time.Minute - time.Second)
 	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t5, t5)
 	cnt = countByName(recs)
 	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 0 {
-		t.Fatalf("t5 expected AI-Group=1 Leaf-1=0 (before 5m heartbeat), got %+v", cnt)
+		t.Fatalf("t5 expected AI-Group=1 (5m heartbeat) Leaf-1=0 (before 5m heartbeat), got %+v", cnt)
 	}
 
-	// Poll 7 (+5m00s after t4): unchanged -> 5m heartbeat MUST record Leaf-1.
+	// Poll 7 (+5m00s after t4 = +1s after t5): Leaf-1 hits 5m heartbeat; AI-Group skipped (just recorded at t5).
 	t6 := t4.Add(5 * time.Minute)
 	recs, _ = poller.ingestProxies(makeSnap(false, 115, false), t6, t6)
 	cnt = countByName(recs)
-	if cnt["AI-Group"] != 1 || cnt["Leaf-1"] != 1 {
-		t.Fatalf("t6 expected AI-Group=1 Leaf-1=1 (5m heartbeat), got %+v", cnt)
+	if cnt["AI-Group"] != 0 || cnt["Leaf-1"] != 1 {
+		t.Fatalf("t6 expected AI-Group=0 Leaf-1=1 (5m heartbeat), got %+v", cnt)
 	}
 
 	// SetClient clears lastHealthState as well.

@@ -241,6 +241,7 @@ func (m *Manager) Sync(ctx context.Context, onProgress func(AssetStatus)) error 
 	if err := os.MkdirAll(m.coreDir, 0o700); err != nil {
 		return fmt.Errorf("create core dir: %w", err)
 	}
+	pruneStaleTempFiles(m.coreDir, time.Now().Add(-1*time.Hour))
 
 	var errs []string
 	for _, sp := range m.specs {
@@ -258,6 +259,10 @@ func (m *Manager) Sync(ctx context.Context, onProgress func(AssetStatus)) error 
 	return nil
 }
 
+func validatorKey(fileName, rawURL string) string {
+	return fileName + "\x00" + rawURL
+}
+
 func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(AssetStatus)) error {
 	target := filepath.Join(m.coreDir, sp.FileName)
 	maxBytes := sp.MaxBytes
@@ -266,16 +271,19 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 	}
 	expectedSHA := strings.ToLower(strings.TrimSpace(sp.SHA256))
 
-	if len(sp.URLs) == 0 {
-		err := errors.New("no download URLs configured")
-		m.updateState(sp, target, StateError, 0, "", err.Error(), onProgress)
-		return err
-	}
-
 	m.mu.RLock()
 	prevSHA := m.states[sp.FileName].SHA256
-	val := m.validators[sp.FileName]
 	m.mu.RUnlock()
+
+	if len(sp.URLs) == 0 {
+		err := errors.New("no download URLs configured")
+		errSHA := ""
+		if assetFileExists(target) {
+			errSHA = prevSHA
+		}
+		m.updateState(sp, target, StateError, 0, errSHA, err.Error(), onProgress)
+		return err
+	}
 
 	m.updateState(sp, target, StateDownloading, 0, prevSHA, "", onProgress)
 
@@ -287,6 +295,11 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 			lastErr = ctx.Err()
 			break
 		}
+		vKey := validatorKey(sp.FileName, rawURL)
+		m.mu.RLock()
+		val := m.validators[vKey]
+		m.mu.RUnlock()
+
 		attemptCtx := ctx
 		var cancel context.CancelFunc
 		if attemptTimeout > 0 {
@@ -301,7 +314,7 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 		if err == nil {
 			if res.notModified {
 				m.mu.Lock()
-				cur := m.validators[sp.FileName]
+				cur := m.validators[vKey]
 				if res.etag != "" {
 					cur.etag = res.etag
 				}
@@ -309,7 +322,7 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 					cur.lastModified = res.lastModified
 				}
 				if cur.etag != "" || cur.lastModified != "" {
-					m.validators[sp.FileName] = cur
+					m.validators[vKey] = cur
 				}
 				m.mu.Unlock()
 				m.updateState(sp, target, StateReady, 100, prevSHA, "", onProgress)
@@ -317,12 +330,12 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 			}
 			m.mu.Lock()
 			if res.etag != "" || res.lastModified != "" {
-				m.validators[sp.FileName] = assetValidator{
+				m.validators[vKey] = assetValidator{
 					etag:         res.etag,
 					lastModified: res.lastModified,
 				}
 			} else {
-				delete(m.validators, sp.FileName)
+				delete(m.validators, vKey)
 			}
 			m.mu.Unlock()
 			m.updateState(sp, target, StateReady, 100, res.sha256, "", onProgress)
@@ -339,7 +352,11 @@ func (m *Manager) syncOne(ctx context.Context, sp AssetSpec, onProgress func(Ass
 	if lastErr != nil {
 		msg = redact.SanitizeLogLine(lastErr.Error())
 	}
-	m.updateState(sp, target, StateError, 0, "", msg, onProgress)
+	errSHA := ""
+	if assetFileExists(target) {
+		errSHA = prevSHA
+	}
+	m.updateState(sp, target, StateError, 0, errSHA, msg, onProgress)
 	return errors.New(msg)
 }
 
@@ -467,7 +484,7 @@ func (m *Manager) downloadAndVerify(
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		_ = err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := renameWithRetry(tmpPath, target); err != nil {
 		return downloadResult{}, fmt.Errorf("atomic rename: %w", err)
 	}
 	cleanup = false
@@ -477,6 +494,52 @@ func (m *Manager) downloadAndVerify(
 		etag:         respETag,
 		lastModified: respLastMod,
 	}, nil
+}
+
+var renameBackoffs = []time.Duration{
+	15 * time.Millisecond,
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	95 * time.Millisecond,
+}
+
+func renameWithRetry(oldPath, newPath string) error {
+	return renameWithRetryImpl(os.Rename, time.Sleep, isTransientRenameErr, oldPath, newPath)
+}
+
+func renameWithRetryImpl(
+	renameFn func(string, string) error,
+	sleepFn func(time.Duration),
+	retryable func(error) bool,
+	oldPath, newPath string,
+) error {
+	var err error
+	for attempt := 0; attempt <= len(renameBackoffs); attempt++ {
+		err = renameFn(oldPath, newPath)
+		if err == nil || attempt == len(renameBackoffs) || !retryable(err) {
+			return err
+		}
+		sleepFn(renameBackoffs[attempt])
+	}
+	return err
+}
+
+func pruneStaleTempFiles(dir string, cutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, ".asset-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 func assetFileExists(path string) bool {

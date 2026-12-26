@@ -9,18 +9,20 @@ import (
 )
 
 var (
-	reURLUserinfo  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>?#]+@)`)
-	reURLQuery     = regexp.MustCompile(`(https?://[^\s"'?]+)\?[^\s"'\)\]]+`)
-	reSubPath      = regexp.MustCompile(`(?i)(/sub(?:scription)?/)[^/\s?#"'&)}\]]{8,}`)
-	reSubNamed     = regexp.MustCompile(`(?i)(/sub(?:scription)?[-_])[^/\s?#"'&)}\].,;]{8,}`)
-	reQuerySecret  = regexp.MustCompile(`(?i)([?&](?:token|auth|key|api_?key|access_?token|secret|password|passwd|sig|signature)=)[^&\s"'#)\]]+`)
-	reBearer       = regexp.MustCompile(`(?i)\bbearer\s+[^\s"',;}\]]+`)
-	reBasicAuth    = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?basic\s+)[^\s"',;}\]]+`)
-	reCookieHeader = regexp.MustCompile(`(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n"'|}]+)`)
-	reKVSecret     = regexp.MustCompile(`(?i)(["']?(?:secret|token|password|passwd|auth|api_?key|access_?key|private_?key|client_?secret|uuid|starline_sid|x-starline-csrf)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s"',;&}\]]+)`)
-	reIPv4         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	reIPv6Cand     = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\.\d{1,3}){0,3}`)
-	fakeIPv4Net    = &net.IPNet{IP: net.IPv4(198, 18, 0, 0), Mask: net.CIDRMask(16, 32)}
+	reURLUserinfo   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>?#]+@)`)
+	reURLQuery      = regexp.MustCompile(`(https?://[^\s"'?]+)\?[^\s"'\)\]]+`)
+	reProxyURIQuery = regexp.MustCompile(`(?i)((?:vless|vmess|trojan|ssr?|hysteria2?|hy2|tuic|wireguard|wg|socks5?|anytls|snell)://[^\s"'?]+)\?[^\s"'\)\]]+`)
+	reSubPath       = regexp.MustCompile(`(?i)(/sub(?:scription)?/)[^/\s?#"'&)}\]]{8,}`)
+	reSubNamed      = regexp.MustCompile(`(?i)(/sub(?:scription)?[-_])[^/\s?#"'&)}\].,;]{8,}`)
+	reQuerySecret   = regexp.MustCompile(`(?i)([?&](?:token|auth|auth[-_]?str|key|api[-_]?key|access[-_]?token|secret|password|passwd|obfs[-_]?password|sig|signature|pbk|psk|sid|short[-_]?id|private[-_]?key)=)[^&\s"'#)\]]+`)
+	reBearer        = regexp.MustCompile(`(?i)\bbearer\s+[^\s"',;}\]]+`)
+	reBasicAuth     = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?basic\s+)[^\s"',;}\]]+`)
+	reCookieHeader  = regexp.MustCompile(`(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n"'|}]+)`)
+	reKVSecret      = regexp.MustCompile(`(?i)(["']?(?:secret|token|password|passwd|auth|auth[-_]?str|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|obfs[-_]?password|short[-_]?id|pbk|psk|uuid|starline_sid|x-starline-csrf)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s"',;&}\]]+)`)
+	reRawAuthHeader = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?)([^\s"',;&}\]]+)`)
+	reIPv4          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reIPv6Cand      = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\.\d{1,3}){0,3}`)
+	fakeIPv4Net     = &net.IPNet{IP: net.IPv4(198, 18, 0, 0), Mask: net.CIDRMask(16, 32)}
 
 	relayMu       sync.RWMutex
 	relayGroups   map[string]struct{}
@@ -153,6 +155,7 @@ func Text(s string) string {
 	}
 	s = reURLUserinfo.ReplaceAllString(s, `${1}[REDACTED]@`)
 	s = reURLQuery.ReplaceAllString(s, `${1}?[REDACTED]`)
+	s = reProxyURIQuery.ReplaceAllString(s, `${1}?[REDACTED]`)
 	s = reSubPath.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reSubNamed.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reQuerySecret.ReplaceAllString(s, `${1}[REDACTED]`)
@@ -160,6 +163,17 @@ func Text(s string) string {
 	s = reBasicAuth.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reCookieHeader.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reKVSecret.ReplaceAllString(s, `${1}[REDACTED]`)
+	s = reRawAuthHeader.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reRawAuthHeader.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		valLower := strings.ToLower(parts[2])
+		if valLower == "bearer" || valLower == "basic" || valLower == "[redacted]" {
+			return match
+		}
+		return parts[1] + "[REDACTED]"
+	})
 	s = MaskIPv6(s)
 	s = MaskBareIPv4(s)
 	return s

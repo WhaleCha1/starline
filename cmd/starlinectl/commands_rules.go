@@ -124,6 +124,7 @@ func newRulesGlobalCmd(opts *cliOptions) *cobra.Command {
 		newRulesGlobalAddCmd(opts),
 		newRulesGlobalSetCmd(opts),
 		newRulesGlobalRemoveCmd(opts),
+		newRulesGlobalRepairCmd(opts),
 	)
 	return cmd
 }
@@ -225,7 +226,7 @@ func newRulesGlobalAddCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
+			if err := opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "added rule (scope=%s reloaded=%v): %s\n",
 					apiclient.AsString(res, "scope"),
 					apiclient.AsBool(res, "reloaded"),
@@ -235,7 +236,13 @@ func newRulesGlobalAddCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "reload_error: %s\n", re)
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if re := apiclient.AsString(res, "reload_error"); re != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "quick rule reload failed: %s", re)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&action, "action", "", "target action: DIRECT, REJECT, or proxy group name")
@@ -334,7 +341,7 @@ func newRulesGlobalSetCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
+			if err := opts.writeJSONOr(raw, func() error {
 				saved := apiclient.AsStringSlice(res, "rules")
 				fmt.Fprintf(opts.out, "updated global rules: count=%d reloaded=%v\n",
 					len(saved), apiclient.AsBool(res, "reloaded"))
@@ -345,7 +352,13 @@ func newRulesGlobalSetCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "  warning: %s\n", w)
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if re := apiclient.AsString(res, "reload_error"); re != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "global rules reload failed: %s", re)
+			}
+			return nil
 		},
 	}
 	// StringArrayVar preserves commas inside Mihomo rules (e.g. DOMAIN-SUFFIX,example.com,DIRECT).
@@ -432,7 +445,7 @@ func newRulesGlobalRemoveCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
+			if err := opts.writeJSONOr(raw, func() error {
 				saved := apiclient.AsStringSlice(res, "rules")
 				fmt.Fprintf(opts.out, "removed global rule #%d (%s): remaining=%d reloaded=%v\n",
 					removeIdx+1, removed, len(saved), apiclient.AsBool(res, "reloaded"))
@@ -440,10 +453,70 @@ func newRulesGlobalRemoveCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "reload_error: %s\n", re)
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if re := apiclient.AsString(res, "reload_error"); re != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "global rules reload failed: %s", re)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&noApply, "no-apply", false, "persist without reloading active kernel")
+	return cmd
+}
+
+func newRulesGlobalRepairCmd(opts *cliOptions) *cobra.Command {
+	var targetGroup string
+	cmd := &cobra.Command{
+		Use:   "repair",
+		Short: "修复指向当前订阅不存在策略组的悬空全局规则（POST /api/rules/global/repair）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			body := map[string]any{}
+			if tg := strings.TrimSpace(targetGroup); tg != "" {
+				body["target_group"] = tg
+			}
+			if opts.dryRun {
+				body["dry_run"] = true
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/rules/global/repair", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			if err := opts.writeJSONOr(raw, func() error {
+				prefix := ""
+				if opts.dryRun {
+					prefix = "[dry-run] "
+				}
+				fmt.Fprintf(opts.out, "%srepaired=%d target_group=%s reloaded=%v\n",
+					prefix,
+					apiclient.AsInt(res, "repaired_count"),
+					apiclient.AsString(res, "target_group"),
+					apiclient.AsBool(res, "reloaded"),
+				)
+				if re := apiclient.AsString(res, "reload_error"); re != "" {
+					fmt.Fprintf(opts.out, "reload_error: %s\n", re)
+				}
+				for _, w := range apiclient.AsStringSlice(res, "warnings") {
+					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if re := apiclient.AsString(res, "reload_error"); re != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "global rules repair reload failed: %s", re)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&targetGroup, "target-group", "", "override target proxy group for repaired rules")
 	return cmd
 }
 
@@ -531,7 +604,7 @@ func newRulesTemplateCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
+			if err := opts.writeJSONOr(raw, func() error {
 				tcfg := apiclient.AsMap(res, "template_config")
 				fmt.Fprintf(opts.out, "updated rule template: profile=%s mode=%s reloaded=%v\n",
 					apiclient.AsString(res, "profile_id"),
@@ -556,7 +629,13 @@ func newRulesTemplateCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "  warning: %s\n", w)
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if re := apiclient.AsString(res, "reload_error"); re != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "rule template reload failed: %s", re)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&mode, "mode", "", "rule template mode (preserve|starline_standard)")

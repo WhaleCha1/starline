@@ -426,7 +426,7 @@ export function OverridesDrawer({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-drawer bg-backdrop backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-drawer starline-modal-backdrop" />
         <Dialog.Content
           aria-describedby={undefined}
           onEscapeKeyDown={(e) => {

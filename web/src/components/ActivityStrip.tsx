@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
+import { useI18n, type TranslationKey } from '../i18n';
 import type { ActivityData, ActivitySegment } from '../types';
 import { cn, formatBytes, formatDuration, formatTimeShort } from '../lib/format';
 
@@ -11,11 +12,11 @@ export interface ActivityStripProps {
 
 const FIXED_SLOT_COUNT = 60;
 
-const STATE_LABEL: Record<ActivitySegment['state'], string> = {
-  upload: '上传',
-  download: '下载',
-  idle: '静默',
-  drop: '断连',
+const STATE_LABEL_KEYS: Record<ActivitySegment['state'], TranslationKey> = {
+  upload: 'activity.state.upload',
+  download: 'activity.state.download',
+  idle: 'activity.state.idle',
+  drop: 'activity.state.drop',
 };
 
 function segmentBarClass(seg: ActivitySegment): string {
@@ -73,6 +74,7 @@ function mergeSegments(base: ActivitySegment, incoming: ActivitySegment): Activi
 }
 
 export function ActivityStrip({ activity, loading = false, className }: ActivityStripProps) {
+  const { t } = useI18n();
   const isGroup = (activity?.scope ?? 'group') === 'group';
   const maxIdleMs = activity?.max_idle_ms ?? 0;
   const maxIdleRisk = idleRiskLevel(maxIdleMs);
@@ -105,9 +107,9 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
     const buckets: Array<ActivitySegment | null> = new Array(FIXED_SLOT_COUNT).fill(null);
 
     for (const seg of rawSegs) {
-      const t = Date.parse(seg.ts);
-      if (!Number.isFinite(t)) continue;
-      let idx = Math.floor((t - startMs) / slotMs);
+      const ts = Date.parse(seg.ts);
+      if (!Number.isFinite(ts)) continue;
+      let idx = Math.floor((ts - startMs) / slotMs);
       if (idx < 0) continue;
       if (idx >= FIXED_SLOT_COUNT) idx = FIXED_SLOT_COUNT - 1;
       const existing = buckets[idx];
@@ -144,11 +146,11 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
 
   const slotLabel = useMemo(() => {
     const sec = Math.max(1, Math.round(slotMs / 1000));
-    if (sec < 60) return `${sec}s/槽`;
+    if (sec < 60) return t('activity.slotSec', { n: sec });
     const m = Math.round(sec / 60);
-    if (m < 60) return `${m}m/槽`;
-    return `${(sec / 3600).toFixed(1)}h/槽`;
-  }, [slotMs]);
+    if (m < 60) return t('activity.slotMin', { n: m });
+    return t('activity.slotHour', { n: (sec / 3600).toFixed(1) });
+  }, [slotMs, t]);
 
   const startLabel = Number.isFinite(gridStartMs)
     ? formatTimeShort(new Date(gridStartMs).toISOString())
@@ -166,30 +168,34 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
         'rounded-xl border border-line bg-raised shadow-card p-3.5 sm:p-4 space-y-2 min-w-0',
         className,
       )}
-      aria-label={isGroup ? '流量聚合活动条' : '单连接真实静默条'}
+      aria-label={isGroup ? t('activity.aria.group') : t('activity.aria.conn')}
     >
       {/* Header row with honest scope badge */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="text-xs font-semibold text-text cjk-label">
-            {isGroup ? '流量聚合' : '单连接真实静默条（1s 采样）'}
+            {isGroup ? t('activity.title.group') : t('activity.title.conn')}
           </span>
           <span className="inline-flex items-center h-5 rounded-sm border border-line-subtle bg-sunken px-1.5 font-mono text-micro text-text-3 tabular-nums">
             {activity
-              ? `${FIXED_SLOT_COUNT} 槽 · ${slotLabel}${activity.bucketed ? ' · 历史分桶' : ' · 实时缓冲'}`
-              : '等待采样'}
+              ? t('activity.slotsMeta', {
+                  count: FIXED_SLOT_COUNT,
+                  slot: slotLabel,
+                  mode: activity.bucketed ? t('activity.mode.bucketed') : t('activity.mode.live'),
+                })
+              : t('activity.waiting')}
           </span>
           {maxIdleRisk === 'drift' && (
             <span className="inline-flex items-center gap-1 h-5 rounded-sm border border-drift-border bg-drift-soft px-1.5 text-micro font-medium text-drift">
               <span aria-hidden="true" className="font-mono font-bold">
                 !
               </span>
-              最大静默 {formatDuration(maxIdleMs)}（高危）
+              {t('activity.maxIdleDanger', { duration: formatDuration(maxIdleMs) })}
             </span>
           )}
           {maxIdleRisk === 'warn' && (
             <span className="inline-flex items-center gap-1 h-5 rounded-sm border border-warn-border bg-warn-soft px-1.5 text-micro font-medium text-warn">
-              最大静默 {formatDuration(maxIdleMs)}
+              {t('activity.maxIdleWarn', { duration: formatDuration(maxIdleMs) })}
             </span>
           )}
         </div>
@@ -198,19 +204,19 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
         <div className="flex flex-wrap items-center gap-3 text-micro text-text-3 tabular-nums shrink-0">
           <span className="inline-flex items-center gap-1">
             <span className="h-2.5 w-1.5 rounded-[1px] bg-activity-upload" />
-            上传
+            {t('activity.state.upload')}
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="h-2.5 w-1.5 rounded-[1px] bg-activity-download" />
-            下载
+            {t('activity.state.download')}
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="h-1 w-2 rounded-[1px] bg-activity-idle" />
-            静默
+            {t('activity.state.idle')}
           </span>
           <span className="inline-flex items-center gap-1 text-text-3">
             <span className="fail-cross text-drift" aria-hidden="true" />
-            断连
+            {t('activity.state.drop')}
             {(() => {
               const dropsTotal =
                 typeof activity?.drop_count === 'number'
@@ -224,7 +230,9 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
                   ? activity.cliff_count
                   : stats.cliffs;
               return cliffsTotal > 0 ? (
-                <span className="text-drift font-medium">（异常 {cliffsTotal}）</span>
+                <span className="text-drift font-medium">
+                  {t('activity.cliffSuffix', { count: cliffsTotal })}
+                </span>
               ) : null;
             })()}
           </span>
@@ -236,9 +244,7 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
         <div className="h-14 w-full rounded-md bg-sunken/80 animate-pulse" />
       ) : !hasAnyData ? (
         <div className="flex h-14 items-center justify-center rounded-md bg-sunken/80 text-xs text-text-3">
-          {isGroup
-            ? '当前业务组暂无活动采样数据'
-            : '当前连接暂无 1s 静默采样数据'}
+          {isGroup ? t('activity.emptyGroup') : t('activity.emptyConn')}
         </div>
       ) : (
         <div className="relative flex h-14 w-full items-end gap-[2px] rounded-md bg-sunken/80 px-2 pt-3.5 pb-1.5 overflow-hidden">
@@ -248,7 +254,7 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
               return (
                 <div
                   key={`empty-${index}`}
-                  title={`${formatTimeShort(new Date(slotStartMs).toISOString())} · 无采样`}
+                  title={`${formatTimeShort(new Date(slotStartMs).toISOString())} · ${t('activity.noSample')}`}
                   className={cn(
                     'flex h-full flex-1 min-w-0 flex-col items-center justify-end',
                     isMajorTick && 'border-l border-line-subtle/45',
@@ -263,13 +269,14 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
             const risk = isGroup ? idleRiskLevel(seg.idle_ms) : 'none';
             const hasDrop = seg.state === 'drop' || (seg.drop_count ?? 0) > 0;
             const hasCliff = Boolean(seg.cliff_bucket || (seg.cliff_count ?? 0) > 0);
+            const stateLabel = t(STATE_LABEL_KEYS[seg.state]);
             return (
               <Tooltip.Root key={`slot-${index}-${seg.ts}`} delayDuration={80}>
                 <Tooltip.Trigger asChild>
                   <button
                     type="button"
                     tabIndex={-1}
-                    aria-label={`${formatTimeShort(seg.ts)} ${STATE_LABEL[seg.state]}`}
+                    aria-label={`${formatTimeShort(seg.ts)} ${stateLabel}`}
                     className={cn(
                       'relative flex h-full flex-1 min-w-0 flex-col items-center justify-end rounded-[1px] cursor-pointer focus-visible:outline-none hover:bg-hover/50',
                       isMajorTick && 'border-l border-line-subtle/45',
@@ -317,7 +324,7 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
                 <Tooltip.Portal>
                   <Tooltip.Content
                     sideOffset={6}
-                    className="z-popover rounded-md border border-line bg-overlay px-2.5 py-2 text-micro text-text shadow-float space-y-1 tabular-nums"
+                    className="z-tooltip rounded-md border border-line bg-overlay px-2.5 py-2 text-micro text-text shadow-float space-y-1 tabular-nums"
                   >
                     <div className="flex items-center justify-between gap-4 font-mono">
                       <span className="text-text-2">{formatTimeShort(seg.ts)}</span>
@@ -333,25 +340,25 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
                                 : 'text-text-3',
                         )}
                       >
-                        主导活动: {STATE_LABEL[seg.state]}
+                        {t('activity.dominant', { state: stateLabel })}
                       </span>
                     </div>
                     <div className="text-text-2 font-mono">
                       ↑ {formatBytes(seg.up_delta)} · ↓ {formatBytes(seg.down_delta)}
                     </div>
                     <div className="text-text-2 font-mono">
-                      {isGroup ? '最大静默' : '静默时长'}: {formatDuration(seg.idle_ms)}
+                      {isGroup ? t('activity.idleLabelGroup') : t('activity.idleLabelConn')}: {formatDuration(seg.idle_ms)}
                     </div>
                     {(hasDrop || seg.cliff_bucket) && (
                       <div className="text-drift font-mono">
-                        关闭 {seg.drop_count ?? 1}
-                        {seg.cliff_count ? ` · 异常中断 ${seg.cliff_count}` : ''}
+                        {t('activity.closedCount', { count: seg.drop_count ?? 1 })}
+                        {seg.cliff_count ? t('activity.anomalyCount', { count: seg.cliff_count }) : ''}
                         {seg.cliff_bucket ? ` (${seg.cliff_bucket})` : ''}
                       </div>
                     )}
                     {seg.tail_node && (
                       <div className="text-text-3 font-mono max-w-[260px] break-all">
-                        末跳: {seg.tail_node}
+                        {t('activity.tailNode', { node: seg.tail_node })}
                       </div>
                     )}
                     <Tooltip.Arrow className="fill-line" />
@@ -367,15 +374,14 @@ export function ActivityStrip({ activity, loading = false, className }: Activity
       <div className="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-text-faint tabular-nums">
         <span>{startLabel}</span>
         <span>
-          已采样 {stats.populated}/{FIXED_SLOT_COUNT} 槽 · 活跃{' '}
-          {typeof activity?.active_count === 'number'
-            ? activity.active_count
-            : stats.activeBars}{' '}
+          {t('activity.footer', {
+            populated: stats.populated,
+            total: FIXED_SLOT_COUNT,
+            active: typeof activity?.active_count === 'number' ? activity.active_count : stats.activeBars,
+          })}{' '}
           ·{' '}
           <span className="font-sans">
-            {isGroup
-              ? '组级静默取组内活跃连接最大值'
-              : '单连接 1s 流量差分采样'}
+            {isGroup ? t('activity.footerHintGroup') : t('activity.footerHintConn')}
           </span>
         </span>
         <span className="hidden sm:inline text-text-faint/80">{midLabel}</span>

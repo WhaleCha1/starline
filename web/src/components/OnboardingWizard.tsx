@@ -480,7 +480,7 @@ export function OnboardingWizard({
   return (
     <Dialog.Root open={open} onOpenChange={handleDialogOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-modal bg-backdrop backdrop-blur-[3px]" />
+        <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
         <Dialog.Content
           ref={contentRef}
           tabIndex={-1}
@@ -495,7 +495,7 @@ export function OnboardingWizard({
               contentRef.current?.focus();
             }
           }}
-          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong bg-overlay shadow-overlay focus:outline-none"
+          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong shadow-overlay focus:outline-none"
         >
           {/* Header with subtle orbital wash */}
           <div className="starline-hero-card border-b border-line-subtle px-5 py-4">

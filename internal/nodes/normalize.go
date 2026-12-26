@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"starline/internal/yamlguard"
 )
 
 // ParsedNode holds normalized metadata extracted from a proxy node's raw name
@@ -872,7 +872,7 @@ func InspectProfileYAML(yamlBytes []byte) ProfileShape {
 	}
 
 	var doc map[string]any
-	if err := yaml.Unmarshal(yamlBytes, &doc); err != nil || doc == nil {
+	if err := yamlguard.UnmarshalSafe(yamlBytes, &doc, yamlguard.Options{}); err != nil || doc == nil {
 		return shape
 	}
 

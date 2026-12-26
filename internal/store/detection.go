@@ -720,205 +720,195 @@ LIMIT ?`, strings.Join(rowClauses, " AND "))
 	return out, processes, nil
 }
 
+func chainContainsExact(chain []string, target string) bool {
+	for _, h := range chain {
+		if h == target {
+			return true
+		}
+	}
+	return false
+}
+
 // QueryGroupStatsWithDetection returns exact SQL window/domain/minute/candidate stats
-// with dynamic anomaly_drop / idle_recycle classification.
+// with dynamic anomaly_drop / idle_recycle classification in a single snapshot scan.
 func (s *Store) QueryGroupStatsWithDetection(ctx context.Context, groupName string, start, end time.Time, hostExact string, cfg config.DetectionConfig) (GroupDetectionReport, error) {
 	cfg = config.NormalizeDetection(cfg)
 	rep := GroupDetectionReport{
 		CandidateStats: make(map[string]ReliabilityAgg),
 	}
-	clauses, args := buildGroupWindowWhere(groupName, start, end, hostExact)
+	g := strings.TrimSpace(groupName)
+	longMinMS := int64(cfg.LongConnMinS) * 1000
+	if longMinMS <= 0 {
+		longMinMS = 60000
+	}
+
+	clauses := []string{"close_ts >= ?"}
+	args := []any{FormatTime(start)}
+	if !end.IsZero() {
+		clauses = append(clauses, "close_ts <= ?")
+		args = append(args, FormatTime(end))
+	}
+	// CandidateStats intentionally ignores hostExact; only restrict in SQL when no candidate breakdown is needed.
+	query := fmt.Sprintf(`
+SELECT id, host, rule, rule_payload, chain_json, chain_head, close_ts, duration_ms, idle_before_close_ms, up_bytes, down_bytes
+FROM conn_sessions
+WHERE %s`, strings.Join(clauses, " AND "))
 
 	err := s.withReadTx(ctx, func(q sqlQuerier) error {
-		// 1. Exact total closed count.
-		if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM conn_sessions WHERE %s`, strings.Join(clauses, " AND ")), args...).Scan(&rep.ClosedCount); err != nil {
-			return err
-		}
-
-		// 2. Domain stats baseline (counts + rule info).
-		domRows, err := q.QueryContext(ctx, fmt.Sprintf(`
-SELECT
-	host,
-	COUNT(*),
-	COALESCE(MAX(CASE WHEN rule != '' THEN rule END), ''),
-	COALESCE(MAX(CASE WHEN rule != '' THEN rule_payload END), '')
-FROM conn_sessions
-WHERE %s
-GROUP BY host`, strings.Join(clauses, " AND ")), args...)
-		if err != nil {
-			return err
-		}
-		domByHost := make(map[string]*GroupDomainStat)
-		for domRows.Next() {
-			var d GroupDomainStat
-			if err := domRows.Scan(&d.Host, &d.ClosedCount, &d.LastRule, &d.LastRulePayload); err != nil {
-				domRows.Close()
-				return err
-			}
-			cp := d
-			domByHost[d.Host] = &cp
-		}
-		domErr := domRows.Err()
-		domRows.Close()
-		if domErr != nil {
-			return domErr
-		}
-
-		// 3. Per-minute drop baseline.
-		minRows, err := q.QueryContext(ctx, fmt.Sprintf(`
-SELECT
-	substr(close_ts, 1, 16) || ':00.000Z' AS minute_ts,
-	COUNT(*)
-FROM conn_sessions
-WHERE %s
-GROUP BY minute_ts
-ORDER BY minute_ts ASC`, strings.Join(clauses, " AND ")), args...)
-		if err != nil {
-			return err
-		}
-		minByKey := make(map[string]*GroupMinuteDrops)
-		for minRows.Next() {
-			var minStr string
-			var m GroupMinuteDrops
-			if err := minRows.Scan(&minStr, &m.DropCount); err != nil {
-				minRows.Close()
-				return err
-			}
-			m.MinuteTS, _ = ParseTime(minStr)
-			cp := m
-			minByKey[minStr] = &cp
-		}
-		minErr := minRows.Err()
-		minRows.Close()
-		if minErr != nil {
-			return minErr
-		}
-
-		// 4. Candidate stats baseline by chain hop.
-		longMinMS := int64(cfg.LongConnMinS) * 1000
-		if longMinMS <= 0 {
-			longMinMS = 60000
-		}
-		candClauses := []string{"cs.close_ts >= ?", "json_valid(cs.chain_json)"}
-		candArgs := []any{FormatTime(start)}
-		if !end.IsZero() {
-			candClauses = append(candClauses, "cs.close_ts <= ?")
-			candArgs = append(candArgs, FormatTime(end))
-		}
-		if g := strings.TrimSpace(groupName); g != "" {
-			candClauses = append(candClauses, "EXISTS (SELECT 1 FROM json_each(cs.chain_json) WHERE value = ?)")
-			candArgs = append(candArgs, g)
-		}
-		candRows, err := q.QueryContext(ctx, fmt.Sprintf(`
-SELECT
-	hop,
-	COUNT(*),
-	COALESCE(SUM(CASE WHEN duration_ms >= %d THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(up_bytes), 0),
-	COALESCE(SUM(down_bytes), 0)
-FROM (
-	SELECT DISTINCT cs.id AS sid, je.value AS hop, cs.duration_ms, cs.up_bytes, cs.down_bytes
-	FROM conn_sessions cs, json_each(cs.chain_json) je
-	WHERE %s AND je.value != ''
-)
-GROUP BY hop`, longMinMS, strings.Join(candClauses, " AND ")), candArgs...)
-		if err != nil {
-			return err
-		}
-		over60ByHop := make(map[string]int64)
-		longSetByHop := make(map[string]map[int64]struct{})
-		anomalyOver60SetByHop := make(map[string]map[int64]struct{})
-		for candRows.Next() {
-			var hop string
-			var count, over60, up, down int64
-			if err := candRows.Scan(&hop, &count, &over60, &up, &down); err != nil {
-				candRows.Close()
-				return err
-			}
-			over60ByHop[hop] = over60
-			pct := 0.0
-			if count > 0 {
-				pct = math.Round((float64(over60)/float64(count))*1000) / 10
-			}
-			longPct, shortCount := computeLongConnStats(count, over60, over60)
-			rep.CandidateStats[hop] = ReliabilityAgg{
-				Name:                hop,
-				ChainHead:           hop,
-				ConnCount:           count,
-				SurvivalSampleCount: count,
-				Over60sSurvivalPct:  pct,
-				LongConnSampleCount: over60,
-				LongConnSurvivalPct: longPct,
-				ShortConnCount:      shortCount,
-				UpBytes:             up,
-				DownBytes:           down,
-			}
-		}
-		cErr := candRows.Err()
-		candRows.Close()
-		if cErr != nil {
-			return cErr
-		}
-
-		// 5. Dynamic classification pass over window-matching proxy sessions.
 		errTS, err := s.paddedErrTimestampsQ(ctx, q, start, end, cfg.CorrelationWindowS)
 		if err != nil {
 			return err
 		}
-		winCands, err := s.queryDetectionCandidateMetaQ(ctx, q, clauses, args, cfg, true)
+
+		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
-		for _, cs := range winCands {
-			cls := ClassifySessionClose(cs, cfg, errTS)
-			switch cls.CloseReason {
-			case CloseReasonAnomalyDrop:
-				rep.AnomalyDropCount++
-				if d, ok := domByHost[cs.Host]; ok {
+		defer rows.Close()
+
+		domByHost := make(map[string]*GroupDomainStat)
+		minByKey := make(map[string]*GroupMinuteDrops)
+		over60ByHop := make(map[string]int64)
+		extraLongByHop := make(map[string]int64)
+		anomalyOver60ByHop := make(map[string]int64)
+
+		for rows.Next() {
+			var (
+				cs                                   ConnSession
+				rule, rulePayload, chainJSON, closeS string
+			)
+			if err := rows.Scan(
+				&cs.ID, &cs.Host, &rule, &rulePayload, &chainJSON, &cs.ChainHead,
+				&closeS, &cs.DurationMS, &cs.IdleBeforeCloseMS, &cs.UpBytes, &cs.DownBytes,
+			); err != nil {
+				return err
+			}
+			validJSON := json.Unmarshal([]byte(chainJSON), &cs.Chain) == nil
+			if !validJSON {
+				if g != "" {
+					continue
+				}
+				cs.Chain = nil
+			}
+			if g != "" && !chainContainsExact(cs.Chain, g) {
+				continue
+			}
+			cs.CloseTS, _ = ParseTime(closeS)
+
+			hostMatches := hostExact == "" || cs.Host == hostExact
+			var cls CloseClassification
+			if hostMatches {
+				cls = ClassifySessionClose(cs, cfg, errTS)
+				rep.ClosedCount++
+				d := domByHost[cs.Host]
+				if d == nil {
+					d = &GroupDomainStat{Host: cs.Host}
+					domByHost[cs.Host] = d
+				}
+				d.ClosedCount++
+				if rule != "" {
+					if rule > d.LastRule {
+						d.LastRule = rule
+					}
+					if rulePayload > d.LastRulePayload {
+						d.LastRulePayload = rulePayload
+					}
+				}
+
+				minKey := ""
+				if len(closeS) >= 16 {
+					minKey = closeS[:16] + ":00.000Z"
+				} else if !cs.CloseTS.IsZero() {
+					minKey = FormatTime(cs.CloseTS.UTC().Truncate(time.Minute))
+				}
+				m := minByKey[minKey]
+				if m == nil {
+					mt, _ := ParseTime(minKey)
+					m = &GroupMinuteDrops{MinuteTS: mt}
+					minByKey[minKey] = m
+				}
+				m.DropCount++
+
+				switch cls.CloseReason {
+				case CloseReasonAnomalyDrop:
+					rep.AnomalyDropCount++
 					d.CliffDrops++
-				}
-				minKey := FormatTime(cs.CloseTS.UTC().Truncate(time.Minute))
-				if m, ok := minByKey[minKey]; ok {
 					m.CliffCount++
+				case CloseReasonIdleRecycle:
+					rep.IdleRecycleCount++
 				}
-				seenHop := make(map[string]struct{}, len(cs.Chain))
+			}
+
+			if validJSON && len(cs.Chain) > 0 {
+				var hopBuf [8]string
+				seenSmall := hopBuf[:0]
+				var seenMap map[string]struct{}
 				for _, hop := range cs.Chain {
 					if hop == "" {
 						continue
 					}
-					if _, dup := seenHop[hop]; dup {
-						continue
+					if seenMap != nil {
+						if _, dup := seenMap[hop]; dup {
+							continue
+						}
+						seenMap[hop] = struct{}{}
+					} else {
+						dup := false
+						for _, prev := range seenSmall {
+							if prev == hop {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							continue
+						}
+						if len(seenSmall) < len(hopBuf) {
+							seenSmall = append(seenSmall, hop)
+						} else {
+							seenMap = make(map[string]struct{}, len(cs.Chain))
+							for _, prev := range seenSmall {
+								seenMap[prev] = struct{}{}
+							}
+							seenMap[hop] = struct{}{}
+						}
 					}
-					seenHop[hop] = struct{}{}
-					if agg, ok := rep.CandidateStats[hop]; ok {
+
+					agg := rep.CandidateStats[hop]
+					if agg.Name == "" {
+						agg.Name = hop
+						agg.ChainHead = hop
+					}
+					agg.ConnCount++
+					agg.SurvivalSampleCount++
+					agg.UpBytes += cs.UpBytes
+					agg.DownBytes += cs.DownBytes
+					if cs.DurationMS >= longMinMS {
+						over60ByHop[hop]++
+					}
+					if hostMatches && cls.CloseReason == CloseReasonAnomalyDrop {
 						agg.CliffDrops++
 						if cs.DurationMS < longMinMS {
-							if longSetByHop[hop] == nil {
-								longSetByHop[hop] = make(map[int64]struct{})
-							}
-							longSetByHop[hop][cs.ID] = struct{}{}
+							extraLongByHop[hop]++
 						} else {
-							if anomalyOver60SetByHop[hop] == nil {
-								anomalyOver60SetByHop[hop] = make(map[int64]struct{})
-							}
-							anomalyOver60SetByHop[hop][cs.ID] = struct{}{}
+							anomalyOver60ByHop[hop]++
 						}
-						rep.CandidateStats[hop] = agg
 					}
+					rep.CandidateStats[hop] = agg
 				}
-			case CloseReasonIdleRecycle:
-				rep.IdleRecycleCount++
 			}
 		}
-		// Recompute LongConnSampleCount & LongConnSurvivalPct:
-		// denominator includes anomaly drops < longMinMS; numerator excludes anomaly drops >= longMinMS.
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
 		for hop, agg := range rep.CandidateStats {
-			extra := int64(len(longSetByHop[hop]))
-			anomalyOver60 := int64(len(anomalyOver60SetByHop[hop]))
-			if extra == 0 && anomalyOver60 == 0 {
-				continue
-			}
 			over60 := over60ByHop[hop]
+			if agg.ConnCount > 0 {
+				agg.Over60sSurvivalPct = math.Round((float64(over60)/float64(agg.ConnCount))*1000) / 10
+			}
+			extra := extraLongByHop[hop]
+			anomalyOver60 := anomalyOver60ByHop[hop]
 			survived := over60 - anomalyOver60
 			if survived < 0 {
 				survived = 0

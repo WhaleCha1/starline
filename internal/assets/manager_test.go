@@ -416,3 +416,136 @@ func TestAssetsMultiMirrorTimeoutFallback(t *testing.T) {
 		t.Fatalf("payload mismatch: err=%v got=%q", err, string(got))
 	}
 }
+
+func TestAssetsPerMirrorValidatorsAndPreserveSHAOnError(t *testing.T) {
+	payloadA := []byte("mirror-a-payload")
+	payloadB := []byte("mirror-b-payload")
+	var mu sync.Mutex
+	failA := false
+	failB := false
+	var mirrorBGotINM, mirrorBGotIMS string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		curFailA := failA
+		curFailB := failB
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/a/geoip.metadb":
+			if curFailA {
+				http.Error(w, "down", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("ETag", `"etag-from-a"`)
+			w.Header().Set("Last-Modified", "Mon, 01 Dec 2026 00:00:00 GMT")
+			_, _ = w.Write(payloadA)
+		case "/b/geoip.metadb":
+			if curFailB {
+				http.Error(w, "down", http.StatusBadGateway)
+				return
+			}
+			mu.Lock()
+			mirrorBGotINM = r.Header.Get("If-None-Match")
+			mirrorBGotIMS = r.Header.Get("If-Modified-Since")
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag-from-b"`)
+			_, _ = w.Write(payloadB)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		CoreDir:    t.TempDir(),
+		HTTPClient: netguard.NewSafeHTTPClient(netguard.Options{AllowLoopbackForTest: true, Timeout: 5 * time.Second}),
+		Specs: []AssetSpec{
+			{
+				Name:     "geoip",
+				FileName: "geoip.metadb",
+				URLs:     []string{srv.URL + "/a/geoip.metadb", srv.URL + "/b/geoip.metadb"},
+			},
+		},
+	})
+
+	// Round 1: mirror A succeeds and caches its ETag/Last-Modified.
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("round 1 Sync: %v", err)
+	}
+
+	// Round 2: mirror A fails, fallback to mirror B MUST NOT send mirror A's validators.
+	mu.Lock()
+	failA = true
+	mu.Unlock()
+	if err := mgr.Sync(context.Background(), nil); err != nil {
+		t.Fatalf("round 2 Sync: %v", err)
+	}
+	mu.Lock()
+	inm, ims := mirrorBGotINM, mirrorBGotIMS
+	mu.Unlock()
+	if inm != "" || ims != "" {
+		t.Fatalf("mirror B leaked mirror A validators: If-None-Match=%q If-Modified-Since=%q", inm, ims)
+	}
+	wantSHA := sha256Hex(payloadB)
+	if st := mgr.Status(); len(st) != 1 || st[0].SHA256 != wantSHA {
+		t.Fatalf("expected SHA256 %q after mirror B sync, got %+v", wantSHA, st)
+	}
+
+	// Round 3: both mirrors fail; existing file remains on disk so SHA256 must be preserved.
+	mu.Lock()
+	failB = true
+	mu.Unlock()
+	if err := mgr.Sync(context.Background(), nil); err == nil {
+		t.Fatal("expected Sync error when all mirrors fail")
+	}
+	st := mgr.Status()
+	if len(st) != 1 || !st[0].Exists || st[0].State != StateError || st[0].SHA256 != wantSHA {
+		t.Fatalf("expected preserved SHA256 %q on StateError with existing file, got %+v", wantSHA, st)
+	}
+}
+
+func TestAssetsRenameRetryAndPruneStaleTempFiles(t *testing.T) {
+	transientErr := errors.New("sharing violation")
+	var attempts int
+	err := renameWithRetryImpl(
+		func(_, _ string) error {
+			attempts++
+			if attempts < 3 {
+				return transientErr
+			}
+			return nil
+		},
+		func(time.Duration) {},
+		func(err error) bool { return errors.Is(err, transientErr) },
+		"a", "b",
+	)
+	if err != nil || attempts != 3 {
+		t.Fatalf("renameWithRetryImpl got err=%v attempts=%d, want nil/3", err, attempts)
+	}
+
+	dir := t.TempDir()
+	stale := filepath.Join(dir, ".asset-old.tmp")
+	fresh := filepath.Join(dir, ".asset-fresh.tmp")
+	keep := filepath.Join(dir, "geoip.metadb")
+	for _, p := range []string{stale, fresh, keep} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keep, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneStaleTempFiles(dir, time.Now().Add(-1*time.Hour))
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale temp file removed, err=%v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("expected fresh temp file preserved, err=%v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("expected non-temp asset preserved, err=%v", err)
+	}
+}

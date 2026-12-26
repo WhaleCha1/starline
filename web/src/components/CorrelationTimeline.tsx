@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { useI18n, type TranslateFn } from '../i18n';
 import type { TimelineEvent } from '../types';
 import {
   cn,
@@ -61,19 +62,19 @@ function isIdleRecycleEvent(ev: TimelineEvent): boolean {
   return resolveCloseReason(ev) === 'idle_recycle';
 }
 
-function kindMeta(kind: TimelineEvent['kind']) {
+function kindMeta(kind: TimelineEvent['kind'], t: TranslateFn) {
   switch (kind) {
     case 'conn_drop':
       return {
         label: 'conn_drop',
-        zh: '正常关闭',
+        text: t('timeline.kind.drop'),
         icon: AlertOctagon,
         tone: 'neutral' as const,
       };
     case 'agy_retry':
       return {
         label: 'agy_retry',
-        zh: '重试',
+        text: t('timeline.kind.retry'),
         icon: RefreshCw,
         tone: 'warn' as const,
       };
@@ -81,7 +82,7 @@ function kindMeta(kind: TimelineEvent['kind']) {
     default:
       return {
         label: 'proxy_switch',
-        zh: '切换',
+        text: t('timeline.kind.switch'),
         icon: GitCompareArrows,
         tone: 'info' as const,
       };
@@ -131,49 +132,75 @@ function groupEvents(list: TimelineEvent[]): TimelineRow[] {
   return rows;
 }
 
-function buildDiagnosticMarkdown(params: {
-  windowLabel?: string;
-  scopeLabel?: string;
-  filter: TimelineFilter;
-  selectedProcess: string;
-  selectedBucket?: SelectedBucket | null;
-  counts: { anomaly: number; idleRecycle: number; retries: number };
-  visibleEvents: TimelineEvent[];
-}): string {
+function buildDiagnosticMarkdown(
+  params: {
+    windowLabel?: string;
+    scopeLabel?: string;
+    filter: TimelineFilter;
+    selectedProcess: string;
+    selectedBucket?: SelectedBucket | null;
+    counts: { anomaly: number; idleRecycle: number; retries: number };
+    visibleEvents: TimelineEvent[];
+  },
+  t: TranslateFn,
+): string {
   const filters: string[] = [];
-  if (params.filter === 'anomaly_only') filters.push('仅异常中断');
-  else if (params.filter !== 'all') filters.push(`主机=${maskSummaryText(params.filter)}`);
-  if (params.selectedProcess) filters.push(`进程=${params.selectedProcess}`);
-  if (params.selectedBucket) filters.push(`区间=${params.selectedBucket.label}`);
+  if (params.filter === 'anomaly_only') filters.push(t('timeline.anomalyOnly'));
+  else if (params.filter !== 'all') {
+    filters.push(t('timeline.md.filterHost', { host: maskSummaryText(params.filter) }));
+  }
+  if (params.selectedProcess) {
+    filters.push(t('timeline.md.filterProc', { proc: params.selectedProcess }));
+  }
+  if (params.selectedBucket) {
+    filters.push(t('timeline.md.filterBucket', { bucket: params.selectedBucket.label }));
+  }
 
   const lines: string[] = [
-    '### starline 排障摘要（已脱敏）',
-    `- 窗口：${params.windowLabel || '—'} · 范围：${params.scopeLabel || '代理'}`,
-    `- 筛选：${filters.length > 0 ? filters.join(' · ') : '全部'}`,
-    `- 统计：异常中断 ${params.counts.anomaly} · 空闲回收 ${params.counts.idleRecycle} · 客户端重试 ${params.counts.retries} · 当前显示 ${params.visibleEvents.length} 条`,
+    t('timeline.md.heading'),
+    t('timeline.md.window', {
+      window: params.windowLabel || '—',
+      scope: params.scopeLabel || t('timeline.md.defaultScope'),
+    }),
+    t('timeline.md.filter', {
+      filters: filters.length > 0 ? filters.join(' · ') : t('timeline.allChip'),
+    }),
+    t('timeline.md.stats', {
+      anomaly: params.counts.anomaly,
+      recycle: params.counts.idleRecycle,
+      retries: params.counts.retries,
+      visible: params.visibleEvents.length,
+    }),
   ];
 
   const sample = params.visibleEvents.slice(0, 10);
   if (sample.length > 0) {
-    lines.push('', '#### 最近事件（最多 10 条）');
+    lines.push('', t('timeline.md.recent'));
     for (const ev of sample) {
       const ts = formatDateTimeShort(ev.ts);
       const reason = ev.kind === 'conn_drop' ? resolveCloseReason(ev) : ev.kind;
       const target = maskSummaryText(ev.host || ev.title);
       const proc = (ev.process ?? '').trim();
       const dur =
-        ev.duration_ms && ev.duration_ms > 0 ? `存活 ${formatDuration(ev.duration_ms)}` : '';
-      const idle = ev.idle_ms && ev.idle_ms > 0 ? `静默 ${formatDuration(ev.idle_ms)}` : '';
-      const rule = ev.rule ? `规则 ${ev.rule}` : '';
+        ev.duration_ms && ev.duration_ms > 0
+          ? t('timeline.dur', { duration: formatDuration(ev.duration_ms) })
+          : '';
+      const idle =
+        ev.idle_ms && ev.idle_ms > 0
+          ? t('timeline.idle', { duration: formatDuration(ev.idle_ms) })
+          : '';
+      const rule = ev.rule ? t('timeline.md.rulePrefix', { rule: ev.rule }) : '';
       const chain =
-        ev.chain && ev.chain.length > 0 ? `链路 ${ev.chain.slice(-2).join(' › ')}` : '';
-      const extras = [proc && `进程 ${proc}`, dur, idle, rule, chain]
+        ev.chain && ev.chain.length > 0
+          ? t('timeline.md.chainPrefix', { chain: ev.chain.slice(-2).join(' › ') })
+          : '';
+      const extras = [proc && t('timeline.md.procPrefix', { proc }), dur, idle, rule, chain]
         .filter(Boolean)
         .join(' · ');
       lines.push(`- \`${ts}\` [${reason}] ${target}${extras ? ` (${extras})` : ''}`);
     }
   } else {
-    lines.push('', '_当前筛选下无事件_');
+    lines.push('', t('timeline.md.empty'));
   }
   return lines.join('\n');
 }
@@ -194,6 +221,7 @@ export function CorrelationTimeline({
   windowLabel,
   scopeLabel,
 }: CorrelationTimelineProps) {
+  const { t } = useI18n();
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [hideIdleRecycle, setHideIdleRecycle] = useState(false);
   const [seenHosts, setSeenHosts] = useState<string[]>([]);
@@ -235,10 +263,10 @@ export function CorrelationTimeline({
 
   const processSelectOptions = useMemo(
     () => [
-      { value: '', label: '全部进程' },
+      { value: '', label: t('timeline.allProcesses') },
       ...processOptions.map((proc) => ({ value: proc, label: proc })),
     ],
-    [processOptions],
+    [processOptions, t],
   );
 
   const derivedHosts = useMemo(() => {
@@ -268,12 +296,12 @@ export function CorrelationTimeline({
       hostList = [filter, ...hostList];
     }
     const chips: Array<{ id: TimelineFilter; label: string; mono?: boolean; count?: number }> = [
-      { id: 'all', label: '全部' },
+      { id: 'all', label: t('timeline.allChip') },
       ...hostList.map((h) => ({ id: h, label: h, mono: true })),
-      { id: 'anomaly_only', label: '仅异常中断', count: counts.anomaly },
+      { id: 'anomaly_only', label: t('timeline.anomalyOnly'), count: counts.anomaly },
     ];
     return chips;
-  }, [hostFilterChips, derivedHosts, seenHosts, filter, counts.anomaly]);
+  }, [hostFilterChips, derivedHosts, seenHosts, filter, counts.anomaly, t]);
 
   useEffect(() => {
     if (
@@ -306,23 +334,26 @@ export function CorrelationTimeline({
   };
 
   const handleCopySummary = async () => {
-    const md = buildDiagnosticMarkdown({
-      windowLabel,
-      scopeLabel,
-      filter,
-      selectedProcess,
-      selectedBucket,
-      counts,
-      visibleEvents,
-    });
+    const md = buildDiagnosticMarkdown(
+      {
+        windowLabel,
+        scopeLabel,
+        filter,
+        selectedProcess,
+        selectedBucket,
+        counts,
+        visibleEvents,
+      },
+      t,
+    );
     try {
       await navigator.clipboard.writeText(md);
       setCopied(true);
-      toast.success('已复制脱敏排障摘要（Markdown）');
+      toast.success(t('timeline.copiedToast'));
       window.setTimeout(() => setCopied(false), 1800);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`复制失败：${msg}`);
+      toast.error(t('timeline.copyFailed', { error: msg }));
     }
   };
 
@@ -330,7 +361,7 @@ export function CorrelationTimeline({
     <Panel padding="md" className="h-auto space-y-3">
       <PanelHeader
         icon={<ListFilter className="h-4 w-4" />}
-        title="关联事件时间线"
+        title={t('timeline.title')}
         meta={
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone="neutral" size="xs" mono>
@@ -339,7 +370,7 @@ export function CorrelationTimeline({
             </Badge>
             {filter === 'anomaly_only' && counts.idleRecycle > 0 && (
               <span className="text-micro text-text-faint tabular-nums">
-                已隐藏 {counts.idleRecycle} 次空闲回收
+                {t('timeline.hiddenRecycle', { count: counts.idleRecycle })}
               </span>
             )}
           </div>
@@ -351,7 +382,7 @@ export function CorrelationTimeline({
                 value={selectedProcess}
                 onValueChange={onProcessChange}
                 options={processSelectOptions}
-                ariaLabel="按进程筛选"
+                ariaLabel={t('timeline.processAria')}
                 size="sm"
                 className="max-w-[160px] font-mono"
               />
@@ -360,7 +391,7 @@ export function CorrelationTimeline({
               variant="secondary"
               size="xs"
               onClick={() => void handleCopySummary()}
-              title="复制脱敏后的排障摘要到剪贴板"
+              title={t('timeline.copySummaryTitle')}
               className="h-7 px-2.5 text-micro"
             >
               {copied ? (
@@ -368,7 +399,7 @@ export function CorrelationTimeline({
               ) : (
                 <Copy className="h-3 w-3" />
               )}
-              <span>{copied ? '已复制' : '复制排障摘要'}</span>
+              <span>{copied ? t('timeline.copied') : t('timeline.copySummary')}</span>
             </Button>
           </div>
         }
@@ -416,7 +447,7 @@ export function CorrelationTimeline({
                 : 'bg-sunken text-text-3 border-line-subtle hover:bg-overlay hover:text-text',
             )}
           >
-            <span>{hideIdleRecycle ? '显示空闲回收' : '空闲回收'}</span>
+            <span>{hideIdleRecycle ? t('timeline.showRecycle') : t('timeline.recycleChip')}</span>
             <span className="font-mono tabular-nums">{counts.idleRecycle}</span>
           </button>
         )}
@@ -427,7 +458,7 @@ export function CorrelationTimeline({
             onClick={() => onClearBucket?.()}
             className="inline-flex items-center gap-1 h-7 rounded-md border border-accent-border bg-accent-soft px-2 font-mono text-micro text-accent hover:bg-selected cursor-pointer"
           >
-            <span>区间 {selectedBucket.label}</span>
+            <span>{t('timeline.bucketChip', { label: selectedBucket.label })}</span>
             <X className="h-3 w-3" />
           </button>
         )}
@@ -439,14 +470,14 @@ export function CorrelationTimeline({
             onClick={handleResetAll}
             className="h-7 text-micro text-text-3 hover:text-text"
           >
-            重置筛选
+            {t('timeline.resetFilters')}
           </Button>
         )}
       </div>
 
       {error ? (
         <div className="flex h-[220px] items-center justify-center rounded-lg bg-sunken px-4 text-sm text-err">
-          无法加载时间线：{error}
+          {t('timeline.loadError', { error })}
         </div>
       ) : loading && events.length === 0 ? (
         <div className="space-y-2 rounded-lg bg-sunken p-3">
@@ -456,13 +487,11 @@ export function CorrelationTimeline({
         </div>
       ) : rows.length === 0 ? (
         <div className="flex h-[200px] flex-col items-center justify-center gap-2 rounded-lg bg-sunken px-4 text-center">
-          <p className="text-sm text-text-2">当前筛选条件下暂无关联事件</p>
-          <p className="text-xs text-text-3">
-            合并展示连接关闭（异常中断 / 空闲回收）、客户端重试与策略组切换事件。
-          </p>
+          <p className="text-sm text-text-2">{t('timeline.emptyTitle')}</p>
+          <p className="text-xs text-text-3">{t('timeline.emptyHint')}</p>
           {hasAnyFilter && (
             <Button variant="secondary" size="xs" onClick={handleResetAll} className="mt-1">
-              重置筛选
+              {t('timeline.resetFilters')}
             </Button>
           )}
         </div>
@@ -470,7 +499,7 @@ export function CorrelationTimeline({
         <div className="max-h-[380px] overflow-y-auto overscroll-contain rounded-lg bg-sunken divide-y divide-line-subtle">
           {rows.map((row) => {
             const ev = row.head;
-            const meta = kindMeta(ev.kind);
+            const meta = kindMeta(ev.kind, t);
             const Icon = meta.icon;
             const expanded = expandedKey === row.rowKey;
             const isConnDrop = ev.kind === 'conn_drop';
@@ -516,20 +545,20 @@ export function CorrelationTimeline({
                     {isAnomaly ? (
                       <Badge tone="err" size="xs" className="shrink-0 mt-0.5">
                         <span className="fail-cross scale-75 text-err" aria-hidden="true" />
-                        异常中断
+                        {t('timeline.kind.anomaly')}
                       </Badge>
                     ) : isIdleRecycle ? (
                       <Badge tone="neutral" size="xs" className="shrink-0 mt-0.5">
-                        空闲回收
+                        {t('timeline.kind.recycle')}
                       </Badge>
                     ) : isConnDrop ? (
                       <Badge tone="neutral" size="xs" className="shrink-0 mt-0.5 text-text-faint">
-                        正常关闭
+                        {t('timeline.kind.drop')}
                       </Badge>
                     ) : (
                       <Badge tone={meta.tone} size="xs" className="shrink-0 mt-0.5">
                         <Icon className="h-3 w-3" />
-                        {meta.zh}
+                        {meta.text}
                       </Badge>
                     )}
 
@@ -556,7 +585,7 @@ export function CorrelationTimeline({
                         </span>
                         {isGrouped && rangeText && (
                           <span className="font-mono text-micro text-text-faint tabular-nums">
-                            （{rangeText}）
+                            ({rangeText})
                           </span>
                         )}
                         {isConnDrop && (
@@ -566,7 +595,7 @@ export function CorrelationTimeline({
                             mono={Boolean(processLabel)}
                             className={processLabel ? undefined : 'text-text-faint'}
                           >
-                            {processLabel || '经代理端口'}
+                            {processLabel || t('timeline.viaProxyPort')}
                           </Badge>
                         )}
                         {!isConnDrop && ev.host && (
@@ -590,11 +619,11 @@ export function CorrelationTimeline({
                     <div className="hidden sm:flex items-center gap-3 shrink-0 text-micro font-mono text-text-3 tabular-nums pt-0.5">
                       {ev.duration_ms !== undefined && ev.duration_ms > 0 && (
                         <span className={isAnomaly ? 'text-drift' : undefined}>
-                          存活 {formatDuration(ev.duration_ms)}
+                          {t('timeline.dur', { duration: formatDuration(ev.duration_ms) })}
                         </span>
                       )}
                       {ev.idle_ms !== undefined && ev.idle_ms > 0 && (
-                        <span>静默 {formatDuration(ev.idle_ms)}</span>
+                        <span>{t('timeline.idle', { duration: formatDuration(ev.idle_ms) })}</span>
                       )}
                     </div>
                   </button>
@@ -606,10 +635,10 @@ export function CorrelationTimeline({
                         e.stopPropagation();
                         onSelectConn!(ev.conn_id!);
                       }}
-                      title="跳转至该连接的静默活动条"
+                      title={t('timeline.openStripTitle')}
                       className="inline-flex items-center gap-0.5 shrink-0 mt-0.5 rounded-sm px-1.5 py-0.5 text-micro text-text-3 hover:bg-canvas hover:text-accent transition-colors cursor-pointer"
                     >
-                      <span className="hidden md:inline">查看静默条</span>
+                      <span className="hidden md:inline">{t('timeline.openStrip')}</span>
                       <ArrowUpRight className="h-3 w-3" />
                     </button>
                   )}
@@ -618,7 +647,7 @@ export function CorrelationTimeline({
                 {expanded && isGrouped ? (
                   <div className="bg-canvas/70 border-t border-line-subtle px-9 py-2.5 space-y-1.5">
                     <div className="text-micro text-text-3">
-                      已折叠 {row.items.length} 条连续重试（相邻间隔 ≤ 2 分钟）
+                      {t('timeline.groupedRetries', { count: row.items.length })}
                     </div>
                     <ul className="divide-y divide-line-subtle/60 rounded-md bg-sunken">
                       {row.items.map((item) => (
@@ -644,7 +673,7 @@ export function CorrelationTimeline({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-micro">
                         <div>
-                          <span className="text-text-3 mr-1.5">事件类型</span>
+                          <span className="text-text-3 mr-1.5">{t('timeline.eventType')}</span>
                           <span className="font-mono text-text-2">{meta.label}</span>
                         </div>
                         {isConnDrop && (
@@ -710,14 +739,14 @@ export function CorrelationTimeline({
                             onSelectConn!(ev.conn_id!);
                           }}
                         >
-                          查看静默条
+                          {t('timeline.openStrip')}
                           <ArrowUpRight className="h-3 w-3" />
                         </Button>
                       )}
                     </div>
                     {ev.chain && ev.chain.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1 text-micro">
-                        <span className="text-text-3 mr-1">代理链路</span>
+                        <span className="text-text-3 mr-1">{t('timeline.proxyChain')}</span>
                         {ev.chain.map((hop, idx) => (
                           <span key={`${hop}-${idx}`} className="inline-flex items-center gap-1">
                             {idx > 0 && <span className="text-text-faint">›</span>}

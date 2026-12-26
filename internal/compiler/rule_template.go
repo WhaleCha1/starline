@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -175,6 +176,12 @@ func ensureSafeDNS(doc map[string]any, validGroups map[string]struct{}, validPro
 
 	var warns []string
 	anyChanged := false
+
+	if en, hasEn := dnsMap["enable"].(bool); hasEn && !en {
+		dnsMap["enable"] = true
+		anyChanged = true
+		warns = append(warns, "enabled dns.enable under starline_standard template")
+	}
 
 	for _, key := range dnsUpstreamListKeys {
 		items := asStringSlice(dnsMap[key])
@@ -375,6 +382,11 @@ func applyStarlineStandardTemplate(doc map[string]any, patch TypedPatch) (int, [
 	}
 
 	filteredCount := len(excludedNames)
+	if len(allProxies) == 0 {
+		if pp, ok := asStringMap(doc["proxy-providers"]); ok && len(pp) > 0 {
+			return 0, nil, errors.New("starline_standard template does not support proxy-providers-only profiles; keep preserve template or add inline proxies")
+		}
+	}
 	if len(usableProxies) == 0 && len(allProxies) > 0 {
 		usableProxies = allProxies
 		warns = append(warns, "filter chips excluded every proxy node; kept all original proxies to prevent empty groups")

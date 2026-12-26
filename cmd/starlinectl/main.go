@@ -13,7 +13,7 @@ func main() {
 	}
 	root := newRootCmd(opts)
 	if err := root.Execute(); err != nil {
-		code := apiclient.ReportError(opts.err, opts.jsonOut, err)
+		code := apiclient.ReportErrorCompact(opts.err, opts.jsonOut, opts.compactJSON, err)
 		os.Exit(code)
 	}
 }

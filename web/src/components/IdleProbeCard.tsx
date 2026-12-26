@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { Activity, CheckCircle2, Clock, Play, ShieldAlert } from 'lucide-react';
+import { useI18n, type TranslationKey } from '../i18n';
 import type { ProbePhases, ProbeRecord } from '../types';
 import {
   cn,
@@ -25,23 +26,15 @@ interface IdleProbeCardProps {
   mixedProxyUrl?: string;
 }
 
-const PRESET_GUIDES = [
-  {
-    seconds: 75,
-    title: '跨过 60s 网关 / NAT 超时',
-    note: '最常见首道静默断连点',
-  },
-  {
-    seconds: 135,
-    title: '跨过 90s / 120s 连接池回收',
-    note: '验证常规中长静默是否保活',
-  },
-  {
-    seconds: 195,
-    title: '验证 180s 长流式静默上限',
-    note: '排查长推理 / SSE 静默释放',
-  },
-] as const;
+const PRESET_GUIDES: ReadonlyArray<{
+  seconds: number;
+  titleKey: TranslationKey;
+  noteKey: TranslationKey;
+}> = [
+  { seconds: 75, titleKey: 'probe.preset.75.title', noteKey: 'probe.preset.75.note' },
+  { seconds: 135, titleKey: 'probe.preset.135.title', noteKey: 'probe.preset.135.note' },
+  { seconds: 195, titleKey: 'probe.preset.195.title', noteKey: 'probe.preset.195.note' },
+];
 
 const DEFAULT_PROBE_TARGETS = ['www.gstatic.com', 'cp.cloudflare.com'];
 const CUSTOM_TARGET_VALUE = '__custom__';
@@ -49,8 +42,8 @@ const CUSTOM_TARGET_VALUE = '__custom__';
 interface PhaseMeta {
   key: 'tcp' | 'connect' | 'tls' | 'resp' | 'silent';
   label: string;
-  shortDesc: string;
-  tooltip: (proxyDisplay: string) => string;
+  shortKey: TranslationKey;
+  tipKey: TranslationKey;
   toneClass: string;
 }
 
@@ -58,37 +51,36 @@ const PHASE_METAS: PhaseMeta[] = [
   {
     key: 'tcp',
     label: 'tcp_dial_ms',
-    shortDesc: '本地建连',
-    tooltip: (proxyDisplay) => `仅到本地代理 ${proxyDisplay} 的 TCP 建连耗时`,
+    shortKey: 'probe.phase.tcp.short',
+    tipKey: 'probe.phase.tcp.tip',
     toneClass: 'bg-info',
   },
   {
     key: 'connect',
     label: 'connect_ms',
-    shortDesc: '隧道握手',
-    tooltip: (proxyDisplay) =>
-      `TLSHandshakeStart - ConnectStart（含本地 ${proxyDisplay} HTTP CONNECT 握手往返）`,
+    shortKey: 'probe.phase.connect.short',
+    tipKey: 'probe.phase.connect.tip',
     toneClass: 'bg-accent',
   },
   {
     key: 'tls',
     label: 'tls_ms',
-    shortDesc: 'TLS 握手',
-    tooltip: () => '目标主机 TLS 握手完成耗时',
+    shortKey: 'probe.phase.tls.short',
+    tipKey: 'probe.phase.tls.tip',
     toneClass: 'bg-activity-download',
   },
   {
     key: 'resp',
     label: 'first_resp_ms',
-    shortDesc: '首字节响应',
-    tooltip: () => '首个 HTTP 响应字节耗时（TTFB）',
+    shortKey: 'probe.phase.resp.short',
+    tipKey: 'probe.phase.resp.tip',
     toneClass: 'bg-ok',
   },
   {
     key: 'silent',
     label: 'silent',
-    shortDesc: '静默保活',
-    tooltip: () => '静默 keep-alive 实测 / 目标等待时长',
+    shortKey: 'probe.phase.silent.short',
+    tipKey: 'probe.phase.silent.tip',
     toneClass: 'bg-warn',
   },
 ];
@@ -100,33 +92,34 @@ function stripScheme(url: string | undefined): string {
 }
 
 function StatusBadge({ status }: { status: ProbeRecord['status'] }) {
+  const { t } = useI18n();
   switch (status) {
     case 'running':
       return (
         <Badge tone="info" size="xs" className="rounded-full">
           <Activity className="h-3 w-3 dot-pulse" />
-          探测中
+          {t('probe.status.running')}
         </Badge>
       );
     case 'survived':
       return (
         <Badge tone="ok" size="xs" className="rounded-full">
           <CheckCircle2 className="h-3 w-3" />
-          存活
+          {t('probe.status.survived')}
         </Badge>
       );
     case 'dropped':
       return (
         <Badge tone="err" size="xs" className="rounded-full gap-1.5">
           <span className="fail-cross text-err" aria-hidden="true" />
-          断连
+          {t('probe.status.dropped')}
         </Badge>
       );
     default:
       return (
         <Badge tone="warn" size="xs" className="rounded-full">
           <ShieldAlert className="h-3 w-3" />
-          异常
+          {t('probe.status.error')}
         </Badge>
       );
   }
@@ -150,6 +143,7 @@ function ProbePhaseBar({
   phases: ProbePhases | null | undefined;
   proxyDisplay: string;
 }) {
+  const { t } = useI18n();
   if (!phases) return null;
 
   const rawByKey: Record<Exclude<PhaseMeta['key'], 'silent'>, number | null | undefined> = {
@@ -221,11 +215,11 @@ function ProbePhaseBar({
     <div className="mt-2 space-y-2 rounded-md border border-line-subtle bg-canvas/70 px-2.5 py-2">
       {/* Header with total scale readout */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-micro">
-        <span className="text-text-3 cjk-label">分阶段耗时瀑布图</span>
+        <span className="text-text-3 cjk-label">{t('probe.waterfall.title')}</span>
         <span className="font-mono tabular-nums text-text-2">
-          总计{' '}
+          {t('probe.waterfall.total')}{' '}
           <span className={measuredCount > 0 ? 'font-medium text-text' : 'text-text-faint'}>
-            {measuredCount > 0 ? formatMsOrMissing(totalMs) : '未采集'}
+            {measuredCount > 0 ? formatMsOrMissing(totalMs) : t('probe.waterfall.missing')}
           </span>
         </span>
       </div>
@@ -235,7 +229,10 @@ function ProbePhaseBar({
         {rows.map(({ meta, raw, measured, leftPct, widthPct, sharePct, isBottleneck }) => (
           <Tooltip.Root key={meta.key} delayDuration={120}>
             <Tooltip.Trigger asChild>
-              <div className="grid grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 text-micro cursor-help">
+              <button
+                type="button"
+                className="grid w-full grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 text-left text-micro cursor-help rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus"
+              >
                 {/* Phase label */}
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
@@ -245,18 +242,17 @@ function ProbePhaseBar({
                     )}
                   />
                   <span className="font-mono text-text-2 cjk-truncate" title={meta.label}>
-                    {meta.shortDesc}
+                    {t(meta.shortKey)}
                   </span>
                   {isBottleneck && (
                     <span className="rounded-sm bg-warn-soft px-1 text-micro font-medium text-warn shrink-0">
-                      慢
+                      {t('probe.waterfall.slow')}
                     </span>
                   )}
                 </div>
 
                 {/* Proportional waterfall track */}
                 <div className="relative h-2.5 w-full overflow-hidden rounded-sm bg-line-subtle/60">
-                  {/* Subtle 50% scale guide line */}
                   <span
                     aria-hidden="true"
                     className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-line/70"
@@ -298,18 +294,18 @@ function ProbePhaseBar({
                     <span className="w-[30px] text-right text-text-faint">{sharePct}%</span>
                   )}
                 </div>
-              </div>
+              </button>
             </Tooltip.Trigger>
             <Tooltip.Portal>
               <Tooltip.Content
                 sideOffset={4}
-                className="z-popover max-w-[300px] rounded-md border border-line bg-overlay px-2.5 py-1.5 text-micro text-text shadow-float"
+                className="z-tooltip max-w-[300px] rounded-md border border-line bg-overlay px-2.5 py-1.5 text-micro text-text shadow-float"
               >
                 <div className="font-mono font-medium text-text">
                   {meta.label} · {formatMsOrMissing(raw)}
                   {measured && totalMs > 0 ? ` (${sharePct}%)` : ''}
                 </div>
-                <div className="mt-0.5 text-text-2">{meta.tooltip(proxyDisplay)}</div>
+                <div className="mt-0.5 text-text-2">{t(meta.tipKey, { proxy: proxyDisplay })}</div>
                 <Tooltip.Arrow className="fill-line" />
               </Tooltip.Content>
             </Tooltip.Portal>
@@ -333,7 +329,10 @@ function ProbePhaseBar({
       {/* Silent keep-alive duration kept separate (seconds scale) */}
       <Tooltip.Root delayDuration={120}>
         <Tooltip.Trigger asChild>
-          <div className="grid grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 border-t border-line-subtle pt-1.5 text-micro cursor-help">
+          <button
+            type="button"
+            className="grid w-full grid-cols-[minmax(108px,132px)_1fr_auto] items-center gap-2 border-t border-line-subtle pt-1.5 text-left text-micro cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus"
+          >
             <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={cn(
@@ -341,7 +340,7 @@ function ProbePhaseBar({
                   silentMeasured ? silentMeta.toneClass : 'bg-line-strong',
                 )}
               />
-              <span className="font-mono text-text-3 cjk-truncate">{silentMeta.shortDesc}</span>
+              <span className="font-mono text-text-3 cjk-truncate">{t(silentMeta.shortKey)}</span>
             </div>
             <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-line-subtle/60">
               {silentMeasured && silentTarget && (
@@ -361,16 +360,16 @@ function ProbePhaseBar({
                 ? `${formatSeconds(phases.silent_elapsed_s)}/${silentTarget}s`
                 : silentMeasured
                   ? formatSeconds(phases.silent_elapsed_s)
-                  : '未采集'}
+                  : t('probe.waterfall.missing')}
             </span>
-          </div>
+          </button>
         </Tooltip.Trigger>
         <Tooltip.Portal>
           <Tooltip.Content
             sideOffset={4}
-            className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
+            className="z-tooltip max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
           >
-            {silentMeta.tooltip(proxyDisplay)}
+            {t(silentMeta.tipKey, { proxy: proxyDisplay })}
             <Tooltip.Arrow className="fill-line" />
           </Tooltip.Content>
         </Tooltip.Portal>
@@ -392,6 +391,7 @@ export function IdleProbeCard({
   activeChainGroup,
   mixedProxyUrl,
 }: IdleProbeCardProps) {
+  const { t } = useI18n();
   const proxyDisplay = stripScheme(mixedProxyUrl);
   const targetOptions = useMemo(() => {
     const cleaned = Array.from(
@@ -403,9 +403,9 @@ export function IdleProbeCard({
   const targetSelectOptions = useMemo(
     () => [
       ...targetOptions.map((h) => ({ value: h, label: h })),
-      { value: CUSTOM_TARGET_VALUE, label: '自定义主机…' },
+      { value: CUSTOM_TARGET_VALUE, label: t('probe.customTarget') },
     ],
-    [targetOptions],
+    [targetOptions, t],
   );
 
   const [selectedOption, setSelectedOption] = useState<string>(targetOptions[0]);
@@ -442,13 +442,15 @@ export function IdleProbeCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Clock className="h-4 w-4 text-accent shrink-0" />
-            <h2 className="text-base font-semibold text-text cjk-label">静默保活探测</h2>
+            <h2 className="text-base font-semibold text-text cjk-label">{t('probe.title')}</h2>
             <Badge tone="neutral" size="xs" mono>
               HTTP/TLS idle
             </Badge>
           </div>
           <p className="mt-1 text-xs text-text-3">
-            经 <span className="font-mono text-text-2">{proxyDisplay}</span> 保持静默 HTTPS 连接，定位真实空闲断连阈值。
+            {t('probe.subtitlePrefix')}
+            <span className="font-mono text-text-2">{proxyDisplay}</span>
+            {t('probe.subtitleSuffix')}
           </p>
         </div>
 
@@ -459,7 +461,7 @@ export function IdleProbeCard({
               value={selectedOption}
               onValueChange={setSelectedOption}
               options={targetSelectOptions}
-              ariaLabel="探测目标主机"
+              ariaLabel={t('probe.targetAria')}
               size="md"
               className="flex-1 min-w-[200px] font-mono"
             />
@@ -469,8 +471,8 @@ export function IdleProbeCard({
                 type="text"
                 value={customHost}
                 onChange={(e) => setCustomHost(e.target.value)}
-                placeholder="如 api.example.com"
-                aria-label="自定义探测主机"
+                placeholder={t('probe.customPlaceholder')}
+                aria-label={t('probe.customAria')}
                 className="h-8 flex-1 min-w-[170px] rounded-lg border border-line bg-sunken px-2.5 text-xs font-mono text-text placeholder:text-text-faint hover:border-line-strong"
               />
             )}
@@ -478,7 +480,7 @@ export function IdleProbeCard({
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-micro text-text-3">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="shrink-0">当前激活链路</span>
+              <span className="shrink-0">{t('probe.activeChain')}</span>
               {activeChainSummary && activeChainSummary.length > 0 ? (
                 <span
                   className="font-mono text-text-2 cjk-truncate"
@@ -489,7 +491,7 @@ export function IdleProbeCard({
               ) : activeChainGroup ? (
                 <span className="font-mono text-text-2 cjk-truncate">{activeChainGroup}</span>
               ) : (
-                <span className="text-text-faint">按运行时规则自动路由</span>
+                <span className="text-text-faint">{t('probe.autoRoute')}</span>
               )}
             </div>
 
@@ -521,8 +523,8 @@ export function IdleProbeCard({
       </div>
 
       {submitError && (
-        <div className="mb-3 rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
-          启动探测失败：{submitError}
+        <div role="alert" className="mb-3 rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
+          {t('probe.submitError', { error: submitError })}
         </div>
       )}
 
@@ -553,7 +555,14 @@ export function IdleProbeCard({
                     {formatSeconds(liveElapsed)} / {p.wait_seconds}s ({pct.toFixed(0)}%)
                   </span>
                 </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-line-subtle">
+                <div
+                  role="progressbar"
+                  aria-valuenow={Math.round(pct)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={p.target_host}
+                  className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-line-subtle"
+                >
                   <div
                     className="h-full rounded-full bg-accent transition-all duration-300"
                     style={{ width: `${pct}%` }}
@@ -570,7 +579,7 @@ export function IdleProbeCard({
         <div className="mb-3 rounded-lg bg-sunken px-3 py-2">
           <div className="flex items-center justify-between gap-2 text-micro text-text-3">
             <span className="cjk-truncate">
-              最近一次分阶段耗时（{latestWithPhases.target_host}）
+              {t('probe.latestPhases', { host: latestWithPhases.target_host })}
             </span>
             <StatusBadge status={latestWithPhases.status} />
           </div>
@@ -580,7 +589,7 @@ export function IdleProbeCard({
 
       {error ? (
         <div className="flex flex-1 items-center justify-center rounded-lg bg-sunken px-3 py-6 text-center text-xs text-err">
-          无法获取探测记录：{error}
+          {t('probe.loadError', { error })}
         </div>
       ) : loading && probes.length === 0 ? (
         <div className="flex-1 space-y-2">
@@ -592,8 +601,8 @@ export function IdleProbeCard({
         <div className="flex flex-1 flex-col justify-between gap-3 rounded-lg bg-sunken p-3">
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 text-micro text-text-3">
-              <span className="font-medium text-text-2">档位验证说明（暂无历史记录）</span>
-              <span className="text-text-faint">点击即发起探测</span>
+              <span className="font-medium text-text-2">{t('probe.emptyTitle')}</span>
+              <span className="text-text-faint">{t('probe.emptyAction')}</span>
             </div>
             <div className="divide-y divide-line-subtle rounded-md bg-canvas/70">
               {PRESET_GUIDES.map((g) => (
@@ -610,10 +619,10 @@ export function IdleProbeCard({
                     </Badge>
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-text cjk-truncate">
-                        {g.title}
+                        {t(g.titleKey)}
                       </div>
                       <div className="text-micro text-text-faint cjk-truncate">
-                        {g.note}
+                        {t(g.noteKey)}
                       </div>
                     </div>
                   </div>
@@ -625,23 +634,26 @@ export function IdleProbeCard({
 
           {/* Compact phase timing legend */}
           <div className="border-t border-line-subtle pt-2.5 space-y-1.5">
-            <div className="text-micro text-text-faint">分阶段耗时指标说明（悬停查看详情）</div>
+            <div className="text-micro text-text-faint">{t('probe.legendTitle')}</div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-micro font-mono">
               {PHASE_METAS.map((meta) => (
                 <Tooltip.Root key={meta.key} delayDuration={120}>
                   <Tooltip.Trigger asChild>
-                    <span className="inline-flex items-center gap-1 cursor-help">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 cursor-help rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus"
+                    >
                       <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', meta.toneClass)} />
                       <span className="text-text-2">{meta.label}</span>
-                      <span className="text-text-faint font-sans">{meta.shortDesc}</span>
-                    </span>
+                      <span className="text-text-faint font-sans">{t(meta.shortKey)}</span>
+                    </button>
                   </Tooltip.Trigger>
                   <Tooltip.Portal>
                     <Tooltip.Content
                       sideOffset={4}
-                      className="z-popover max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
+                      className="z-tooltip max-w-[280px] rounded-md border border-line bg-overlay px-2 py-1 text-micro text-text shadow-float"
                     >
-                      {meta.tooltip(proxyDisplay)}
+                      {t(meta.tipKey, { proxy: proxyDisplay })}
                       <Tooltip.Arrow className="fill-line" />
                     </Tooltip.Content>
                   </Tooltip.Portal>
@@ -655,10 +667,10 @@ export function IdleProbeCard({
           <table className="w-full table-fixed text-left text-xs">
             <thead>
               <tr className="border-b border-line-subtle text-micro text-text-3 cjk-label">
-                <th className="w-[74px] px-3 py-2 font-medium whitespace-nowrap">时间</th>
-                <th className="w-[74px] px-2 py-2 font-medium whitespace-nowrap">状态</th>
-                <th className="px-2 py-2 font-medium">目标 / 链路</th>
-                <th className="w-[92px] px-3 py-2 font-medium text-right whitespace-nowrap">实测</th>
+                <th className="w-[74px] px-3 py-2 font-medium whitespace-nowrap">{t('probe.col.time')}</th>
+                <th className="w-[74px] px-2 py-2 font-medium whitespace-nowrap">{t('probe.col.status')}</th>
+                <th className="px-2 py-2 font-medium">{t('probe.col.target')}</th>
+                <th className="w-[92px] px-3 py-2 font-medium text-right whitespace-nowrap">{t('probe.col.elapsed')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line-subtle">

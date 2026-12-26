@@ -61,9 +61,9 @@ export function SegmentedSwitch<T extends string>({
             className={cn(
               'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium transition-[background-color,color,box-shadow] duration-150 whitespace-nowrap shrink-0 cursor-pointer',
               isGlass
-                ? 'h-full px-2 text-micro'
+                ? 'h-full px-2 text-xs'
                 : size === 'sm'
-                  ? 'h-6 px-2 text-micro'
+                  ? 'h-6 px-2 text-xs'
                   : 'h-7 px-2.5 text-xs',
               selected
                 ? cn(isGlass ? 'starline-glass-control-active' : 'seg-thumb', 'text-text')

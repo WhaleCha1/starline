@@ -218,16 +218,7 @@ func (p *ProxyPoller) ingestProxiesForEpoch(proxies map[string]mihomo.ProxyInfo,
 		}
 
 		delay := latestDelay(mihomo.EffectiveHistory(proxies, name))
-		if isGroup {
-			records = append(records, store.ProxyHealthRecord{
-				TS:        now,
-				GroupName: name,
-				NodeName:  name,
-				ProxyType: info.Type,
-				Alive:     info.Alive,
-				DelayMS:   delay,
-			})
-		} else if len(info.History) > 0 {
+		if isGroup || len(info.History) > 0 {
 			prev, seen := p.lastHealthState[name]
 			if !seen ||
 				prev.alive != info.Alive ||

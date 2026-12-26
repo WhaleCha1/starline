@@ -125,12 +125,12 @@ func BuildExcludeFilter(patch TypedPatch) string {
 		}
 	}
 	if patch.ExcludeHighRate {
-		// Matches >=2x multipliers (e.g. 2x, 2.5x, 3X, 10x, 2倍) without matching 1x or 1.5x or 0.x.
-		add(`(?i)(?:^|[^\d.])(?:[2-9]|[1-9]\d+)(?:\.\d+)?[x倍](?:[^\da-z]|$)`)
+		// Matches >=2x multipliers (e.g. 2x, 2.5x, 3X, 10x, 2×, 2 倍) without matching 1x or 1.5x or 0.x.
+		add(`(?i)(?:^|[^\d.])(?:[2-9]|[1-9]\d+)(?:\.\d+)?\s*[x×倍](?:[^\da-z]|$)`)
 	}
 	if patch.ExcludeLowRate {
-		// Matches 0.x multipliers (e.g. 0.1x, 0.5X, 0.2倍).
-		add(`(?i)(?:^|[^\d.])0\.\d+[x倍](?:[^\da-z]|$)`)
+		// Matches 0.x multipliers (e.g. 0.1x, 0.5X, 0.2×, 0.2 倍).
+		add(`(?i)(?:^|[^\d.])0\.\d+\s*[x×倍](?:[^\da-z]|$)`)
 	}
 	for _, region := range patch.ExcludeRegions {
 		if r := strings.TrimSpace(region); r != "" {
@@ -422,7 +422,14 @@ func applyTypedPatch(doc map[string]any, patch TypedPatch, globalPrependRules []
 			// Merge exclude-filter on provider-backed or any targeted auto group.
 			if filterExpr != "" {
 				existing := strings.TrimSpace(asString(g["exclude-filter"]))
-				g["exclude-filter"] = mergeRegexTerms(existing, filterExpr)
+				merged := mergeRegexTerms(existing, filterExpr)
+				if existing != "" {
+					if _, rerr := regexp.Compile(merged); rerr != nil {
+						warns = append(warns, fmt.Sprintf("group %q has invalid exclude-filter regex %q; replaced with generated filter", gName, existing))
+						merged = filterExpr
+					}
+				}
+				g["exclude-filter"] = merged
 			}
 
 			// Filter matching inline proxies while refusing to leave a group empty.
@@ -451,14 +458,40 @@ func applyTypedPatch(doc map[string]any, patch TypedPatch, globalPrependRules []
 	return len(matchedNodes), warns, nil
 }
 
+func findKeyCI(m map[string]any, target string) (any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if v, ok := m[target]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func deleteKeyCI(m map[string]any, target string) {
+	for k := range m {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			delete(m, k)
+		}
+	}
+}
+
 func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []string {
 	var warns []string
 
-	// 1. Force loopback external-controller.
+	// 1. Force loopback external-controller and remove mixed-case duplicates.
 	requestedCtrl := strings.TrimSpace(opts.ControllerAddr)
 	if requestedCtrl == "" {
-		requestedCtrl = strings.TrimSpace(asString(doc["external-controller"]))
+		if rawCtrl, ok := findKeyCI(doc, "external-controller"); ok {
+			requestedCtrl = strings.TrimSpace(asString(rawCtrl))
+		}
 	}
+	deleteKeyCI(doc, "external-controller")
 	safeCtrl, modified := ensureLoopbackController(requestedCtrl)
 	doc["external-controller"] = safeCtrl
 	if modified {
@@ -469,8 +502,9 @@ func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []st
 		}
 	}
 
-	// 2. Inject secret when provided.
+	// 2. Inject secret when provided and remove mixed-case duplicates.
 	if strings.TrimSpace(opts.Secret) != "" {
+		deleteKeyCI(doc, "secret")
 		doc["secret"] = opts.Secret
 	}
 
@@ -663,10 +697,12 @@ func applyCustomYAMLOverlay(base, overlay map[string]any) (map[string]any, []str
 	out := deepMergeTopLevel(base, cleanOverlay)
 	if len(prepend) > 0 || len(appendRules) > 0 {
 		existing := asStringSlice(out["rules"])
+		matchIdx := -1
 		if len(appendRules) > 0 {
-			for _, r := range existing {
+			for i, r := range existing {
 				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(r)), "MATCH,") {
-					warns = append(warns, "custom_yaml \"append-rules\" contains rules placed after an existing MATCH rule; they may not be reached")
+					matchIdx = i
+					warns = append(warns, "custom_yaml \"append-rules\" inserted before existing MATCH rule so they remain reachable")
 					break
 				}
 			}
@@ -675,11 +711,23 @@ func applyCustomYAMLOverlay(base, overlay map[string]any) (map[string]any, []str
 		for _, r := range prepend {
 			merged = append(merged, r)
 		}
-		for _, r := range existing {
-			merged = append(merged, r)
-		}
-		for _, r := range appendRules {
-			merged = append(merged, r)
+		if matchIdx >= 0 {
+			for _, r := range existing[:matchIdx] {
+				merged = append(merged, r)
+			}
+			for _, r := range appendRules {
+				merged = append(merged, r)
+			}
+			for _, r := range existing[matchIdx:] {
+				merged = append(merged, r)
+			}
+		} else {
+			for _, r := range existing {
+				merged = append(merged, r)
+			}
+			for _, r := range appendRules {
+				merged = append(merged, r)
+			}
 		}
 		out["rules"] = merged
 	}

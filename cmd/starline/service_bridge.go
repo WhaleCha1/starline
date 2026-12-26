@@ -146,6 +146,15 @@ func (r *kernelRuntime) newServiceAdapter(svcClient *svcpipc.Client, mixedPort i
 			r.logMgr.Emit("kernel", level, msg)
 		},
 		OnStateChange: r.makeStateHandler(func() kernel.Manager { return adapter }),
+		OnClientChange: func(mc *mihomo.Client) {
+			cur := r.manager.Current()
+			if cur == nil || cur != adapter {
+				return
+			}
+			if r.onClientFn != nil {
+				r.onClientFn(mc)
+			}
+		},
 	})
 	return adapter
 }

@@ -51,3 +51,71 @@ func TestStripDanglingDNSBindingFragmentsAndBuiltins(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileWave2GuardrailsAndTemplateSafety(t *testing.T) {
+	// 1. Provider-only profile rejected under starline_standard.
+	provOnly := []byte(`
+proxy-providers:
+  sub:
+    type: http
+    url: https://example.com/sub
+proxy-groups:
+  - { name: Proxy, type: select, use: [sub] }
+`)
+	if _, err := Compile(provOnly, Options{Patch: TypedPatch{RuleTemplate: RuleTemplateStarlineStandard}}); err == nil {
+		t.Fatal("expected error when applying starline_standard to proxy-providers-only profile")
+	}
+
+	// 2. dns.enable: false is enabled with warning under starline_standard.
+	dnsOff := []byte(`
+dns:
+  enable: false
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies:
+  - { name: "HK 01", type: ss, server: 1.2.3.4, port: 443 }
+`)
+	resDNS, err := Compile(dnsOff, Options{Patch: TypedPatch{RuleTemplate: RuleTemplateStarlineStandard}})
+	if err != nil {
+		t.Fatalf("compile dnsOff failed: %v", err)
+	}
+	if !strings.Contains(string(resDNS.YAML), "enable: true") {
+		t.Fatalf("expected dns.enable forced true, got:\n%s", string(resDNS.YAML))
+	}
+
+	// 3. Mixed-case External-Controller / SECRET stripped when enforcing loopback & secret.
+	mixedCase := []byte(`
+External-Controller: 0.0.0.0:9090
+SECRET: old-secret
+proxies:
+  - { name: "HK 2×", type: ss, server: 1.2.3.4, port: 443 }
+  - { name: "HK 2 x", type: ss, server: 1.2.3.4, port: 443 }
+  - { name: "HK 1x", type: ss, server: 1.2.3.4, port: 443 }
+proxy-groups:
+  - { name: Auto, type: url-test, proxies: ["HK 2×", "HK 2 x", "HK 1x"], exclude-filter: "[unclosed" }
+`)
+	res, err := Compile(mixedCase, Options{
+		Secret: "new-secret",
+		Patch:  TypedPatch{ExcludeHighRate: true},
+	})
+	if err != nil {
+		t.Fatalf("compile mixedCase failed: %v", err)
+	}
+	out := string(res.YAML)
+	if strings.Contains(out, "External-Controller:") || strings.Contains(out, "SECRET:") || strings.Contains(out, "0.0.0.0:9090") {
+		t.Fatalf("mixed-case sensitive keys leaked:\n%s", out)
+	}
+	if res.FilteredCount != 2 {
+		t.Fatalf("expected HK 2× and HK 2 x filtered (count=2), got %d", res.FilteredCount)
+	}
+	foundBadEFWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "invalid exclude-filter") {
+			foundBadEFWarn = true
+			break
+		}
+	}
+	if !foundBadEFWarn {
+		t.Fatalf("expected warning for invalid upstream exclude-filter, got %v", res.Warnings)
+	}
+}

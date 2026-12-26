@@ -32,6 +32,7 @@ func newProfileCmd(opts *cliOptions) *cobra.Command {
 		newProfileRefreshCmd(opts),
 		newProfileDeleteCmd(opts),
 		newProfileImportClashCmd(opts),
+		newProfileCompilePreviewCmd(opts),
 	)
 	return cmd
 }
@@ -246,10 +247,24 @@ func newProfileRefreshCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "refreshed profile %s\n", id)
+			if err := opts.writeJSONOr(raw, func() error {
+				reloadErr := apiclient.AsString(res, "reload_error")
+				fmt.Fprintf(opts.out, "refreshed profile %s (not_modified=%v reloaded=%v)\n",
+					id, apiclient.AsBool(res, "not_modified"), apiclient.AsBool(res, "reloaded"))
+				for _, w := range apiclient.AsStringSlice(res, "warnings") {
+					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				if reloadErr != "" {
+					fmt.Fprintf(opts.out, "  reload_error: %s\n", reloadErr)
+				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if reloadErr := apiclient.AsString(res, "reload_error"); reloadErr != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "profile %s reload failed: %s", id, reloadErr)
+			}
+			return nil
 		},
 	}
 }
@@ -318,19 +333,104 @@ func newProfileImportClashCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return opts.writeJSONOr(raw, func() error {
+			if err := opts.writeJSONOr(raw, func() error {
 				prof := apiclient.AsMap(res, "profile")
-				fmt.Fprintf(opts.out, "imported profile: id=%s name=%s unsupported_scripts=%v\n",
-					apiclient.AsString(prof, "id"), apiclient.AsString(prof, "name"), apiclient.AsBool(res, "has_unsupported_scripts"))
+				fmt.Fprintf(opts.out, "imported profile: id=%s name=%s activated=%v unsupported_scripts=%v\n",
+					apiclient.AsString(prof, "id"), apiclient.AsString(prof, "name"), apiclient.AsBool(res, "activated"), apiclient.AsBool(res, "has_unsupported_scripts"))
 				for _, w := range apiclient.AsStringSlice(res, "warnings") {
 					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				if reloadErr := apiclient.AsString(res, "reload_error"); reloadErr != "" {
+					fmt.Fprintf(opts.out, "  reload_error: %s\n", reloadErr)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if reloadErr := apiclient.AsString(res, "reload_error"); reloadErr != "" {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "profile imported, but activation failed: %s", reloadErr)
+			}
+			if activate && !apiclient.AsBool(res, "activated") {
+				return apiclient.ExitErr(apiclient.ExitValidationFail, "profile imported, but was not activated")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "", "optional profile display name")
+	cmd.Flags().BoolVar(&activate, "activate", false, "activate immediately after import")
+	return cmd
+}
+
+func newProfileCompilePreviewCmd(opts *cliOptions) *cobra.Command {
+	var preset, patchJSON, customYAMLFile string
+	cmd := &cobra.Command{
+		Use:   "compile-preview <id>",
+		Short: "无副作用预览订阅编译结果（规则数/分组数/不变量/脱敏规则预览）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			if id == "" {
+				return apiclient.ValidateArgsErr("profile id is required")
+			}
+			body := map[string]any{}
+			hasPatch := cmd.Flags().Changed("patch")
+			hasCustomYAML := cmd.Flags().Changed("custom-yaml")
+			if cmd.Flags().Changed("preset") {
+				p := strings.ToLower(strings.TrimSpace(preset))
+				if p != "balanced" && p != "long_conn" {
+					return apiclient.ValidateArgsErr("--preset must be balanced or long_conn")
+				}
+				body["preset"] = p
+			}
+			if hasPatch {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(patchJSON), &parsed); err != nil {
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "invalid --patch JSON", err)
+				}
+				compact, err := json.Marshal(parsed)
+				if err != nil {
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "encode --patch JSON", err)
+				}
+				body["patch_json"] = string(compact)
+			}
+			if hasCustomYAML {
+				data, err := os.ReadFile(customYAMLFile)
+				if err != nil {
+					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "read --custom-yaml file", err)
+				}
+				body["custom_yaml"] = string(data)
+			}
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles/"+url.PathEscape(id)+"/compile-preview", nil, body, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "profile=%s rules=%d groups=%d filtered=%d dns=%v sniffer=%v\n",
+					id,
+					apiclient.AsInt(res, "rule_count"),
+					apiclient.AsInt(res, "proxy_group_count"),
+					apiclient.AsInt(res, "filtered_count"),
+					apiclient.AsBool(res, "dns_enabled"),
+					apiclient.AsBool(res, "sniffer_enabled"),
+				)
+				for _, w := range apiclient.AsStringSlice(res, "warnings") {
+					fmt.Fprintf(opts.out, "  warning: %s\n", w)
+				}
+				for _, rl := range apiclient.AsStringSlice(res, "rules_preview") {
+					fmt.Fprintf(opts.out, "  %s\n", rl)
 				}
 				return nil
 			})
 		},
 	}
-	cmd.Flags().StringVar(&name, "name", "", "optional profile display name")
-	cmd.Flags().BoolVar(&activate, "activate", false, "activate immediately after import")
+	cmd.Flags().StringVar(&preset, "preset", "", "override preset to preview (balanced|long_conn)")
+	cmd.Flags().StringVar(&patchJSON, "patch", "", "typed patch JSON object to preview")
+	cmd.Flags().StringVar(&customYAMLFile, "custom-yaml", "", "path to custom YAML merge file to preview")
 	return cmd
 }
 
@@ -840,4 +940,44 @@ func newAssetsCmd(opts *cliOptions) *cobra.Command {
 		},
 	)
 	return cmd
+}
+
+func newCoexistenceCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "coexistence",
+		Short: "检测宿主机共存冲突（外部代理内核 / Wintun / 系统代理 / PAC）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := opts.client()
+			if err != nil {
+				return err
+			}
+			var res map[string]any
+			_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/coexistence/status", nil, nil, &res)
+			if err != nil {
+				return err
+			}
+			return opts.writeJSONOr(raw, func() error {
+				fmt.Fprintf(opts.out, "conflict=%v port_in_use=%v default_port=%d suggested_port=%d external_sysproxy=%v wintun=%v mode=%s\n",
+					apiclient.AsBool(res, "conflict_detected"),
+					apiclient.AsBool(res, "port_in_use"),
+					apiclient.AsInt(res, "default_port"),
+					apiclient.AsInt(res, "suggested_parallel_port"),
+					apiclient.AsBool(res, "external_sysproxy"),
+					apiclient.AsBool(res, "has_wintun_adapter"),
+					apiclient.AsString(res, "recommended_mode"),
+				)
+				if kernels := apiclient.AsStringSlice(res, "external_kernels"); len(kernels) > 0 {
+					fmt.Fprintf(opts.out, "external_kernels: %s\n", strings.Join(kernels, ", "))
+				}
+				if pac := apiclient.AsString(res, "external_auto_config_url"); pac != "" {
+					fmt.Fprintf(opts.out, "external_auto_config_url: %s\n", pac)
+				}
+				if summary := apiclient.AsString(res, "summary"); summary != "" {
+					fmt.Fprintf(opts.out, "summary: %s\n", summary)
+				}
+				return nil
+			})
+		},
+	}
 }

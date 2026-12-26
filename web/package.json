@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "node --test src/api/client.test.ts src/lib/preferences.test.ts",
     "lint:tokens": "node scripts/check-tokens.mjs",
     "check": "pnpm run lint:tokens && pnpm exec tsc --noEmit && pnpm build"
   },

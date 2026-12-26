@@ -614,8 +614,27 @@ func verifyFileDigest(path string, expectedSize int64, expectedSHA string) error
 }
 
 type semverParts struct {
-	core   [3]int
-	preRel string
+	core   [3]uint64
+	preRel []string
+}
+
+func parseAllDigits(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	var n uint64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if n > (^uint64(0)-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
 }
 
 func parseSemverParts(v string) (semverParts, bool) {
@@ -624,9 +643,18 @@ func parseSemverParts(v string) (semverParts, bool) {
 	if idx := strings.IndexByte(s, '+'); idx >= 0 {
 		s = s[:idx]
 	}
-	var pre string
+	var pre []string
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
-		pre = s[idx+1:]
+		rawPre := s[idx+1:]
+		if rawPre == "" {
+			return semverParts{}, false
+		}
+		pre = strings.Split(rawPre, ".")
+		for _, id := range pre {
+			if id == "" {
+				return semverParts{}, false
+			}
+		}
 		s = s[:idx]
 	}
 	segs := strings.Split(s, ".")
@@ -636,20 +664,49 @@ func parseSemverParts(v string) (semverParts, bool) {
 	var out semverParts
 	out.preRel = pre
 	for i := 0; i < 3; i++ {
-		if segs[i] == "" {
+		n, ok := parseAllDigits(segs[i])
+		if !ok {
 			return semverParts{}, false
-		}
-		n := 0
-		for j := 0; j < len(segs[i]); j++ {
-			c := segs[i][j]
-			if c < '0' || c > '9' {
-				return semverParts{}, false
-			}
-			n = n*10 + int(c-'0')
 		}
 		out.core[i] = n
 	}
 	return out, true
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericString(a, b string) int {
+	na := strings.TrimLeft(a, "0")
+	nb := strings.TrimLeft(b, "0")
+	if na == "" {
+		na = "0"
+	}
+	if nb == "" {
+		nb = "0"
+	}
+	if len(na) != len(nb) {
+		if len(na) < len(nb) {
+			return -1
+		}
+		return 1
+	}
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
+	return 0
 }
 
 func compareSemver(a, b string) (int, bool) {
@@ -666,17 +723,46 @@ func compareSemver(a, b string) (int, bool) {
 			return 1, true
 		}
 	}
-	if pa.preRel == pb.preRel {
+	if len(pa.preRel) == 0 && len(pb.preRel) == 0 {
 		return 0, true
 	}
-	if pa.preRel == "" {
+	if len(pa.preRel) == 0 {
 		return 1, true
 	}
-	if pb.preRel == "" {
+	if len(pb.preRel) == 0 {
 		return -1, true
 	}
-	if pa.preRel < pb.preRel {
+	minLen := len(pa.preRel)
+	if len(pb.preRel) < minLen {
+		minLen = len(pb.preRel)
+	}
+	for i := 0; i < minLen; i++ {
+		ia, ib := pa.preRel[i], pb.preRel[i]
+		if ia == ib {
+			continue
+		}
+		aNum, bNum := isASCIIAllDigits(ia), isASCIIAllDigits(ib)
+		switch {
+		case aNum && bNum:
+			if cmp := compareNumericString(ia, ib); cmp != 0 {
+				return cmp, true
+			}
+		case aNum && !bNum:
+			return -1, true
+		case !aNum && bNum:
+			return 1, true
+		default:
+			if ia < ib {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	if len(pa.preRel) < len(pb.preRel) {
 		return -1, true
 	}
-	return 1, true
+	if len(pa.preRel) > len(pb.preRel) {
+		return 1, true
+	}
+	return 0, true
 }

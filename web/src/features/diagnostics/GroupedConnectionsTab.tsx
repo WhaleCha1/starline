@@ -186,6 +186,8 @@ export interface GroupedConnectionsTabProps {
   groups: AggregatedConnGroup[];
   groupBy: GroupedBy;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   proxyTarget: string;
   quickRulePendingRow: string | null;
   onAddQuickRule: (rowKey: string, domain: string, action: string) => void;
@@ -196,6 +198,8 @@ export function GroupedConnectionsTab({
   groups,
   groupBy,
   loading,
+  error = null,
+  onRetry,
   proxyTarget,
   quickRulePendingRow,
   onAddQuickRule,
@@ -203,6 +207,21 @@ export function GroupedConnectionsTab({
 }: GroupedConnectionsTabProps) {
   const { locale, t } = useI18n();
   const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
+
+  if (error) {
+    return (
+      <Panel padding="md" className="h-auto py-10 items-center text-center gap-3 border-err-border bg-err-soft/50">
+        <div role="alert" className="text-sm font-medium text-err break-all">
+          {pick(`加载连接失败：${error}`, `Failed to load connections: ${error}`)}
+        </div>
+        {onRetry && (
+          <Button variant="secondary" size="sm" onClick={onRetry}>
+            {t('common.retry')}
+          </Button>
+        )}
+      </Panel>
+    );
+  }
 
   if (loading && groups.length === 0) {
     return (

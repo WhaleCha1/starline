@@ -48,10 +48,14 @@ import {
   type StatusPillState,
   type TopbarWindowControls,
 } from './components/ui';
-import { OnboardingWizard } from './components/OnboardingWizard';
 import { HomePage } from './pages/HomePage';
-import { ProxiesPage } from './pages/ProxiesPage';
 
+const OnboardingWizard = lazy(() =>
+  import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard })),
+);
+const ProxiesPage = lazy(() =>
+  import('./pages/ProxiesPage').then((m) => ({ default: m.ProxiesPage })),
+);
 const ProfilesPage = lazy(() =>
   import('./pages/ProfilesPage').then((m) => ({ default: m.ProfilesPage })),
 );
@@ -884,19 +888,23 @@ function WorkspaceShell() {
         </main>
       </div>
 
-      {/* 3-Step First-Run Onboarding Wizard */}
-      <OnboardingWizard
-        open={wizardOpen}
-        onOpenChange={(open) => {
-          setWizardOpen(open);
-          if (!open) writeWizardDismissed(true);
-        }}
-        onCompleted={() => {
-          writeWizardDismissed(true);
-          handleRefresh();
-        }}
-        onPortConflict={handleOpenPortConflict}
-      />
+      {/* 3-Step First-Run Onboarding Wizard (lazy-loaded when opened) */}
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <OnboardingWizard
+            open={wizardOpen}
+            onOpenChange={(open) => {
+              setWizardOpen(open);
+              if (!open) writeWizardDismissed(true);
+            }}
+            onCompleted={() => {
+              writeWizardDismissed(true);
+              handleRefresh();
+            }}
+            onPortConflict={handleOpenPortConflict}
+          />
+        </Suspense>
+      )}
 
       {/* Mixed-port Conflict Confirmation Dialog */}
       <ConfirmAction

@@ -359,7 +359,7 @@ func controllerAddrFromURL(rawURL string) string {
 	s := strings.TrimSpace(rawURL)
 	s = strings.TrimPrefix(s, "http://")
 	s = strings.TrimPrefix(s, "https://")
-	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
 		s = s[:idx]
 	}
 	if s == "" {
@@ -941,7 +941,10 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	}); ok {
 		unlock, locked := locker.TryLockProfile(rec.ID)
 		if !locked {
-			writeError(w, http.StatusConflict, "profile refresh already in progress")
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "profile refresh already in progress",
+				"code":  "refresh_in_progress",
+			})
 			return
 		}
 		defer unlock()
@@ -1174,13 +1177,16 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 	}
 
 	first := bundle.Profiles[0]
-	warnings := make([]string, 0, len(bundle.Warnings)+len(first.Warnings))
+	warnings := make([]string, 0, len(bundle.Warnings)+len(first.Warnings)+1)
 	seen := make(map[string]bool)
 	for _, msg := range append(append([]string(nil), bundle.Warnings...), first.Warnings...) {
 		if m := redact.Text(strings.TrimSpace(msg)); m != "" && !seen[m] {
 			seen[m] = true
 			warnings = append(warnings, m)
 		}
+	}
+	if len(bundle.Profiles) > 1 {
+		warnings = append(warnings, redact.Text(fmt.Sprintf("imported first profile %q; skipped %d additional profile(s) from directory", first.Name, len(bundle.Profiles)-1)))
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -1214,7 +1220,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 	s.invalidateProfileMeta(rec.ID)
 
 	resp := ImportClashResponse{
-		ImportedCount:         len(bundle.Profiles),
+		ImportedCount:         1,
 		HasUnsupportedScripts: bundle.HasUnsupportedScripts,
 		Warnings:              warnings,
 	}

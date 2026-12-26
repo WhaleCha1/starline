@@ -493,3 +493,21 @@ func TestParseNodeLabel_UnicodeExpansionNoPanic(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectProfileYAMLRejectsAliasBomb(t *testing.T) {
+	bomb := []byte(`
+a: &a ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
+proxies:
+  - name: "HK-01"
+    type: ss
+`)
+	got := InspectProfileYAML(bomb)
+	if got.Kind != "minimal" || got.ProxyCount != 0 {
+		t.Fatalf("expected alias bomb to be rejected safely as minimal/0 proxies, got %+v", got)
+	}
+}

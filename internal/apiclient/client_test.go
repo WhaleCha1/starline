@@ -325,4 +325,25 @@ func TestFormatAndReportHelpers(t *testing.T) {
 	if code != ExitBusy || !strings.Contains(buf.String(), `"exit_code": 8`) {
 		t.Errorf("ReportError wrapped = code %d body %q", code, buf.String())
 	}
+
+	// Compact JSON helpers emit single-line output.
+	buf.Reset()
+	if err := PrintJSONCompact(&buf, map[string]any{"a": 1, "b": "x"}); err != nil {
+		t.Fatalf("PrintJSONCompact: %v", err)
+	}
+	if strings.Count(strings.TrimSpace(buf.String()), "\n") != 0 || !strings.Contains(buf.String(), `"a":1`) {
+		t.Errorf("PrintJSONCompact = %q", buf.String())
+	}
+	buf.Reset()
+	if err := PrintRawJSONCompact(&buf, []byte("{\n  \"k\": \"v\"\n}")); err != nil {
+		t.Fatalf("PrintRawJSONCompact: %v", err)
+	}
+	if strings.TrimSpace(buf.String()) != `{"k":"v"}` {
+		t.Errorf("PrintRawJSONCompact = %q", buf.String())
+	}
+	buf.Reset()
+	code = ReportErrorCompact(&buf, true, true, ExitErr(ExitBadArgs, "oops"))
+	if code != ExitBadArgs || strings.Count(strings.TrimSpace(buf.String()), "\n") != 0 || !strings.Contains(buf.String(), `"exit_code":2`) {
+		t.Errorf("ReportErrorCompact = code %d body %q", code, buf.String())
+	}
 }

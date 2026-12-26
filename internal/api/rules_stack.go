@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -350,13 +351,24 @@ func (s *Server) applyCompiledYAMLWithCommit(ctx context.Context, yamlBytes []by
 	activePath := filepath.Join(cfgDir, "active.yaml")
 	prevBytes, prevErr := yamlguard.ReadFileLimited(activePath, yamlguard.DefaultMaxBytes)
 	hadPrev := prevErr == nil
+	if prevErr != nil && !errors.Is(prevErr, os.ErrNotExist) {
+		return false, http.StatusInternalServerError, fmt.Errorf("backup existing active.yaml: %w", prevErr)
+	}
 	if err := atomicWriteFile(activePath, yamlBytes, 0o600); err != nil {
 		return false, http.StatusInternalServerError, fmt.Errorf("failed to write active.yaml: %w", err)
 	}
 	if commit != nil {
 		if err := commit(ctx); err != nil {
+			var rbErr error
 			if hadPrev {
-				_ = atomicWriteFile(activePath, prevBytes, 0o600)
+				rbErr = atomicWriteFile(activePath, prevBytes, 0o600)
+			} else {
+				if remErr := os.Remove(activePath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+					rbErr = remErr
+				}
+			}
+			if rbErr != nil {
+				return false, http.StatusInternalServerError, fmt.Errorf("%w (rollback active.yaml failed: %v)", err, rbErr)
 			}
 			return false, http.StatusInternalServerError, err
 		}
@@ -704,7 +716,7 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 	})
 	if applyErr != nil {
 		if saveErr != nil {
-			status = http.StatusBadRequest
+			status = globalRulesSaveErrorStatus(saveErr)
 		}
 		errMsg := redact.Text(applyErr.Error())
 		s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": false}, "err", started, errMsg)
@@ -737,6 +749,13 @@ func (s *Server) handleRepairGlobalRules(w http.ResponseWriter, r *http.Request)
 
 	s.writeAudit(ctx, r, "rules.global.repair", active.ID, nil, map[string]any{"repaired_count": repairedCount, "target_group": effectiveTarget, "reloaded": reloaded}, "ok", started, "")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func globalRulesSaveErrorStatus(err error) int {
+	if err != nil && strings.HasPrefix(err.Error(), "global rule") {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
 }
 
 // GET /api/rules/stack
@@ -835,7 +854,7 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 		})
 		if applyErr != nil {
 			if saveErr != nil {
-				status = http.StatusBadRequest
+				status = globalRulesSaveErrorStatus(saveErr)
 			}
 			errMsg := redact.Text(applyErr.Error())
 			s.writeAudit(ctx, r, "rules.global.update", active.ID, nil, map[string]any{"count": len(validated), "reloaded": false}, "err", started, errMsg)
@@ -855,7 +874,7 @@ func (s *Server) handlePutGlobalRules(w http.ResponseWriter, r *http.Request) {
 	} else {
 		sg, serr := s.store.SetGlobalRules(ctx, validated)
 		if serr != nil {
-			writeError(w, http.StatusBadRequest, serr.Error())
+			writeError(w, globalRulesSaveErrorStatus(serr), serr.Error())
 			return
 		}
 		saved = sg

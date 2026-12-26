@@ -5,6 +5,7 @@ package winapp
 import (
 	_ "embed"
 	"fmt"
+	"log"
 	"runtime"
 	"sync"
 	"syscall"
@@ -29,27 +30,27 @@ var (
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	modGdi32    = windows.NewLazySystemDLL("gdi32.dll")
 
-	procRegisterClassExW      = modUser32.NewProc("RegisterClassExW")
-	procUnregisterClassW      = modUser32.NewProc("UnregisterClassW")
-	procCreateWindowExW       = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow         = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW        = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW           = modUser32.NewProc("GetMessageW")
-	procTranslateMessage      = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW      = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW          = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage       = modUser32.NewProc("PostQuitMessage")
-	procRegisterWindowMessage = modUser32.NewProc("RegisterWindowMessageW")
-	procLoadIconW                 = modUser32.NewProc("LoadIconW")
-	procDestroyIcon               = modUser32.NewProc("DestroyIcon")
-	procCreateIconFromResourceEx  = modUser32.NewProc("CreateIconFromResourceEx")
-	procCreatePopupMenu       = modUser32.NewProc("CreatePopupMenu")
-	procDestroyMenu           = modUser32.NewProc("DestroyMenu")
-	procAppendMenuW           = modUser32.NewProc("AppendMenuW")
-	procSetMenuDefaultItem    = modUser32.NewProc("SetMenuDefaultItem")
-	procTrackPopupMenu        = modUser32.NewProc("TrackPopupMenu")
-	procGetCursorPos          = modUser32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = modUser32.NewProc("SetForegroundWindow")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procUnregisterClassW         = modUser32.NewProc("UnregisterClassW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
+	procRegisterWindowMessage    = modUser32.NewProc("RegisterWindowMessageW")
+	procLoadIconW                = modUser32.NewProc("LoadIconW")
+	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
+	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
+	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
+	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
+	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
+	procSetMenuDefaultItem       = modUser32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenu           = modUser32.NewProc("TrackPopupMenu")
+	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
 
 	procShellNotifyIconW = modShell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW = modKernel32.NewProc("GetModuleHandleW")
@@ -66,6 +67,10 @@ const (
 	wmTrayCallback    = wmApp + 1
 	wmTrayTip         = wmApp + 2
 	wmTrayIcon        = wmApp + 3
+	wmTrayRetry       = wmApp + 4
+
+	trayRetryBaseDelay = time.Second
+	trayRetryMaxDelay  = 15 * time.Second
 
 	pbtAPMResumeSuspend   = 0x0007
 	pbtAPMResumeAutomatic = 0x0012
@@ -228,7 +233,9 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	if t != nil {
 		if t.taskbarCreatedMsg != 0 && uint32(msg) == t.taskbarCreatedMsg {
-			t.addNotifyIcon()
+			if !t.addNotifyIcon() {
+				t.scheduleIconRetry()
+			}
 			return 0
 		}
 		switch uint32(msg) {
@@ -253,6 +260,18 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			t.mu.Unlock()
 			t.modifyIcon(state)
 			return 0
+		case wmTrayRetry:
+			t.mu.Lock()
+			t.retryScheduled = false
+			added := t.iconAdded
+			stopped := t.stopped
+			t.mu.Unlock()
+			if !stopped && !added {
+				if !t.addNotifyIcon() {
+					t.scheduleIconRetry()
+				}
+			}
+			return 0
 		case wmQueryEndSession:
 			return 1
 		case wmEndSession:
@@ -276,6 +295,10 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			trayRegMu.Lock()
 			delete(activeTrays, hwnd)
 			trayRegMu.Unlock()
+			t.mu.Lock()
+			t.hwnd = 0
+			t.iconAdded = false
+			t.mu.Unlock()
 			procPostQuitMessage.Call(0)
 			return 0
 		}
@@ -296,16 +319,19 @@ type Tray struct {
 	className         string
 	taskbarCreatedMsg uint32
 
-	mu           sync.Mutex
-	cfg          TrayConfig
-	shutdownDone bool
-	lastOpenAt   time.Time
-	tooltip      string
-	pendingTip   string
-	state        TrayState
-	started      bool
-	stopped      bool
-	doneCh       chan struct{}
+	mu             sync.Mutex
+	cfg            TrayConfig
+	shutdownDone   bool
+	lastOpenAt     time.Time
+	tooltip        string
+	pendingTip     string
+	state          TrayState
+	iconAdded      bool
+	retryScheduled bool
+	retryAttempt   int
+	started        bool
+	stopped        bool
+	doneCh         chan struct{}
 }
 
 // NewTray creates a new Tray controller with initial tooltip text and legacy TrayCallbacks.
@@ -445,6 +471,47 @@ func (t *Tray) Stop() {
 	}
 }
 
+func (t *Tray) scheduleIconRetry() {
+	t.mu.Lock()
+	if t.stopped || t.iconAdded || t.retryScheduled || t.hwnd == 0 || t.doneCh == nil {
+		t.mu.Unlock()
+		return
+	}
+	t.retryScheduled = true
+	attempt := t.retryAttempt
+	t.retryAttempt++
+	shift := attempt
+	if shift > 4 {
+		shift = 4
+	}
+	delay := trayRetryBaseDelay << uint(shift)
+	if delay > trayRetryMaxDelay {
+		delay = trayRetryMaxDelay
+	}
+	hwnd := t.hwnd
+	doneCh := t.doneCh
+	t.mu.Unlock()
+
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-doneCh:
+			return
+		case <-timer.C:
+		}
+		t.mu.Lock()
+		stillActive := !t.stopped && t.hwnd == hwnd && !t.iconAdded
+		if !stillActive {
+			t.retryScheduled = false
+		}
+		t.mu.Unlock()
+		if stillActive {
+			procPostMessageW.Call(hwnd, wmTrayRetry, 0, 0)
+		}
+	}()
+}
+
 func (t *Tray) run(readyCh chan<- error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -517,15 +584,22 @@ func (t *Tray) run(readyCh chan<- error) {
 			}
 		}
 		t.hIcon = 0
-	}()
-
-	if !t.addNotifyIcon() {
 		trayRegMu.Lock()
 		delete(activeTrays, hwnd)
 		trayRegMu.Unlock()
-		procDestroyWindow.Call(hwnd)
-		readyCh <- fmt.Errorf("Shell_NotifyIconW(NIM_ADD) failed")
-		return
+		t.mu.Lock()
+		if t.hwnd == hwnd {
+			t.hwnd = 0
+		}
+		t.iconAdded = false
+		t.mu.Unlock()
+	}()
+
+	// Keep the hidden message window alive even if Explorer isn't ready yet on
+	// logon so WM_ENDSESSION / WM_POWERBROADCAST still deliver, retrying NIM_ADD.
+	if !t.addNotifyIcon() {
+		log.Printf("starline: Shell_NotifyIconW(NIM_ADD) failed; keeping hidden message window alive and retrying")
+		t.scheduleIconRetry()
 	}
 
 	readyCh <- nil
@@ -545,7 +619,12 @@ func (t *Tray) addNotifyIcon() bool {
 	t.mu.Lock()
 	hwnd := t.hwnd
 	tip := t.tooltip
+	state := t.state
 	t.mu.Unlock()
+	if hwnd == 0 {
+		return false
+	}
+	t.hIcon = t.iconForState(state)
 
 	nid := notifyIconData{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconData{})),
@@ -557,7 +636,15 @@ func (t *Tray) addNotifyIcon() bool {
 	}
 	copyUTF16(nid.SzTip[:], tip)
 	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-	return ret != 0
+	ok := ret != 0
+	t.mu.Lock()
+	t.iconAdded = ok
+	if ok {
+		t.retryAttempt = 0
+		t.retryScheduled = false
+	}
+	t.mu.Unlock()
+	return ok
 }
 
 func (t *Tray) iconForState(state TrayState) uintptr {
@@ -586,7 +673,14 @@ func (t *Tray) modifyIcon(state TrayState) {
 		UFlags: nifIcon,
 		HIcon:  hIcon,
 	}
-	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	if ret, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid))); ret == 0 {
+		t.mu.Lock()
+		t.iconAdded = false
+		t.mu.Unlock()
+		if !t.addNotifyIcon() {
+			t.scheduleIconRetry()
+		}
+	}
 }
 
 func (t *Tray) modifyTip(tip string) {
@@ -603,7 +697,14 @@ func (t *Tray) modifyTip(tip string) {
 		UFlags: nifTip,
 	}
 	copyUTF16(nid.SzTip[:], tip)
-	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	if ret, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid))); ret == 0 {
+		t.mu.Lock()
+		t.iconAdded = false
+		t.mu.Unlock()
+		if !t.addNotifyIcon() {
+			t.scheduleIconRetry()
+		}
+	}
 }
 
 func (t *Tray) deleteNotifyIcon() {

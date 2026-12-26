@@ -22,6 +22,7 @@ import (
 	"starline/internal/mihomo"
 	"starline/internal/profile"
 	"starline/internal/redact"
+	"starline/internal/secret"
 	"starline/internal/store"
 	"starline/internal/sysproxy"
 )
@@ -55,16 +56,19 @@ type RuntimeCoordinator struct {
 	eventBus   *events.Bus
 	applyCoord *apply.Coordinator
 
-	mu          sync.RWMutex
-	kernelMgr   kernel.Manager
-	sysProxyMgr *sysproxy.Manager
-	tracker     *collector.ConnTracker
-	proxyPoller *collector.ProxyPoller
-	checker     *cfgcheck.Checker
-	logMgr      *logging.Manager
-	scheduler   *profile.Scheduler
-	spawnBG     func(func()) bool
-	refreshTray func()
+	mu               sync.RWMutex
+	kernelMgr        kernel.Manager
+	sysProxyMgr      *sysproxy.Manager
+	tracker          *collector.ConnTracker
+	proxyPoller      *collector.ProxyPoller
+	checker          *cfgcheck.Checker
+	logMgr           *logging.Manager
+	scheduler        *profile.Scheduler
+	profileStore     *store.Store
+	profileCfg       config.Config
+	profileConfigDir string
+	spawnBG          func(func()) bool
+	refreshTray      func()
 
 	logMu     sync.Mutex
 	logStream *collector.LogStream
@@ -370,7 +374,7 @@ func (rc *RuntimeCoordinator) SyncKernelClient(ctx context.Context, mc *mihomo.C
 func (rc *RuntimeCoordinator) PublishSysProxyState(st sysproxy.Status) {
 	rc.eventBus.Publish(events.TypeSysProxyState, map[string]any{
 		"enabled":   st.Enabled,
-		"owned":     st.Enabled && st.Dirty,
+		"owned":     st.Enabled && st.Owned,
 		"server":    st.Server,
 		"dirty":     st.Dirty,
 		"supported": st.Supported,
@@ -533,7 +537,7 @@ func (rc *RuntimeCoordinator) Snapshot() any {
 		if st, err := sp.Status(); err == nil {
 			snap["sysproxy"] = map[string]any{
 				"enabled":   st.Enabled,
-				"owned":     st.Enabled && st.Dirty,
+				"owned":     st.Enabled && st.Owned,
 				"server":    st.Server,
 				"dirty":     st.Dirty,
 				"supported": st.Supported,
@@ -556,6 +560,39 @@ func controllerAddrFromURL(rawURL string) string {
 	return s
 }
 
+// SetProfileApplyDeps configures the store, config, and config directory used by
+// ValidateAndApplyActiveWithCommit when invoked by profile.Scheduler.
+func (rc *RuntimeCoordinator) SetProfileApplyDeps(st *store.Store, cfg config.Config, configDir string) {
+	rc.mu.Lock()
+	rc.profileStore = st
+	rc.profileCfg = cfg
+	rc.profileConfigDir = configDir
+	rc.mu.Unlock()
+}
+
+// ValidateAndApplyActiveWithCommit decrypts rec.ContentYAMLEnc, compiles and stages it
+// against the active kernel, and invokes commit inside ApplyYAML so DB failures trigger
+// detached kernel rollback.
+func (rc *RuntimeCoordinator) ValidateAndApplyActiveWithCommit(ctx context.Context, rec store.ProfileRecord, commit func(context.Context) error) error {
+	if !rec.Active {
+		if commit != nil {
+			return commit(ctx)
+		}
+		return nil
+	}
+	rc.mu.RLock()
+	st := rc.profileStore
+	cfg := rc.profileCfg
+	configDir := rc.profileConfigDir
+	rc.mu.RUnlock()
+
+	yamlBody, err := secret.Unprotect(rec.ContentYAMLEnc)
+	if err != nil {
+		return fmt.Errorf("decrypt active profile YAML: %w", err)
+	}
+	return validateAndApplyActiveProfileWithCommit(ctx, st, rc, cfg, configDir, rec.ID, yamlBody, commit)
+}
+
 // validateAndApplyActiveProfile compiles and atomically applies a newly fetched active
 // profile YAML BEFORE profile.Scheduler persists it to SQLite.
 func validateAndApplyActiveProfile(
@@ -566,6 +603,19 @@ func validateAndApplyActiveProfile(
 	configDir string,
 	profileID string,
 	yamlBody []byte,
+) error {
+	return validateAndApplyActiveProfileWithCommit(ctx, st, coord, cfg, configDir, profileID, yamlBody, nil)
+}
+
+func validateAndApplyActiveProfileWithCommit(
+	ctx context.Context,
+	st *store.Store,
+	coord *RuntimeCoordinator,
+	cfg config.Config,
+	configDir string,
+	profileID string,
+	yamlBody []byte,
+	commit func(context.Context) error,
 ) error {
 	if st == nil {
 		return errors.New("store not configured")
@@ -621,6 +671,7 @@ func validateAndApplyActiveProfile(
 		YAML:      compiled.YAML,
 		ConfigDir: configDir,
 		Kernel:    km,
+		Commit:    commit,
 		OnApplied: func(actx context.Context, res apply.Result) {
 			if km != nil && res.Reloaded {
 				coord.SyncKernelClient(actx, km.Client())

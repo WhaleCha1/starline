@@ -192,6 +192,7 @@ export function DetectionCard() {
   const [detectionExpanded, setDetectionExpanded] = useState(false);
   const [detectionSaving, setDetectionSaving] = useState(false);
   const [detectionError, setDetectionError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetPending, setResetPending] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
@@ -203,8 +204,9 @@ export function DetectionCard() {
       setDetectionDraft(cloneConfig(res.effective));
       setDetectionExpanded(res.preset === 'custom');
       setDetectionError(null);
-    } catch {
-      // offline
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -353,11 +355,25 @@ export function DetectionCard() {
               </Badge>
             ) : (
               <Badge tone="neutral" size="xs">
-                {tr('离线', 'Offline')}
+                {loadError ? tr('加载失败', 'Load failed') : tr('离线', 'Offline')}
               </Badge>
             )
           }
         />
+
+        {loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-err-border bg-err-soft px-3 py-2 text-xs text-err"
+          >
+            <span className="min-w-0 break-all">
+              {tr(`无法读取检测阈值：${loadError}`, `Failed to load detection thresholds: ${loadError}`)}
+            </span>
+            <Button variant="secondary" size="xs" onClick={() => void loadDetection()}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line-subtle">
           <div className="space-y-0.5 min-w-0 flex-1">

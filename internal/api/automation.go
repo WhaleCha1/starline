@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"starline/internal/redact"
 	"starline/internal/store"
 	"starline/internal/svcmgr"
+	"starline/internal/svcproto"
 	"starline/internal/sysproxy"
 )
 
@@ -259,16 +261,37 @@ func (s *Server) handlePutAutomationSettings(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func isLoopbackProxyServer(server string) bool {
+	s := strings.TrimSpace(server)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "http://"), "https://")
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) syncOwnedSysProxy(port int) bool {
 	if s.sysProxy == nil || port < 1 || port > 65535 {
 		return false
 	}
 	st, err := s.sysProxy.Status()
-	if err != nil || !st.Dirty {
+	if err != nil || !st.Owned || !st.Dirty || !st.Enabled || strings.TrimSpace(st.AutoConfigURL) != "" {
+		return false
+	}
+	if !isLoopbackProxyServer(st.Server) {
 		return false
 	}
 	newServer := fmt.Sprintf("127.0.0.1:%d", port)
-	if st.Enabled && st.Server == newServer {
+	if st.Server == newServer {
 		return false
 	}
 	if err := s.sysProxy.Enable(newServer, st.Bypass); err != nil {
@@ -308,7 +331,7 @@ func (s *Server) handleKernelRestorePreferredPort(w http.ResponseWriter, r *http
 		return
 	}
 	ctx := r.Context()
-	_, preferredPort, autoShifted := s.readPortPolicy()
+	strategy, preferredPort, autoShifted := s.readPortPolicy()
 	if preferredPort < 1 || preferredPort > 65535 {
 		preferredPort = kernel.DefaultMixedPort
 	}
@@ -345,13 +368,24 @@ func (s *Server) handleKernelRestorePreferredPort(w http.ResponseWriter, r *http
 	newProxyURL := fmt.Sprintf("http://127.0.0.1:%d", preferredPort)
 	s.setCurrentProxyURL(newProxyURL)
 	if s.store != nil {
-		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(preferredPort))
+		if err := s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(preferredPort)); err != nil && s.logs != nil {
+			s.logs.Warn("system", "persist legacy mixed_port on restore warning: "+redact.Text(err.Error()))
+		}
+		if cfg, lerr := LoadAutomationConfig(ctx, s.store); lerr == nil {
+			strategy = cfg.PortStrategy
+			cfg.PreferredPort = preferredPort
+			if serr := saveAutomationConfig(ctx, s.store, cfg); serr != nil && s.logs != nil {
+				s.logs.Warn("system", "persist preferred_port on restore warning: "+redact.Text(serr.Error()))
+			}
+		} else if s.logs != nil {
+			s.logs.Warn("system", "load automation config on restore warning: "+redact.Text(lerr.Error()))
+		}
+	}
+	if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
+		pc.SetPortPolicy(strategy, preferredPort)
 	}
 	sysProxyUpdated := s.syncOwnedSysProxy(preferredPort)
 	s.refreshCollectorsFromKernel(ctx)
-	if s.onSwitchPort != nil {
-		_ = s.onSwitchPort(ctx, preferredPort)
-	}
 
 	resp := RestorePreferredPortResponse{
 		OK:              true,
@@ -741,6 +775,7 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stResp := s.buildServiceStatusResponse(ctx)
+	s.enrichServiceStatus(&stResp)
 	s.writeAudit(ctx, r, "service.install", "starline-svc", nil, map[string]any{"installed": true, "connected": connected}, "ok", started, "")
 	writeJSON(w, http.StatusOK, ServiceInstallResponse{
 		OK:            true,
@@ -749,6 +784,21 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 		ServiceStatus: &stResp,
 		Message:       message,
 	})
+}
+
+func (s *Server) enrichServiceStatus(resp *ServiceStatusResponse) {
+	if resp == nil {
+		return
+	}
+	resp.CanUpgradeKernel = resp.Available && s.resolveKernelUpgrader() != nil
+	if s.kernel != nil {
+		if vr, ok := s.kernel.(interface{ ServiceVersion() string }); ok {
+			resp.ServiceVersion = vr.ServiceVersion()
+		}
+	}
+	if resp.Available && resp.Connected && resp.Mode == "service" && resp.ProtocolVersion == 0 {
+		resp.ProtocolVersion = svcproto.ProtocolVersion
+	}
 }
 
 // POST /api/service/uninstall
@@ -783,34 +833,68 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Safely disable TUN and stop the service-managed kernel before elevating uninstall.
+	// Safely disable TUN and stop the service-managed kernel before elevating uninstall,
+	// remembering prior state so cancellation/missing binary restores connectivity.
+	wasRunning := false
+	wasTUN := false
+	stoppedForUninstall := false
 	if s.kernel != nil && s.kernel.Mode() == "service" {
-		if s.kernelTUNEnabled() {
+		if st, stErr := s.kernel.Status(ctx); stErr == nil {
+			wasRunning = st.State == kernel.StateRunning || st.Connected
+		}
+		wasTUN = s.kernelTUNEnabled()
+		if wasTUN {
 			tunCtx, tunCancel := context.WithTimeout(ctx, defaultServiceUninstallTUNTimeout)
 			_ = s.kernel.SetTUN(tunCtx, false)
 			tunCancel()
 		}
 		stopCtx, stopCancel := context.WithTimeout(ctx, defaultServiceUninstallStopTimeout)
-		_ = s.kernel.Stop(stopCtx)
+		if stopErr := s.kernel.Stop(stopCtx); stopErr == nil {
+			stoppedForUninstall = true
+		}
 		stopCancel()
+	}
+	restoreServiceKernel := func() {
+		if !stoppedForUninstall || s.kernel == nil || s.kernel.Mode() != "service" {
+			return
+		}
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), defaultServiceUninstallStopTimeout)
+		defer rcancel()
+		if wasRunning {
+			if err := s.kernel.Start(rctx); err != nil {
+				if s.logs != nil {
+					s.logs.Warn("service", "restore kernel after cancelled uninstall failed: "+redact.Text(err.Error()))
+				}
+				return
+			}
+		}
+		if wasTUN {
+			if err := s.kernel.SetTUN(rctx, true); err != nil && s.logs != nil {
+				s.logs.Warn("service", "restore TUN after cancelled uninstall failed: "+redact.Text(err.Error()))
+			}
+		}
+		s.refreshCollectorsFromKernel(rctx)
 	}
 
 	if err := s.serviceInstaller.Uninstall(ctx); err != nil {
 		s.writeAudit(ctx, r, "service.uninstall", "starline-svc", nil, nil, "err", started, err.Error())
 		switch {
 		case errors.Is(err, svcmgr.ErrCancelled):
+			restoreServiceKernel()
 			writeJSON(w, http.StatusConflict, ServiceUninstallResponse{
 				OK:    false,
 				Error: "已取消管理员授权，未卸载增强服务",
 				Code:  "uac_cancelled",
 			})
 		case errors.Is(err, svcmgr.ErrUnsupportedPlatform):
+			restoreServiceKernel()
 			writeJSON(w, http.StatusBadRequest, ServiceUninstallResponse{
 				OK:    false,
 				Error: redact.Text(err.Error()),
 				Code:  "unsupported_platform",
 			})
 		case errors.Is(err, svcmgr.ErrBinaryNotFound):
+			restoreServiceKernel()
 			writeJSON(w, http.StatusConflict, ServiceUninstallResponse{
 				OK:    false,
 				Error: "未找到 starline-svc.exe，请检查安装目录",
@@ -833,6 +917,7 @@ func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) 
 	s.refreshCollectorsFromKernel(ctx)
 
 	stResp := s.buildServiceStatusResponse(ctx)
+	s.enrichServiceStatus(&stResp)
 	s.writeAudit(ctx, r, "service.uninstall", "starline-svc", nil, map[string]any{"uninstalled": true}, "ok", started, "")
 	writeJSON(w, http.StatusOK, ServiceUninstallResponse{
 		OK:            true,
@@ -866,6 +951,7 @@ func (s *Server) handleServiceReconnect(w http.ResponseWriter, r *http.Request) 
 	}
 
 	stResp := s.buildServiceStatusResponse(ctx)
+	s.enrichServiceStatus(&stResp)
 	message := "暂未检测到运行中的 starline-svc 服务管道"
 	if connected {
 		message = "已成功连接增强服务"
@@ -873,14 +959,16 @@ func (s *Server) handleServiceReconnect(w http.ResponseWriter, r *http.Request) 
 		message = "未能连接增强服务：" + redact.Text(connectErr.Error())
 	}
 
+	ok := connectErr == nil
 	resLabel := "ok"
 	errMsg := ""
 	if connectErr != nil {
+		resLabel = "err"
 		errMsg = connectErr.Error()
 	}
 	s.writeAudit(ctx, r, "service.reconnect", "starline-svc", nil, map[string]any{"connected": connected}, resLabel, started, errMsg)
 	writeJSON(w, http.StatusOK, ServiceReconnectResponse{
-		OK:            true,
+		OK:            ok,
 		Connected:     connected,
 		ServiceStatus: &stResp,
 		Message:       message,

@@ -267,13 +267,23 @@ func (s *Server) handleKernelSwitchPort(w http.ResponseWriter, r *http.Request) 
 	s.setCurrentProxyURL(newProxyURL)
 
 	if s.store != nil {
-		_ = s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(req.Port))
-		if cfg, lerr := LoadAutomationConfig(ctx, s.store); lerr == nil {
-			cfg.PreferredPort = req.Port
-			_ = saveAutomationConfig(ctx, s.store, cfg)
-			if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
-				pc.SetPortPolicy(cfg.PortStrategy, req.Port)
+		if err := s.store.SetAppState(ctx, appStateMixedPortKey, strconv.Itoa(req.Port)); err != nil && s.logs != nil {
+			s.logs.Warn("system", "persist legacy mixed_port warning: "+redact.Text(err.Error()))
+		}
+		strat, _, _ := s.readPortPolicy()
+		if cfg, lerr := LoadAutomationConfig(ctx, s.store); lerr != nil {
+			if s.logs != nil {
+				s.logs.Warn("system", "load automation config on switch-port warning: "+redact.Text(lerr.Error()))
 			}
+		} else {
+			strat = cfg.PortStrategy
+			cfg.PreferredPort = req.Port
+			if serr := saveAutomationConfig(ctx, s.store, cfg); serr != nil && s.logs != nil {
+				s.logs.Warn("system", "persist preferred_port on switch-port warning: "+redact.Text(serr.Error()))
+			}
+		}
+		if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
+			pc.SetPortPolicy(strat, req.Port)
 		}
 	} else if pc, ok := s.kernel.(interface{ SetPortPolicy(string, int) }); ok {
 		strat, _, _ := s.readPortPolicy()
@@ -282,9 +292,6 @@ func (s *Server) handleKernelSwitchPort(w http.ResponseWriter, r *http.Request) 
 
 	sysProxyUpdated := s.syncOwnedSysProxy(req.Port)
 	s.refreshCollectorsFromKernel(ctx)
-	if s.onSwitchPort != nil {
-		_ = s.onSwitchPort(ctx, req.Port)
-	}
 
 	resp := KernelSwitchPortResponse{
 		OK:              true,

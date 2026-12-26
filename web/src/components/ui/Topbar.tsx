@@ -131,7 +131,7 @@ export function Topbar({
       onMouseDown={windowControls?.onDragMouseDown}
       onDoubleClick={windowControls?.onDragDoubleClick}
       className={cn(
-        'sticky top-0 z-sticky flex h-[var(--layout-topbar-h)] shrink-0 items-center transition-[background-color,border-color,backdrop-filter] duration-200',
+        'sticky top-0 z-sticky flex h-[var(--layout-topbar-h)] shrink-0 items-center overflow-x-clip transition-[background-color,border-color,backdrop-filter] duration-200',
         scrolled
           ? 'starline-glass-topbar border-b border-line-subtle'
           : 'bg-transparent border-b border-transparent backdrop-blur-none',
@@ -141,11 +141,11 @@ export function Topbar({
     >
       <PageShell
         className={cn(
-          'flex h-full flex-1 items-center justify-between gap-3',
+          'flex h-full flex-1 items-center justify-between gap-2 sm:gap-3',
           windowControls && 'pr-1.5 sm:pr-2',
         )}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
           {onOpenMobileMenu && (
             <button
               type="button"
@@ -162,6 +162,7 @@ export function Topbar({
           <StatusPill
             state={status}
             label={statusLabel}
+            className="hidden sm:inline-flex"
             reserveLabels={[
               t('topbar.status.live'),
               t('topbar.status.stopped'),
@@ -172,13 +173,13 @@ export function Topbar({
           />
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {extraRight}
 
           {onToggleSysProxy && (
             <div
               className={cn(
-                'inline-flex items-center gap-2 h-7 rounded-md px-2.5 text-xs font-medium starline-glass-control transition-colors',
+                'inline-flex items-center gap-1.5 sm:gap-2 h-7 rounded-md px-2 sm:px-2.5 text-xs font-medium starline-glass-control transition-colors',
                 isSelfActive
                   ? 'border-accent-border/45 bg-accent-soft/25 text-accent'
                   : isExternalActive
@@ -211,7 +212,7 @@ export function Topbar({
                   aria-hidden="true"
                 />
               )}
-              <span className="whitespace-nowrap hidden sm:inline">
+              <span className="whitespace-nowrap hidden lg:inline">
                 {isExternalActive ? t('topbar.sysproxy.external') : t('topbar.sysproxy')}
               </span>
               <span className="whitespace-nowrap font-mono text-micro tabular-nums">
@@ -241,7 +242,7 @@ export function Topbar({
 
           {mode && onModeChange && (
             <div
-              className="hidden sm:inline-flex items-center"
+              className="hidden lg:inline-flex items-center"
               title={modeDisabled ? t('topbar.mode.disabled') : undefined}
             >
               <SegmentedSwitch<ProxyMode>
@@ -265,7 +266,7 @@ export function Topbar({
               className="inline-flex items-center gap-1.5 h-7 rounded-md starline-glass-control starline-glass-control-hover px-2 text-micro text-text-2 hover:text-text transition-colors cursor-pointer whitespace-nowrap"
             >
               <Search className="h-3.5 w-3.5 text-text-3 shrink-0" />
-              <kbd className="hidden sm:inline rounded-sm bg-canvas/25 border border-line-subtle px-1 py-0 font-mono text-micro leading-4 text-text-3">
+              <kbd className="hidden lg:inline rounded-sm bg-canvas/25 border border-line-subtle px-1 py-0 font-mono text-micro leading-4 text-text-3">
                 Ctrl K
               </kbd>
             </button>

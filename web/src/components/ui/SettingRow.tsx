@@ -44,7 +44,7 @@ export function SettingRow({
           </p>
         )}
       </div>
-      <div className="shrink-0 flex items-center gap-2">{control}</div>
+      <div className="flex max-w-full flex-wrap items-center justify-end gap-2 sm:shrink-0">{control}</div>
     </div>
   );
 }

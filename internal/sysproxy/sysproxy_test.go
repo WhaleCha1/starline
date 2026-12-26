@@ -313,10 +313,54 @@ func TestUnsupportedBackend(t *testing.T) {
 
 func TestInvalidServerRejected(t *testing.T) {
 	mgr := NewManager(t.TempDir(), newMockBackend(ProxySettings{}))
-	for _, bad := range []string{"", "   ", "http://", "127.0.0.1:7897\r\nfoo"} {
+	for _, bad := range []string{
+		"",
+		"   ",
+		"http://",
+		"127.0.0.1:7897\r\nfoo",
+		"127.0.0.1:7897;https=127.0.0.1:9999",
+		"http=127.0.0.1:7897",
+		"127.0.0.1:7897 extra",
+		"127.0.0.1:7897/path",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"localhost",
+		":7897",
+	} {
 		if err := mgr.Enable(bad, ""); err == nil {
 			t.Errorf("expected error for server %q", bad)
 		}
+	}
+}
+
+func TestEnableRefusesExternalModificationWhenDirty(t *testing.T) {
+	runDir := t.TempDir()
+	orig := ProxySettings{Enabled: false}
+	backend := newMockBackend(orig)
+	mgr := NewManager(runDir, backend)
+
+	if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+		t.Fatalf("first Enable failed: %v", err)
+	}
+	st, err := mgr.Status()
+	if err != nil || !st.Dirty || !st.Owned {
+		t.Fatalf("expected Dirty=true Owned=true after Enable, got st=%+v err=%v", st, err)
+	}
+
+	// Simulate user switching externally to a PAC script.
+	externalPAC := ProxySettings{Enabled: false, AutoConfigURL: "https://corp.example/proxy.pac"}
+	backend.current = externalPAC
+
+	st, err = mgr.Status()
+	if err != nil || !st.Dirty || st.Owned {
+		t.Fatalf("expected Dirty=true Owned=false after external change, got st=%+v err=%v", st, err)
+	}
+
+	if err := mgr.Enable("127.0.0.1:17897", ""); !errors.Is(err, ErrExternallyModified) {
+		t.Fatalf("expected ErrExternallyModified, got %v", err)
+	}
+	if backend.current != externalPAC {
+		t.Fatalf("Enable clobbered external PAC: got %+v, want %+v", backend.current, externalPAC)
 	}
 }
 

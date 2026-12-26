@@ -73,7 +73,7 @@ function readBoolStorage(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
-function readPinnedNodes(): PinnedNodesMap {
+export function readPinnedNodes(): PinnedNodesMap {
   const out = Object.create(null) as PinnedNodesMap;
   if (typeof window === 'undefined') return out;
   try {
@@ -320,6 +320,27 @@ function subscribe(listener: () => void): () => void {
       detachEnvListeners();
     }
   };
+}
+
+export const ONBOARDING_DISMISSED_KEY = 'starline.onboarding.dismissed';
+
+export function readOnboardingDismissed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(ONBOARDING_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeOnboardingDismissed(dismissed: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (dismissed) window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, '1');
+    else window.localStorage.removeItem(ONBOARDING_DISMISSED_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function getStoredLocale(): Locale {

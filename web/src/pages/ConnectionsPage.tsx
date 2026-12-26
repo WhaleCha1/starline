@@ -440,6 +440,8 @@ export function ConnectionsPage({
           groups={aggregatedGroups}
           groupBy={groupBy}
           loading={activeLoading}
+          error={activeError}
+          onRetry={handleManualRefresh}
           proxyTarget={effectiveProxyTarget}
           quickRulePendingRow={quickRulePendingRow}
           onAddQuickRule={(k, d, a) => void handleAddQuickRule(k, d, a)}
@@ -451,6 +453,7 @@ export function ConnectionsPage({
       ) : (
         <SessionsTab
           sessions={sessions}
+          totalCount={sessionsTotalCount}
           loading={sessionsLoading}
           error={sessionsError}
           windowRange={windowRange}

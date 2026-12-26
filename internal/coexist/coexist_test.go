@@ -136,3 +136,27 @@ func TestDetectRealReadOnlySmoke(t *testing.T) {
 		t.Fatal("expected non-empty summary")
 	}
 }
+
+func TestDetectAutoConfigURLPACConflict(t *testing.T) {
+	st := Detect(DetectOptions{
+		DefaultPort:   7897,
+		PortChecker:   func(int) bool { return false },
+		ProcessLister: func() ([]ProcessInfo, error) { return nil, nil },
+		AdapterLister: func() ([]string, error) { return nil, nil },
+		SysProxyReader: func() (bool, string, error) {
+			return false, "", nil
+		},
+		AutoConfigURLReader: func() (string, error) {
+			return "http://pac.example.com/proxy.pac", nil
+		},
+	})
+	if !st.ExternalSysProxy || st.ExternalAutoConfigURL != "http://pac.example.com/proxy.pac" {
+		t.Fatalf("expected PAC conflict detected, got %+v", st)
+	}
+	if !st.ConflictDetected || st.RecommendedMode != ModeParallelTrial {
+		t.Fatalf("expected parallel_trial conflict for PAC, got %+v", st)
+	}
+	if !strings.Contains(st.Summary, "pac.example.com") {
+		t.Fatalf("expected summary to mention PAC URL, got %q", st.Summary)
+	}
+}

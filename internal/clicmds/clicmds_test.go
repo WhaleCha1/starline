@@ -291,3 +291,59 @@ func TestLogsFollowSurfacesDroppedAndCompactsJSON(t *testing.T) {
 		t.Errorf("line 1 not compact JSON: %q", lines[1])
 	}
 }
+
+func TestStatusPartialErrorsAndCompactJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(`{"ok":true,"version":"0.2.0","mihomo_connected":true,"sample_count":1,"uptime_s":5}`))
+		case "/api/overview":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"overview db busy"}`))
+		case "/api/config/runtime":
+			_, _ = w.Write([]byte(`{"mode":"rule"}`))
+		case "/api/kernel/status":
+			_, _ = w.Write([]byte(`{"state":"running"}`))
+		case "/api/sysproxy":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"sysproxy down"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	env, jsonOut, _, _, _ := newTestEnv(srv.URL, true, &out)
+	env.Err = &errBuf
+	compact := true
+	env.CompactJSON = &compact
+	*jsonOut = true
+
+	if err := NewStatusCmd(env).Execute(); err != nil {
+		t.Fatalf("status --json --compact: %v", err)
+	}
+	trimmed := strings.TrimSpace(out.String())
+	if strings.Contains(trimmed, "\n") {
+		t.Fatalf("expected single-line compact JSON, got %q", trimmed)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		t.Fatalf("decode status JSON: %v", err)
+	}
+	errsMap := apiclient.AsMap(parsed, "errors")
+	if errsMap == nil || !strings.Contains(apiclient.AsString(errsMap, "overview"), "overview db busy") || !strings.Contains(apiclient.AsString(errsMap, "sysproxy"), "sysproxy down") {
+		t.Fatalf("expected errors map with overview & sysproxy, got %v", parsed)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	*jsonOut = false
+	if err := NewStatusCmd(env).Execute(); err != nil {
+		t.Fatalf("status human: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "warning: overview unavailable") || !strings.Contains(errBuf.String(), "warning: sysproxy unavailable") {
+		t.Fatalf("expected warnings on stderr, got %q", errBuf.String())
+	}
+}

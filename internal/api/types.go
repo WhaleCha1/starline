@@ -816,20 +816,20 @@ type DetectionSettingsResponse struct {
 // ProfileDTO is the sanitized public representation of a subscription profile.
 // Raw subscription URLs, tokens, DPAPI ciphertext, and YAML bodies are NEVER returned.
 type ProfileDTO struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	Kind              string   `json:"kind"` // "remote" | "local" | "clash_import"
-	HasURL            bool     `json:"has_url"`
-	URLHost           string   `json:"url_host,omitempty"`
-	HasContent        bool     `json:"has_content"`
-	UserAgent         string   `json:"user_agent,omitempty"`
-	UpdateIntervalMin int      `json:"update_interval_min"`
-	LastUpdatedAt     string   `json:"last_updated_at,omitempty"`
-	LastError         string   `json:"last_error,omitempty"`
-	UploadBytes       int64    `json:"upload_bytes"`
-	DownloadBytes     int64    `json:"download_bytes"`
-	TotalBytes        int64    `json:"total_bytes"`
-	ExpireAt          string   `json:"expire_at,omitempty"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	Kind              string              `json:"kind"` // "remote" | "local" | "clash_import"
+	HasURL            bool                `json:"has_url"`
+	URLHost           string              `json:"url_host,omitempty"`
+	HasContent        bool                `json:"has_content"`
+	UserAgent         string              `json:"user_agent,omitempty"`
+	UpdateIntervalMin int                 `json:"update_interval_min"`
+	LastUpdatedAt     string              `json:"last_updated_at,omitempty"`
+	LastError         string              `json:"last_error,omitempty"`
+	UploadBytes       int64               `json:"upload_bytes"`
+	DownloadBytes     int64               `json:"download_bytes"`
+	TotalBytes        int64               `json:"total_bytes"`
+	ExpireAt          string              `json:"expire_at,omitempty"`
 	Active            bool                `json:"active"`
 	Warnings          []string            `json:"warnings"`
 	Shape             *nodes.ProfileShape `json:"shape,omitempty"`
@@ -1020,6 +1020,9 @@ type ServiceStatusResponse struct {
 	StagedHash         string `json:"staged_hash,omitempty"`
 	InstalledHash      string `json:"installed_hash,omitempty"`
 	NeedsUpgrade       bool   `json:"needs_upgrade"`
+	CanUpgradeKernel   bool   `json:"can_upgrade_kernel"`
+	ServiceVersion     string `json:"service_version,omitempty"`
+	ProtocolVersion    int    `json:"protocol_version,omitempty"`
 }
 
 type ServiceConfirmRequest struct {

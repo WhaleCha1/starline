@@ -266,8 +266,8 @@ func (s *Store) InsertSystemLog(ctx context.Context, r SystemLogRecord) (int64, 
 INSERT INTO system_logs (ts, source, level, trace_id, conn_id, group_name, message, fields_json)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		FormatTime(ts),
-		r.Source,
-		r.Level,
+		strings.ToLower(strings.TrimSpace(r.Source)),
+		strings.ToLower(strings.TrimSpace(r.Level)),
 		redact.Text(r.TraceID),
 		r.ConnID,
 		redact.Text(r.GroupName),
@@ -310,8 +310,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 		if _, err := stmt.ExecContext(
 			ctx,
 			FormatTime(ts),
-			r.Source,
-			r.Level,
+			strings.ToLower(strings.TrimSpace(r.Source)),
+			strings.ToLower(strings.TrimSpace(r.Level)),
 			redact.Text(r.TraceID),
 			r.ConnID,
 			redact.Text(r.GroupName),
@@ -339,17 +339,17 @@ func (s *Store) QuerySystemLogs(ctx context.Context, f SystemLogFilter) ([]Syste
 		args = append(args, FormatTime(f.Since))
 	}
 	if src := strings.ToLower(strings.TrimSpace(f.Source)); src != "" && src != "all" {
-		clauses = append(clauses, "LOWER(source) = ?")
+		clauses = append(clauses, "source = ?")
 		args = append(args, src)
 	}
 	if lvl := strings.ToLower(strings.TrimSpace(f.Level)); lvl != "" && lvl != "all" {
 		switch lvl {
 		case "error":
-			clauses = append(clauses, "LOWER(level) = 'error'")
+			clauses = append(clauses, "level = 'error'")
 		case "warn", "warning":
-			clauses = append(clauses, "LOWER(level) IN ('warn', 'warning', 'error')")
+			clauses = append(clauses, "level IN ('warn', 'warning', 'error')")
 		case "info":
-			clauses = append(clauses, "LOWER(level) IN ('info', 'warn', 'warning', 'error')")
+			clauses = append(clauses, "level IN ('info', 'warn', 'warning', 'error')")
 		}
 	}
 	if cid := strings.TrimSpace(f.ConnID); cid != "" {

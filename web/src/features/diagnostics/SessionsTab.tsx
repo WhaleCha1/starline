@@ -110,6 +110,7 @@ export function useSessionsData(
 
 export interface SessionsTabProps {
   sessions: ConnSession[];
+  totalCount?: number | null;
   loading: boolean;
   error: string | null;
   windowRange: TimeWindow;
@@ -124,6 +125,7 @@ export interface SessionsTabProps {
 
 export function SessionsTab({
   sessions,
+  totalCount = null,
   loading,
   error,
   windowRange,
@@ -299,28 +301,43 @@ export function SessionsTab({
     [onAddQuickRule, pick, proxyTarget, quickRulePendingRow, resolveLayer, t],
   );
 
+  const isTruncated = typeof totalCount === 'number' && totalCount > sessions.length;
+
   return (
-    <DataTable<ConnSession>
-      data={sessions}
-      columns={columns}
-      getRowId={(s) => `${s.id}-${s.close_ts}`}
-      selectedRowId={selectedRowId}
-      initialSorting={[{ id: 'close_ts', desc: true }]}
-      onRowClick={onRowClick}
-      loading={loading}
-      error={error}
-      onRetry={onRefresh}
-      emptyTitle={pick('当前筛选条件下暂无历史会话', 'No history sessions match current filters')}
-      emptyHint={pick(
-        `时间窗口：${windowRange} · 连接关闭后自动记录至本地历史数据。`,
-        `Window: ${windowRange} · Closed connections are recorded locally.`,
+    <div className="space-y-2 min-w-0">
+      {isTruncated && (
+        <div
+          role="status"
+          className="rounded-lg border border-info-border bg-info-soft/50 px-3 py-2 text-xs text-info tabular-nums"
+        >
+          {t('connections.sessions.truncated', {
+            shown: sessions.length,
+            total: totalCount,
+          })}
+        </div>
       )}
-      rowClassName={(s) =>
-        resolveCloseReason(s) === 'anomaly_drop'
-          ? 'bg-drift-soft/35 hover:bg-drift-soft/60'
-          : undefined
-      }
-      maxHeightClass="max-h-[640px]"
-    />
+      <DataTable<ConnSession>
+        data={sessions}
+        columns={columns}
+        getRowId={(s) => `${s.id}-${s.close_ts}`}
+        selectedRowId={selectedRowId}
+        initialSorting={[{ id: 'close_ts', desc: true }]}
+        onRowClick={onRowClick}
+        loading={loading}
+        error={error}
+        onRetry={onRefresh}
+        emptyTitle={pick('当前筛选条件下暂无历史会话', 'No history sessions match current filters')}
+        emptyHint={pick(
+          `时间窗口：${windowRange} · 连接关闭后自动记录至本地历史数据。`,
+          `Window: ${windowRange} · Closed connections are recorded locally.`,
+        )}
+        rowClassName={(s) =>
+          resolveCloseReason(s) === 'anomaly_drop'
+            ? 'bg-drift-soft/35 hover:bg-drift-soft/60'
+            : undefined
+        }
+        maxHeightClass="max-h-[640px]"
+      />
+    </div>
   );
 }

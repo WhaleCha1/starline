@@ -229,11 +229,42 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type rulesPagedResponse struct {
+	RulesResponse
+	TotalCount int  `json:"total_count"`
+	Offset     int  `json:"offset"`
+	Limit      int  `json:"limit,omitempty"`
+	Truncated  bool `json:"truncated,omitempty"`
+}
+
 // GET /api/rules
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filterGroup := strings.ToLower(strings.TrimSpace(q.Get("group")))
 	filterType := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	filterQuery := strings.ToLower(strings.TrimSpace(q.Get("q")))
+
+	rawLimit := strings.TrimSpace(q.Get("limit"))
+	rawOffset := strings.TrimSpace(q.Get("offset"))
+	paged := filterQuery != "" || rawLimit != "" || rawOffset != ""
+	limit := 0
+	if rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 || v > 10000 {
+			writeError(w, http.StatusBadRequest, "invalid limit parameter (must be 1..10000)")
+			return
+		}
+		limit = v
+	}
+	offset := 0
+	if rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "invalid offset parameter (must be >= 0)")
+			return
+		}
+		offset = v
+	}
 
 	mc := s.mihomoClient()
 	if mc == nil {
@@ -275,6 +306,13 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		if filterType != "" && !strings.EqualFold(rl.Type, filterType) {
 			continue
 		}
+		redactedPayload := redact.Text(rl.Payload)
+		if filterQuery != "" &&
+			!strings.Contains(strings.ToLower(rl.Type), filterQuery) &&
+			!strings.Contains(strings.ToLower(redactedPayload), filterQuery) &&
+			!strings.Contains(strings.ToLower(rl.Proxy), filterQuery) {
+			continue
+		}
 		hk := ruleHitKey{
 			ruleType: normalizeRuleHitType(rl.Type),
 			payload:  strings.ToLower(strings.TrimSpace(rl.Payload)),
@@ -282,7 +320,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		entry := RuleEntry{
 			Index:       i,
 			Type:        rl.Type,
-			Payload:     redact.Text(rl.Payload),
+			Payload:     redactedPayload,
 			Proxy:       rl.Proxy,
 			Size:        rl.Size,
 			HitCount:    hitCounts[hk],
@@ -297,6 +335,20 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			entry.MissAt = rl.Extra.MissAt
 		}
 		entries = append(entries, entry)
+	}
+
+	totalCount := len(entries)
+	truncated := false
+	if offset > 0 {
+		if offset >= len(entries) {
+			entries = []RuleEntry{}
+		} else {
+			entries = entries[offset:]
+		}
+	}
+	if limit > 0 && len(entries) > limit {
+		entries = entries[:limit]
+		truncated = true
 	}
 
 	providers := make([]RuleProviderInfo, 0)
@@ -328,12 +380,23 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 
 	diff := rules.DiffRules(rules.RulesFromMihomo(liveRules), s.repoRules)
 	diffCount := ruleDiffCount(diff)
-	writeJSON(w, http.StatusOK, RulesResponse{
+	base := RulesResponse{
 		Rules:              entries,
 		Providers:          providers,
 		LiveVsRepoRuleDiff: diffCount,
 		RuleDiff:           &diff,
-	})
+	}
+	if paged {
+		writeJSON(w, http.StatusOK, rulesPagedResponse{
+			RulesResponse: base,
+			TotalCount:    totalCount,
+			Offset:        offset,
+			Limit:         limit,
+			Truncated:     truncated,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, base)
 }
 
 // GET /api/rules/match

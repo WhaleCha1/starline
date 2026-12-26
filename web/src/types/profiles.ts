@@ -155,6 +155,7 @@ export interface ProfileTypedPatch {
   extra_exclude?: string[];
   disable_default_info_exclude?: boolean;
   prepend_rules?: string[];
+  filter_target_groups?: string[];
   rule_template?: 'preserve' | 'starline_standard';
   enable_ai?: boolean;
   enable_dev?: boolean;
@@ -171,6 +172,24 @@ export interface ProfileOverride {
   patch: ProfileTypedPatch;
   custom_yaml?: string;
   updated_at?: string;
+  etag?: string;
+}
+
+export interface CompilePreviewRequest {
+  preset?: OverridePreset;
+  patch_json?: string;
+  custom_yaml?: string;
+}
+
+export interface CompilePreviewResponse {
+  warnings: string[];
+  invariants?: ConfigCheckResult;
+  filtered_count: number;
+  rule_count: number;
+  proxy_group_count: number;
+  dns_enabled: boolean;
+  sniffer_enabled: boolean;
+  rules_preview: string[];
 }
 
 export interface UpdateProfileOverrideRequest {

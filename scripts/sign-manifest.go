@@ -118,8 +118,13 @@ func runVerify(inPath, pubkeyFile string) error {
 		return fmt.Errorf("read manifest: %w", err)
 	}
 	var sm updater.SignedManifest
-	if err := json.Unmarshal(raw, &sm); err != nil {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sm); err != nil {
 		return fmt.Errorf("parse signed manifest JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("parse signed manifest JSON: trailing data after envelope")
 	}
 	m, err := updater.VerifyManifest(pub, sm)
 	if err != nil {

@@ -585,8 +585,13 @@ export function RulesLiveTab({
         </div>
 
         {error ? (
-          <div className="px-4 py-10 text-center text-xs text-err">
-            {pick(`加载规则失败：${error}`, `Failed to load rules: ${error}`)}
+          <div className="px-4 py-10 flex flex-col items-center justify-center gap-3 text-center text-xs text-err">
+            <span role="alert">
+              {pick(`加载规则失败：${error}`, `Failed to load rules: ${error}`)}
+            </span>
+            <Button variant="secondary" size="xs" onClick={onReloadRules}>
+              {t('common.retry')}
+            </Button>
           </div>
         ) : loading && rules.length === 0 ? (
           <div className="p-3 space-y-2">

@@ -46,7 +46,7 @@ export function KpiSlab({
   const { t } = useI18n();
   return (
     <div
-      className={cn('kpi-slab starline-glint-mid', className)}
+      className={cn('kpi-slab', className)}
       data-cols={columns}
       role="region"
       aria-label={t('common.keyMetrics')}
@@ -57,7 +57,7 @@ export function KpiSlab({
         const inner = (
           <>
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 min-w-0">
-              <span className="text-micro font-medium text-text-3 cjk-label cjk-truncate">
+              <span className="text-xs font-medium text-text-3 cjk-label cjk-truncate">
                 {item.label}
               </span>
               {item.meta && (
@@ -98,7 +98,7 @@ export function KpiSlab({
             )}
 
             {item.hint && (
-              <div className="mt-1.5 text-micro text-text-faint cjk-truncate">
+              <div className="mt-1.5 text-xs text-text-faint cjk-truncate">
                 {item.hint}
               </div>
             )}

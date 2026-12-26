@@ -39,7 +39,7 @@ func ParseTime(s string) (time.Time, error) {
 }
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version managed by this binary.
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 4
 
 // Retention policy constants (days).
 const (
@@ -231,26 +231,33 @@ func SetLongConnWatch(hosts, hostKeywords, groupKeywords []string) {
 	longConnMu.Unlock()
 }
 
-// IsAIHost reports whether a host or chain matches the configured long-lived
-// connection watch criteria (or minimal generic AI-stream defaults when unconfigured).
-func IsAIHost(host string, chain []string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+// LongConnMatcher evaluates configured long-lived connection watch rules against
+// a single lock-free snapshot captured per polling tick.
+type LongConnMatcher struct {
+	hosts         map[string]struct{}
+	hostKeywords  []string
+	groupKeywords []string
+}
 
+// SnapshotLongConnMatcher captures current watch rules under one RLock.
+func SnapshotLongConnMatcher() LongConnMatcher {
 	longConnMu.RLock()
-	hs := watchHosts
-	hks := watchHostKeywords
-	gks := watchGroupKeywords
+	hs, hks, gks := watchHosts, watchHostKeywords, watchGroupKeywords
 	longConnMu.RUnlock()
-
 	if len(hs) == 0 && len(hks) == 0 && len(gks) == 0 {
 		hks = defaultLongConnHostKeywords
 	}
+	return LongConnMatcher{hosts: hs, hostKeywords: hks, groupKeywords: gks}
+}
 
+// Match reports whether host or chain matches the captured watch criteria.
+func (m LongConnMatcher) Match(host string, chain []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
 	if h != "" {
-		if _, ok := hs[h]; ok {
+		if _, ok := m.hosts[h]; ok {
 			return true
 		}
-		for _, sub := range hks {
+		for _, sub := range m.hostKeywords {
 			if strings.Contains(h, sub) {
 				return true
 			}
@@ -258,13 +265,19 @@ func IsAIHost(host string, chain []string) bool {
 	}
 	for _, c := range chain {
 		lower := strings.ToLower(strings.TrimSpace(c))
-		for _, sub := range gks {
+		for _, sub := range m.groupKeywords {
 			if strings.Contains(lower, sub) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// IsAIHost reports whether a host or chain matches the configured long-lived
+// connection watch criteria (or minimal generic AI-stream defaults when unconfigured).
+func IsAIHost(host string, chain []string) bool {
+	return SnapshotLongConnMatcher().Match(host, chain)
 }
 
 type Store struct {
@@ -318,15 +331,15 @@ func buildFileURI(path string) string {
 }
 
 func buildReadOnlyDSN(path string) string {
-	return buildFileURI(path) + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
+	return buildFileURI(path) + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 }
 
 func buildWriterDSN(path string, enableWAL bool) string {
 	base := buildFileURI(path)
 	if enableWAL {
-		return base + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+		return base + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
 	}
-	return base + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
+	return base + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)"
 }
 
 func Open(path string) (*Store, error) {
@@ -342,7 +355,7 @@ func Open(path string) (*Store, error) {
 	isBrandNew := false
 	dsn := path
 	if path == ":memory:" {
-		dsn = "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
+		dsn = "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 	} else if !strings.Contains(path, "?") {
 		if info, statErr := os.Stat(path); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
 			isBrandNew = true
@@ -504,7 +517,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateV2(ctx, tx); err != nil {
 			return err
 		}
-		return s.migrateV3(ctx, tx)
+		if err := s.migrateV3(ctx, tx); err != nil {
+			return err
+		}
+		return s.migrateV4(ctx, tx)
 	})
 }
 
@@ -642,6 +658,26 @@ func (s *Store) migrateV3(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate v3 index: %w", err)
 		}
+	}
+	return nil
+}
+
+func (s *Store) migrateV4(ctx context.Context, tx *sql.Tx) error {
+	stmts := []string{
+		`DROP INDEX IF EXISTS idx_conn_sessions_close_ts`,
+		`DROP INDEX IF EXISTS idx_proxy_health_ts`,
+		`CREATE INDEX IF NOT EXISTS idx_proxy_health_node_ts_id_delay ON proxy_health(node_name, ts DESC, id DESC, delay_ms)`,
+		`CREATE INDEX IF NOT EXISTS idx_proxy_health_ts_delay_node ON proxy_health(ts, delay_ms, node_name)`,
+		`CREATE INDEX IF NOT EXISTS idx_system_logs_source_level_id ON system_logs(source, level, id DESC)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate v4 index: %w", err)
+		}
+	}
+	// Normalize legacy mixed-case source/level values so index-friendly equality queries match all rows.
+	if _, err := tx.ExecContext(ctx, `UPDATE system_logs SET source = LOWER(source), level = LOWER(level) WHERE source != LOWER(source) OR level != LOWER(level)`); err != nil {
+		return fmt.Errorf("migrate v4 normalize system_logs: %w", err)
 	}
 	return nil
 }

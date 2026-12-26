@@ -142,6 +142,8 @@ async function refreshCsrfAfter403(
 export function resetCsrfToken(): void {
   csrfGeneration += 1;
   cachedCsrfToken = null;
+  inflightSessionPromise = null;
+  inflightSessionGen = -1;
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -235,18 +237,32 @@ export async function fetchWithCsrf(
   return res;
 }
 
-export async function fetchJson<T>(
+export interface FetchMetaResult<T> {
+  data: T;
+  etag?: string;
+  headers: Headers;
+}
+
+export async function fetchJsonWithMeta<T>(
   url: string,
   init?: RequestInit,
-): Promise<T> {
+): Promise<FetchMetaResult<T>> {
   const res = await fetchWithCsrf(url, init);
   if (!res.ok) {
     throw await extractApiError(res);
   }
+  const etag = res.headers.get('ETag') ?? undefined;
   if (res.status === 204) {
-    return undefined as T;
+    return { data: undefined as T, etag, headers: res.headers };
   }
-  return (await res.json()) as T;
+  return { data: (await res.json()) as T, etag, headers: res.headers };
+}
+
+export async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+): Promise<T> {
+  return (await fetchJsonWithMeta<T>(url, init)).data;
 }
 
 export function buildQuery(

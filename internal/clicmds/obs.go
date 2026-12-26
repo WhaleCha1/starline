@@ -36,14 +36,19 @@ func NewStatusCmd(env *Env) *cobra.Command {
 			if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/health", nil, nil, &health); err != nil {
 				return err
 			}
+			subErrs := make(map[string]string)
 			q := url.Values{"window": {env.window()}}
 			var overview map[string]any
-			_, _, ovErr := c.DoJSON(ctx, http.MethodGet, "/api/overview", q, nil, &overview)
+			if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/overview", q, nil, &overview); err != nil {
+				subErrs["overview"] = err.Error()
+			}
 			var runtimeCfg map[string]any
-			_, _, _ = c.DoJSON(ctx, http.MethodGet, "/api/config/runtime", nil, nil, &runtimeCfg)
+			if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/config/runtime", nil, nil, &runtimeCfg); err != nil {
+				subErrs["runtime"] = err.Error()
+			}
 
 			combined := map[string]any{"health": health}
-			if ovErr == nil && overview != nil {
+			if overview != nil {
 				combined["overview"] = overview
 			}
 			if runtimeCfg != nil {
@@ -52,14 +57,21 @@ func NewStatusCmd(env *Env) *cobra.Command {
 
 			var kernelSt, sysproxySt map[string]any
 			if env.Compact {
-				_, _, _ = c.DoJSON(ctx, http.MethodGet, "/api/kernel/status", nil, nil, &kernelSt)
-				_, _, _ = c.DoJSON(ctx, http.MethodGet, "/api/sysproxy", nil, nil, &sysproxySt)
+				if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/kernel/status", nil, nil, &kernelSt); err != nil {
+					subErrs["kernel"] = err.Error()
+				}
+				if _, _, err := c.DoJSON(ctx, http.MethodGet, "/api/sysproxy", nil, nil, &sysproxySt); err != nil {
+					subErrs["sysproxy"] = err.Error()
+				}
 				if kernelSt != nil {
 					combined["kernel"] = kernelSt
 				}
 				if sysproxySt != nil {
 					combined["sysproxy"] = sysproxySt
 				}
+			}
+			if len(subErrs) > 0 {
+				combined["errors"] = subErrs
 			}
 
 			return env.WriteObj(combined, func() error {
@@ -71,6 +83,11 @@ func NewStatusCmd(env *Env) *cobra.Command {
 					apiclient.AsInt(health, "sample_count"),
 					uptime,
 				)
+				for _, key := range []string{"overview", "runtime", "kernel", "sysproxy"} {
+					if msg, ok := subErrs[key]; ok {
+						fmt.Fprintf(env.errOut(), "warning: %s unavailable: %s\n", key, msg)
+					}
+				}
 				if env.Compact {
 					if kernelSt != nil {
 						fmt.Fprintf(out, "kernel:   state=%s mode=%s connected=%v mixed_port=%d\n",

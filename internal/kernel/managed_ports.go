@@ -76,18 +76,41 @@ func selectMixedPort(basePort, preferredPort int, strategy string, probe func(in
 }
 
 func allocateControllerPort(preferred int) (int, error) {
+	return allocateControllerPortWithListen(preferred, net.Listen)
+}
+
+func allocateControllerPortWithListen(preferred int, listen func(network, addr string) (net.Listener, error)) (int, error) {
 	if preferred > 0 && preferred <= 65535 {
-		if ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", preferred)); err == nil {
-			_ = ln.Close()
+		if checkDualStackTCPPortAvailable(preferred, listen) == nil {
 			return preferred, nil
 		}
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	const maxEphemeralAttempts = 8
+	var lastPort int
+	for i := 0; i < maxEphemeralAttempts; i++ {
+		ln, err := listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		addr, ok := ln.Addr().(*net.TCPAddr)
+		if !ok || addr == nil {
+			_ = ln.Close()
+			return 0, errors.New("unexpected non-TCP listener address")
+		}
+		port := addr.Port
+		_ = ln.Close()
+		lastPort = port
+		if ln6, err := listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err != nil {
+			if isAddrInUseErr(err) {
+				continue
+			}
+		} else {
+			_ = ln6.Close()
+		}
+		return port, nil
 	}
-	addr := ln.Addr().(*net.TCPAddr)
-	port := addr.Port
-	_ = ln.Close()
-	return port, nil
+	if lastPort > 0 {
+		return 0, fmt.Errorf("failed to allocate dual-stack loopback controller port (last busy on IPv6: %d)", lastPort)
+	}
+	return 0, errors.New("failed to allocate loopback controller port")
 }

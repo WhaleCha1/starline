@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"starline/internal/netguard"
+	"starline/internal/yamlguard"
 )
 
 const (
@@ -821,130 +822,19 @@ func isSafeIfaceName(s string) bool {
 	return safeIfacePattern.MatchString(s)
 }
 
-type yamlExpandStats struct {
-	nodes  int
-	height int
-}
-
-// validateYAMLNodeTree bounds raw AST node count, nesting depth, total alias count,
-// cyclic aliases, and memoized expanded node count/depth before decoding into Go maps/slices.
+// validateYAMLNodeTree delegates AST/depth/alias/cycle/expansion validation to
+// internal/yamlguard using svcproto's tighter privileged-service limits.
 func validateYAMLNodeTree(root *yaml.Node) error {
-	var rawNodes int
-	var aliasCount int
-
-	var walkRaw func(n *yaml.Node, depth int) error
-	walkRaw = func(n *yaml.Node, depth int) error {
-		if n == nil {
-			return nil
-		}
-		rawNodes++
-		if rawNodes > maxYAMLNodes {
-			return fmt.Errorf("%s: YAML AST node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
-		}
-		nextDepth := depth
-		if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
-			nextDepth++
-			if nextDepth > maxYAMLDepth {
-				return fmt.Errorf("%s: YAML nesting depth exceeds %d", CodeSanitizeRejected, maxYAMLDepth)
-			}
-		}
-		if n.Kind == yaml.AliasNode {
-			aliasCount++
-			if aliasCount > maxYAMLAliases {
-				return fmt.Errorf("%s: YAML alias count exceeds %d", CodeSanitizeRejected, maxYAMLAliases)
-			}
-			if n.Alias == nil {
-				return fmt.Errorf("%s: unresolved YAML alias", CodeSanitizeRejected)
-			}
-			return nil
-		}
-		for _, child := range n.Content {
-			if err := walkRaw(child, nextDepth); err != nil {
-				return err
-			}
-		}
-		return nil
+	err := yamlguard.ValidateNode(root, yamlguard.Options{
+		MaxBytes:   MaxFrameBytes,
+		MaxNodes:   maxYAMLNodes,
+		MaxDepth:   maxYAMLDepth,
+		MaxAliases: maxYAMLAliases,
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", CodeSanitizeRejected, err)
 	}
-
-	if err := walkRaw(root, 0); err != nil {
-		return err
-	}
-
-	inStack := make(map[*yaml.Node]bool)
-	memo := make(map[*yaml.Node]yamlExpandStats)
-
-	var expand func(n *yaml.Node) (yamlExpandStats, error)
-	expand = func(n *yaml.Node) (yamlExpandStats, error) {
-		if n == nil {
-			return yamlExpandStats{}, nil
-		}
-		if inStack[n] {
-			return yamlExpandStats{}, fmt.Errorf("%s: recursive YAML alias detected", CodeSanitizeRejected)
-		}
-		if cached, ok := memo[n]; ok {
-			return cached, nil
-		}
-
-		inStack[n] = true
-		defer delete(inStack, n)
-
-		var stats yamlExpandStats
-		switch n.Kind {
-		case yaml.AliasNode:
-			if n.Alias == nil {
-				return yamlExpandStats{}, fmt.Errorf("%s: unresolved YAML alias", CodeSanitizeRejected)
-			}
-			var err error
-			stats, err = expand(n.Alias)
-			if err != nil {
-				return yamlExpandStats{}, err
-			}
-		case yaml.ScalarNode:
-			stats = yamlExpandStats{nodes: 1, height: 0}
-		case yaml.DocumentNode:
-			for _, child := range n.Content {
-				cs, err := expand(child)
-				if err != nil {
-					return yamlExpandStats{}, err
-				}
-				stats.nodes += cs.nodes
-				if stats.nodes > maxYAMLNodes {
-					return yamlExpandStats{}, fmt.Errorf("%s: expanded YAML node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
-				}
-				if cs.height > stats.height {
-					stats.height = cs.height
-				}
-			}
-		case yaml.MappingNode, yaml.SequenceNode:
-			stats.nodes = 1
-			maxChildHeight := 0
-			for _, child := range n.Content {
-				cs, err := expand(child)
-				if err != nil {
-					return yamlExpandStats{}, err
-				}
-				stats.nodes += cs.nodes
-				if stats.nodes > maxYAMLNodes {
-					return yamlExpandStats{}, fmt.Errorf("%s: expanded YAML node count exceeds %d", CodeSanitizeRejected, maxYAMLNodes)
-				}
-				if cs.height > maxChildHeight {
-					maxChildHeight = cs.height
-				}
-			}
-			stats.height = maxChildHeight + 1
-			if stats.height > maxYAMLDepth {
-				return yamlExpandStats{}, fmt.Errorf("%s: YAML nesting depth exceeds %d", CodeSanitizeRejected, maxYAMLDepth)
-			}
-		default:
-			stats = yamlExpandStats{nodes: 1, height: 0}
-		}
-
-		memo[n] = stats
-		return stats, nil
-	}
-
-	_, err := expand(root)
-	return err
+	return nil
 }
 
 func asInt(val any) (int, bool) {

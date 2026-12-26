@@ -173,7 +173,7 @@
   --glass-rim-border: rgba(255, 255, 255, 0.11);
   --glass-glint-peak: rgba(240, 248, 255, 0.64);
   --glass-glint-soft: rgba(190, 214, 248, 0.18);
-  --glass-bg-scrim: rgba(10, 11, 14, 0.78);
+  --glass-bg-scrim: rgba(10, 11, 14, 0.88);
   --prism-beam-core: rgba(226, 234, 246, 0.16);
   --prism-beam-halo: rgba(196, 208, 228, 0.05);
   --prism-beam-accent: rgba(182, 198, 222, 0.025);
@@ -198,13 +198,14 @@
   --border-subtle: rgba(255, 255, 255, 0.068);
   --border-default: rgba(255, 255, 255, 0.115);
   --border-strong: rgba(255, 255, 255, 0.195);
+  --border-control: rgba(255, 255, 255, 0.35);
   --border-focus: var(--p-star-300);
 
   /* Starlight Text Ramp (strictly monotonic, WCAG AA across glass & beam hotspot) */
   --text-primary: #f4f6fa;
   --text-secondary: #cbd2de;
   --text-tertiary: #a6b0bf;
-  --text-faint: #98a4b6;
+  --text-faint: #9da9ba;
   --text-on-accent: #08101f;
   --text-danger: var(--p-red-300);
 
@@ -313,7 +314,7 @@
   --glass-rim-border: rgba(15, 23, 42, 0.088);
   --glass-glint-peak: rgba(255, 255, 255, 0.96);
   --glass-glint-soft: rgba(255, 255, 255, 0.56);
-  --glass-bg-scrim: rgba(240, 244, 249, 0.82);
+  --glass-bg-scrim: rgba(240, 244, 249, 0.90);
   --prism-beam-core: rgba(96, 146, 214, 0.06);
   --prism-beam-halo: rgba(148, 178, 218, 0.032);
   --prism-beam-accent: rgba(148, 163, 184, 0.025);
@@ -338,13 +339,14 @@
   --border-subtle: rgba(15, 23, 42, 0.07);
   --border-default: rgba(15, 23, 42, 0.115);
   --border-strong: rgba(15, 23, 42, 0.19);
+  --border-control: rgba(15, 23, 42, 0.48);
   --border-focus: var(--p-cobalt-600);
 
-  /* Ink Text Ramp (WCAG >= 5.1:1 on sunken & selected) */
+  /* Ink Text Ramp (WCAG >= 4.5:1 across sunken, selected & frosted nav) */
   --text-primary: #0f172a;
   --text-secondary: #334155;
   --text-tertiary: #475569;
-  --text-faint: #546277;
+  --text-faint: #4e5d73;
   --text-on-accent: #ffffff;
   --text-danger: var(--p-red-700);
 
@@ -442,7 +444,7 @@
   --glass-rim-border: rgba(148, 206, 255, 0.16);
   --glass-glint-peak: rgba(216, 246, 255, 0.72);
   --glass-glint-soft: rgba(125, 211, 252, 0.22);
-  --glass-bg-scrim: rgba(7, 14, 25, 0.74);
+  --glass-bg-scrim: rgba(7, 14, 25, 0.89);
   --prism-beam-core: rgba(96, 196, 255, 0.18);
   --prism-beam-halo: rgba(99, 102, 241, 0.09);
   --prism-beam-accent: rgba(56, 189, 248, 0.11);
@@ -476,7 +478,7 @@
   --glass-rim-border: rgba(14, 116, 144, 0.12);
   --glass-glint-peak: rgba(255, 255, 255, 0.96);
   --glass-glint-soft: rgba(255, 255, 255, 0.56);
-  --glass-bg-scrim: rgba(233, 242, 251, 0.80);
+  --glass-bg-scrim: rgba(233, 242, 251, 0.91);
   --prism-beam-core: rgba(56, 189, 248, 0.085);
   --prism-beam-halo: rgba(125, 211, 252, 0.042);
   --prism-beam-accent: rgba(45, 212, 191, 0.045);

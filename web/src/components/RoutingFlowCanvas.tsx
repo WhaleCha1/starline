@@ -18,6 +18,7 @@ import {
   Radio,
   Unlock,
 } from 'lucide-react';
+import { useI18n, type TranslateFn } from '../i18n';
 import type {
   ActiveConnection,
   HopNode,
@@ -39,7 +40,7 @@ import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { Panel } from './ui/Panel';
 import { SegmentedSwitch } from './ui/SegmentedSwitch';
-import { GLOSSARY, HelpTip } from './ui/HelpTip';
+import { HelpTip } from './ui/HelpTip';
 
 export type SelectionMode = 'group' | 'conn';
 
@@ -83,7 +84,7 @@ function countHopNodes(nodes: HopNode[] | undefined): number {
   return total;
 }
 
-function fallbackSemanticHops(nodes: HopNode[] | undefined): SemanticHop[] {
+function fallbackSemanticHops(nodes: HopNode[] | undefined, t: TranslateFn): SemanticHop[] {
   if (!nodes || nodes.length === 0) return [];
   const flat: HopNode[] = [];
   let cursor: HopNode[] | undefined = nodes;
@@ -98,7 +99,7 @@ function fallbackSemanticHops(nodes: HopNode[] | undefined): SemanticHop[] {
     return [
       {
         role: 'egress',
-        label: '出口',
+        label: t('flow.hop.egress'),
         name: leaf.name,
         type: leaf.type,
         alive: leaf.alive,
@@ -112,7 +113,7 @@ function fallbackSemanticHops(nodes: HopNode[] | undefined): SemanticHop[] {
   return [
     {
       role: 'egress',
-      label: '落地',
+      label: t('flow.hop.landing'),
       name: egress.name,
       type: egress.type,
       alive: egress.alive,
@@ -121,7 +122,7 @@ function fallbackSemanticHops(nodes: HopNode[] | undefined): SemanticHop[] {
     },
     {
       role: 'relay',
-      label: '前置',
+      label: t('flow.hop.relay'),
       name: leaf.name,
       type: leaf.type,
       alive: leaf.alive,
@@ -204,6 +205,7 @@ export function RoutingFlowCanvas({
   unpinPending = false,
   layoutKey,
 }: RoutingFlowCanvasProps) {
+  const { t } = useI18n();
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const col1ListRef = useRef<HTMLDivElement | null>(null);
   const col3ListRef = useRef<HTMLDivElement | null>(null);
@@ -473,7 +475,7 @@ export function RoutingFlowCanvas({
             {pinned && (
               <Lock
                 className="h-3 w-3 text-warn shrink-0"
-                aria-label="已手动固定（自动切换暂停）"
+                aria-label={t('flow.lockedAria')}
               />
             )}
           </div>
@@ -536,18 +538,18 @@ export function RoutingFlowCanvas({
           </svg>
         )}
 
-        {/* Col 1: Selector (业务组 | 活跃连接) */}
+        {/* Col 1: Selector */}
         <div className="relative z-10 flex flex-col gap-2 min-w-0">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-micro font-medium text-text-3 cjk-label">入口视角</span>
+            <span className="text-micro font-medium text-text-3 cjk-label">{t('flow.entryView')}</span>
             <SegmentedSwitch<SelectionMode>
               value={selectionMode}
               onChange={onSelectionModeChange}
               size="sm"
-              ariaLabel="选择视角"
+              ariaLabel={t('flow.modeAria')}
               options={[
-                { value: 'group', label: '按业务组' },
-                { value: 'conn', label: '按活跃连接' },
+                { value: 'group', label: t('flow.mode.group') },
+                { value: 'conn', label: t('flow.mode.conn') },
               ]}
             />
           </div>
@@ -556,13 +558,13 @@ export function RoutingFlowCanvas({
           <div
             ref={col1ListRef}
             role="listbox"
-            aria-label={selectionMode === 'group' ? '业务策略组列表' : '活跃连接列表'}
+            aria-label={selectionMode === 'group' ? t('flow.listAria.group') : t('flow.listAria.conn')}
             onKeyDown={handleListboxKeyDown}
             className="max-h-[272px] @[1280px]:max-h-[348px] overflow-y-auto overscroll-contain p-1.5 space-y-1"
           >
             {selectionMode === 'group' ? (
               visibleGroups.length === 0 ? (
-                <div className="py-6 text-center text-xs text-text-3">暂无可用策略组</div>
+                <div className="py-6 text-center text-xs text-text-3">{t('flow.emptyGroups')}</div>
               ) : (
                 <>
                   {businessGroups.map(renderGroupItem)}
@@ -570,7 +572,7 @@ export function RoutingFlowCanvas({
                   {infraGroups.length > 0 && effectiveShowInfra && (
                     <div className="pt-1.5 mt-1.5 border-t border-line-subtle space-y-1">
                       <div className="px-2 py-0.5 text-micro font-medium text-text-faint cjk-label">
-                        内部组件 / 容灾链 ({infraGroups.length})
+                        {t('flow.infraHeader', { count: infraGroups.length })}
                       </div>
                       {infraGroups.map(renderGroupItem)}
                     </div>
@@ -578,7 +580,7 @@ export function RoutingFlowCanvas({
                 </>
               )
             ) : visibleConns.length === 0 ? (
-              <div className="py-6 text-center text-xs text-text-3">当前暂无活跃连接</div>
+              <div className="py-6 text-center text-xs text-text-3">{t('flow.emptyConns')}</div>
             ) : (
               visibleConns.map((c) => {
                 const selected = c.id === selectedConnId;
@@ -633,7 +635,7 @@ export function RoutingFlowCanvas({
                               : 'text-text-faint',
                         )}
                       >
-                        静默 {formatDuration(c.idle_ms)}
+                        {t('flow.idle', { duration: formatDuration(c.idle_ms) })}
                       </span>
                     </div>
                   </button>
@@ -664,7 +666,7 @@ export function RoutingFlowCanvas({
                 ) : (
                   <ChevronRight className="h-3 w-3 shrink-0" />
                 )}
-                {effectiveShowInfra ? '收起内部组件' : '内部组件 / 容灾链'}
+                {effectiveShowInfra ? t('flow.infraCollapse') : t('flow.infraExpand')}
               </span>
               <span className="font-mono tabular-nums text-text-faint shrink-0">
                 {infraGroups.length}
@@ -674,10 +676,10 @@ export function RoutingFlowCanvas({
           </div>
         </div>
 
-        {/* Col 2: Target Group Card (TOP — aligned with Col 1 & Col 3) + Top Domains / Rule Match (BOTTOM) */}
+        {/* Col 2: Target Group Card + Top Domains / Rule Match */}
         <div className="relative z-10 flex flex-col gap-2.5 min-w-0">
           <span className="text-micro font-medium text-text-3 cjk-label">
-            {selectionMode === 'group' ? '目标组与命中域名' : '目标组与命中规则'}
+            {selectionMode === 'group' ? t('flow.col2Title.group') : t('flow.col2Title.conn')}
           </span>
 
           {/* Top card: Target group (horizontally aligned with Col 1 selection & Col 3 active card) */}
@@ -710,7 +712,10 @@ export function RoutingFlowCanvas({
                   {groupInfo?.store_selected && (
                     <Badge tone="neutral" mono size="xs">
                       store-selected
-                      <HelpTip text={GLOSSARY.store_selected.summary} label="什么是 store-selected？" />
+                      <HelpTip
+                        text={t('ui.glossary.store_selected.summary')}
+                        label={t('flow.storeSelectedHelp')}
+                      />
                     </Badge>
                   )}
                 </div>
@@ -726,7 +731,7 @@ export function RoutingFlowCanvas({
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-line-subtle pt-2 text-micro min-w-0">
-              <span className="text-text-3 shrink-0">当前出口</span>
+              <span className="text-text-3 shrink-0">{t('flow.currentEgress')}</span>
               <span className="font-mono font-medium text-accent cjk-truncate" title={groupInfo?.now}>
                 {groupInfo?.now || '—'}
               </span>
@@ -736,17 +741,16 @@ export function RoutingFlowCanvas({
               <div className="flex items-start gap-1.5 rounded-md border border-warn-border bg-warn-soft/50 px-2.5 py-2 text-micro text-warn leading-relaxed">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                 <span>
-                  UI 缓存已偏离配置第一顺位
+                  {t('flow.cacheDiverged')}
                   {groupInfo.configured_first ? (
                     <>
-                      （配置首选：
+                      {t('flow.configuredFirst')}
                       <span className="font-mono font-medium">
                         {groupInfo.configured_first}
                       </span>
-                      ）
+                      {t('flow.closeParen')}
                     </>
                   ) : null}
-                  。
                 </span>
               </div>
             )}
@@ -755,8 +759,11 @@ export function RoutingFlowCanvas({
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-soft px-2.5 py-2 text-micro text-warn">
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <Lock className="h-3.5 w-3.5 shrink-0" />
-                  已手动固定（自动切换暂停）
-                  <HelpTip text={GLOSSARY.fixed_lock.summary} label="什么是已手动固定？" />
+                  {t('flow.fixedLocked')}
+                  <HelpTip
+                    text={t('ui.glossary.fixed_lock.summary')}
+                    label={t('flow.fixedLockHelp')}
+                  />
                 </span>
                 {onUnpinGroup && (
                   <Button
@@ -767,7 +774,7 @@ export function RoutingFlowCanvas({
                     className="border-warn-border bg-raised text-text"
                   >
                     <Unlock className="h-3 w-3" />
-                    解除锁定
+                    {t('flow.unlock')}
                   </Button>
                 )}
               </div>
@@ -784,7 +791,7 @@ export function RoutingFlowCanvas({
                 <div className="flex items-center justify-between gap-2 px-0.5">
                   <span className="inline-flex items-center gap-1.5 text-micro font-medium text-text-3 cjk-label">
                     <Globe className="h-3 w-3 text-text-faint shrink-0" aria-hidden="true" />
-                    命中域名
+                    {t('flow.hitDomains')}
                   </span>
                   <span className="font-mono text-micro text-text-faint tabular-nums">
                     {topDomains.length > 0 ? `Top ${topDomains.length}` : '—'}
@@ -792,7 +799,7 @@ export function RoutingFlowCanvas({
                 </div>
 
                 {topDomains.length === 0 ? (
-                  <p className="text-xs text-text-faint py-1 px-0.5">窗口内暂无命中域名</p>
+                  <p className="text-xs text-text-faint py-1 px-0.5">{t('flow.noHitDomains')}</p>
                 ) : (
                   <ul className="divide-y divide-line-subtle/80 min-w-0">
                     {topDomains.slice(0, 5).map((d) => {
@@ -816,18 +823,22 @@ export function RoutingFlowCanvas({
                             </span>
                             <div className="flex items-center gap-1 font-mono text-micro tabular-nums shrink-0 whitespace-nowrap">
                               {d.active_count > 0 && (
-                                <span className="text-accent px-0.5">活{d.active_count}</span>
+                                <span className="text-accent px-0.5">
+                                  {t('flow.tag.active', { count: d.active_count })}
+                                </span>
                               )}
                               {d.cliff_drops > 0 && (
                                 <span
                                   className="text-drift font-medium px-0.5"
-                                  title={`异常中断 ${d.cliff_drops} 次`}
+                                  title={t('flow.tag.anomalyTitle', { count: d.cliff_drops })}
                                 >
-                                  异{d.cliff_drops}
+                                  {t('flow.tag.anomaly', { count: d.cliff_drops })}
                                 </span>
                               )}
                               {d.closed_count > 0 && (
-                                <span className="text-text-faint px-0.5">关{d.closed_count}</span>
+                                <span className="text-text-faint px-0.5">
+                                  {t('flow.tag.closed', { count: d.closed_count })}
+                                </span>
                               )}
                             </div>
                           </div>
@@ -846,7 +857,9 @@ export function RoutingFlowCanvas({
             ) : (
               <>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-micro font-medium text-text-3 cjk-label">匹配规则</span>
+                  <span className="text-micro font-medium text-text-3 cjk-label">
+                    {t('flow.matchedRule')}
+                  </span>
                   {ruleMatch ? (
                     <Badge tone={ruleMatch.exact ? 'ok' : 'warn'} mono size="xs">
                       {ruleMatch.exact ? 'exact' : 'ambiguous'}
@@ -872,25 +885,25 @@ export function RoutingFlowCanvas({
                       className="font-mono text-xs text-text break-all leading-relaxed"
                       title={ruleMatch.payload}
                     >
-                      {ruleMatch.payload || '（无载荷 / 兜底）'}
+                      {ruleMatch.payload || t('flow.emptyPayload')}
                     </div>
                     <div className="text-micro text-text-3 font-mono">
                       → {ruleMatch.proxy}
                     </div>
                   </div>
                 ) : (
-                  <p className="text-xs text-text-faint py-1">等待规则匹配信息…</p>
+                  <p className="text-xs text-text-faint py-1">{t('flow.waitingRule')}</p>
                 )}
               </>
             )}
           </div>
         </div>
 
-        {/* Col 3: Direct Candidates (ONLY active card expands semantic 2-hop view + optional raw tree) */}
+        {/* Col 3: Direct Candidates */}
         <div className="relative z-10 flex flex-col gap-2 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <span className="text-micro font-medium text-text-3 cjk-label">
-              候选出口（{candidates.length}）
+              {t('flow.candidatesTitle', { count: candidates.length })}
             </span>
             {groupInfo && onTestDelay && (
               <Button
@@ -900,7 +913,7 @@ export function RoutingFlowCanvas({
                 onClick={() => onTestDelay(groupInfo.name)}
               >
                 <Gauge className="h-3 w-3" />
-                测速整组
+                {t('flow.testGroup')}
               </Button>
             )}
           </div>
@@ -913,7 +926,7 @@ export function RoutingFlowCanvas({
             </div>
           ) : candidates.length === 0 ? (
             <div className="rounded-lg border border-line-subtle bg-sunken px-4 py-8 text-center text-xs text-text-3">
-              当前目标无候选出口节点
+              {t('flow.noCandidates')}
             </div>
           ) : (
             <div
@@ -927,7 +940,6 @@ export function RoutingFlowCanvas({
                 const delayBusy = delayPendingTarget === cand.name;
 
                 if (!isActive) {
-                  /* Non-active candidates strictly collapse to a crisp single-line summary */
                   return (
                     <div
                       key={cand.name}
@@ -938,7 +950,7 @@ export function RoutingFlowCanvas({
                         {cand.alive ? (
                           <span className="h-1.5 w-1.5 rounded-full bg-ok shrink-0" />
                         ) : (
-                          <span className="fail-cross text-err" aria-label="离线" />
+                          <span className="fail-cross text-err" aria-label={t('flow.offlineAria')} />
                         )}
                         <span
                           className="font-mono text-xs text-text-2 cjk-truncate"
@@ -985,7 +997,7 @@ export function RoutingFlowCanvas({
                             onClick={() => onSwitchCandidate(groupInfo.name, cand.name)}
                             className="bg-raised hover:border-accent-border"
                           >
-                            切换
+                            {t('flow.switch')}
                           </Button>
                         )}
                       </div>
@@ -993,11 +1005,10 @@ export function RoutingFlowCanvas({
                   );
                 }
 
-                /* Active candidate card: semantic 2-hop summary by default, expandable raw tree */
                 const semanticHops =
                   cand.semantic_hops && cand.semantic_hops.length > 0
                     ? cand.semantic_hops
-                    : fallbackSemanticHops(cand.hop_tree);
+                    : fallbackSemanticHops(cand.hop_tree, t);
                 const rawHopCount = countHopNodes(cand.hop_tree);
                 const rawExpanded = expandedHopCand === cand.name;
 
@@ -1013,7 +1024,7 @@ export function RoutingFlowCanvas({
                           {cand.alive ? (
                             <span className="h-2 w-2 rounded-full bg-ok shrink-0" />
                           ) : (
-                            <span className="fail-cross text-err" aria-label="离线" />
+                            <span className="fail-cross text-err" aria-label={t('flow.offlineAria')} />
                           )}
                           <span
                             className="font-mono text-xs font-semibold text-text cjk-truncate"
@@ -1022,7 +1033,7 @@ export function RoutingFlowCanvas({
                             {cand.name}
                           </span>
                           <Badge tone="accent" size="xs">
-                            当前激活
+                            {t('flow.activeBadge')}
                           </Badge>
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-micro text-text-3 font-mono tabular-nums">
@@ -1030,7 +1041,7 @@ export function RoutingFlowCanvas({
                           {cand.cliff_drops > 0 && (
                             <span className="inline-flex items-center gap-1 text-drift">
                               <span className="fail-cross scale-75 text-drift" aria-hidden="true" />
-                              异常中断 {cand.cliff_drops}
+                              {t('flow.anomalyDrops', { count: cand.cliff_drops })}
                             </span>
                           )}
                         </div>
@@ -1054,17 +1065,20 @@ export function RoutingFlowCanvas({
                             className="bg-raised"
                           >
                             <Gauge className="h-3 w-3" />
-                            {delayBusy ? '测速中' : '测速'}
+                            {delayBusy ? t('flow.testing') : t('flow.testOne')}
                           </Button>
                         )}
                       </div>
                     </div>
 
-                    {/* Single honest >60s survival bar (excludes short <60s closes when denominator present) */}
+                    {/* Single honest >60s survival bar */}
                     <div className="mt-2 flex items-center gap-2" title={survival.tooltip}>
                       <span className="inline-flex items-center gap-1 text-micro text-text-faint shrink-0">
-                        <span>&gt;60s 存活</span>
-                        <HelpTip text={GLOSSARY.over_60s_survival.summary} label="如何计算 >60s 存活率？" />
+                        <span>{t('flow.survivalLabel')}</span>
+                        <HelpTip
+                          text={t('ui.glossary.over_60s_survival.summary')}
+                          label={t('flow.survivalHelp')}
+                        />
                       </span>
                       <div className="h-1 flex-1 overflow-hidden rounded-full bg-line-subtle">
                         {survival.sufficient && (
@@ -1111,7 +1125,7 @@ export function RoutingFlowCanvas({
                               </div>
                               {hop.delay_ms !== undefined && hop.delay_ms > 0 && (
                                 <span
-                                  title={hop.delay_inherited ? '继承自上级前置组最近测速' : undefined}
+                                  title={hop.delay_inherited ? t('flow.inheritedDelay') : undefined}
                                   className={cn(
                                     'font-mono tabular-nums shrink-0 whitespace-nowrap',
                                     delayHealthTextClass(hopHealth),
@@ -1137,13 +1151,15 @@ export function RoutingFlowCanvas({
                             ) : (
                               <ChevronRight className="h-3 w-3 shrink-0" />
                             )}
-                            {rawExpanded ? '收起完整链路' : `展开完整链路 (${rawHopCount})`}
+                            {rawExpanded
+                              ? t('flow.collapseChain')
+                              : t('flow.expandChain', { count: rawHopCount })}
                           </button>
                         )}
                       </div>
                     )}
 
-                    {/* Raw nested dialer-proxy / sub-group hop tree (on-demand only) */}
+                    {/* Raw nested dialer-proxy / sub-group hop tree */}
                     {rawExpanded && cand.hop_tree && cand.hop_tree.length > 0 && (
                       <HopTreeBranch nodes={cand.hop_tree} />
                     )}

@@ -199,7 +199,7 @@ export function DataTable<TData>({
           {table.getHeaderGroups().map((hg) => (
             <tr
               key={hg.id}
-              className="border-b border-line-subtle text-micro text-text-3 cjk-label"
+              className="border-b border-line-subtle text-xs text-text-3 cjk-label"
             >
               {hg.headers.map((header) => {
                 const canSort = header.column.getCanSort();

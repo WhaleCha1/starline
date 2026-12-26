@@ -395,3 +395,79 @@ func TestExtractDNSBoundGroupsIgnoresParamsAndAllowsBuiltins(t *testing.T) {
 		t.Fatalf("expected dns_no_loop pass for DoH params and RULES/GLOBAL builtins, got %+v", invs[0])
 	}
 }
+
+func TestCheckSingleflightDetachAndGraphChecks(t *testing.T) {
+	// 1. Non-DNS cycle + invalid exclude-filter RE2.
+	meta := config.PolicyMeta{
+		DNSNameserver: []string{"https://223.5.5.5/dns-query"},
+		ProxyGroups: []config.ProxyGroupMeta{
+			{Name: "A", Type: "select", Proxies: []string{"B"}, ExcludeFilter: "[bad"},
+			{Name: "B", Type: "select", Proxies: []string{"A"}},
+		},
+	}
+	invs := EvaluateInvariantsWithDNS(meta, nil, nil)
+	byID := make(map[string]InvariantResult, len(invs))
+	for _, iv := range invs {
+		byID[iv.ID] = iv
+	}
+	if byID["group_no_loop"].Status != "fail" {
+		t.Fatalf("expected group_no_loop fail for non-DNS cycle A->B->A, got %+v", byID["group_no_loop"])
+	}
+	if byID["bad_node_exclusion"].Status != "fail" || !strings.Contains(byID["bad_node_exclusion"].Message, "正则无效") {
+		t.Fatalf("expected bad_node_exclusion fail for invalid RE2, got %+v", byID["bad_node_exclusion"])
+	}
+
+	// 2. Canceling the first caller does not fail the second coalesced caller or poison cache.
+	cfgPath := filepath.Join(t.TempDir(), "ok.yaml")
+	if err := os.WriteFile(cfgPath, []byte("dns:\n  nameserver: [https://223.5.5.5/dns-query]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chk := NewChecker(config.Config{
+		MihomoExePath:  "mihomo",
+		RepoConfigPath: cfgPath,
+	}, nil)
+	chk.SetCooldown(5 * time.Second)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	chk.SetRunner(func(ctx context.Context, name string, args ...string) (string, string, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-release:
+			return "ok", "", nil
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := chk.Check(ctx1)
+		err1Ch <- err
+	}()
+	<-started
+
+	res2Ch := make(chan CheckResult, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		res, err := chk.Check(context.Background())
+		res2Ch <- res
+		err2Ch <- err
+	}()
+
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+	}
+	close(release)
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("expected caller 2 to succeed despite caller 1 cancel, got %v", err)
+	}
+	if res := <-res2Ch; !res.MihomoSyntaxOK {
+		t.Fatalf("expected caller 2 MihomoSyntaxOK=true, got %+v", res)
+	}
+}

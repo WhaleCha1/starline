@@ -314,6 +314,8 @@ func newActivityStore() *activityStore {
 	}
 }
 
+const MaxPendingBucketMinutes = 180 // Bound in-memory pending rollups (3h) if DB writes fail persistently
+
 func (a *activityStore) internNode(name string) uint16 {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -323,12 +325,65 @@ func (a *activityStore) internNode(name string) uint16 {
 		return id
 	}
 	if len(a.nodeNames) >= math.MaxUint16 {
+		a.pruneNodesIfFull()
+	}
+	if len(a.nodeNames) >= math.MaxUint16 {
 		return 0
 	}
 	id := uint16(len(a.nodeNames))
 	a.nodeNames = append(a.nodeNames, name)
 	a.nodeIDs[name] = id
 	return id
+}
+
+func (a *activityStore) pruneNodesIfFull() {
+	used := make(map[uint16]struct{})
+	for _, gr := range a.groups {
+		if gr == nil || gr.count == 0 {
+			continue
+		}
+		oldest := (gr.head - gr.count + ActivityRingSlots) % ActivityRingSlots
+		for i := 0; i < gr.count; i++ {
+			idx := (oldest + i) % ActivityRingSlots
+			if id := gr.slots[idx].tailNodeID; id != 0 {
+				used[id] = struct{}{}
+			}
+		}
+	}
+	newNames := make([]string, 1, len(used)+1)
+	newIDs := make(map[string]uint16, len(used))
+	remap := make(map[uint16]uint16, len(used))
+	for id := range used {
+		if int(id) >= len(a.nodeNames) {
+			continue
+		}
+		name := a.nodeNames[id]
+		if name == "" {
+			continue
+		}
+		if nid, ok := newIDs[name]; ok {
+			remap[id] = nid
+			continue
+		}
+		nid := uint16(len(newNames))
+		newNames = append(newNames, name)
+		newIDs[name] = nid
+		remap[id] = nid
+	}
+	for _, gr := range a.groups {
+		if gr == nil || gr.count == 0 {
+			continue
+		}
+		oldest := (gr.head - gr.count + ActivityRingSlots) % ActivityRingSlots
+		for i := 0; i < gr.count; i++ {
+			idx := (oldest + i) % ActivityRingSlots
+			if oldID := gr.slots[idx].tailNodeID; oldID != 0 {
+				gr.slots[idx].tailNodeID = remap[oldID]
+			}
+		}
+	}
+	a.nodeNames = newNames
+	a.nodeIDs = newIDs
 }
 
 func (a *activityStore) nodeName(id uint16) string {
@@ -428,6 +483,23 @@ func isBetterEvict(candidate, current *connRing) bool {
 func (a *activityStore) recordBucket(minuteTS int64, groupName string, upDelta, downDelta, idleMS int64, dropped bool, cliff string, tailNode string) {
 	byGroup := a.pending[minuteTS]
 	if byGroup == nil {
+		if len(a.pending) >= MaxPendingBucketMinutes {
+			var oldest int64
+			hasOldest := false
+			for k := range a.pending {
+				if !hasOldest || k < oldest {
+					oldest = k
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				if minuteTS < oldest {
+					// Incoming bucket is older than every retained minute; drop it rather than evicting newer data.
+					return
+				}
+				delete(a.pending, oldest)
+			}
+		}
 		byGroup = make(map[string]*bucketAgg)
 		a.pending[minuteTS] = byGroup
 	}

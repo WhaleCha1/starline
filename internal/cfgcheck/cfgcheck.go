@@ -99,12 +99,13 @@ type RunnerFunc func(ctx context.Context, name string, args ...string) (stdout s
 
 // Checker coordinates singleflight config validation and mutex-serialized publishing.
 type Checker struct {
-	cfg      config.Config
-	clientMu sync.RWMutex
-	client   *mihomo.Client
-	cooldown time.Duration
-	runCmd   RunnerFunc
-	nowFunc  func() time.Time
+	cfg          config.Config
+	clientMu     sync.RWMutex
+	client       *mihomo.Client
+	cooldown     time.Duration
+	runCmd       RunnerFunc
+	customRunner bool
+	nowFunc      func() time.Time
 
 	sf         singleflight.Group
 	cacheMu    sync.RWMutex
@@ -153,7 +154,22 @@ func (c *Checker) HasDeployScript() bool {
 func (c *Checker) SetRunner(fn RunnerFunc) {
 	if fn != nil {
 		c.runCmd = fn
+		c.customRunner = true
 	}
+}
+
+func (c *Checker) resolveTool(primary, fallback string) string {
+	// Keep literal tool names when tests inject a mock runner.
+	if c.customRunner {
+		return primary
+	}
+	if _, err := exec.LookPath(primary); err == nil {
+		return primary
+	}
+	if _, err := exec.LookPath(fallback); err == nil {
+		return fallback
+	}
+	return primary
 }
 
 // SetCooldown overrides the check cooldown (for deterministic unit tests).
@@ -184,8 +200,15 @@ func (c *Checker) Check(ctx context.Context) (CheckResult, error) {
 	}
 	c.cacheMu.RUnlock()
 
-	val, err, _ := c.sf.Do("check", func() (any, error) {
-		res := c.runCheck(ctx)
+	ch := c.sf.DoChan("check", func() (any, error) {
+		// Detach from the first caller's cancellation so one aborted HTTP request
+		// cannot fail coalesced callers or poison the cooldown cache.
+		checkCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		res := c.runCheck(checkCtx)
+		if checkCtx.Err() != nil {
+			return CheckResult{}, checkCtx.Err()
+		}
 		c.cacheMu.Lock()
 		c.lastCheck = c.nowFunc().UTC()
 		c.lastResult = res
@@ -193,10 +216,15 @@ func (c *Checker) Check(ctx context.Context) (CheckResult, error) {
 		c.cacheMu.Unlock()
 		return res, nil
 	})
-	if err != nil {
-		return CheckResult{}, err
+	select {
+	case <-ctx.Done():
+		return CheckResult{}, ctx.Err()
+	case r := <-ch:
+		if r.Err != nil {
+			return CheckResult{}, r.Err
+		}
+		return r.Val.(CheckResult), nil
 	}
-	return val.(CheckResult), nil
 }
 
 func (c *Checker) runCheck(ctx context.Context) CheckResult {
@@ -245,7 +273,7 @@ func (c *Checker) runCheck(ctx context.Context) CheckResult {
 	if strings.TrimSpace(c.cfg.ValidateScriptPath) != "" && strings.TrimSpace(c.cfg.RepoConfigPath) != "" {
 		scriptName := filepath.Base(c.cfg.ValidateScriptPath)
 		pyCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		stdout, _, err := c.runCmd(pyCtx, "python", c.cfg.ValidateScriptPath, "--config", c.cfg.RepoConfigPath, "--skip-fetch")
+		stdout, _, err := c.runCmd(pyCtx, c.resolveTool("python", "python3"), c.cfg.ValidateScriptPath, "--config", c.cfg.RepoConfigPath, "--skip-fetch")
 		cancel()
 		if m := reValidatorSummary.FindStringSubmatch(stdout); m != nil {
 			var vp, vw, vf int
@@ -469,25 +497,42 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 		Message: lazyMsg,
 	})
 
-	// 3. Universal exclude-filter check on provider-backed url-test / fallback groups.
+	// 3. Universal exclude-filter check on provider-backed url-test / fallback / load-balance groups,
+	//    plus RE2 validity check across all groups defining exclude-filter.
 	var badExclude []string
+	var invalidExclude []string
 	providerGroupCount := 0
 	for _, g := range meta.ProxyGroups {
+		ef := strings.TrimSpace(g.ExcludeFilter)
+		if ef != "" {
+			if _, rerr := regexp.Compile(ef); rerr != nil {
+				invalidExclude = append(invalidExclude, g.Name)
+			}
+		}
 		if !IsAutoGroupType(g.Type) || len(g.Use) == 0 {
 			continue
 		}
 		providerGroupCount++
-		if strings.TrimSpace(g.ExcludeFilter) == "" {
+		if ef == "" {
 			badExclude = append(badExclude, g.Name)
 		}
 	}
 	exStatus := "pass"
 	exMsg := fmt.Sprintf("全部 %d 个订阅自动组均已配置 exclude-filter", providerGroupCount)
-	if providerGroupCount == 0 {
+	if providerGroupCount == 0 && len(invalidExclude) == 0 {
 		exMsg = "未检测到使用 proxy-providers 的自动测速组"
-	} else if len(badExclude) > 0 {
+	}
+	if len(badExclude) > 0 || len(invalidExclude) > 0 {
 		exStatus = "fail"
-		exMsg = "缺少 exclude-filter: " + strings.Join(badExclude, ", ")
+		var parts []string
+		if len(badExclude) > 0 {
+			parts = append(parts, "缺少 exclude-filter: "+strings.Join(badExclude, ", "))
+		}
+		if len(invalidExclude) > 0 {
+			sort.Strings(invalidExclude)
+			parts = append(parts, "exclude-filter 正则无效: "+strings.Join(invalidExclude, ", "))
+		}
+		exMsg = strings.Join(parts, "; ")
 	}
 	out = append(out, InvariantResult{
 		ID:      "bad_node_exclusion",
@@ -495,6 +540,38 @@ func EvaluateInvariantsWithDNS(meta config.PolicyMeta, extraDNSUpstreams []strin
 		Status:  exStatus,
 		Message: exMsg,
 	})
+
+	// 3b. Detect cycles across all non-DNS proxy-groups and dialer-proxy chains.
+	var groupCycles []string
+	seenCycles := make(map[string]struct{})
+	for _, g := range meta.ProxyGroups {
+		if cyc := detectCycleFrom(g.Name, groups, nodes); cyc != "" {
+			if _, dup := seenCycles[cyc]; !dup {
+				seenCycles[cyc] = struct{}{}
+				groupCycles = append(groupCycles, cyc)
+			}
+		}
+	}
+	for _, n := range meta.Proxies {
+		if strings.TrimSpace(n.DialerProxy) == "" {
+			continue
+		}
+		if cyc := detectCycleFrom(n.Name, groups, nodes); cyc != "" {
+			if _, dup := seenCycles[cyc]; !dup {
+				seenCycles[cyc] = struct{}{}
+				groupCycles = append(groupCycles, cyc)
+			}
+		}
+	}
+	if len(groupCycles) > 0 {
+		sort.Strings(groupCycles)
+		out = append(out, InvariantResult{
+			ID:      "group_no_loop",
+			Title:   "策略组/链式代理防环路",
+			Status:  "fail",
+			Message: "存在环路: " + strings.Join(groupCycles, "; "),
+		})
+	}
 
 	// 4. Declarative profile isolation rules.
 	for i, rule := range isoRules {
@@ -905,7 +982,7 @@ func (c *Checker) Publish(ctx context.Context, skipFetch bool) (PublishResult, e
 
 	pubCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	stdout, _, err := c.runCmd(pubCtx, "pwsh", args...)
+	stdout, _, err := c.runCmd(pubCtx, c.resolveTool("pwsh", "powershell"), args...)
 	if err != nil {
 		return PublishResult{
 			OK:           false,

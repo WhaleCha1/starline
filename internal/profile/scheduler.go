@@ -62,6 +62,10 @@ type SchedulerOptions struct {
 	Fetcher   SubscriptionFetcher
 	DecryptFn func([]byte) ([]byte, error)
 	EncryptFn func([]byte) ([]byte, error)
+	// ValidateAndApplyActiveWithCommit, when set (preferred), compiles, preflights,
+	// and reloads the active profile while running commit inside the apply coordinator's
+	// Commit hook so DB persistence failures trigger automatic kernel rollback.
+	ValidateAndApplyActiveWithCommit func(ctx context.Context, profileID string, yamlBody []byte, commit func(context.Context) error) error
 	// ValidateAndApplyActive, when set, is called with the fetched YAML body
 	// BEFORE the new ContentYAMLEnc is persisted to the store for the active
 	// profile, eliminating the crash window between DB write and kernel reload.
@@ -537,8 +541,60 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		return s.recordRefreshFailure(ctx, prev, now, msg)
 	}
 
-	// Preferred crash-safe path: validate, compile, and apply active profile
-	// BEFORE committing the new YAML bytes to the store.
+	// Preferred crash-safe path: validate, compile, reload, and commit inside
+	// the apply coordinator's Commit hook so DB write failures roll back the kernel.
+	if rec.Active && s.opts.ValidateAndApplyActiveWithCommit != nil {
+		committed := false
+		actErr := s.opts.ValidateAndApplyActiveWithCommit(ctx, rec.ID, fres.Body, func(cctx context.Context) error {
+			saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(cctx), 5*time.Second)
+			defer saveCancel()
+			cur, curExists, cerr := s.loadLatestProfile(saveCtx, rec)
+			if cerr != nil {
+				return cerr
+			}
+			if !curExists {
+				return errors.New("profile deleted during active reload")
+			}
+			if !bytes.Equal(cur.URLEnc, origURLEnc) {
+				return errors.New("profile URL changed during active reload")
+			}
+			applyUserinfo(&cur, fres.Userinfo)
+			cur.ContentYAMLEnc = encBody
+			cur.ETag = fres.ETag
+			cur.LastUpdatedAt = fetchedAt
+			cur.LastError = ""
+			if err := s.upsertProfileLogged(saveCtx, cur, "post-reload"); err != nil {
+				return err
+			}
+			rec = cur
+			committed = true
+			return nil
+		})
+		if actErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			msg := redact.Text(actErr.Error())
+			if !committed {
+				failRec := prev
+				if cur, curExists, cerr := s.loadLatestProfile(ctx, prev); cerr == nil && curExists {
+					failRec = cur
+				} else if cerr == nil && !curExists {
+					return nil
+				}
+				failRec.LastError = msg
+				_ = s.upsertProfileLogged(ctx, failRec, "reload failure metadata")
+				s.recordBackoff(failRec.ID, now)
+			}
+			s.logf("warn", "profile %s reload after refresh failed (kept previous config): %s", rec.ID, msg)
+			return errors.New(msg)
+		}
+		s.setLastModified(rec.ID, fres.LastModified)
+		s.clearBackoff(rec.ID)
+		s.logf("info", "profile %s refreshed and reloaded", rec.ID)
+		return nil
+	}
+
 	if rec.Active && s.opts.ValidateAndApplyActive != nil {
 		if actErr := s.opts.ValidateAndApplyActive(ctx, rec.ID, fres.Body); actErr != nil {
 			if ctx.Err() != nil {

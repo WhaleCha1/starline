@@ -11,14 +11,15 @@ import (
 // Env binds a host CLI's persistent flags and output streams into the shared
 // observability and control Cobra command builders.
 type Env struct {
-	Client  func() (*apiclient.Client, error)
-	Window  *string
-	DryRun  *bool
-	Yes     *bool
-	JSONOut *bool
-	Timeout *time.Duration
-	Out     io.Writer
-	Err     io.Writer
+	Client      func() (*apiclient.Client, error)
+	Window      *string
+	DryRun      *bool
+	Yes         *bool
+	JSONOut     *bool
+	CompactJSON *bool
+	Timeout     *time.Duration
+	Out         io.Writer
+	Err         io.Writer
 
 	// Compact selects starlinectl's concise human formatting, extra kernel/sysproxy
 	// status queries, and flag surface instead of starline's verbose defaults.
@@ -42,6 +43,10 @@ func (e *Env) yes() bool {
 
 func (e *Env) isJSON() bool {
 	return e != nil && e.JSONOut != nil && *e.JSONOut
+}
+
+func (e *Env) isCompactJSON() bool {
+	return e != nil && e.CompactJSON != nil && *e.CompactJSON
 }
 
 func (e *Env) timeout() time.Duration {
@@ -79,6 +84,9 @@ func (e *Env) client() (*apiclient.Client, error) {
 // WriteJSONOr prints raw JSON when JSON output is enabled, or calls human otherwise.
 func (e *Env) WriteJSONOr(raw []byte, human func() error) error {
 	if e.isJSON() {
+		if e.isCompactJSON() {
+			return apiclient.PrintRawJSONCompact(e.out(), raw)
+		}
 		return apiclient.PrintRawJSON(e.out(), raw)
 	}
 	return human()
@@ -87,6 +95,9 @@ func (e *Env) WriteJSONOr(raw []byte, human func() error) error {
 // WriteObj marshals v as JSON when JSON output is enabled, or calls human otherwise.
 func (e *Env) WriteObj(v any, human func() error) error {
 	if e.isJSON() {
+		if e.isCompactJSON() {
+			return apiclient.PrintJSONCompact(e.out(), v)
+		}
 		return apiclient.PrintJSON(e.out(), v)
 	}
 	return human()

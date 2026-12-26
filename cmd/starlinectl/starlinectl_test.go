@@ -434,3 +434,93 @@ func TestStarlinectlEventsAndCacheFlush(t *testing.T) {
 		t.Fatalf("cache flush --dry-run unexpected: code=%d calls=%d out=%q", code, flushCalls, out)
 	}
 }
+
+func TestStarlinectlWave2CommandsAndReloadErrors(t *testing.T) {
+	var lastMethod, lastPath string
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastMethod = r.Method
+		lastPath = r.URL.Path
+		lastBody = nil
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/coexistence/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"default_port":             7897,
+				"port_in_use":              true,
+				"suggested_parallel_port":  7898,
+				"external_sysproxy":        true,
+				"external_auto_config_url": "http://127.0.0.1:9999/pac",
+				"external_kernels":         []string{"clash-verge.exe"},
+				"has_wintun_adapter":       true,
+				"conflict_detected":        true,
+				"recommended_mode":         "parallel",
+				"summary":                  "conflict detected",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/profiles/p1/compile-preview":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rule_count":        12,
+				"proxy_group_count": 3,
+				"filtered_count":    1,
+				"dns_enabled":       true,
+				"sniffer_enabled":   false,
+				"warnings":          []string{"preview warn"},
+				"rules_preview":     []string{"DOMAIN-SUFFIX,example.com,DIRECT"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/profiles/p1/refresh":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"not_modified": false,
+				"reloaded":     false,
+				"reload_error": "invalid yaml",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/profiles/import-clash":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"profile":      map[string]any{"id": "p2", "name": "Bad"},
+				"activated":    false,
+				"reload_error": "syntax failed",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tokPath := filepath.Join(t.TempDir(), "control.token")
+	_ = os.WriteFile(tokPath, []byte("w2-tok\n"), 0o600)
+	t.Setenv("STARLINE_AUTH_TOKEN", "")
+
+	// coexistence (human + compact json)
+	out, _, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "coexistence")
+	if code != apiclient.ExitOK || !strings.Contains(out, "conflict=true") || !strings.Contains(out, "clash-verge.exe") || !strings.Contains(out, "external_auto_config_url:") {
+		t.Fatalf("coexistence human failed: code=%d out=%q", code, out)
+	}
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "--json", "--compact", "coexistence")
+	if code != apiclient.ExitOK || strings.Contains(strings.TrimSpace(out), "\n") || !strings.Contains(out, `"conflict_detected":true`) {
+		t.Fatalf("coexistence --json --compact failed: code=%d out=%q", code, out)
+	}
+
+	// profile compile-preview sends patch_json string and prints preview.
+	out, _, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "compile-preview", "p1", "--preset", "long_conn", "--patch", `{"dns_mode":"fake-ip"}`)
+	if code != apiclient.ExitOK || lastMethod != http.MethodPost || lastPath != "/api/profiles/p1/compile-preview" {
+		t.Fatalf("compile-preview failed: code=%d %s %s out=%q", code, lastMethod, lastPath, out)
+	}
+	if _, ok := lastBody["patch_json"].(string); !ok || !strings.Contains(out, "rules=12") || !strings.Contains(out, "DOMAIN-SUFFIX,example.com,DIRECT") {
+		t.Fatalf("compile-preview mismatch: body=%v out=%q", lastBody, out)
+	}
+
+	// profile refresh with reload_error prints output AND exits ExitValidationFail (5).
+	out, errOut, code := execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "refresh", "p1")
+	if code != apiclient.ExitValidationFail || !strings.Contains(out, "reload_error: invalid yaml") || !strings.Contains(errOut, "invalid yaml") {
+		t.Fatalf("refresh reload_error = code:%d out:%q err:%q", code, out, errOut)
+	}
+
+	// profile import-clash --activate with reload_error prints output AND exits ExitValidationFail (5).
+	out, errOut, code = execCtl(t, "--addr", srv.URL, "--token-file", tokPath, "profile", "import-clash", `C:\fake\bad.yaml`, "--activate")
+	if code != apiclient.ExitValidationFail || !strings.Contains(out, "activated=false") || !strings.Contains(out, "reload_error: syntax failed") || !strings.Contains(errOut, "syntax failed") {
+		t.Fatalf("import-clash reload_error = code:%d out:%q err:%q", code, out, errOut)
+	}
+}
