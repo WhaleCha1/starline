@@ -574,9 +574,9 @@ func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvContro
 		(*comUnknown)(unsafe.Pointer(ctrl2)).release()
 	}
 	if ctrl3 := edgeCtrl.GetICoreWebView2Controller3(); ctrl3 != nil {
+		// Keep WebView2's automatic per-monitor scale. The v1.0.23 binding
+		// passes a pointer instead of a double to PutRasterizationScale.
 		_ = ctrl3.PutBoundsMode(edge.COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)
-		_ = ctrl3.PutShouldDetectMonitorScaleChanges(false)
-		_ = ctrl3.PutRasterizationScale(rasterizationScaleForDPI(windowDPI(hwnd)))
 		(*comUnknown)(unsafe.Pointer(ctrl3)).release()
 	}
 
@@ -1081,10 +1081,6 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			)
 			if w != nil {
 				w.syncBounds()
-				w.mu.Lock()
-				ctrl := w.controller
-				w.mu.Unlock()
-				syncWebViewRasterizationScale(hwnd, ctrl)
 			}
 			return 0
 		}
@@ -1121,10 +1117,6 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		clampWindowToNearestMonitor(hwnd)
 		if w != nil {
 			w.syncBounds()
-			w.mu.Lock()
-			ctrl := w.controller
-			w.mu.Unlock()
-			syncWebViewRasterizationScale(hwnd, ctrl)
 		}
 		return 0
 

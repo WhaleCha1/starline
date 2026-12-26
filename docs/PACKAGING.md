@@ -151,6 +151,8 @@ go run ./scripts/sign-manifest.go -verify -in .\dist\release\manifest.json -pubk
 
 ## 8. 原生桌面宿主分层（`internal/winapp`）
 
+**高 DPI 验收**　使用全新 WebView2 数据目录和默认页面缩放，等待欢迎弹窗出现。窗口边界使用物理像素，页面缩放交给 WebView2 自动跟随显示器。Windows 200% 缩放下，2560 × 1680 的客户区应报告 `devicePixelRatio = 2`、`innerWidth = 1280`、`innerHeight = 840`，580 CSS 像素的弹窗应占 1160 个物理像素。切换显示器或更改缩放后重新核对。仅检查页面能加载或窗口外框尺寸，无法发现页面被缩到 0.5 倍的问题。
+
 当前 `starline.exe` 已内置纯 Go Win32 原生窗口宿主与按需 WebView2 容器（`internal/winapp`，基于 `github.com/wailsapp/go-webview2` 精简 COM vtbl 绑定，不依赖 Wails v2 应用框架）：
 
 1. **核心与宿主解耦**：`internal/*`（编译管线、事件总线、事务管线、DPAPI、SQLite 迁移、`netguard`、`redact`、`updater`、`svcproto`、`svcpipc`、`kernel`）、`cmd/starlinectl` 与 `cmd/starline-svc` 均不依赖窗口宿主。
