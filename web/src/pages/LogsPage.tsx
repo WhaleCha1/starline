@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Filter, Search } from 'lucide-react';
-import { api, LogStream as SseLogStream, type LogStreamStatus } from '../api';
+import { api, type LogStreamStatus } from '../api';
+import { createLogFeed } from '../lib/logFeed';
 import { useI18n } from '../i18n';
 import type { LogEnvelope, LogLevel } from '../types';
 import { Badge, Button, Panel, Select } from '../components/ui';
@@ -33,8 +34,6 @@ export interface LogsPageProps {
   noiseGroups?: string[];
   noiseHosts?: string[];
 }
-
-const MAX_BUFFER = 2000;
 
 const LEVEL_RANK: Record<LogLevel, number> = {
   debug: 0,
@@ -75,13 +74,8 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
   const [entries, setEntries] = useState<LogEnvelope[]>([]);
   const [streamStatus, setStreamStatus] = useState<LogStreamStatus>('connecting');
   const [droppedCount, setDroppedCount] = useState(0);
-  const [pausedOverflowCount, setPausedOverflowCount] = useState(0);
   const [paused, setPaused] = useState(false);
-  const pausedRef = useRef(false);
-  const pausedQueueRef = useRef<LogEnvelope[]>([]);
-  const seenIdsRef = useRef<Set<number>>(new Set());
-  const seenOrderRef = useRef<number[]>([]);
-  const lastSeenIdRef = useRef<number | undefined>(undefined);
+  const feedRef = useRef<ReturnType<typeof createLogFeed> | null>(null);
 
   const [sourceFilter, setSourceFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | LogLevel>('');
@@ -90,109 +84,27 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
   const [useRegex, setUseRegex] = useState(false);
   const [hideRejectNoise, setHideRejectNoise] = useState(true);
 
-  const recordSeenId = useCallback((id: number): boolean => {
-    if (seenIdsRef.current.has(id)) return false;
-    seenIdsRef.current.add(id);
-    seenOrderRef.current.push(id);
-    if (seenOrderRef.current.length > MAX_BUFFER * 2) {
-      const oldest = seenOrderRef.current.shift();
-      if (oldest !== undefined) seenIdsRef.current.delete(oldest);
-    }
-    if (lastSeenIdRef.current === undefined || id > lastSeenIdRef.current) {
-      lastSeenIdRef.current = id;
-    }
-    return true;
+  useEffect(() => {
+    const feed = createLogFeed({
+      load: (signal) => api.logs({ limit: 300 }, signal),
+      onEntries: setEntries,
+      onDropped: setDroppedCount,
+      onStatus: setStreamStatus,
+    });
+    feedRef.current = feed;
+    const onVisibilityChange = () => feed.setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    void feed.start(!document.hidden);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      feedRef.current = null;
+      feed.dispose();
+    };
   }, []);
 
   useEffect(() => {
-    pausedRef.current = paused;
-    if (!paused && pausedQueueRef.current.length > 0) {
-      const queued = pausedQueueRef.current;
-      pausedQueueRef.current = [];
-      setEntries((prev) => {
-        const merged = [...prev, ...queued];
-        return merged.length > MAX_BUFFER ? merged.slice(merged.length - MAX_BUFFER) : merged;
-      });
-    }
+    feedRef.current?.setPaused(paused);
   }, [paused]);
-
-  // Initial backfill + live SSE subscription with visibilitychange pause/resume
-  useEffect(() => {
-    let cancelled = false;
-    let stream: SseLogStream | null = null;
-
-    const closeStream = () => {
-      stream?.close();
-      stream = null;
-    };
-
-    const connectStream = () => {
-      if (cancelled || document.hidden || stream) return;
-      stream = new SseLogStream({
-        since_id: lastSeenIdRef.current,
-        onStatus: (st) => {
-          if (!cancelled) setStreamStatus(st);
-        },
-        onDropped: (d) => {
-          if (!cancelled) setDroppedCount(d);
-        },
-        onEntry: (entry) => {
-          if (cancelled) return;
-          if (!recordSeenId(entry.id)) return;
-          if (pausedRef.current) {
-            pausedQueueRef.current.push(entry);
-            if (pausedQueueRef.current.length > 500) {
-              pausedQueueRef.current.shift();
-              setPausedOverflowCount((n) => n + 1);
-            }
-            return;
-          }
-          setEntries((prev) => {
-            const next = [...prev, entry];
-            return next.length > MAX_BUFFER ? next.slice(next.length - MAX_BUFFER) : next;
-          });
-        },
-      });
-      stream.start();
-    };
-
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        closeStream();
-      } else {
-        connectStream();
-      }
-    };
-
-    const start = async () => {
-      try {
-        const initial = await api.logs({ limit: 300 });
-        if (cancelled) return;
-        const deduped: LogEnvelope[] = [];
-        for (const item of initial.logs ?? []) {
-          if (recordSeenId(item.id)) deduped.push(item);
-        }
-        setEntries(deduped);
-        if (typeof initial.dropped_count === 'number') {
-          setDroppedCount(initial.dropped_count);
-        }
-      } catch {
-        // SSE will still try to connect and show reconnecting status
-      }
-
-      if (cancelled) return;
-      document.addEventListener('visibilitychange', onVisibilityChange);
-      connectStream();
-    };
-
-    void start();
-    return () => {
-      cancelled = true;
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      closeStream();
-    };
-  }, [recordSeenId]);
 
   const normalizedNoiseGroups = useMemo(
     () => (noiseGroups ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean),
@@ -380,7 +292,7 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
       <LogStream
         entries={filteredEntries}
         streamStatus={streamStatus}
-        droppedCount={droppedCount + pausedOverflowCount}
+        droppedCount={droppedCount}
         paused={paused}
         onTogglePause={() => setPaused((p) => !p)}
         onClickHost={(host) => navigate(`/diagnostics?tab=connections&q=${encodeURIComponent(host)}`)}
@@ -393,13 +305,7 @@ export function LogsPage({ noiseGroups, noiseHosts }: LogsPageProps = {}) {
               )
             : t('logs.empty')
         }
-        onClear={() => {
-          setEntries([]);
-          pausedQueueRef.current = [];
-          seenIdsRef.current.clear();
-          seenOrderRef.current = [];
-          setPausedOverflowCount(0);
-        }}
+        onClear={() => feedRef.current?.clear()}
       />
     </div>
   );

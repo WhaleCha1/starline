@@ -350,6 +350,7 @@ export interface LogStreamOptions {
   group?: string;
   since_id?: number;
   onEntry: (entry: LogEnvelope) => void;
+  onCursorReset?: (lastId: number) => void;
   onStatus?: (status: LogStreamStatus) => void;
   onDropped?: (droppedCount: number) => void;
   onError?: (err: Event) => void;
@@ -448,7 +449,11 @@ export class LogStream {
         const count = parsed.dropped_count ?? parsed.dropped ?? parsed.count ?? 0;
         if (parsed.reason === 'stale_cursor') {
           this.lastId = isValidEventId(parsed.last_id) ? parsed.last_id : undefined;
-          this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          if (this.opts.onCursorReset) {
+            this.opts.onCursorReset(this.lastId ?? 0);
+          } else {
+            this.opts.onDropped?.(typeof count === 'number' && count > 0 ? count : 1);
+          }
           return;
         }
         if (parsed.reason === 'replay_gap') {

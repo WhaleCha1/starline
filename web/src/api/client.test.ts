@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { createLogFeed } from '../lib/logFeed.ts';
+import type { LogEnvelope, LogsResponse } from '../types';
 import {
   ApiError,
   EventStream,
@@ -234,6 +236,96 @@ describe('api/client.ts', () => {
     es.start();
     assert.equal(MockEventSource.instances[2].url, '/api/events?since_id=2');
     es.close();
+  });
+
+  it('resets paused logs, backfills reused IDs, and resumes at the new daemon cursor', async () => {
+    const row = (id: number, message: string): LogEnvelope =>
+      ({ id, message, source: 'system', level: 'info', ts: '' });
+    let resolveReload!: (snapshot: LogsResponse) => void;
+    const reload = new Promise<LogsResponse>((resolve) => { resolveReload = resolve; });
+    let loads = 0;
+    let shown: string[] = [];
+    let dropped = 0;
+    const feed = createLogFeed({
+      load: () => ++loads === 1
+        ? Promise.resolve({ logs: [row(1, 'old'), row(2, 'old-2')], dropped_count: 5 })
+        : reload,
+      onEntries: (rows) => { shown = rows.map((r) => r.message); },
+      onDropped: (count) => { dropped = count; },
+      onStatus: () => {},
+    });
+    await feed.start(true);
+    const first = MockEventSource.instances[0];
+    assert.equal(first.url, '/api/logs/stream?since_id=2');
+    feed.setPaused(true);
+    first.emit('message', JSON.stringify(row(3, 'old-queued')));
+    first.emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 1 }));
+    assert.equal(first.closed, true);
+    assert.deepEqual(shown, []);
+    assert.equal(dropped, 0);
+    feed.setVisible(false);
+    resolveReload({ logs: [row(1, 'new'), row(2, 'new-2')] });
+    await reload;
+    assert.equal(MockEventSource.instances.length, 1);
+    feed.setVisible(true);
+    const next = MockEventSource.instances[1];
+    assert.equal(next.url, '/api/logs/stream?since_id=2');
+    next.emit('message', JSON.stringify(row(2, 'duplicate')));
+    next.emit('message', JSON.stringify(row(3, 'new-3')));
+    assert.deepEqual(shown, []);
+    feed.setPaused(false);
+    assert.deepEqual(shown, ['new', 'new-2', 'new-3']);
+    feed.setVisible(false);
+    feed.setVisible(true);
+    const resumed = MockEventSource.instances[2];
+    assert.equal(resumed.url, '/api/logs/stream?since_id=3');
+    resumed.emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 0 }));
+    resumed.emit('message', JSON.stringify(row(1, 'after-empty-reset')));
+    assert.deepEqual(shown, ['after-empty-reset']);
+    assert.equal(loads, 2);
+    feed.dispose();
+  });
+
+  it('ignores a late log snapshot after clear and preserves the reset cursor', async () => {
+    let resolveReload!: (snapshot: LogsResponse) => void;
+    const reload = new Promise<LogsResponse>((resolve) => { resolveReload = resolve; });
+    const old = { id: 500, message: 'old', level: 'info' as const, source: 'system', ts: '' };
+    let loads = 0;
+    let shown: LogEnvelope[] = [];
+    const feed = createLogFeed({
+      load: () => ++loads === 1 ? Promise.resolve({ logs: [old] }) : reload,
+      onEntries: (rows) => { shown = rows; },
+      onDropped: () => {},
+      onStatus: () => {},
+    });
+    await feed.start(true);
+    MockEventSource.instances[0].emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 4 }));
+    feed.clear();
+    assert.equal(MockEventSource.instances[1].url, '/api/logs/stream?since_id=4');
+    resolveReload({ logs: [old] });
+    await reload;
+    assert.deepEqual(shown, []);
+    assert.equal(MockEventSource.instances.length, 2);
+    feed.dispose();
+  });
+
+  it('backfills on visibility resume when the reset ring was empty', async () => {
+    const row = { id: 1, message: 'while hidden', level: 'info' as const, source: 'system', ts: '' };
+    let loads = 0;
+    let shown: LogEnvelope[] = [];
+    const feed = createLogFeed({
+      load: async () => ({ logs: [++loads === 1 ? { ...row, id: 20 } : row] }),
+      onEntries: (rows) => { shown = rows; },
+      onDropped: () => {},
+      onStatus: () => {},
+    });
+    await feed.start(true);
+    MockEventSource.instances[0].emit('dropped', JSON.stringify({ reason: 'stale_cursor', last_id: 0 }));
+    feed.setVisible(false);
+    await feed.setVisible(true);
+    assert.deepEqual(shown, [row]);
+    assert.equal(MockEventSource.instances[1].url, '/api/logs/stream?since_id=1');
+    feed.dispose();
   });
 
   it('[FEARCH-2] EventStream and LogStream halt on 401 and clear cached CSRF token', async () => {
