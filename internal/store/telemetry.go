@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -148,35 +150,47 @@ VALUES (?, ?, ?, ?, ?)`)
 }
 
 func (s *Store) InsertAgyEvents(ctx context.Context, events []AgyEvent) (int64, error) {
+	inserted, err := s.InsertAgyEventsWithIndexes(ctx, events)
+	return int64(len(inserted)), err
+}
+
+// InsertAgyEventsWithIndexes returns the input indexes of newly committed
+// events in order. Duplicates and rolled-back writes are never reported.
+func (s *Store) InsertAgyEventsWithIndexes(ctx context.Context, events []AgyEvent) ([]int, error) {
 	if len(events) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, `
-INSERT OR IGNORE INTO agy_events (ts, source_file, line_no, level, kind, host, title, detail)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+INSERT INTO agy_events (ts, source_file, line_no, level, kind, host, title, detail)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(source_file, line_no) DO NOTHING`)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer stmt.Close()
 
-	var inserted int64
-	for _, ev := range events {
+	var inserted []int
+	for i, ev := range events {
 		res, err := stmt.ExecContext(ctx, FormatTime(ev.TS), ev.SourceFile, ev.LineNo, ev.Level, ev.Kind, ev.Host, ev.Title, ev.Detail)
 		if err != nil {
-			return inserted, err
+			return nil, err
 		}
-		if n, err := res.RowsAffected(); err == nil {
-			inserted += n
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			inserted = append(inserted, i)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	return inserted, nil
 }
@@ -508,136 +522,86 @@ GROUP BY chain_head`, sqlLongConnCond(""), sqlTrueCliffCond(""), strings.Join(cl
 	return out, nil
 }
 
-func (s *Store) QueryProxyHistory(ctx context.Context, nodeName string, limit int) ([]DelayPoint, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 60
-	}
-	rows, err := s.reader().QueryContext(ctx, `
+const proxyHistorySQL = `
 SELECT ts, delay_ms
 FROM proxy_health
 WHERE node_name = ? AND delay_ms > 0
 ORDER BY ts DESC, id DESC
-LIMIT ?`, nodeName, limit)
+LIMIT ?`
+
+func proxyHistoryLimit(limit int) int {
+	if limit <= 0 || limit > 200 {
+		return 60
+	}
+	return limit
+}
+
+func (s *Store) QueryProxyHistory(ctx context.Context, nodeName string, limit int) ([]DelayPoint, error) {
+	limit = proxyHistoryLimit(limit)
+	rows, err := s.reader().QueryContext(ctx, proxyHistorySQL, nodeName, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return scanProxyHistory(rows, limit)
+}
 
-	tmp := make([]DelayPoint, 0)
+func scanProxyHistory(rows *sql.Rows, limit int) ([]DelayPoint, error) {
+	defer rows.Close()
+	points := []DelayPoint{}
 	for rows.Next() {
-		var dp DelayPoint
+		if len(points) == 0 {
+			points = make([]DelayPoint, 0, limit)
+		}
+		points = append(points, DelayPoint{})
+		dp := &points[len(points)-1]
 		if err := rows.Scan(&dp.Time, &dp.Delay); err != nil {
 			return nil, err
 		}
-		tmp = append(tmp, dp)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Reverse to ascending chronological order for sparklines.
-	for i, j := 0, len(tmp)-1; i < j; i, j = i+1, j-1 {
-		tmp[i], tmp[j] = tmp[j], tmp[i]
-	}
-	return tmp, nil
+	slices.Reverse(points) // Sparklines display oldest to newest.
+	return points, nil
 }
 
-const proxyHistoryFastLookback = 48 * time.Hour
-
-// QueryProxyHistoryBatch fetches recent delay history for multiple nodes in a single SQL query.
-// Results per node are ordered chronologically (ascending), matching QueryProxyHistory.
+// QueryProxyHistoryBatch reads all nodes from one snapshot. Each lookup can
+// stop after the first N positive samples in idx_proxy_health_node_ts_id_delay.
 func (s *Store) QueryProxyHistoryBatch(ctx context.Context, nodeNames []string, limitPerNode int) (map[string][]DelayPoint, error) {
-	if limitPerNode <= 0 || limitPerNode > 200 {
-		limitPerNode = 60
-	}
-	unique := make([]string, 0, len(nodeNames))
-	seen := make(map[string]struct{}, len(nodeNames))
-	for _, n := range nodeNames {
-		if n == "" {
-			continue
+	nodes := make(map[string]struct{}, len(nodeNames))
+	for _, name := range nodeNames {
+		if name != "" {
+			nodes[name] = struct{}{}
 		}
-		if _, dup := seen[n]; dup {
-			continue
-		}
-		seen[n] = struct{}{}
-		unique = append(unique, n)
 	}
-	out := make(map[string][]DelayPoint, len(unique))
-	if len(unique) == 0 {
+	out := make(map[string][]DelayPoint, len(nodes))
+	if len(nodes) == 0 {
 		return out, nil
 	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, proxyHistorySQL)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
 
-	queryBatch := func(q sqlQuerier, nodes []string, since string) (map[string][]DelayPoint, error) {
-		placeholders := make([]string, len(nodes))
-		args := make([]any, 0, len(nodes)+2)
-		for i, n := range nodes {
-			placeholders[i] = "?"
-			args = append(args, n)
-		}
-		tsClause := ""
-		if since != "" {
-			tsClause = " AND ts >= ?"
-			args = append(args, since)
-		}
-		args = append(args, limitPerNode)
-
-		query := fmt.Sprintf(`
-SELECT node_name, ts, delay_ms
-FROM (
-	SELECT node_name, ts, delay_ms,
-	       ROW_NUMBER() OVER (PARTITION BY node_name ORDER BY ts DESC, id DESC) AS rn
-	FROM proxy_health
-	WHERE node_name IN (%s) AND delay_ms > 0%s
-)
-WHERE rn <= ?
-ORDER BY node_name ASC, rn DESC`, strings.Join(placeholders, ","), tsClause)
-
-		rows, err := q.QueryContext(ctx, query, args...)
+	limitPerNode = proxyHistoryLimit(limitPerNode)
+	for name := range nodes {
+		rows, err := stmt.QueryContext(ctx, name, limitPerNode)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
-
-		res := make(map[string][]DelayPoint, len(nodes))
-		for rows.Next() {
-			var node string
-			var dp DelayPoint
-			if err := rows.Scan(&node, &dp.Time, &dp.Delay); err != nil {
-				return nil, err
-			}
-			res[node] = append(res[node], dp)
-		}
-		return res, rows.Err()
-	}
-
-	sinceStr := FormatTime(time.Now().UTC().Add(-proxyHistoryFastLookback))
-	err := s.withReadTx(ctx, func(q sqlQuerier) error {
-		recent, err := queryBatch(q, unique, sinceStr)
+		points, err := scanProxyHistory(rows, limitPerNode)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		var fallback []string
-		for _, n := range unique {
-			pts := recent[n]
-			if len(pts) >= limitPerNode {
-				out[n] = pts
-			} else {
-				fallback = append(fallback, n)
-			}
+		if len(points) > 0 {
+			out[name] = points
 		}
-		if len(fallback) == 0 {
-			return nil
-		}
-		older, err := queryBatch(q, fallback, "")
-		if err != nil {
-			return err
-		}
-		for n, pts := range older {
-			out[n] = pts
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	return out, nil
 }

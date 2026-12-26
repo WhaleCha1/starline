@@ -223,9 +223,18 @@ func (a *AgyTailer) ScanOnce(ctx context.Context) {
 	commitCursors(idleCursors)
 	if len(batch) > 0 {
 		if a.store != nil {
-			if _, err := a.store.InsertAgyEvents(ctx, batch); err != nil {
+			inserted, err := a.store.InsertAgyEventsWithIndexes(ctx, batch)
+			if err != nil {
 				a.emitLog("collector", "error", fmt.Sprintf("store.InsertAgyEvents failed (%d rows); keeping cursors for retry: %v", len(batch), err))
 				return
+			}
+			// Compact in input order only after commit. Every cursor still
+			// advances, including files whose backfill was entirely duplicate.
+			if len(inserted) < len(batch) {
+				for i, src := range inserted {
+					batch[i] = batch[src]
+				}
+				batch = batch[:len(inserted)]
 			}
 		}
 		commitCursors(eventCursors)
