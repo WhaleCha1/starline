@@ -17,6 +17,7 @@ import (
 	"starline/internal/config"
 	"starline/internal/logging"
 	"starline/internal/mihomo"
+	"starline/internal/store"
 )
 
 func TestConfigCheckCooldown429EnvelopeAndRetryAfter(t *testing.T) {
@@ -365,5 +366,25 @@ func TestProxiesCompactAndGroupFilters(t *testing.T) {
 	g := cmpResp.Groups[0]
 	if g.DelayMS != 120 || len(g.History) != 0 || len(g.MemberMeta) != 0 {
 		t.Fatalf("expected compact group delay=120 with empty history/member_meta, got %+v", g)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.InsertProxyHealthBatch(t.Context(), []store.ProxyHealthRecord{
+		{NodeName: "AI-Primary", TS: time.Now().Add(time.Minute), DelayMS: 185},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	withHistory := NewServerWithDeps(Deps{Store: st, Proxies: pp})
+	for _, mode := range []string{"0", "1"} {
+		out := httptest.NewRecorder()
+		withHistory.handleProxies(out, httptest.NewRequest("GET", "/api/proxies?group=AI-Primary&compact="+mode, nil))
+		var got ProxiesResponse
+		if err := json.Unmarshal(out.Body.Bytes(), &got); err != nil || len(got.Groups) != 1 || got.Groups[0].DelayMS != 185 {
+			t.Fatalf("compact=%s: newer stored delay not used: %s", mode, out.Body.String())
+		}
 	}
 }

@@ -133,10 +133,13 @@ func matchWindowMS(durationMS, idleMS int64, windows []int, tolMS, minIdleMS int
 // ClassifySessionClose classifies a closed connection dynamically against cfg and
 // sorted client error/retry timestamps (agy_events).
 func ClassifySessionClose(cs ConnSession, cfg config.DetectionConfig, sortedErrTS []time.Time) CloseClassification {
+	return classifyNormalizedClose(cs, config.NormalizeDetection(cfg), sortedErrTS)
+}
+
+func classifyNormalizedClose(cs ConnSession, cfg config.DetectionConfig, sortedErrTS []time.Time) CloseClassification {
 	if IsDirectOrRejectChain(cs.ChainHead, cs.Chain) {
 		return CloseClassification{CloseReason: CloseReasonNormal}
 	}
-	cfg = config.NormalizeDetection(cfg)
 	tolMS := int64(cfg.WindowToleranceS) * 1000
 	hasErr := HasCorrelatedTimestamp(cs.CloseTS, sortedErrTS, cfg.CorrelationWindowS)
 
@@ -324,45 +327,80 @@ ORDER BY close_ts DESC, id DESC`, strings.Join(clauses, " AND "))
 	return s.scanConnSessionsQ(ctx, q, query, extraArgs...)
 }
 
-// QueryOverviewWithDetection computes exact overview totals with dynamic
-// anomaly_drop / idle_recycle classification. CliffDropCount aligns to AnomalyDropCount.
+// QueryOverviewWithDetection returns the requested window without a separate daily cutoff.
 func (s *Store) QueryOverviewWithDetection(ctx context.Context, since time.Time, cfg config.DetectionConfig) (OverviewStats, error) {
+	result, err := s.QueryDashboardOverview(ctx, since, since, cfg)
+	return result.Window, err
+}
+
+// DashboardOverview combines two overlapping windows in one SQLite snapshot.
+type DashboardOverview struct {
+	Window, Today                OverviewStats
+	TodayUpBytes, TodayDownBytes int64
+}
+
+func (s *Store) QueryDashboardOverview(ctx context.Context, since, midnight time.Time, cfg config.DetectionConfig) (DashboardOverview, error) {
 	cfg = config.NormalizeDetection(cfg)
-	sinceStr := FormatTime(since)
-	var st OverviewStats
+	// Match timestamp precision in SQLite, including the inclusive boundary.
+	since, midnight = since.Truncate(time.Millisecond), midnight.Truncate(time.Millisecond)
+	first := since
+	if midnight.Before(first) {
+		first = midnight
+	}
+	var result DashboardOverview
+	window, today := &result.Window, &result.Today
 	err := s.withReadTx(ctx, func(q sqlQuerier) error {
 		if err := q.QueryRowContext(ctx, `
-SELECT
-	COUNT(*),
-	COALESCE(MAX(CASE WHEN is_ai_host = 1 THEN duration_ms ELSE 0 END), 0)
-FROM conn_sessions
-WHERE close_ts >= ?`, sinceStr).Scan(&st.ClosedCount, &st.LongestAIDurationMS); err != nil {
+SELECT COUNT(*) FILTER (WHERE close_ts >= ?1),
+       COALESCE(MAX(duration_ms) FILTER (WHERE close_ts >= ?1 AND is_ai_host = 1), 0),
+       COUNT(*) FILTER (WHERE close_ts >= ?2),
+       COALESCE(MAX(duration_ms) FILTER (WHERE close_ts >= ?2 AND is_ai_host = 1), 0),
+       COALESCE(SUM(up_bytes) FILTER (WHERE close_ts >= ?2), 0),
+       COALESCE(SUM(down_bytes) FILTER (WHERE close_ts >= ?2), 0)
+FROM conn_sessions WHERE close_ts >= ?3`, FormatTime(since), FormatTime(midnight), FormatTime(first)).Scan(
+			&window.ClosedCount, &window.LongestAIDurationMS, &today.ClosedCount, &today.LongestAIDurationMS,
+			&result.TodayUpBytes, &result.TodayDownBytes); err != nil {
 			return err
 		}
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount); err != nil {
+		if err := q.QueryRowContext(ctx, `
+SELECT COUNT(*) FILTER (WHERE ts >= ?1), COUNT(*) FILTER (WHERE ts >= ?2)
+FROM agy_events WHERE ts >= ?3`, FormatTime(since), FormatTime(midnight), FormatTime(first)).Scan(
+			&window.AgyRetryCount, &today.AgyRetryCount); err != nil {
 			return err
 		}
-		errTS, err := s.paddedErrTimestampsQ(ctx, q, since, time.Time{}, cfg.CorrelationWindowS)
-		if err != nil {
+		if window.ClosedCount == 0 && today.ClosedCount == 0 {
+			return nil
+		}
+		cands, err := s.queryDetectionCandidateMetaQ(ctx, q, []string{"close_ts >= ?"}, []any{FormatTime(first)}, cfg, false)
+		if err != nil || len(cands) == 0 {
 			return err
 		}
-		cands, err := s.queryDetectionCandidateMetaQ(ctx, q, []string{"close_ts >= ?"}, []any{sinceStr}, cfg, false)
+		errTS, err := s.paddedErrTimestampsQ(ctx, q, first, time.Time{}, cfg.CorrelationWindowS)
 		if err != nil {
 			return err
 		}
 		for _, cs := range cands {
-			cls := ClassifySessionClose(cs, cfg, errTS)
-			switch cls.CloseReason {
-			case CloseReasonAnomalyDrop:
-				st.AnomalyDropCount++
-			case CloseReasonIdleRecycle:
-				st.IdleRecycleCount++
+			cls := classifyNormalizedClose(cs, cfg, errTS)
+			if !cs.CloseTS.Before(since) {
+				window.addClose(cls)
+			}
+			if !cs.CloseTS.Before(midnight) {
+				today.addClose(cls)
 			}
 		}
-		st.CliffDropCount = st.AnomalyDropCount
 		return nil
 	})
-	return st, err
+	return result, err
+}
+
+func (st *OverviewStats) addClose(cls CloseClassification) {
+	switch cls.CloseReason {
+	case CloseReasonAnomalyDrop:
+		st.AnomalyDropCount++
+		st.CliffDropCount++
+	case CloseReasonIdleRecycle:
+		st.IdleRecycleCount++
+	}
 }
 
 // SessionsDetectionResult wraps dynamically classified session query results.
@@ -968,6 +1006,20 @@ func (s *Store) QueryGroupClosedSessionsWithDetection(ctx context.Context, group
 
 // QueryReliabilityWithDetection computes node reliability aligned to effective DetectionConfig.
 func (s *Store) QueryReliabilityWithDetection(ctx context.Context, start, end time.Time, scope string, cfg config.DetectionConfig) ([]ReliabilityAgg, error) {
+	return s.queryReliabilityWithDetection(ctx, start, end, scope, cfg, nil)
+}
+
+// QueryRoutingFallback returns session statistics for inactive candidates with
+// no group-scoped samples. Routing reads live delay separately, so this skips
+// the all-node proxy_health scan and P95 calculation.
+func (s *Store) QueryRoutingFallback(ctx context.Context, start, end time.Time, names []string, cfg config.DetectionConfig) ([]ReliabilityAgg, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	return s.queryReliabilityWithDetection(ctx, start, end, "all", cfg, names)
+}
+
+func (s *Store) queryReliabilityWithDetection(ctx context.Context, start, end time.Time, scope string, cfg config.DetectionConfig, fallbackNames []string) ([]ReliabilityAgg, error) {
 	cfg = config.NormalizeDetection(cfg)
 	longMinMS := int64(cfg.LongConnMinS) * 1000
 	if longMinMS <= 0 {
@@ -981,6 +1033,16 @@ func (s *Store) QueryReliabilityWithDetection(ctx context.Context, start, end ti
 		args = append(args, FormatTime(end))
 	}
 	clauses = appendScopeClause(clauses, scope)
+
+	if fallbackNames != nil {
+		// One bind parameter even for subscriptions with thousands of nodes.
+		nodes, err := json.Marshal(fallbackNames)
+		if err != nil {
+			return nil, err
+		}
+		clauses = append(clauses, "chain_head IN (SELECT value FROM json_each(?))")
+		args = append(args, string(nodes))
+	}
 
 	query := fmt.Sprintf(`
 SELECT
@@ -1031,6 +1093,9 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 		if rErr != nil {
 			return rErr
 		}
+		if fallbackNames != nil && len(byNode) == 0 {
+			return nil
+		}
 
 		errTS, err := s.paddedErrTimestampsQ(ctx, q, start, end, cfg.CorrelationWindowS)
 		if err != nil {
@@ -1079,6 +1144,9 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 			agg.ShortConnCount = shortCount
 		}
 
+		if fallbackNames != nil {
+			return nil
+		}
 		// Attach latency stats from proxy_health.
 		delayMap, err := s.queryProxyDelayStatsQ(ctx, q, start, end)
 		if err != nil {

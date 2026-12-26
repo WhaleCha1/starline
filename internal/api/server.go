@@ -174,6 +174,7 @@ type Server struct {
 	liveTargetsMu  sync.Mutex
 	liveTargets    map[string]bool
 	liveTargetsExp time.Time
+	routingHistory routingHistoryCache
 
 	profileMetaMu    sync.Mutex
 	profileMetaCache map[string]profileMetaCacheEntry
@@ -441,6 +442,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		eventBusDropped = s.events.TotalDropped()
 	}
 	resp := HealthResponse{
+		ProbeRunning:            s.probeRun.Running(),
 		OK:                      true,
 		MihomoConnected:         s.isMihomoConnected(r.Context()),
 		DBPath:                  s.store.Path(),
@@ -468,35 +470,22 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	det := s.effectiveDetection(ctx).Effective
 
-	stats, err := s.store.QueryOverviewWithDetection(ctx, since, det)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	nowLocal := time.Now()
+	nowLocal := now.Local()
 	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location()).UTC()
-	todayUp, todayDown, _ := s.store.QueryTrafficSince(ctx, todayStart)
-	todayStats, err := s.store.QueryOverviewWithDetection(ctx, todayStart, det)
+	overview, err := s.store.QueryDashboardOverview(ctx, since, todayStart, det)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	var active []collector.ActiveConnection
+	stats, todayStats := overview.Window, overview.Today
+	var active collector.ActiveSummary
 	var upBps, downBps int64
 	if s.tracker != nil {
-		active = s.tracker.Active(now)
+		active = s.tracker.ActiveSummary(now)
 		upBps, downBps = s.tracker.CurrentRate(now)
 	}
-	longestAI := stats.LongestAIDurationMS
-	for _, c := range active {
-		todayUp += c.UpBytes
-		todayDown += c.DownBytes
-		if c.IsAIHost && c.DurationMS > longestAI {
-			longestAI = c.DurationMS
-		}
-	}
+	longestAI := max(stats.LongestAIDurationMS, active.LongestAIDurationMS)
 
 	// Soft-sort: profile priority groups first, then business -> infra -> pool, then alphabetically.
 	proxyMap := s.proxies.Snapshot()
@@ -552,7 +541,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		ActiveCount:           len(active),
+		ActiveCount:           active.Count,
 		ClosedCount:           stats.ClosedCount,
 		CliffDropCount:        stats.AnomalyDropCount,
 		AnomalyDropCount:      stats.AnomalyDropCount,
@@ -561,8 +550,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		LongestAIDurationMS:   longestAI,
 		CurrentChains:         chains,
 		Window:                winLabel,
-		TodayUpBytes:          todayUp,
-		TodayDownBytes:        todayDown,
+		TodayUpBytes:          overview.TodayUpBytes + active.UpBytes,
+		TodayDownBytes:        overview.TodayDownBytes + active.DownBytes,
 		TodayClosedCount:      todayStats.ClosedCount,
 		TodayCliffDropCount:   todayStats.AnomalyDropCount,
 		TodayAnomalyDropCount: todayStats.AnomalyDropCount,
@@ -959,8 +948,13 @@ func parseNodeLabelCached(rawName, rawType string) nodes.ParsedNode {
 	parsed := nodes.ParseNodeLabel(rawName, rawType)
 
 	nodeLabelCacheMu.Lock()
-	if len(nodeLabelCache) >= maxNodeLabelCacheEntries {
-		clear(nodeLabelCache)
+	if _, exists := nodeLabelCache[key]; !exists && len(nodeLabelCache) >= maxNodeLabelCacheEntries {
+		// Evict one arbitrary key. Clearing everything thrashes on sequential scans
+		// only slightly larger than the cache.
+		for victim := range nodeLabelCache {
+			delete(nodeLabelCache, victim)
+			break
+		}
 	}
 	nodeLabelCache[key] = parsed
 	nodeLabelCacheMu.Unlock()
@@ -1159,12 +1153,17 @@ func buildProxyMemberMeta(
 	proxyMap map[string]mihomo.ProxyInfo,
 	nodeMeta map[string]config.ProxyNodeMeta,
 	members []string,
-) map[string]ProxyMemberMetaDTO {
+	index map[string]*ProxyMemberMetaDTO,
+) map[string]*ProxyMemberMetaDTO {
 	if len(members) == 0 {
 		return nil
 	}
-	meta := make(map[string]ProxyMemberMetaDTO, len(members))
+	meta := make(map[string]*ProxyMemberMetaDTO, len(members))
 	for _, member := range members {
+		if cached := index[member]; cached != nil {
+			meta[member] = cached
+			continue
+		}
 		m, ok := proxyMap[member]
 		nm, hasMeta := nodeMeta[member]
 
@@ -1189,7 +1188,7 @@ func buildProxyMemberMeta(
 			delay = latestDelayFromProxy(proxyMap, member)
 		}
 		parsed := parseNodeLabelCached(member, mType)
-		meta[member] = ProxyMemberMetaDTO{
+		meta[member] = &ProxyMemberMetaDTO{
 			Type:        mType,
 			DelayMS:     delay,
 			Alive:       alive,
@@ -1202,6 +1201,7 @@ func buildProxyMemberMeta(
 			Multiplier:  parsed.Multiplier,
 			IsInfoNode:  parsed.IsInfoNode,
 		}
+		index[member] = meta[member]
 	}
 	return meta
 }
@@ -1228,10 +1228,15 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	det := s.effectiveDetection(r.Context()).Effective
 
 	var batchHist map[string][]store.DelayPoint
-	if !compact && s.store != nil && len(names) > 0 {
-		batchHist, _ = s.store.QueryProxyHistoryBatch(r.Context(), names, 60)
+	if s.store != nil && len(names) > 0 {
+		limit := 60
+		if compact {
+			limit = 1 // Keep the same latest persisted delay without fetching a sparkline.
+		}
+		batchHist, _ = s.store.QueryProxyHistoryBatch(r.Context(), names, limit)
 	}
 
+	memberIndex := make(map[string]*ProxyMemberMetaDTO)
 	groups := make([]ProxyGroupDTO, 0, len(names))
 	for _, name := range names {
 		info := proxyMap[name]
@@ -1242,20 +1247,11 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		var hist []ProxyHistoryPoint
 		delay := 0
 		if compact {
-			eff := mihomo.EffectiveHistory(proxyMap, name)
-			for i := len(eff) - 1; i >= 0; i-- {
-				if eff[i].Delay > 0 {
-					delay = eff[i].Delay
-					break
-				}
-			}
+			delay = latestMergedDelay(proxyMap, name, batchHist[name])
 		} else {
 			hist = mergeProxyHistory(proxyMap, name, batchHist[name])
-			for i := len(hist) - 1; i >= 0; i-- {
-				if hist[i].Delay > 0 {
-					delay = hist[i].Delay
-					break
-				}
+			if len(hist) > 0 {
+				delay = hist[len(hist)-1].Delay
 			}
 		}
 		gm := groupMetaMap[name]
@@ -1263,9 +1259,9 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		delayHealth := classifyDelayHealthWithConfig(info.Alive, delay, det)
 		cacheDiverged, attentionReasons := proxyAttention(info, gm, delay, delayHealth)
 		resolvedChain, isChained, hasDialerChain := resolveProxyChainHops(proxyMap, nodeMetaMap, name, delay)
-		var memberMeta map[string]ProxyMemberMetaDTO
+		var memberMeta map[string]*ProxyMemberMetaDTO
 		if !compact {
-			memberMeta = buildProxyMemberMeta(proxyMap, nodeMetaMap, all)
+			memberMeta = buildProxyMemberMeta(proxyMap, nodeMetaMap, all, memberIndex)
 		}
 		groups = append(groups, ProxyGroupDTO{
 			Name:             name,
@@ -1296,15 +1292,13 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ProxiesResponse{Groups: groups})
 }
 
-func mergeProxyHistory(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist []store.DelayPoint) []ProxyHistoryPoint {
-	seen := make(map[string]int, len(dbHist))
-	points := make([]ProxyHistoryPoint, 0)
-
+// Visit the live samples last so they win ties with persisted timestamps.
+func visitProxyHistory(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist []store.DelayPoint, visit func(string, int)) {
 	for _, dp := range dbHist {
 		if dp.Delay <= 0 {
 			continue
 		}
-		seen[dp.Time] = dp.Delay
+		visit(dp.Time, dp.Delay)
 	}
 	for _, h := range mihomo.EffectiveHistory(proxyMap, name) {
 		if h.Delay <= 0 {
@@ -1314,8 +1308,25 @@ func mergeProxyHistory(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist
 		if parsed, err := time.Parse(time.RFC3339Nano, h.Time); err == nil {
 			ts = store.FormatTime(parsed)
 		}
-		seen[ts] = h.Delay
+		visit(ts, h.Delay)
 	}
+}
+
+func latestMergedDelay(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist []store.DelayPoint) int {
+	var latest string
+	var delay int
+	visitProxyHistory(proxyMap, name, dbHist, func(ts string, ms int) {
+		if ts >= latest {
+			latest, delay = ts, ms
+		}
+	})
+	return delay
+}
+
+func mergeProxyHistory(proxyMap map[string]mihomo.ProxyInfo, name string, dbHist []store.DelayPoint) []ProxyHistoryPoint {
+	seen := make(map[string]int, len(dbHist))
+	visitProxyHistory(proxyMap, name, dbHist, func(ts string, ms int) { seen[ts] = ms })
+	points := make([]ProxyHistoryPoint, 0, min(60, len(seen)))
 
 	keys := make([]string, 0, len(seen))
 	for k := range seen {

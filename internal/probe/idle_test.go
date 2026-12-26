@@ -256,11 +256,17 @@ func TestRunnerStopDrainsActiveProbes(t *testing.T) {
 
 	// Give probes a moment to reach Step 2 silent wait.
 	time.Sleep(80 * time.Millisecond)
+	if !r.Running() {
+		t.Fatal("expected a running probe before shutdown")
+	}
 
 	stopStart := time.Now()
 	r.Stop()
 	// Idempotent second Stop.
 	r.Stop()
+	if r.Running() {
+		t.Fatal("drained runner still reports active probes")
+	}
 	if elapsed := time.Since(stopStart); elapsed > 3*time.Second {
 		t.Fatalf("Stop took too long: %v", elapsed)
 	}

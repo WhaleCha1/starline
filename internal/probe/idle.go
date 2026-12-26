@@ -112,6 +112,16 @@ func NewRunner(baseCtx context.Context, rawProxyURL string, st *store.Store, loo
 	}, nil
 }
 
+// Running reports whether an idle probe is in flight without fetching probe history.
+func (r *Runner) Running() bool {
+	if r == nil {
+		return false
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	return len(r.active) != 0
+}
+
 // Cancel cancels an in-flight probe by ID. Returns true if the probe was active.
 func (r *Runner) Cancel(id int64) bool {
 	if r == nil {

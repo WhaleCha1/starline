@@ -199,30 +199,19 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Exact SQL reliability lookup over [winStart, winEnd] with dynamic detection config.
 	det := s.effectiveDetection(r.Context()).Effective
-	relByName := make(map[string]store.ReliabilityAgg)
-	groupCandStats := make(map[string]store.ReliabilityAgg)
-	var groupRep store.GroupDetectionReport
-	var hasGroupRep bool
-	if s.store != nil {
-		if aggs, err := s.store.QueryReliabilityWithDetection(r.Context(), winStart, winEnd, "all", det); err == nil {
-			for _, a := range aggs {
-				relByName[a.Name] = a
-			}
-		}
-		if groupName != "" {
-			hostExact := ""
-			if selectedConn != nil {
-				hostExact = selectedConn.Host
-			}
-			if rep, err := s.store.QueryGroupStatsWithDetection(r.Context(), groupName, winStart, winEnd, hostExact, det); err == nil {
-				groupRep = rep
-				hasGroupRep = true
-				groupCandStats = rep.CandidateStats
-			}
-		}
+	hostExactFilter := ""
+	if selectedConn != nil {
+		hostExactFilter = selectedConn.Host
 	}
+	targets := routingTargets(proxyMap, groupName)
+	history := s.queryRoutingHistory(r.Context(), winStart, winEnd, groupName, hostExactFilter,
+		proxyMap[groupName].Now, targets, det, dateStr == "" && q.Get("history_cache") == "1")
+	if r.Context().Err() != nil {
+		return
+	}
+	groupRep, hasGroupRep := history.group, history.hasGroup
+	winStart, winEnd = history.start, history.end
 
 	var groupInfo *RoutingGroupInfo
 	candidates := make([]RoutingCandidate, 0)
@@ -288,7 +277,8 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		for _, candName := range pInfo.All {
+		for _, target := range targets {
+			candName := target.Name
 			cInfo, cOK := proxyMap[candName]
 			cType := ""
 			cAlive := false
@@ -301,30 +291,9 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			isActive := candName == pInfo.Now
 			// Prefer group-scoped SQL stats for exact window consistency with KPIs;
 			// only fall back to global reliability on inactive backup candidates.
-			rel, hasGroupStat := groupCandStats[candName]
-			if !hasGroupStat && cOK && mihomo.IsGroupType(cInfo.Type) {
-				if chain := mihomo.ResolveChain(proxyMap, candName); len(chain) > 0 {
-					leaf := chain[len(chain)-1]
-					if leaf != candName {
-						if leafStat, has := groupCandStats[leaf]; has {
-							rel = leafStat
-							hasGroupStat = true
-						}
-					}
-				}
-			}
+			rel, hasGroupStat := target.lookup(groupRep.CandidateStats)
 			if !hasGroupStat && !isActive {
-				rel = relByName[candName]
-				if rel.ConnCount == 0 && cOK && mihomo.IsGroupType(cInfo.Type) {
-					if chain := mihomo.ResolveChain(proxyMap, candName); len(chain) > 0 {
-						leaf := chain[len(chain)-1]
-						if leaf != candName {
-							if leafRel, has := relByName[leaf]; has {
-								rel = leafRel
-							}
-						}
-					}
-				}
+				rel, _ = target.lookup(history.fallback)
 			}
 			cand := RoutingCandidate{
 				Name:                candName,
@@ -401,29 +370,17 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 	// Exact SQL window stats & domain aggregation over [winStart, winEnd] (zero 200-cap!).
 	var dropCount, cliffCount, idleRecycleCount int64
 	scrubberMarks := make([]ScrubberMark, 0)
-	hostExactFilter := ""
-	if selectedConn != nil {
-		hostExactFilter = selectedConn.Host
-	}
-	if s.store != nil {
-		if !hasGroupRep {
-			if rep, err := s.store.QueryGroupStatsWithDetection(r.Context(), groupName, winStart, winEnd, hostExactFilter, det); err == nil {
-				groupRep = rep
-				hasGroupRep = true
-			}
-		}
-		if hasGroupRep {
-			dropCount = groupRep.ClosedCount
-			cliffCount = groupRep.AnomalyDropCount
-			idleRecycleCount = groupRep.IdleRecycleCount
-			for _, ds := range groupRep.Domains {
-				dom := getDomain(ds.Host)
-				dom.closedCount += ds.ClosedCount
-				dom.cliffDrops += ds.CliffDrops
-				if dom.lastRule == "" && ds.LastRule != "" {
-					dom.lastRule = ds.LastRule
-					dom.lastRulePayload = redact.Text(ds.LastRulePayload)
-				}
+	if hasGroupRep {
+		dropCount = groupRep.ClosedCount
+		cliffCount = groupRep.AnomalyDropCount
+		idleRecycleCount = groupRep.IdleRecycleCount
+		for _, ds := range groupRep.Domains {
+			dom := getDomain(ds.Host)
+			dom.closedCount += ds.ClosedCount
+			dom.cliffDrops += ds.CliffDrops
+			if dom.lastRule == "" && ds.LastRule != "" {
+				dom.lastRule = ds.LastRule
+				dom.lastRulePayload = redact.Text(ds.LastRulePayload)
 			}
 		}
 	}
@@ -525,27 +482,25 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 
 	// Collect scrubber marks within [winStart, winEnd] (capped visually at 120 drop marks).
 	if s.store != nil {
-		if drops, err := s.store.QueryGroupClosedSessionsWithDetection(r.Context(), groupName, winStart, winEnd, hostExactFilter, 120, det); err == nil {
-			for _, item := range drops {
-				d := item.Session
-				cls := item.Class
-				sev := "info"
-				label := fmt.Sprintf("%s 断开 (%.0fs)", redact.Text(d.Host), float64(d.DurationMS)/1000.0)
-				switch cls.CloseReason {
-				case store.CloseReasonAnomalyDrop:
-					sev = "error"
-					label = fmt.Sprintf("%s 异常中断 %ds", redact.Text(d.Host), cls.MatchedWindowS)
-				case store.CloseReasonIdleRecycle:
-					sev = "info"
-					label = fmt.Sprintf("%s 空闲回收 %ds", redact.Text(d.Host), cls.MatchedWindowS)
-				}
-				scrubberMarks = append(scrubberMarks, ScrubberMark{
-					TS:       store.FormatTime(d.CloseTS),
-					Kind:     "conn_drop",
-					Label:    label,
-					Severity: sev,
-				})
+		for _, item := range history.drops {
+			d := item.Session
+			cls := item.Class
+			sev := "info"
+			label := fmt.Sprintf("%s 断开 (%.0fs)", redact.Text(d.Host), float64(d.DurationMS)/1000.0)
+			switch cls.CloseReason {
+			case store.CloseReasonAnomalyDrop:
+				sev = "error"
+				label = fmt.Sprintf("%s 异常中断 %ds", redact.Text(d.Host), cls.MatchedWindowS)
+			case store.CloseReasonIdleRecycle:
+				sev = "info"
+				label = fmt.Sprintf("%s 空闲回收 %ds", redact.Text(d.Host), cls.MatchedWindowS)
 			}
+			scrubberMarks = append(scrubberMarks, ScrubberMark{
+				TS:       store.FormatTime(d.CloseTS),
+				Kind:     "conn_drop",
+				Label:    label,
+				Severity: sev,
+			})
 		}
 		if switches, err := s.store.QueryProxySwitches(r.Context(), winStart, 100); err == nil {
 			for _, sw := range switches {

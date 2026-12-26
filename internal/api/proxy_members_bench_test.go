@@ -21,11 +21,12 @@ func BenchmarkProxyMemberPayload(b *testing.B) {
 			b.ReportAllocs()
 			size := 0
 			for b.Loop() {
+				index := make(map[string]*ProxyMemberMetaDTO)
 				groups := make([]ProxyGroupDTO, 10)
 				for i := range groups {
 					groups[i] = ProxyGroupDTO{Name: fmt.Sprint(i), All: names}
 					if mode == "full" {
-						groups[i].MemberMeta = buildProxyMemberMeta(proxies, nil, names)
+						groups[i].MemberMeta = buildProxyMemberMeta(proxies, nil, names, index)
 					}
 				}
 				buf, err := json.Marshal(ProxiesResponse{Groups: groups})

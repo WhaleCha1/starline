@@ -44,15 +44,15 @@ func TestWaveBParseNodeLabelCachedBoundedEviction(t *testing.T) {
 		t.Fatalf("cache len after hit=%d, want %d", got, maxNodeLabelCacheEntries)
 	}
 
-	// Inserting one more distinct entry triggers clean reset before insertion.
+	// Inserting one more distinct entry should retain the rest of the cache.
 	overflow := "SG Node Overflow | Hy2 2x"
 	got := parseNodeLabelCached(overflow, "hysteria2")
 	want := nodes.ParseNodeLabel(overflow, "hysteria2")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("overflow mismatch: got %+v want %+v", got, want)
 	}
-	if gotLen := nodeLabelCacheLen(); gotLen != 1 {
-		t.Fatalf("cache len after overflow reset=%d, want 1", gotLen)
+	if gotLen := nodeLabelCacheLen(); gotLen != maxNodeLabelCacheEntries {
+		t.Fatalf("cache len after overflow=%d, want %d", gotLen, maxNodeLabelCacheEntries)
 	}
 
 	// Inserting another burst stays strictly bounded.
@@ -359,6 +359,9 @@ func TestWaveBHandleProxiesBatchHistoryParity(t *testing.T) {
 			t.Fatalf("QueryProxyHistory(%s): %v", name, err)
 		}
 		want := mergeProxyHistory(proxyMap, name, dbHist)
+		if got := latestMergedDelay(proxyMap, name, dbHist); got != lastPoint(want).Delay {
+			t.Fatalf("%s compact delay %d differs from history tail %+v", name, got, lastPoint(want))
+		}
 		if !reflect.DeepEqual(g.History, want) {
 			t.Fatalf("%s history mismatch:\ngot  len=%d first=%+v last=%+v\nwant len=%d first=%+v last=%+v",
 				name, len(g.History), firstPoint(g.History), lastPoint(g.History),
