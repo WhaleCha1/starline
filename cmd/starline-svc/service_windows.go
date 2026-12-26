@@ -493,13 +493,13 @@ func serviceLogDir(runDir string) string {
 	return filepath.Join(defaultProgramDataBaseDir(), "logs")
 }
 
-func openServiceLogWriter(runDir string, isSvc bool) (io.Writer, func() error) {
+func openServiceLogWriter(runDir string, isSvc bool, secureDir func(string) error) (io.Writer, func() error) {
 	logDir, err := filepath.Abs(serviceLogDir(runDir))
 	if err != nil {
 		reportServiceEventLog(isSvc, fmt.Sprintf("resolve log dir failed: %v", err))
 		return io.Discard, func() error { return nil }
 	}
-	if err := ensureExclusiveDir(logDir); err != nil {
+	if err := secureDir(logDir); err != nil {
 		reportServiceEventLog(isSvc, fmt.Sprintf("secure log dir %q failed: %v", logDir, err))
 		return io.Discard, func() error { return nil }
 	}
@@ -523,7 +523,11 @@ func openServiceLogWriter(runDir string, isSvc bool) (io.Writer, func() error) {
 }
 
 func newServiceLogger(runDir string, isSvc bool) (func(level, msg string), func() error) {
-	fileWriter, closeFn := openServiceLogWriter(runDir, isSvc)
+	fileWriter, closeFn := openServiceLogWriter(runDir, isSvc, ensureExclusiveDir)
+	return serviceLogger(fileWriter, isSvc), closeFn
+}
+
+func serviceLogger(fileWriter io.Writer, isSvc bool) func(level, msg string) {
 	var out io.Writer = fileWriter
 	if !isSvc {
 		if fileWriter == io.Discard {
@@ -533,12 +537,11 @@ func newServiceLogger(runDir string, isSvc bool) (func(level, msg string), func(
 		}
 	}
 	var mu sync.Mutex
-	logger := func(level, msg string) {
+	return func(level, msg string) {
 		mu.Lock()
 		defer mu.Unlock()
 		_, _ = fmt.Fprintf(out, "[starline-svc] %s %s: %s\n", time.Now().UTC().Format(time.RFC3339), level, msg)
 	}
-	return logger, closeFn
 }
 
 func formatPowerEvent(eventType uint32) string {
@@ -591,12 +594,18 @@ func (w *winServiceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, ch
 	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 
+	// The installer treats Running as the point at which it can remove backups.
+	ln, err := w.srv.Listen()
+	if err != nil {
+		w.logger("error", fmt.Sprintf("ipc listen failed: %v", err))
+		return true, 1
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- w.srv.Serve(ctx)
+		errCh <- w.srv.ServeListener(ctx, ln)
 	}()
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
@@ -611,7 +620,8 @@ func (w *winServiceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, ch
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = w.handler.Shutdown(stopCtx)
 			stopCancel()
-			return false, 0
+			// Only an explicit stop/shutdown request is a clean exit.
+			return true, 2
 		case c := <-req:
 			switch c.Cmd {
 			case svc.Interrogate:
@@ -679,10 +689,9 @@ func runService(cfg runConfig) error {
 }
 
 func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration, requireStopped bool) error {
-	st, err := s.Query()
-	if err == nil && st.State != svc.Stopped && st.State != svc.StopPending {
-		_, _ = s.Control(svc.Stop)
-	}
+	var st svc.Status
+	var err error
+	stopSent := false
 	stopDeadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(stopDeadline) {
 		st, err = s.Query()
@@ -695,6 +704,12 @@ func stopAndDeleteService(m *mgr.Mgr, s *mgr.Service, deleteWait time.Duration, 
 		}
 		if st.State == svc.Stopped {
 			break
+		}
+		// A timed-out start may still be pending and unable to accept Stop.
+		// Retry when it reaches a controllable state.
+		if !stopSent && st.State != svc.StartPending && st.State != svc.StopPending {
+			_, controlErr := s.Control(svc.Stop)
+			stopSent = controlErr == nil
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
@@ -733,10 +748,73 @@ func defaultRecoveryActions() []mgr.RecoveryAction {
 	}
 }
 
-func restorePreviousService(m *mgr.Mgr, prevCfg mgr.Config, prevRecovery []mgr.RecoveryAction, hasRecovery bool) error {
-	if strings.TrimSpace(prevCfg.BinaryPathName) == "" {
-		return errors.New("previous BinaryPathName is empty")
+type serviceStarter interface {
+	Start(...string) error
+	Query() (svc.Status, error)
+}
+
+// Start only asks SCM to launch the service. Keep the previous binaries until
+// the service reports that it has bound its IPC endpoint.
+func startAndWait(s serviceStarter, timeout time.Duration) error {
+	if err := s.Start(); err != nil {
+		return err
 	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		st, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("query startup status: %w", err)
+		}
+		switch st.State {
+		case svc.Running:
+			return nil
+		case svc.StartPending:
+		default:
+			return fmt.Errorf("service failed to start (state=%d win32=%d service=%d)", st.State, st.Win32ExitCode, st.ServiceSpecificExitCode)
+		}
+		select {
+		case <-deadline.C:
+			return fmt.Errorf("service still starting after %s", timeout)
+		case <-poll.C:
+		}
+	}
+}
+
+type serviceSnapshot struct {
+	config      mgr.Config
+	recovery    []mgr.RecoveryAction
+	resetPeriod uint32
+	running     bool
+}
+
+func snapshotService(s *mgr.Service) (*serviceSnapshot, error) {
+	cfg, err := s.Config()
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.BinaryPathName) == "" {
+		return nil, errors.New("previous BinaryPathName is empty")
+	}
+	actions, err := s.RecoveryActions()
+	if err != nil {
+		return nil, err
+	}
+	reset, err := s.ResetPeriod()
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.Query()
+	if err != nil {
+		return nil, err
+	}
+	return &serviceSnapshot{config: cfg, recovery: actions, resetPeriod: reset, running: st.State == svc.Running || st.State == svc.StartPending}, nil
+}
+
+func (prev *serviceSnapshot) restore(m *mgr.Mgr) error {
+	prevCfg := prev.config
 	namePtr, err := windows.UTF16PtrFromString(ServiceName)
 	if err != nil {
 		return err
@@ -772,14 +850,21 @@ func restorePreviousService(m *mgr.Mgr, prevCfg mgr.Config, prevRecovery []mgr.R
 	}
 	s := &mgr.Service{Name: ServiceName, Handle: h}
 	defer func() { _ = s.Close() }()
-	if prevCfg.Description != "" {
-		_ = s.UpdateConfig(prevCfg)
+	if err := s.UpdateConfig(prevCfg); err != nil {
+		return fmt.Errorf("restore configuration: %w", err)
 	}
-	if hasRecovery && len(prevRecovery) > 0 {
-		_ = s.SetRecoveryActions(prevRecovery, defaultRecoveryResetPeriod)
+	var errs []error
+	if len(prev.recovery) > 0 {
+		if err := s.SetRecoveryActions(prev.recovery, prev.resetPeriod); err != nil {
+			errs = append(errs, fmt.Errorf("restore recovery actions: %w", err))
+		}
 	}
-	_ = s.Start()
-	return nil
+	if prev.running {
+		if err := startAndWait(s, 15*time.Second); err != nil {
+			errs = append(errs, fmt.Errorf("restart previous service: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func installService(cfg installConfig) error {
@@ -845,24 +930,20 @@ func installService(cfg installConfig) error {
 	defer func() { _ = m.Disconnect() }()
 
 	var existing *mgr.Service
-	var prevCfg mgr.Config
-	var hasPrevCfg bool
-	var prevRecovery []mgr.RecoveryAction
-	var hasPrevRecovery bool
+	var previous *serviceSnapshot
 	if s, openErr := m.OpenService(ServiceName); openErr == nil {
 		if !cfg.Reinstall {
 			_ = s.Close()
 			return fmt.Errorf("service %q already exists (use --reinstall or run uninstall first)", ServiceName)
 		}
-		if c, cfgErr := s.Config(); cfgErr == nil {
-			prevCfg = c
-			hasPrevCfg = true
-		}
-		if rec, recErr := s.RecoveryActions(); recErr == nil {
-			prevRecovery = rec
-			hasPrevRecovery = true
+		previous, err = snapshotService(s)
+		if err != nil {
+			_ = s.Close()
+			return fmt.Errorf("snapshot previous service before reinstall: %w", err)
 		}
 		existing = s
+	} else if !errors.Is(openErr, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return fmt.Errorf("open service %q: %w", ServiceName, openErr)
 	}
 
 	// Harden %ProgramData%\starline parent, binDir, and runDir with SY/BA protected DACL
@@ -891,8 +972,15 @@ func installService(cfg installConfig) error {
 	}
 
 	if err := pending.promote(); err != nil {
-		if hasPrevCfg {
-			if restoreErr := restorePreviousService(m, prevCfg, prevRecovery, hasPrevRecovery); restoreErr != nil {
+		// promote performs its own rollback. A remaining backup or promoted
+		// target means restoration failed and the binaries no longer match.
+		for _, pair := range pending.pairs {
+			if pair.backup != "" || pair.promoted {
+				return fmt.Errorf("incomplete asset rollback, previous service not restarted: %w", err)
+			}
+		}
+		if previous != nil {
+			if restoreErr := previous.restore(m); restoreErr != nil {
 				return errors.Join(fmt.Errorf("promote staged binaries: %w", err), fmt.Errorf("restore previous service: %w", restoreErr))
 			}
 		}
@@ -903,13 +991,18 @@ func installService(cfg installConfig) error {
 	rollbackAll := func(cause error, created *mgr.Service) error {
 		errs := []error{cause}
 		if created != nil {
-			if delErr := stopAndDeleteService(m, created, 10*time.Second, false); delErr != nil {
+			if delErr := stopAndDeleteService(m, created, 10*time.Second, true); delErr != nil {
 				errs = append(errs, fmt.Errorf("cleanup failed service registration: %w", delErr))
+				// Never overwrite binaries while the replacement may be running.
+				return errors.Join(errs...)
 			}
 		}
-		errs = append(errs, pending.rollback()...)
-		if hasPrevCfg {
-			if restoreErr := restorePreviousService(m, prevCfg, prevRecovery, hasPrevRecovery); restoreErr != nil {
+		if restoreErrs := pending.rollback(); len(restoreErrs) != 0 {
+			// Never start the previous service against a mix of old and new assets.
+			return errors.Join(append(errs, restoreErrs...)...)
+		}
+		if previous != nil {
+			if restoreErr := previous.restore(m); restoreErr != nil {
 				errs = append(errs, fmt.Errorf("restore previous service: %w", restoreErr))
 			}
 		}
@@ -948,7 +1041,7 @@ func installService(cfg installConfig) error {
 	}
 
 	if !cfg.NoStart {
-		if err := s.Start(); err != nil {
+		if err := startAndWait(s, 15*time.Second); err != nil {
 			return rollbackAll(fmt.Errorf("start service %q: %w", ServiceName, err), s)
 		}
 	}

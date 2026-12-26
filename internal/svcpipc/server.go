@@ -108,9 +108,15 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}, nil
 }
 
+// Listen binds the endpoint synchronously. Pass the listener to ServeListener
+// or close it if startup is abandoned.
+func (s *Server) Listen() (Listener, error) {
+	return s.opts.Transport.Listen(s.opts.PipeName)
+}
+
 // Serve binds the listener and handles requests until ctx is canceled or Close is called.
 func (s *Server) Serve(ctx context.Context) error {
-	ln, err := s.opts.Transport.Listen(s.opts.PipeName)
+	ln, err := s.Listen()
 	if err != nil {
 		return err
 	}

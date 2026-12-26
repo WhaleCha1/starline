@@ -115,6 +115,8 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
   ${Loop}
 !macroend
 
+Var AllowedUserSID
+
 ; ValidateUserSID checks $R2 strictly matches S-1-[0-9] (with single '-' separators,
 ; no leading/trailing '-', no quotes/spaces, length 5..184). Sets $R3 to "ok" or "bad".
 Function ValidateUserSID
@@ -155,7 +157,12 @@ Function ValidateUserSID
       StrCpy $R7 $R5
       IntOp $R6 $R6 + 1
   ${Loop}
-  StrCpy $R3 "ok"
+  ; Match the Windows SID validation in the service installer before any changes.
+  System::Call 'advapi32::ConvertStringSidToSidW(w R2, *p .r0) i.r1'
+  ${If} $1 != 0
+    System::Call 'kernel32::LocalFree(p r0)'
+    StrCpy $R3 "ok"
+  ${EndIf}
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -169,6 +176,20 @@ FunctionEnd
 Function .onInit
   SetRegView 64
   SetShellVarContext all
+  ${GetParameters} $R1
+  ClearErrors
+  ${GetOptions} $R1 "/USER_SID=" $R2
+  ${If} ${Errors}
+    StrCpy $AllowedUserSID ""
+  ${Else}
+    Call ValidateUserSID
+    ${If} $R3 != "ok"
+      MessageBox MB_ICONSTOP|MB_OK "无效的 /USER_SID 参数。请提供有效的 Windows SID（S-1-...）。" /SD IDOK
+      SetErrorLevel 87
+      Abort
+    ${EndIf}
+    StrCpy $AllowedUserSID $R2
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -185,12 +206,8 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   ; Best-effort restore of residual system proxy before stopping any running daemon
   !insertmacro BestEffortRecoverSysProxy
 
-  ; Stop any running instance cleanly before overwriting binaries (best-effort)
-  ${If} ${FileExists} "$INSTDIR\${SVC_EXE}"
-    DetailPrint "正在停止已有 ${SVC_NAME} 服务..."
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SVC_NAME}'
-    !insertmacro WaitForServiceStopped
-  ${EndIf}
+  ; The service runs from ProgramData. Only its installer may stop it, after
+  ; validating and staging the replacement and saving the previous state.
   ; Note: WM_CLOSE hides the main window to tray; /F ensures exit if still alive.
   ; Proxy recovery was attempted above and RecoverIfDirty() also runs on next launch.
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
@@ -221,32 +238,16 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   ; Under RequestExecutionLevel admin with separate-admin UAC credentials, CurrentProcessUserSID()
   ; resolves to the elevated admin account. Callers deploying for a non-admin interactive user may
   ; pass /USER_SID=S-1-... to bind the Named Pipe DACL to that user SID explicitly.
-  ${GetParameters} $R1
-  StrCpy $R2 ""
-  ClearErrors
-  ${GetOptions} $R1 "/USER_SID=" $R2
-  ${If} ${Errors}
-    StrCpy $R2 ""
-  ${EndIf}
   DetailPrint "正在注册并启动 Windows 服务 ${SVC_NAME}..."
-  ${If} $R2 != ""
-    Call ValidateUserSID
-    ${If} $R3 != "ok"
-      DetailPrint "错误：/USER_SID 参数格式无效（须为 S-1- 开头的数字与连字符 SID，长度不超过 184），已跳过 ${SVC_NAME} 服务注册。"
-    ${Else}
-      nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall --allowed-user-sid "$R2"'
-      Pop $0
-      ${If} $0 != 0
-        DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
-      ${EndIf}
-    ${EndIf}
+  ${If} $AllowedUserSID != ""
+    nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall --allowed-user-sid "$AllowedUserSID"'
   ${Else}
     DetailPrint "提示：若通过独立管理员账户提权安装，请在普通用户登录后的「设置 → 服务与 TUN」中一键修复管道权限，或使用 /USER_SID=S-1-... 重新安装。"
     nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall'
-    Pop $0
-    ${If} $0 != 0
-      DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
-    ${EndIf}
+  ${EndIf}
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
   ${EndIf}
 
   ; Start Menu shortcuts

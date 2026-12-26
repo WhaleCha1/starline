@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+
+	"starline/internal/svcpipc"
 )
 
 func TestServiceLogDirAndLogger(t *testing.T) {
@@ -26,7 +31,11 @@ func TestServiceLogDirAndLogger(t *testing.T) {
 		t.Fatalf("serviceLogDir(%q) = %q, want %q", other, got, wantDefault)
 	}
 
-	logger, closeFn := newServiceLogger(runDir, true)
+	// Ordinary CI tokens cannot assign ownership to BUILTIN\Administrators.
+	writer, closeFn := openServiceLogWriter(runDir, true, func(path string) error {
+		return os.MkdirAll(path, 0o700)
+	})
+	logger := serviceLogger(writer, true)
 	logger("info", "service started in session 0 test")
 	if err := closeFn(); err != nil {
 		t.Fatalf("close service logger: %v", err)
@@ -39,6 +48,99 @@ func TestServiceLogDirAndLogger(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "service started in session 0 test") {
 		t.Fatalf("unexpected service log contents: %q", string(data))
+	}
+}
+
+func TestServiceLogRejectsInsecureDirectory(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run")
+	writer, closeFn := openServiceLogWriter(runDir, false, func(string) error {
+		return windows.ERROR_INVALID_OWNER
+	})
+	defer closeFn()
+	if writer != io.Discard {
+		t.Fatal("logger must not write when the protected ACL cannot be applied")
+	}
+}
+
+func TestServiceLogElevated(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("assigning Administrators ownership requires an elevated token")
+	}
+	runDir := filepath.Join(t.TempDir(), "run")
+	logger, closeFn := newServiceLogger(runDir, true)
+	logger("info", "protected log")
+	if err := closeFn(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(serviceLogDir(runDir), serviceLogFileName)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServiceDoesNotReportRunningWhenPipeIsBusy(t *testing.T) {
+	transport := svcpipc.NewInMemoryTransport(svcpipc.PeerInfo{})
+	ln, err := transport.Listen("busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	handler := NewHandler(HandlerConfig{RunDir: t.TempDir()})
+	srv, err := svcpipc.NewServer(svcpipc.ServerOptions{
+		PipeName: "busy", Transport: transport, Handler: handler.Handle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := winServiceHandler{srv: srv, handler: handler, logger: func(string, string) {}}
+	changes := make(chan svc.Status, 4)
+	specific, code := w.Execute(nil, nil, changes)
+	if !specific || code == 0 {
+		t.Fatalf("bind failure reported as successful startup: %v, %d", specific, code)
+	}
+	close(changes)
+	for change := range changes {
+		if change.State == svc.Running {
+			t.Fatal("reported Running without a bound IPC endpoint")
+		}
+	}
+}
+
+type fakeServiceStart struct {
+	startErr, queryErr error
+	states             []svc.State
+}
+
+func (s *fakeServiceStart) Start(...string) error { return s.startErr }
+
+func (s *fakeServiceStart) Query() (svc.Status, error) {
+	if s.queryErr != nil {
+		return svc.Status{}, s.queryErr
+	}
+	st := s.states[0]
+	if len(s.states) > 1 {
+		s.states = s.states[1:]
+	}
+	return svc.Status{State: st, ServiceSpecificExitCode: 42}, nil
+}
+
+func TestStartAndWait(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		service fakeServiceStart
+		wantErr string
+	}{
+		{"ready", fakeServiceStart{states: []svc.State{svc.StartPending, svc.Running}}, ""},
+		{"start rejected", fakeServiceStart{startErr: errors.New("rejected")}, "rejected"},
+		{"query failed", fakeServiceStart{queryErr: errors.New("unavailable")}, "unavailable"},
+		{"failed during startup", fakeServiceStart{states: []svc.State{svc.StartPending, svc.Stopped}}, "service=42"},
+		{"timeout", fakeServiceStart{states: []svc.State{svc.StartPending}}, "still starting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := startAndWait(&tc.service, time.Second)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("startAndWait = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
