@@ -114,7 +114,7 @@ func TestQueryProxyDelayStatsExactAndBounded(t *testing.T) {
 			TS: now.Add(-time.Duration(i) * time.Second), GroupName: "G", NodeName: "Small", Alive: true, DelayMS: i,
 		})
 	}
-	// 2. Large case (> 2048) to verify stride sampling bounds P95 while AVG stays exact.
+	// 2. Large case (> 2048) uses a bounded reservoir for P95 and all samples for AVG.
 	for i := 1; i <= 2500; i++ {
 		recs = append(recs, ProxyHealthRecord{
 			TS: now.Add(-time.Duration(i) * time.Second), GroupName: "G", NodeName: "Big", Alive: true, DelayMS: 100,

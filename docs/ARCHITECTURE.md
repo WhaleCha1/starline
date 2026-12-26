@@ -54,6 +54,7 @@ flowchart LR
 
 ### 3.3 `apply.Coordinator`（`internal/apply/pipeline.go`）
 - 以单一全局互斥锁串行化 GUI、CLI、调度器与自动化入口的全部配置变更（含 `pushActiveConfigToKernel`、订阅刷新、覆写保存、全局规则与快捷规则）。
+- 手动和定时刷新在锁外下载订阅，取得应用锁后重读订阅地址、User-Agent 和激活状态。来源发生变化时丢弃旧响应，包括 304 和错误结果。活动订阅的编译、加载和数据库提交共用这把锁。
 - `ApplyYAMLLocked` 执行标准事务：`WriteTempYAML`（`0o600` + `fsync` 临时文件）→ `Kernel.ReloadConfig` → `Commit`（失败时使用 `context.WithoutCancel` 5s 超时执行 `Rollback` 并显式上报 `rollback_error`）→ `OnApplied` → 发布 `config_reloaded` 事件。
 - 覆写接口 `GET/PUT /api/profiles/{id}/overrides` 提供弱 `ETag` / `If-Match` 乐观并发控制（冲突返回 `412 etag_mismatch`），`POST /api/profiles/{id}/compile-preview` 执行纯内存脱敏编译预览（前 200 条脱敏规则 + 不变量摘要）；控制面另提供 `POST /api/providers/rules/{name}/refresh`、`POST /api/cache/flush` 及 `GET /api/proxies?compact=1&group=<name>`。
 
@@ -63,7 +64,7 @@ flowchart LR
 
 ## 4. 前端实时同步、设置与虚拟滚动
 
-- **`EventStream` / `LogStream` 客户端**（`web/src/api/client.ts`）：连接 `GET /api/events` 与 `/api/logs/stream`，遇到 `stale_cursor` 重置 `lastId`、遇 `401`/`403`/`404`/`501` 探测状态并停止无限重连；共享 `fetchWithCsrf()` 合并并发 `403` 令牌刷新并统一解析 `error_summary`/`reload_error`/`code`。
+- **`EventStream` / `LogStream` 客户端**（`web/src/api/client.ts`）连接 `GET /api/events` 与 `/api/logs/stream`。收到 `stale_cursor` 时重置 `lastId`，日志页同步清空旧记录和暂停队列，从新进程回填日志。遇 `401`/`403`/`404`/`501` 时探测状态并停止无限重连。共享的 `fetchWithCsrf()` 合并并发 `403` 令牌刷新并统一解析 `error_summary`/`reload_error`/`code`。
 - **`useTieredPolling` 降级轮询**（`web/src/hooks/useTieredPolling.ts`）：三层轮询（`fast: 3s`、`medium: 8s`、`slow: 25s`），具备单层 in-flight 守卫、代际计数、隐藏页中止在途请求与首帧 `snapshot` 防双请求去重。
 - **Settings 5 标签页 & 虚拟化数据表**：设置页提供可键盘导航、URL hash 同步的 5 个 WAI-ARIA 标签页（`appearance`、`kernel-ports`、`service-tun`、`detection`、`assets`）。`DataTable` 在超过 40 行时启用 `@tanstack/react-virtual` 行虚拟化与 `measureElement` 动态测量；`LogStream` 与 `RulesLiveTab` 同样使用虚拟滚动。
 

@@ -22,9 +22,11 @@
 脚本位于 [`packaging/nsis/starline.nsi`](../packaging/nsis/starline.nsi)。
 
 ### 安装内容与行为
-- 覆盖安装前先尽力通过 `BestEffortRecoverSysProxy`（`starlinectl.exe sysproxy recover`）还原残留系统代理，再停止已有 `StarlineService`（`WaitForServiceStopped` 轮询至 `STOPPED`）并终止运行中的 `starline.exe`。
+- 如通过独立管理员账户提权，可用 `/USER_SID=S-1-...` 指定获准连接命名管道的交互用户。安装器先校验显式传入的 SID，参数无效时以退出码 87 中止。未指定时使用提权账户，之后可在「设置 → 特权服务与 TUN」修复。
+- 覆盖安装前先通过 `BestEffortRecoverSysProxy`（`starlinectl.exe sysproxy recover`）尝试还原残留系统代理，再终止运行中的 `starline.exe`。此时旧服务仍在运行。
 - 安装 `starline.exe`、`starlinectl.exe`、`starline-svc.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.txt`、`web\dist\` 及 `core\` 占位说明（`core\README-core.txt`）至 `$PROGRAMFILES64\Starline`。
-- 调用 `starline-svc.exe install --reinstall` 注册（或升级）`StarlineService` 并尝试启动；若通过独立管理员账户 UAC 提权安装，支持传入 `/USER_SID=S-1-...` 显式绑定允许连接命名管道的交互用户 SID（否则需在普通用户登录后的「设置 → 特权服务与 TUN」修复或带 `/USER_SID` 重装）。重装流程会先暂存并校验新二进制至 `.new`，再停止/删除旧服务后原子替换（停止超时则中止不破坏旧服务）。
+- `starline-svc.exe install --reinstall` 保存原服务配置和运行状态，暂存并校验新文件，再停止和替换旧服务。新服务绑定命名管道后才报告 `Running`。安装命令等待最多 15 秒确认启动，再清理备份。
+- 启动失败时，安装命令尝试恢复原文件、服务配置和运行状态。如果无法确认新服务已停止，或文件未能完整恢复，命令会报告错误并保留剩余备份。此时请检查安装日志和服务状态，避免直接覆盖备份。
 - 创建开始菜单快捷方式（`Starline` / `卸载 Starline`），可选桌面快捷方式与默认不勾选的「开机自动启动」（勾选时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Starline` = `"$INSTDIR\starline.exe" --silent`，登录后静默驻留托盘）。
 - 写入标准 64 位 `Add/Remove Programs` 注册表项（`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Starline`）。
 
