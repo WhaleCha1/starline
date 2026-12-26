@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"starline/internal/config"
@@ -396,8 +397,7 @@ func TestExtractDNSBoundGroupsIgnoresParamsAndAllowsBuiltins(t *testing.T) {
 	}
 }
 
-func TestCheckSingleflightDetachAndGraphChecks(t *testing.T) {
-	// 1. Non-DNS cycle + invalid exclude-filter RE2.
+func TestGroupCycleAndInvalidExcludeFilter(t *testing.T) {
 	meta := config.PolicyMeta{
 		DNSNameserver: []string{"https://223.5.5.5/dns-query"},
 		ProxyGroups: []config.ProxyGroupMeta{
@@ -416,8 +416,13 @@ func TestCheckSingleflightDetachAndGraphChecks(t *testing.T) {
 	if byID["bad_node_exclusion"].Status != "fail" || !strings.Contains(byID["bad_node_exclusion"].Message, "正则无效") {
 		t.Fatalf("expected bad_node_exclusion fail for invalid RE2, got %+v", byID["bad_node_exclusion"])
 	}
+}
 
-	// 2. Canceling the first caller does not fail the second coalesced caller or poison cache.
+func TestCheckSingleflightDetach(t *testing.T) {
+	synctest.Test(t, checkSingleflightDetach)
+}
+
+func checkSingleflightDetach(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "ok.yaml")
 	if err := os.WriteFile(cfgPath, []byte("dns:\n  nameserver: [https://223.5.5.5/dns-query]\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -459,6 +464,9 @@ func TestCheckSingleflightDetachAndGraphChecks(t *testing.T) {
 		err2Ch <- err
 	}()
 
+	// The runner is blocked on release. Let caller 2 join the same flight
+	// before canceling caller 1, even on a single logical processor.
+	synctest.Wait()
 	cancel1()
 	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected caller 1 context.Canceled, got %v", err)
