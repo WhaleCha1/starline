@@ -263,6 +263,9 @@ func (m LongConnMatcher) Match(host string, chain []string) bool {
 			}
 		}
 	}
+	if len(m.groupKeywords) == 0 {
+		return false
+	}
 	for _, c := range chain {
 		lower := strings.ToLower(strings.TrimSpace(c))
 		for _, sub := range m.groupKeywords {

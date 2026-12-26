@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -125,14 +126,19 @@ func (t *ConnTracker) resetLocked() {
 	t.currentDownBps = 0
 	t.lastPollAt = time.Time{}
 	t.lastError = ""
-	t.active = make(map[string]*trackedConn)
-	if t.ring != nil {
-		// Clear stale per-connection rings while retaining pending minute buckets for flush.
-		t.ring.conns = make(map[string]*connRing)
-	}
+	t.resetConnectionsLocked()
 	t.mihomoVersionMu.Lock()
 	t.mihomoVersion = ""
 	t.mihomoVersionMu.Unlock()
+}
+
+func (t *ConnTracker) resetConnectionsLocked() {
+	t.active = make(map[string]*trackedConn)
+	if t.ring != nil {
+		// Clear stale per-connection rings while retaining pending minute buckets for flush.
+		clear(t.ring.conns)
+		t.ring.weakest = nil
+	}
 }
 
 func (t *ConnTracker) getClient() *mihomo.Client {
@@ -377,6 +383,9 @@ func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, upload
 
 func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool, expectedEpoch uint64, checkEpoch bool) []store.ConnSession {
 	seen := make(map[string]struct{}, len(conns))
+	for i := range conns {
+		seen[conns[i].ID] = struct{}{}
+	}
 
 	var warnMsg string
 	isGap := false
@@ -393,7 +402,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 
 	if uploadTotal > 0 || downloadTotal > 0 {
 		if t.hasTotals && (uploadTotal < t.lastUploadTotal || downloadTotal < t.lastDownloadTotal) {
-			t.active = make(map[string]*trackedConn)
+			t.resetConnectionsLocked()
 			t.hasTotals = true
 			t.lastUploadTotal = uploadTotal
 			t.lastDownloadTotal = downloadTotal
@@ -445,7 +454,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		if len(t.active) > 0 {
 			warnMsg = "mihomo counters reset to zero detected; clearing active baseline without emitting drop events"
 		}
-		t.active = make(map[string]*trackedConn)
+		t.resetConnectionsLocked()
 		t.currentUpBps = 0
 		t.currentDownBps = 0
 		t.lastUploadTotal = 0
@@ -453,6 +462,9 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		t.lastTotalsAt = now
 	}
 
+	if t.ring != nil {
+		t.ring.markMissing(seen, now)
+	}
 	aiMatcher := store.SnapshotLongConnMatcher()
 	preExistingThreshold := 2 * t.interval
 	if preExistingThreshold < 5*time.Second {
@@ -463,50 +475,30 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		if c.ID == "" {
 			continue
 		}
-		seen[c.ID] = struct{}{}
 
 		host := strings.TrimSpace(c.Metadata.Host)
 		if host == "" {
 			host = strings.TrimSpace(c.Metadata.SniffHost)
 		}
-		chain := make([]string, len(c.Chains))
-		copy(chain, c.Chains)
-
-		dstIP := strings.TrimSpace(c.Metadata.DestinationIP)
-		if redact.ShouldRedactDstIP(host, chain) {
-			dstIP = ""
-		}
-
-		openTS := parseMihomoStart(c.Start, now)
-		if prev, ok := t.active[c.ID]; ok {
-			var upDelta, downDelta int64
-			if c.Upload < prev.upBytes || c.Download < prev.downBytes {
-				// Counter regression means connection ID was reused; reset baseline.
-				prev.openTS = openTS
-				if prev.openTS.After(now) {
-					prev.openTS = now
-				}
+		prev := t.active[c.ID]
+		reused := prev != nil && (c.Upload < prev.upBytes || c.Download < prev.downBytes)
+		if prev != nil && !reused {
+			upDelta := c.Upload - prev.upBytes
+			downDelta := c.Download - prev.downBytes
+			if upDelta > 0 || downDelta > 0 {
 				prev.lastActiveTS = now
-				upDelta = c.Upload
-				downDelta = c.Download
-			} else {
-				upDelta = c.Upload - prev.upBytes
-				downDelta = c.Download - prev.downBytes
-				if upDelta > 0 || downDelta > 0 {
-					prev.lastActiveTS = now
-				}
 			}
 			prev.upBytes = c.Upload
 			prev.downBytes = c.Download
 			prev.lastSeenTS = now
 			if prev.host == "" && host != "" {
 				prev.host = host
-				if !redact.ShouldRedactDstIP(host, chain) {
+				if !redact.ShouldRedactDstIP(host, c.Chains) {
 					prev.dstIP = strings.TrimSpace(c.Metadata.DestinationIP)
 				}
 			}
-			if len(chain) > 0 {
-				prev.chain = chain
+			if len(c.Chains) > 0 && !slices.Equal(prev.chain, c.Chains) {
+				prev.chain = slices.Clone(c.Chains)
 			}
 			// Clear dstIP if a later chain update routes through a relay group.
 			if prev.dstIP != "" && redact.ShouldRedactDstIP(prev.host, prev.chain) {
@@ -525,6 +517,18 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				t.ring.recordConnTick(prev.id, prev.isAIHost, prev.openTS, now, upDelta, downDelta, idleMS, false, "", prev.chain)
 			}
 		} else {
+			if reused && t.ring != nil {
+				// A counter regression can reuse both ID and start timestamp.
+				if old := t.ring.conns[c.ID]; old != nil {
+					old.closed = true
+				}
+			}
+			openTS := parseMihomoStart(c.Start, now)
+			chain := slices.Clone(c.Chains)
+			dstIP := strings.TrimSpace(c.Metadata.DestinationIP)
+			if redact.ShouldRedactDstIP(host, chain) {
+				dstIP = ""
+			}
 			lastActive := now
 			if openTS.After(now) {
 				openTS = now
@@ -548,7 +552,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				isAIHost:     isAI,
 			}
 			upDelta, downDelta := c.Upload, c.Download
-			if now.Sub(openTS) > preExistingThreshold {
+			if !reused && now.Sub(openTS) > preExistingThreshold {
 				// Pre-existing connection predates our first observation; use initial counters as baseline.
 				upDelta, downDelta = 0, 0
 			}
@@ -613,6 +617,28 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		t.emitLog("warn", warnMsg)
 	}
 	return closed
+}
+
+// ActiveSummary contains the connection totals needed by the overview page.
+type ActiveSummary struct {
+	Count               int
+	UpBytes, DownBytes  int64
+	LongestAIDurationMS int64
+}
+
+// ActiveSummary avoids copying chains and sorting rows for aggregate-only callers.
+func (t *ConnTracker) ActiveSummary(now time.Time) ActiveSummary {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	result := ActiveSummary{Count: len(t.active)}
+	for _, c := range t.active {
+		result.UpBytes += c.upBytes
+		result.DownBytes += c.downBytes
+		if c.isAIHost {
+			result.LongestAIDurationMS = max(result.LongestAIDurationMS, now.Sub(c.openTS).Milliseconds())
+		}
+	}
+	return result
 }
 
 func (t *ConnTracker) Active(now time.Time) []ActiveConnection {

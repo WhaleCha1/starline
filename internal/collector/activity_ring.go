@@ -137,15 +137,19 @@ func PeakSlotMemoryBytes() int {
 		MaxGroupRings*ActivityRingSlots*int(unsafe.Sizeof(groupRingSlot{}))
 }
 
-type connRing struct {
+type connRank struct {
 	id       string
 	isAIHost bool
 	openTS   time.Time
 	lastTS   time.Time
 	closed   bool
-	head     int
-	count    int
-	slots    [ActivityRingSlots]connRingSlot
+}
+
+type connRing struct {
+	connRank
+	head  int
+	count int
+	slots [ActivityRingSlots]connRingSlot
 }
 
 func (r *connRing) push(s connRingSlot) {
@@ -297,8 +301,9 @@ type activityStore struct {
 	nodeIDs   map[string]uint16
 	nodeNames []string // 1-indexed via nodeIDs (index 0 = "")
 
-	groups map[string]*groupRing
-	conns  map[string]*connRing
+	groups  map[string]*groupRing
+	conns   map[string]*connRing
+	weakest *connRing // Cached until a retained connection changes priority.
 
 	// Pending minute buckets: minute unix ts -> group name -> agg.
 	pending map[int64]map[string]*bucketAgg
@@ -405,79 +410,80 @@ func (a *activityStore) getOrCreateGroup(name string) *groupRing {
 	return r
 }
 
-func (a *activityStore) ensureConnRing(id string, isAIHost bool, openTS, now time.Time) *connRing {
-	if r, ok := a.conns[id]; ok {
-		if isAIHost {
-			r.isAIHost = true
+// Mark disappearing connections before admission so a replacement need not
+// wait for the next poll. Their drop ticks still contribute to group totals.
+func (a *activityStore) markMissing(seen map[string]struct{}, now time.Time) {
+	for id, r := range a.conns {
+		if _, live := seen[id]; !live && !r.closed {
+			r.closed, r.lastTS = true, now
+			a.weakest = nil
 		}
-		r.lastTS = now
-		r.closed = false
+	}
+}
+
+// Prefer active connections, then AI traffic, then the longest-lived streams.
+// Keep recent drop history in spare slots. ID breaks ties independently of
+// snapshot order or randomized map iteration.
+func (r connRank) lowerPriorityThan(other connRank) bool {
+	if r.closed != other.closed {
+		return r.closed
+	}
+	if r.isAIHost != other.isAIHost {
+		return !r.isAIHost
+	}
+	if r.closed && !r.lastTS.Equal(other.lastTS) {
+		return r.lastTS.Before(other.lastTS)
+	}
+	if !r.openTS.Equal(other.openTS) {
+		return r.openTS.After(other.openTS)
+	}
+	return r.id < other.id
+}
+
+func (a *activityStore) ensureConnRing(id string, isAIHost bool, openTS, now time.Time, dropped bool) *connRing {
+	r := a.conns[id]
+	if dropped {
+		// Never evict a live stream for a single untracked drop sample.
+		if r != nil {
+			r.closed, r.lastTS = true, now
+			a.weakest = nil
+		}
 		return r
 	}
-	if len(a.conns) >= MaxTrackedConnRings {
-		evictID := a.chooseEvictCandidate(isAIHost)
-		if evictID == "" {
-			return nil
+	if r != nil && !r.closed && r.openTS.Equal(openTS) {
+		if isAIHost && !r.isAIHost {
+			r.isAIHost = true
+			a.weakest = nil
 		}
-		delete(a.conns, evictID)
+		r.lastTS = now
+		return r
 	}
-	r := &connRing{
-		id:       id,
-		isAIHost: isAIHost,
-		openTS:   openTS,
-		lastTS:   now,
-	}
-	a.conns[id] = r
-	return r
-}
 
-// chooseEvictCandidate keeps is_ai_host=true connections first and drops closed/shortest-lived non-AI first.
-func (a *activityStore) chooseEvictCandidate(incomingIsAI bool) string {
-	bestID := ""
-	var best *connRing
-
-	for id, r := range a.conns {
-		if incomingIsAI {
-			// AI connection may evict any non-AI (preferring closed, then shortest-lived).
-			if best == nil || isBetterEvict(r, best) {
-				best = r
-				bestID = id
+	incoming := connRank{id: id, isAIHost: isAIHost, openTS: openTS, lastTS: now}
+	if r == nil {
+		if len(a.conns) < MaxTrackedConnRings {
+			r = &connRing{}
+		} else {
+			if a.weakest == nil {
+				for _, retained := range a.conns {
+					if a.weakest == nil || retained.lowerPriorityThan(a.weakest.connRank) {
+						a.weakest = retained
+					}
+				}
 			}
-			continue
+			r = a.weakest
+			if !r.lowerPriorityThan(incoming) {
+				return nil
+			}
+			delete(a.conns, r.id)
 		}
-		// Non-AI connection must never evict an active AI connection.
-		if r.isAIHost && !r.closed {
-			continue
-		}
-		if best == nil || isBetterEvict(r, best) {
-			best = r
-			bestID = id
-		}
+		a.conns[id] = r
 	}
-	return bestID
-}
-
-// isBetterEvict returns true if candidate should be evicted before current.
-func isBetterEvict(candidate, current *connRing) bool {
-	// 1. Prefer evicting non-AI over AI.
-	if candidate.isAIHost != current.isAIHost {
-		return !candidate.isAIHost
-	}
-	// 2. Prefer evicting closed over active.
-	if candidate.closed != current.closed {
-		return candidate.closed
-	}
-	// 3. If both closed, evict the oldest closed first.
-	if candidate.closed {
-		if !candidate.lastTS.Equal(current.lastTS) {
-			return candidate.lastTS.Before(current.lastTS)
-		}
-	}
-	// 4. Prefer evicting shortest-lived connection (most recent openTS).
-	if !candidate.openTS.Equal(current.openTS) {
-		return candidate.openTS.After(current.openTS)
-	}
-	return candidate.id < current.id
+	// A recycled ring (including a reopened ID) starts empty. Only the
+	// count entries preceding head are visible, so no slot-array clear is needed.
+	r.connRank, r.head, r.count = incoming, 0, 0
+	a.weakest = nil
+	return r
 }
 
 func (a *activityStore) recordBucket(minuteTS int64, groupName string, upDelta, downDelta, idleMS int64, dropped bool, cliff string, tailNode string) {
@@ -528,7 +534,7 @@ func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now tim
 	minuteTS := now.UTC().Truncate(time.Minute).Unix()
 	cliffCode := encodeCliff(cliff)
 
-	if cr := a.ensureConnRing(id, isAIHost, openTS, now); cr != nil {
+	if cr := a.ensureConnRing(id, isAIHost, openTS, now, dropped); cr != nil {
 		cr.push(connRingSlot{
 			tsSec:     tsSec,
 			upDelta:   satUint32(upDelta),
@@ -537,10 +543,6 @@ func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now tim
 			state:     pickActivityState(upDelta, downDelta, dropped),
 			cliffCode: cliffCode,
 		})
-		if dropped {
-			cr.closed = true
-			cr.lastTS = now
-		}
 	}
 
 	tailNode := ""
