@@ -181,7 +181,7 @@ export function AddProfileDialog({
                       onChange={setInterval}
                       ariaLabel={t('profiles.addDialog.interval')}
                       options={[
-                        { value: '', label: tr('跟随默认', 'Default') },
+                        { value: '', label: tr('使用当前默认值', 'Current default') },
                         { value: '360', label: '6h' },
                         { value: '720', label: '12h' },
                         { value: '1440', label: '24h' },

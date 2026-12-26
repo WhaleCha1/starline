@@ -97,6 +97,7 @@ export interface HomePageProps {
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
   serviceStatus?: ServiceStatusResponse | null;
+  serviceStatusFailed?: boolean;
   tunPending?: boolean;
   onToggleTun?: (enabled: boolean) => Promise<void>;
   profiles: ProfileItem[];
@@ -119,6 +120,7 @@ export function HomePage({
   kernelStatus,
   sysProxy,
   serviceStatus,
+  serviceStatusFailed = false,
   tunPending = false,
   onToggleTun,
   profiles,
@@ -787,7 +789,17 @@ export function HomePage({
         {/* Band 3: Slim horizontal utility strip (TUN + anomaly notice + terminal env) */}
         <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-2.5">
           <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
-            {serviceAvailable ? (
+            {serviceStatusFailed || !serviceStatus ? (
+              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
+                <Shield className="h-3.5 w-3.5 shrink-0" />
+                <span role="status">
+                  {serviceStatusFailed ? t('settings.service.statusFailed') : t('common.loading')}
+                </span>
+                {serviceStatusFailed && (
+                  <Button variant="ghost" size="xs" onClick={onRefresh}>{t('common.retry')}</Button>
+                )}
+              </div>
+            ) : serviceAvailable ? (
               <div className="inline-flex min-h-7 items-center gap-2 text-xs">
                 <Shield
                   className={cn(

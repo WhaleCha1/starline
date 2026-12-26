@@ -261,6 +261,8 @@ export function useTieredPolling(): TieredPollingState {
         setServiceStatus(svcRes.value);
         setServiceError(null);
       } else {
+        // A failed poll invalidates all capability flags, including one-click install.
+        setServiceStatus(null);
         setServiceError(errorMessage(svcRes.reason));
       }
 

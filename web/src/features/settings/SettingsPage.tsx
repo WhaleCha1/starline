@@ -48,6 +48,7 @@ export interface SettingsPageProps {
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
   serviceStatus?: ServiceStatusResponse | null;
+  serviceStatusFailed?: boolean;
   tunPending?: boolean;
   onToggleTun?: (enabled: boolean) => Promise<void>;
   zashboardUrl?: string;
@@ -66,6 +67,7 @@ export function SettingsPage({
   kernelStatus,
   sysProxy,
   serviceStatus,
+  serviceStatusFailed,
   tunPending = false,
   onToggleTun,
   zashboardUrl = DEFAULT_ZASHBOARD_URL,
@@ -253,6 +255,7 @@ export function SettingsPage({
         {activeTab === 'service-tun' && (
           <ServiceTunCard
             serviceStatus={serviceStatus}
+            serviceStatusFailed={serviceStatusFailed}
             tunPending={tunPending}
             onToggleTun={onToggleTun}
             onRefreshGlobal={onRefreshGlobal}

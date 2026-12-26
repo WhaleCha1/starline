@@ -656,6 +656,7 @@ export const enUS = {
   'settings.kernel.autoTunTitle': 'Auto-enable TUN mode after start',
   'settings.kernel.autoTunDesc': 'Only applies when the privileged service is ready and no external TUN conflict is detected.',
   'settings.service.title': 'Privileged Service & TUN Mode',
+  'settings.service.statusFailed': 'Service status unavailable. TUN state is unknown.',
   'settings.service.subtitle': 'Named Pipe elevation for virtual adapter traffic capture',
   'settings.service.install': 'Install service',
   'settings.service.uninstall': 'Uninstall service',

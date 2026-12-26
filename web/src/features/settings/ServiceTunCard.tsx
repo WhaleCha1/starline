@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -17,6 +17,7 @@ import { Badge, Button, ConfirmAction, Panel, PanelHeader, Switch } from '../../
 
 export interface ServiceTunCardProps {
   serviceStatus?: ServiceStatusResponse | null;
+  serviceStatusFailed?: boolean;
   tunPending?: boolean;
   onToggleTun?: (enabled: boolean) => Promise<void>;
   onRefreshGlobal: () => void;
@@ -24,6 +25,7 @@ export interface ServiceTunCardProps {
 
 export function ServiceTunCard({
   serviceStatus,
+  serviceStatusFailed = false,
   tunPending = false,
   onToggleTun,
   onRefreshGlobal,
@@ -52,6 +54,33 @@ export function ServiceTunCard({
   const [uninstallError, setUninstallError] = useState<string | null>(null);
 
   const [reconnectPending, setReconnectPending] = useState(false);
+
+  useEffect(() => {
+    if (!serviceStatusFailed) return;
+    // A recovered service may have different capabilities. Require a fresh confirmation.
+    setInstallConfirmOpen(false);
+    setUninstallConfirmOpen(false);
+    setUpgradeConfirmOpen(false);
+  }, [serviceStatusFailed]);
+
+  if (serviceStatusFailed || !serviceStatus) {
+    return (
+      <Panel id="service-tun" padding="md" className="space-y-4 scroll-mt-16">
+        <PanelHeader icon={<ShieldCheck className="h-4 w-4" />} title={t('settings.service.title')} />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p role="status" className="text-sm text-text-2">
+            {serviceStatusFailed ? t('settings.service.statusFailed') : t('common.loading')}
+          </p>
+          {serviceStatusFailed && (
+            <Button variant="secondary" size="sm" onClick={onRefreshGlobal}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t('common.retry')}
+            </Button>
+          )}
+        </div>
+      </Panel>
+    );
+  }
 
   const serviceAvailable = Boolean(serviceStatus?.available);
   const serviceConnected = Boolean(serviceStatus?.connected);

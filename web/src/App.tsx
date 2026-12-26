@@ -212,6 +212,7 @@ function WorkspaceShell() {
     runtimeUi,
     kernelStatus,
     serviceStatus,
+    serviceError,
     setServiceStatus,
     sysProxy,
     setSysProxy,
@@ -394,6 +395,11 @@ function WorkspaceShell() {
 
   const handleToggleTun = useCallback(
     async (enabled: boolean) => {
+      // A retry toast can outlive the service status it was created with.
+      if (serviceError !== null) {
+        handleRefresh();
+        return;
+      }
       setTunPending(true);
       try {
         const res = await api.setTun({ enabled });
@@ -425,7 +431,7 @@ function WorkspaceShell() {
         if (mountedRef.current) setTunPending(false);
       }
     },
-    [handleRefresh, t],
+    [handleRefresh, serviceError, t],
   );
 
   const handleStartKernel = useCallback(async () => {
@@ -734,6 +740,7 @@ function WorkspaceShell() {
                       kernelStatus={kernelStatus}
                       sysProxy={sysProxy}
                       serviceStatus={serviceStatus}
+                      serviceStatusFailed={serviceError !== null}
                       tunPending={tunPending}
                       onToggleTun={handleToggleTun}
                       profiles={profiles}
@@ -822,6 +829,7 @@ function WorkspaceShell() {
                       kernelStatus={kernelStatus}
                       sysProxy={sysProxy}
                       serviceStatus={serviceStatus}
+                      serviceStatusFailed={serviceError !== null}
                       tunPending={tunPending}
                       onToggleTun={handleToggleTun}
                       zashboardUrl={zashboardUrl}

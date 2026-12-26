@@ -654,6 +654,7 @@ export const zhCN = {
   'settings.kernel.autoTunTitle': '启动内核后自动开启 TUN 增强模式',
   'settings.kernel.autoTunDesc': '仅在特权服务就绪且未检测到外部 TUN 冲突时生效。',
   'settings.service.title': '特权服务与 TUN 增强模式',
+  'settings.service.statusFailed': '无法获取服务状态，暂时无法确认 TUN 是否开启。',
   'settings.service.subtitle': '通过 Named Pipe 安全提权以启用虚拟网卡接管',
   'settings.service.install': '一键安装服务',
   'settings.service.uninstall': '卸载服务',

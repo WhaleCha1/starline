@@ -428,8 +428,8 @@ export function KernelSettingsCard({
           <SettingRow
             title={tr('订阅定时自动更新', 'Scheduled profile updates')}
             description={tr(
-              '后台定期自动检查更新；失败时保留当前可用配置，不中断网络。',
-              'Periodically checks for updates in the background and keeps the active config on failure.',
+              '开关控制所有订阅的定时更新。默认间隔仅用于新建订阅，已有订阅保留各自的间隔。',
+              'The switch controls scheduled updates for all profiles. The default interval applies only to new profiles. Existing profiles keep their own intervals.',
             )}
             control={
               <div className="flex items-center gap-3 shrink-0">
@@ -443,7 +443,7 @@ export function KernelSettingsCard({
                       void onUpdateAutomation({ default_update_interval_min: v });
                     }
                   }}
-                  ariaLabel={tr('默认更新间隔', 'Default update interval')}
+                  ariaLabel={tr('新建订阅的默认更新间隔', 'Default update interval for new profiles')}
                   options={[
                     { value: '360', label: '6h' },
                     { value: '720', label: '12h' },
