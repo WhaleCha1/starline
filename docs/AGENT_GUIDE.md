@@ -23,6 +23,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `--addr` | `http://127.0.0.1:9099` | `STARLINE_ADDR` | Starline 守护进程回环 HTTP 地址 |
 | `--token-file` | `""`（自动回退默认路径） | `STARLINE_TOKEN_FILE` | 守护进程令牌文件路径 |
 | `--json` | `false` | — | 输出结构化 JSON |
+| `--compact` | `false` | — | 仅 `starlinectl`：配合 `--json` 输出单行紧凑 JSON |
 | `--window` | `24h` | — | 观测时间窗口（如 `1h`, `6h`, `24h`, `7d`） |
 | `--dry-run` | `false` | — | 仅预览操作影响，不修改任何状态 |
 | `--yes` | `false` | — | 确认高风险/破坏性变更操作 |
@@ -40,7 +41,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `5` | `ExitValidationFail` | 配置校验失败 | 检查 syntax/invariants 结果并定位配置问题 |
 | `6` | `ExitTimeout` | 请求超时 | 增大 `--timeout` 或检查上游响应 |
 | `7` | `ExitAuthFail` | 鉴权失败（HTTP `401` / `403`） | 核对 `--token-file` 或 `STARLINE_AUTH_TOKEN` |
-| `8` | `ExitBusy` | 资源忙或冲突（HTTP `409` / `423`） | 稍后重试或检查是否已有并发任务 |
+| `8` | `ExitBusy` | 资源忙、并发冲突或限流（HTTP `409` / `412` / `429`） | 稍后重试或重新拉取 ETag / 检查并发任务 |
 
 使用 `--json` 时，失败响应统一输出到 stderr/对应输出流：`{"ok": false, "exit_code": <code>, "error": "<msg>"}`。
 
@@ -55,26 +56,27 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | 命令 | 局部标志 | 说明 |
 | --- | --- | --- |
 | `health` | — | 查询守护进程健康探活（`GET /api/health`） |
-| `status` | — | 聚合健康态、内核状态、系统代理、运行模式与观测窗口关键指标 |
+| `status` | — | 聚合健康态、内核状态、系统代理、运行模式与观测窗口关键指标（子接口失败会写入 JSON `errors`） |
+| `coexistence` | — | 检测宿主机其他代理内核、系统代理（含 PAC）与 Wintun 共存状态（`GET /api/coexistence/status`） |
 | `route <domain[:port]>` | `--port`, `--network` (`tcp`) | 基于 live `/rules` 执行确定性路由模拟（不发起 DNS） |
 | `routing` | `--group`, `--conn`, `--date` (`YYYY-MM-DD`) | 查看实时路由聚合详情（`rationale`、`isolation_status`、当前策略组） |
 | `drops` | `--host`, `--chain`, `--cliff-only`, `--limit` (`50`) | 查询历史断开会话与异常中断（含 `close_reason`、`idle_before_close_ms`） |
 | `timeline` | `--host`, `--limit` (`50`) | 查询关联时间轴（断连、重试、策略组切换） |
-| `active` | `--group`, `--host` | 查看当前活跃连接（时长、空闲时间、上下行字节、链路） |
-| `logs` | `--source`, `--level` (`debug\|info\|warn\|error`), `-q/--query`, `--conn`, `--group`, `--tail` (`100`), `-f/--follow` | 查询或通过 SSE 实时尾随脱敏结构化日志 |
+| `active` | `--group`, `--host` | 查看当前活跃连接（`--group` 为忽略大小写子串匹配；时长、空闲时间、上下行字节、链路） |
+| `logs` | `--source`, `--level` (`debug\|info\|warn\|error`), `-q/--query`, `--conn`, `--group`, `--tail` (`100`), `--before-id`, `-f/--follow` | 查询（支持 `--before-id` 游标翻页，不可与 `-f` 同用）或通过 SSE 实时尾随脱敏日志 |
+| `events` | `--types`, `--since-id`, `--limit` (`0`=持续) | 实时订阅控制面领域事件流（`GET /api/events` SSE；`--types` 使用蛇形名如 `routing_mode,kernel_state`，另有 `sysproxy_state,service_state,profile_changed,config_reloaded,proxy_switched,recovery,probe_finished,health,snapshot`） |
 
 ### 2.2 流量控制与保活探针
 
 | 命令 | 局部标志 | 确认门 | 说明 |
 | --- | --- | --- | --- |
-| `switch <group> <target>` | `--close-conns` | `Fallback`/`URLTest` 或 `--close-conns` 需 `--yes` | 切换策略组成员 |
+| `switch <group> <target>` | `--close-conns` | `Fallback`/`URLTest` 或 `--close-conns` 需 `--yes`（查询策略组失败时 fail-closed） | 切换策略组成员 |
 | `unpin <group>` | — | 支持 `--dry-run` | 解除策略组 `fixed` 锁定，恢复自动故障转移 |
 | `delay <group\|node>` | `--preset` (`gstatic_204\|cloudflare_204`), `--timeout-ms` (`5000`), `--group`, `--node` | 支持 `--dry-run` | 白名单延迟测速 |
-| `kill [<conn_id>]` | `--scope` (`host\|group\|process\|all`), `--value` | `--scope` 批量关闭需 `--yes` | 关闭单条连接或按 scope 批量关闭 |
-| `probe` | `--wait` (`75`, 范围 `10..240`), `--host` (`www.gstatic.com`) | 支持 `--dry-run` | 触发静默 HTTPS Keep-Alive 保活探针（异步启动返回 ID） |
+| `kill [<conn_id>]` | `--scope` (`host\|group\|process\|all`), `--value` | `--scope` 批量关闭需 `--yes`（`group` 为区分大小写精确跳点匹配） | 关闭单条连接或按 scope 批量关闭 |
+| `probe` | `--wait` (`75`, 范围 `10..240`), `--host` (`www.gstatic.com`), `--follow` | 支持 `--dry-run` | 触发静默 HTTPS Keep-Alive 保活探针（`--follow` 阻塞等待结果） |
 | `mode <rule\|global\|direct>` | — | 支持 `--dry-run` | 切换运行模式 |
-
-> 注意：`starlinectl probe` **不含** `--follow` 标志；若需同步等待探针结束，请使用 `starline.exe probe --follow` 或轮询 `GET /api/probes`。
+| `cache flush [dns\|fakeip\|all]` | — | 支持 `--dry-run` | 刷新内核 DNS 或 FakeIP 缓存（默认 `all`） |
 
 ### 2.3 订阅、覆写与内核生命周期
 
@@ -82,23 +84,25 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | --- | --- | --- | --- |
 | `profile list` | — | 只读 | 列出全部订阅（脱敏，无明文 URL/token/YAML） |
 | `profile get <id>` | — | 只读 | 查看单个订阅脱敏详情 |
-| `profile add` | `--name`, `--kind` (`remote\|local`), `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（绝不回显 URL） |
+| `profile add` | `--name`, `--kind` (`remote\|local`), `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（省略 `--interval-min` 时继承自动更新默认间隔；显式 `0` 为仅手动） |
 | `profile activate <id>` | — | 支持 `--dry-run` | 编译、预检并原子激活订阅 |
-| `profile refresh <id>` | — | 支持 `--dry-run` | 刷新远端订阅 |
+| `profile refresh <id>` | — | 支持 `--dry-run` | 刷新远端订阅（编译/重载失败返回非零退出码） |
 | `profile delete <id>` | — | **需 `--yes`** | 删除指定订阅 |
 | `profile import-clash <path>` | `--name`, `--activate` | 支持 `--dry-run` | 从用户显式路径导入 Clash 配置（跳过并告警 `.js` 脚本，绝不后台盲扫） |
-| `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置 |
-| `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（可选立即重编译重载） |
+| `profile compile-preview <id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径) | 只读 | 纯内存编译预览（不落盘、不重载、返回脱敏规则与不变量摘要） |
+| `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置（含 `etag`） |
+| `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--if-match` (ETag), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（支持 `If-Match` 乐观并发；`412` 映射退出码 `8`） |
 | `rules stack` | — | 只读 | 查看三层规则栈状态、Profile 形态、全局规则与托管模块（`GET /api/rules/stack`） |
 | `rules global list` | — | 只读 | 列出全局置顶规则（1-based 序号与 `global_rules`） |
 | `rules global add <domain>` | `--action` (`DIRECT\|REJECT\|<group>`, 必填), `--match` (`domain_suffix\|domain`, 默认 `domain_suffix`), `--scope` (`global\|profile`, 默认 `global`) | 支持 `--dry-run` | 添加单条置顶快捷规则（`POST /api/profiles/active/quick-rule`） |
-| `rules global set` | `--rules` (可重复，保留逗号), `--rule` (`--rules` 别名), `--file` (换行规则文件，忽略空行与 `#`), `--no-apply` | 支持 `--dry-run` | 全量替换全局置顶规则（`PUT /api/rules/global`） |
+| `rules global set` | `--rules` (可重复，保留逗号), `--rule` (`--rules` 别名), `--file` (换行规则文件，忽略空行与 `#`), `--no-apply` | 支持 `--dry-run`；**删减/清空已有规则需 `--yes`** | 全量替换全局置顶规则（`PUT /api/rules/global`） |
 | `rules global remove <index-or-exact-rule>` | `--no-apply` | 支持 `--dry-run` | 按 1-based 序号或精确文本（忽略大小写）移除一条全局规则 |
+| `rules global repair` | `--target-group` | 支持 `--dry-run` | 修复指向当前订阅不存在策略组的悬空全局规则（`POST /api/rules/global/repair`） |
 | `rules template` | `--mode` (`preserve\|starline_standard`, 必填), `--profile`, `--mirror` (`jsdelivr\|github`), `--ai`, `--dev`, `--streaming`, `--im`, `--ads`, `--china-direct`, `--no-apply` | 支持 `--dry-run` | 切换规则模板模式及托管模块开关（仅发送显式传入的标志，保留未指定开关原值） |
 | `kernel status` | — | 只读 | 查看托管内核状态、模式、版本、`mixed_port` 与重启次数 |
 | `kernel start\|stop\|restart\|reload` | — | 支持 `--dry-run` | 控制托管 Mihomo 内核生命周期 |
 | `kernel switch-port` | `--port` (`1..65535`) | **需 `--yes`** | 显式切换 `mixed-port` |
-| `kernel upgrade <version>` | — | **需 `--yes`** | 经 Ed25519 自签清单升级托管内核（仅接受安全 semver） |
+| `kernel upgrade <version>` | — | **需 `--yes`** | 经 Ed25519 自签清单升级托管内核（仅接受安全 semver；未配置签名源时 `can_upgrade_kernel: false`） |
 | `sysproxy status` | — | 只读 | 查看系统代理状态与崩溃残留 `dirty` 标记 |
 | `sysproxy enable` | `--bypass`, `--server` | 支持 `--dry-run` | 开启系统代理 |
 | `sysproxy disable\|recover` | — | 支持 `--dry-run` | 关闭系统代理或恢复崩溃残留 |
@@ -110,7 +114,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 | 命令 | 局部标志 | 确认门 | 说明 |
 | --- | --- | --- | --- |
-| `service status` | — | 只读 | 查看 `starline-svc` 可用性、连接态、TUN 状态与内核版本 |
+| `service status` | — | 只读 | 查看 `starline-svc` 可用性、连接态、TUN 状态、版本/协议号与 `can_upgrade_kernel` |
 | `tun status` | — | 只读 | 查看当前 TUN 开关与服务可用性 |
 | `tun enable\|disable` | — | **需 `--yes`** | 开关 TUN 增强模式 |
 
@@ -120,9 +124,8 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 `starline.exe` 同样包含核心观测与控制命令（`status`, `route`, `routing`, `drops`, `timeline`, `active`, `logs`, `switch`, `unpin`, `delay`, `kill`, `probe`），差异如下：
 
-- **`serve`（无参数默认执行）**：启动守护进程与托盘/Web 工作台，支持 `--no-tray`、`--open`、`--silent`、`--allow-dev-cors`、`--portable`、`--profile`、`--listen`、`--mihomo-url`、`--proxy-url`、`--clash-config`、`--clash-dir`、`--repo-config`、`--mihomo-exe`、`--validate-script`、`--deploy-script`、`--secret`、`--db`、`--log-dir`、`--log-level`、`--agy-log-dir`、`--web-dist`、`--poll-interval`、`--proxy-interval`、`--agy-interval`、`--agy-files`、`--agy-backfill-kb`。
-- **`probe --follow`**：仅 `starline.exe probe` 支持 `--follow` 阻塞等待探针完成并返回结果。
-- **`validate [--live]`**：校验配置语法、脚本不变量与实时规则一致性；守护进程不可达时自动离线回退执行 `mihomo -t`（加 `--live` 禁用离线回退）。
+- **`serve`（无参数默认执行；其全部标志也直接绑定在根命令 `starline.exe` 上，如 `starline.exe --no-tray`）**：启动守护进程与托盘/Web 工作台，支持 `--no-tray`、`--open`、`--silent`、`--allow-dev-cors`、`--portable`、`--profile`、`--listen`、`--mihomo-url`、`--proxy-url`、`--clash-config`、`--clash-dir`、`--repo-config`、`--mihomo-exe`、`--validate-script`、`--deploy-script`、`--secret`、`--db`、`--log-dir`、`--log-level`、`--agy-log-dir`、`--web-dist`、`--poll-interval`、`--proxy-interval`、`--agy-interval`、`--agy-files`、`--agy-backfill-kb`。
+- **`validate [--live]`**：校验配置语法、脚本不变量与实时规则一致性；守护进程不可达时自动离线回退执行 `mihomo -t`（加 `--live` 禁用离线回退；未配置验证脚本时 `validator_status: "skipped"` 视为通过）。
 - **`config check`**：调用守护进程执行配置语法与不变量检查。
 - **`config mode <rule|global|direct>`**：切换运行模式（对应 `starlinectl mode`）。
 - **`config publish [--skip-fetch]`**：受控发布远端订阅（强制校验通过 + 需 `--yes`；`--skip-fetch` 默认 `true`）。
@@ -134,19 +137,21 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 按以下 4 步收敛问题，前三步全程只读、零副作用：
 
 ```powershell
-# 第 1 步：健康检查（确认守护进程、内核与系统代理状态）
-.\starlinectl.exe health --json
-.\starlinectl.exe status --window 24h --json
+# 第 1 步：健康检查（确认守护进程、内核、共存态与系统代理状态）
+.\starlinectl.exe health --json --compact
+.\starlinectl.exe status --window 24h --json --compact
+.\starlinectl.exe coexistence --json --compact
 
 # 第 2 步：定位异常断连与关联事件（悬崖窗口 + 时间轴 + 日志）
-.\starlinectl.exe drops --cliff-only --window 24h --limit 20 --json
-.\starlinectl.exe timeline --host api.example.com --limit 30 --json
-.\starlinectl.exe active --host api.example.com --json
-.\starlinectl.exe logs --level warn --tail 50 --json
+.\starlinectl.exe drops --cliff-only --window 24h --limit 20 --json --compact
+.\starlinectl.exe timeline --host api.example.com --limit 30 --json --compact
+.\starlinectl.exe active --host api.example.com --json --compact
+.\starlinectl.exe logs --level warn --tail 50 --json --compact
 
-# 第 3 步：零副作用路由模拟与策略组 rationale 检查
-.\starlinectl.exe route api.example.com:443 --json
-.\starlinectl.exe routing --group Proxy --json
+# 第 3 步：零副作用路由模拟、三层规则栈与策略组 rationale 检查
+.\starlinectl.exe route api.example.com:443 --json --compact
+.\starlinectl.exe rules stack --json --compact
+.\starlinectl.exe routing --group Proxy --json --compact
 
 # 第 4 步：生成脱敏诊断包供人工或离线深度分析
 .\starlinectl.exe export-diag -o .\starline-diag.zip --json
@@ -156,31 +161,6 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 ---
 
-## 5. 可直接复用的 Agent Skill 模板
+## 5. 可直接复用的 Agent Skill
 
-将以下内容保存为 `.agents/skills/starline-diagnose/SKILL.md`（按需调整 `starlinectl.exe` 路径）：
-
-```markdown
----
-name: starline-diagnose
-description: Use starlinectl.exe --json to perform read-only health checks, long-connection drop diagnosis, route simulation, and redacted diagnostic bundle export on Windows.
----
-
-# Starline Read-Only Diagnosis Workflow
-
-1. Prefer `starlinectl.exe` (console binary) with `--json`. Never print or read `control.token` contents.
-2. Run read-only checks first:
-   - `starlinectl.exe status --window 24h --json`
-   - `starlinectl.exe drops --cliff-only --window 24h --limit 20 --json`
-   - `starlinectl.exe route <target-domain>:443 --json`
-   - `starlinectl.exe routing --group <group-name> --json`
-   - `starlinectl.exe logs --level warn --tail 50 --json`
-3. Handle exit codes deterministically:
-   - `0`: success; summarize key metrics.
-   - `3`: daemon unreachable; ask user to start Starline.
-   - `4`: confirmation required; never pass `--yes` silently.
-   - `5`: validation failure; report syntax/invariant errors.
-   - `7`: auth failure; ask user to check `STARLINE_TOKEN_FILE` / `STARLINE_AUTH_TOKEN`.
-4. Only when requested, run `starlinectl.exe export-diag -o <path>.zip --json` to produce a redacted bundle.
-5. Before any mutating action (`switch`, `kill`, `tun`, `kernel switch-port`, `kernel upgrade`, `profile delete`), always run `--dry-run` first and obtain explicit user approval before using `--yes`.
-```
+仓库内唯一权威的 Agent Skill 定义位于 [`skills/starline/SKILL.md`](../skills/starline/SKILL.md)（可直接复制为 `.agents/skills/starline/SKILL.md`，避免多处副本漂移）。

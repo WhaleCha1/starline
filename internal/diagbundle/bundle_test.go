@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -279,7 +280,7 @@ func TestBuildRecordsSkippedLogsAndRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	unreadable := filepath.Join(dir, "locked.jsonl")
-	if os.Geteuid() != 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		if err := os.WriteFile(unreadable, []byte(`{"msg":"nope"}`+"\n"), 0o000); err != nil {
 			t.Fatal(err)
 		}
@@ -324,7 +325,7 @@ func TestBuildRecordsSkippedLogsAndRejectsSymlink(t *testing.T) {
 	if !strings.Contains(joined, "sym.jsonl") {
 		t.Fatalf("expected sym.jsonl in skipped_logs, got %v", m.SkippedLogs)
 	}
-	if os.Geteuid() != 0 && !strings.Contains(joined, "locked.jsonl") {
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 && !strings.Contains(joined, "locked.jsonl") {
 		t.Fatalf("expected locked.jsonl in skipped_logs, got %v", m.SkippedLogs)
 	}
 }

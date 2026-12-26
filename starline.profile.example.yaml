@@ -5,6 +5,8 @@
 # SECURITY: Never put secrets, UUIDs, passwords, tokens, subscription URLs,
 # or private relay IP addresses in this file.
 
+# Optional schema version (current max supported: 1).
+# schema_version: 1
 name: example-profile
 
 mihomo:
@@ -101,4 +103,5 @@ ui:
     - "cp.cloudflare.com"
   host_filter_chips:
     - "api.example.com"
+  # Optional external web console override (override-only; empty string falls back to default).
   # zashboard_url: "http://127.0.0.1:9097/ui/"

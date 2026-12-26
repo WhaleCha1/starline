@@ -14,7 +14,7 @@ Thank you for helping improve Starline! Please review the guidelines and guardra
 cmd/starline/          Desktop daemon, tray integration, embedded SPA, CLI
 cmd/starlinectl/       Standalone console JSON CLI (HTTP thin client)
 cmd/starline-svc/      Optional Windows privileged helper service (TUN & updates)
-internal/              Core engine (api, compiler, store, secret, netguard, updater, svcpipc, winapp, ...)
+internal/              Core engine (api, compiler, yamlguard, store, secret, netguard, updater, svcpipc, winapp, ...)
 web/                   React 19 + TypeScript + Tailwind v4 frontend
 assets/                Master icon (starline-icon-512.png) and multi-size starline.ico
 scripts/               build-release.ps1, build-icons.py, sign-manifest.go
@@ -26,15 +26,19 @@ docs/                  ARCHITECTURE.md, PACKAGING.md, AGENT_GUIDE.md
 Run the checks relevant to your changes before submitting a PR:
 
 ```powershell
-# Backend static checks & tests
+# Backend static checks & tests (CI also verifies -tags embed_web and windows/arm64 builds)
 $env:CGO_ENABLED = "0"
 go vet ./...
-go test -count=1 ./...
+go test -shuffle=on -count=1 ./...
 
 # Linux / macOS race check (optional on Windows)
-go test -race -count=1 ./...
+go test -race -shuffle=on -count=1 ./...
 
-# Frontend token gate, type check & production build
+# Optional fuzz smoke checks on untrusted parsers
+go test -fuzz=FuzzParseNodeLabel -fuzztime=5s ./internal/nodes
+go test -fuzz=FuzzCompileSafe -fuzztime=5s ./internal/compiler
+
+# Frontend token/contrast gates, unit tests (node --test), type check & production build
 cd web
 pnpm install --frozen-lockfile
 pnpm run check
@@ -53,12 +57,12 @@ python .\scripts\build-icons.py
 2. **MIT / GPL-3.0 Process Boundary**: Starline is **MIT**. Do **not** import, embed, copy, or statically link `mihomo` Go source code. Interactions must stay across the external subprocess + HTTP/YAML boundary.
 3. **No JS Override Runtime**: Do **not** add `goja` or any JavaScript execution engine for subscription overrides. Keep overrides declarative (`balanced`/`long_conn` presets, filters, typed patches, and `prepend_rules`).
 4. **Frontend Design & i18n Gates**:
-   - Raw colors (`#hex`, `rgb()`, `rgba()`, `hsl()`, `oklch()`, `color-mix()`) are permitted **only** in `web/src/styles/tokens.css`, with 1:1 dark/light semantic key parity (`pnpm run lint:tokens`).
+   - Raw colors (`#hex`, `rgb()`, `rgba()`, `hsl()`, `oklch()`, `color-mix()`) are permitted **only** in `web/src/styles/tokens.css`, with 1:1 dark/light semantic key parity (`pnpm run lint:tokens`, which also checks `--glass-*`, `--prism-*`, `--ambient-*`, and `--cta-*` parity and runs `web/scripts/check-contrast.mjs` across all 24 `theme × preset × accent` combos).
    - Use `@radix-ui/react-select` via `components/ui/Select.tsx`—zero native `<select>` elements.
    - Keep a single `<Tooltip.Provider>` mounted at `web/src/App.tsx`.
    - Every user-visible string belongs in `web/src/i18n/zh-CN.ts` and `web/src/i18n/en-US.ts` (`en-US.ts` enforces compile-time parity via `satisfies`).
    - Do not apply `backdrop-filter` to high-frequency virtualized lists or large data tables (`LogStream`, `RulesPage`, `DataTable`).
-5. **No Silent Security Bypasses**: All mutating `/api/*` endpoints must stay behind `withSecurity` (Bearer/Cookie + CSRF + JSON Content-Type). Do not relax `netguard`, `svcproto`, CSS/SVG sanitization, or `diagbundle` allowlists without a documented security review.
+5. **No Silent Security Bypasses**: All mutating `/api/*` endpoints must stay behind `withSecurity` (Bearer/Cookie + CSRF + JSON Content-Type). Do not relax `netguard`, `yamlguard`, `svcproto`, CSS/SVG sanitization, or `diagbundle` allowlists without a documented security review.
 
 ## Pull Request Workflow
 

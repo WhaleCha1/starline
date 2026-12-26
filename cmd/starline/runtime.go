@@ -588,7 +588,7 @@ func validateAndApplyActiveProfileWithCommit(
 		return err
 	}
 	if !rec.Active {
-		return nil
+		return errors.New("profile deactivated during active refresh")
 	}
 	ov, err := st.GetProfileOverride(ctx, rec.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -382,3 +382,53 @@ func TestKillGroupExactMatchHint(t *testing.T) {
 		t.Fatalf("expected exact-match group hint with AI-Nodes on stderr, got %q", errBuf.String())
 	}
 }
+
+func TestLogsBeforeID(t *testing.T) {
+	var lastBeforeID string
+	var hasBeforeID bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/logs" {
+			http.NotFound(w, r)
+			return
+		}
+		hasBeforeID = r.URL.Query().Has("before_id")
+		lastBeforeID = r.URL.Query().Get("before_id")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"logs":[{"id":4,"ts":"2026-12-26T00:00:00Z","source":"system","level":"info","message":"older"}],"dropped_count":0,"level":"info"}`))
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	env, _, _, _, _ := newTestEnv(srv.URL, true, &out)
+
+	// Unset omits before_id query param.
+	cmd := NewLogsCmd(env)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("logs without --before-id: %v", err)
+	}
+	if hasBeforeID {
+		t.Fatalf("expected before_id omitted when unset, got %q", lastBeforeID)
+	}
+
+	// Positive --before-id forwards query param.
+	out.Reset()
+	cmd = NewLogsCmd(env)
+	cmd.SetArgs([]string{"--before-id", "42"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("logs --before-id 42: %v", err)
+	}
+	if !hasBeforeID || lastBeforeID != "42" || !strings.Contains(out.String(), "older") {
+		t.Fatalf("unexpected result: has=%v val=%q out=%q", hasBeforeID, lastBeforeID, out.String())
+	}
+
+	// Zero, negative, and --follow combinations fail with ExitBadArgs.
+	for _, args := range [][]string{{"--before-id", "0"}, {"--before-id", "-5"}, {"--before-id", "10", "--follow"}} {
+		cmd = NewLogsCmd(env)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		ce, ok := err.(*apiclient.CLIError)
+		if !ok || ce.Code != apiclient.ExitBadArgs {
+			t.Fatalf("args %v: got err=%v, want ExitBadArgs", args, err)
+		}
+	}
+}

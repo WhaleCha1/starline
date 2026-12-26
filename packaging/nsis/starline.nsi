@@ -94,7 +94,7 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
   DetailPrint "正在等待 ${SVC_NAME} 服务完全停止..."
   StrCpy $R9 0
   ${Do}
-    nsExec::ExecToStack 'sc.exe query ${SVC_NAME}'
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query ${SVC_NAME}'
     Pop $0
     Pop $1
     ${If} $0 != 0
@@ -114,6 +114,49 @@ VIAddVersionKey "LegalCopyright" "MIT License (c) ${PUBLISHER}"
     Sleep 500
   ${Loop}
 !macroend
+
+; ValidateUserSID checks $R2 strictly matches S-1-[0-9] (with single '-' separators,
+; no leading/trailing '-', no quotes/spaces, length 5..184). Sets $R3 to "ok" or "bad".
+Function ValidateUserSID
+  StrCpy $R3 "bad"
+  StrLen $R4 $R2
+  ${If} $R4 < 5
+  ${OrIf} $R4 > 184
+    Return
+  ${EndIf}
+  StrCpy $R5 $R2 4
+  StrCmpS $R5 "S-1-" 0 +2
+    Goto sid_prefix_ok
+  Return
+  sid_prefix_ok:
+  StrCpy $R5 $R2 1 -1
+  StrCmpS $R5 "-" 0 +2
+    Return
+  StrCpy $R7 "-" ; previous char (trailing '-' of "S-1-") rejects leading '-' and '--'
+  StrCpy $R6 4
+  ${DoWhile} $R6 < $R4
+    StrCpy $R5 $R2 1 $R6
+    StrCmpS $R5 "-" sid_is_dash
+    StrCmpS $R5 "0" sid_is_digit
+    StrCmpS $R5 "1" sid_is_digit
+    StrCmpS $R5 "2" sid_is_digit
+    StrCmpS $R5 "3" sid_is_digit
+    StrCmpS $R5 "4" sid_is_digit
+    StrCmpS $R5 "5" sid_is_digit
+    StrCmpS $R5 "6" sid_is_digit
+    StrCmpS $R5 "7" sid_is_digit
+    StrCmpS $R5 "8" sid_is_digit
+    StrCmpS $R5 "9" sid_is_digit
+    Return
+    sid_is_dash:
+      StrCmpS $R7 "-" 0 +2
+        Return
+    sid_is_digit:
+      StrCpy $R7 $R5
+      IntOp $R6 $R6 + 1
+  ${Loop}
+  StrCpy $R3 "ok"
+FunctionEnd
 
 ; ---------------------------------------------------------------------------
 ; Initialization
@@ -145,14 +188,14 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   ; Stop any running instance cleanly before overwriting binaries (best-effort)
   ${If} ${FileExists} "$INSTDIR\${SVC_EXE}"
     DetailPrint "正在停止已有 ${SVC_NAME} 服务..."
-    nsExec::ExecToLog 'sc.exe stop ${SVC_NAME}'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SVC_NAME}'
     !insertmacro WaitForServiceStopped
   ${EndIf}
   ; Note: WM_CLOSE hides the main window to tray; /F ensures exit if still alive.
   ; Proxy recovery was attempted above and RecoverIfDirty() also runs on next launch.
-  nsExec::ExecToLog 'taskkill.exe /IM ${APP_EXE} /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
   Sleep 500
-  nsExec::ExecToLog 'taskkill.exe /F /IM ${APP_EXE} /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T'
 
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
@@ -187,14 +230,23 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   ${EndIf}
   DetailPrint "正在注册并启动 Windows 服务 ${SVC_NAME}..."
   ${If} $R2 != ""
-    nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall --allowed-user-sid "$R2"'
+    Call ValidateUserSID
+    ${If} $R3 != "ok"
+      DetailPrint "错误：/USER_SID 参数格式无效（须为 S-1- 开头的数字与连字符 SID，长度不超过 184），已跳过 ${SVC_NAME} 服务注册。"
+    ${Else}
+      nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall --allowed-user-sid "$R2"'
+      Pop $0
+      ${If} $0 != 0
+        DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
+      ${EndIf}
+    ${EndIf}
   ${Else}
     DetailPrint "提示：若通过独立管理员账户提权安装，请在普通用户登录后的「设置 → 服务与 TUN」中一键修复管道权限，或使用 /USER_SID=S-1-... 重新安装。"
     nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" install --reinstall'
-  ${EndIf}
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "提示：${SVC_EXE} install --reinstall 返回退出码 $0，可在安装后通过管理员命令行重试。"
+    ${EndIf}
   ${EndIf}
 
   ; Start Menu shortcuts
@@ -243,23 +295,23 @@ Section "Uninstall"
 
   ; 2. Stop running Starline GUI/daemon cleanly, then force-terminate if stuck
   DetailPrint "正在停止运行中的 ${APP_EXE}..."
-  nsExec::ExecToLog 'taskkill.exe /IM ${APP_EXE} /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
   Sleep 800
-  nsExec::ExecToLog 'taskkill.exe /F /IM ${APP_EXE} /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T'
 
   ; 3. Stop and uninstall StarlineService cleanly (wait until STOPPED before removing binaries)
   DetailPrint "正在停止并卸载 Windows 服务 ${SVC_NAME}..."
-  nsExec::ExecToLog 'sc.exe stop ${SVC_NAME}'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SVC_NAME}'
   !insertmacro WaitForServiceStopped
   ${If} ${FileExists} "$INSTDIR\${SVC_EXE}"
     nsExec::ExecToLog '"$INSTDIR\${SVC_EXE}" uninstall'
     Pop $0
     ${If} $0 != 0
       DetailPrint "提示：${SVC_EXE} uninstall 返回退出码 $0，尝试 sc.exe delete 清理..."
-      nsExec::ExecToLog 'sc.exe delete ${SVC_NAME}'
+      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${SVC_NAME}'
     ${EndIf}
   ${Else}
-    nsExec::ExecToLog 'sc.exe delete ${SVC_NAME}'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${SVC_NAME}'
   ${EndIf}
 
   ; 4. Remove shortcuts and optional autostart entry

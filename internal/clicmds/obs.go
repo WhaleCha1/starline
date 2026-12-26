@@ -543,6 +543,7 @@ func NewActiveCmd(env *Env) *cobra.Command {
 func NewLogsCmd(env *Env) *cobra.Command {
 	var source, level, queryText, connID, group string
 	var tail int
+	var beforeID int64
 	var follow bool
 	cmd := &cobra.Command{
 		Use: "logs",
@@ -551,6 +552,15 @@ func NewLogsCmd(env *Env) *cobra.Command {
 			"查询或实时尾随统一结构化日志流（SSE）"),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			beforeSet := cmd.Flags().Changed("before-id")
+			if beforeSet {
+				if beforeID <= 0 {
+					return apiclient.ValidateArgsErr("--before-id must be a positive integer")
+				}
+				if follow {
+					return apiclient.ValidateArgsErr("--before-id cannot be combined with --follow")
+				}
+			}
 			q := url.Values{}
 			if source != "" {
 				q.Set("source", source)
@@ -569,6 +579,9 @@ func NewLogsCmd(env *Env) *cobra.Command {
 			}
 			if tail > 0 {
 				q.Set("limit", strconv.Itoa(tail))
+			}
+			if beforeSet {
+				q.Set("before_id", strconv.FormatInt(beforeID, 10))
 			}
 
 			c, err := env.client()
@@ -638,6 +651,7 @@ func NewLogsCmd(env *Env) *cobra.Command {
 	cmd.Flags().StringVar(&connID, "conn", "", "filter by connection ID")
 	cmd.Flags().StringVar(&group, "group", "", "filter by proxy group")
 	cmd.Flags().IntVar(&tail, "tail", 100, "number of recent log entries")
+	cmd.Flags().Int64Var(&beforeID, "before-id", 0, "fetch log entries strictly older than this log ID")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream logs live via SSE")
 	return cmd
 }

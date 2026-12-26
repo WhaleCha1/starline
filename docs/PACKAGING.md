@@ -22,17 +22,17 @@
 脚本位于 [`packaging/nsis/starline.nsi`](../packaging/nsis/starline.nsi)。
 
 ### 安装内容与行为
-- 覆盖安装前先尝试停止已有 `StarlineService` 并终止运行中的 `starline.exe`。
-- 安装 `starline.exe`、`starlinectl.exe`、`starline-svc.exe`、`LICENSE`、`web\dist\` 及 `core\` 占位说明（`core\README-core.txt`）至 `$PROGRAMFILES64\Starline`。
-- 调用 `starline-svc.exe install --reinstall` 注册（或升级）`StarlineService` 并尝试启动；重装流程会先暂存并校验新二进制至 `.new`，再停止/删除旧服务后原子替换。
+- 覆盖安装前先尽力通过 `BestEffortRecoverSysProxy`（`starlinectl.exe sysproxy recover`）还原残留系统代理，再停止已有 `StarlineService`（`WaitForServiceStopped` 轮询至 `STOPPED`）并终止运行中的 `starline.exe`。
+- 安装 `starline.exe`、`starlinectl.exe`、`starline-svc.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.txt`、`web\dist\` 及 `core\` 占位说明（`core\README-core.txt`）至 `$PROGRAMFILES64\Starline`。
+- 调用 `starline-svc.exe install --reinstall` 注册（或升级）`StarlineService` 并尝试启动；若通过独立管理员账户 UAC 提权安装，支持传入 `/USER_SID=S-1-...` 显式绑定允许连接命名管道的交互用户 SID（否则需在普通用户登录后的「设置 → 特权服务与 TUN」修复或带 `/USER_SID` 重装）。重装流程会先暂存并校验新二进制至 `.new`，再停止/删除旧服务后原子替换（停止超时则中止不破坏旧服务）。
 - 创建开始菜单快捷方式（`Starline` / `卸载 Starline`），可选桌面快捷方式与默认不勾选的「开机自动启动」（勾选时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Starline` = `"$INSTDIR\starline.exe" --silent`，登录后静默驻留托盘）。
 - 写入标准 64 位 `Add/Remove Programs` 注册表项（`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Starline`）。
 
 ### 干净卸载顺序
-1. 在结束守护进程前，先尝试调用 `starlinectl.exe sysproxy recover` 还原可能残留的系统代理设置。
+1. 在结束守护进程前，先执行 `BestEffortRecoverSysProxy` 尝试调用 `starlinectl.exe sysproxy recover` 还原可能残留的系统代理设置。
 2. 优雅结束 `starline.exe`（超时后强制终止）。
-3. 停止并调用 `starline-svc.exe uninstall` 移除 `StarlineService`（失败时兜底 `sc.exe delete StarlineService`）。
-4. 移除桌面/开始菜单快捷方式、可选自启项与安装目录（仅移除已知安装文件，避免误删用户自行放入 `core\` 的文件）。
+3. 停止 `StarlineService` 并通过 `WaitForServiceStopped` 等待进入 `STOPPED` 后，再调用 `starline-svc.exe uninstall` 移除服务（失败时兜底 `sc.exe delete StarlineService`）。
+4. 移除桌面/开始菜单快捷方式、可选自启项与安装目录（包含 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`，仅移除已知安装文件，避免误删用户自行放入 `core\` 的文件）。
 5. 清除 `Add/Remove Programs` 注册表项。
 6. 弹窗询问是否删除 `%LOCALAPPDATA%\starline`，**默认选择「否」（保留用户配置与日志）**；静默卸载（`/S`）一律保留用户数据。
 
@@ -42,28 +42,29 @@
 
 - 包内自带 `portable.flag`，启动时自动将 `data/`、`run/`、`logs/` 与 SQLite 数据库隔离在可执行文件同级目录，不写入 `%LOCALAPPDATA%\starline\`。
 - **不包含 `starline-svc.exe`**，以非提权纯代理 / WinINET 系统代理模式运行，零 UAC 弹窗。
-- 退出并确认系统代理已还原后，直接删除整个文件夹即可完成清理。
+- 随包包含 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。退出并确认系统代理已还原后，直接删除整个文件夹即可完成清理。
 
 ## 4. 本地构建发布包
 
 脚本位于 [`scripts/build-release.ps1`](../scripts/build-release.ps1)：
 
 ```powershell
-# 无 makensis 环境或快速本地出包（产 3 二进制 + 便携 zip + SHA256SUMS.txt）
+# 无 makensis 环境或快速本地出包（产 3 二进制 + 便携 zip + THIRD_PARTY_NOTICES.txt + SHA256SUMS.txt）
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 
 # 若前端 web/dist 已构建，可跳过前端步骤
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
-# 安装 NSIS 后的完整出包（自动检测 makensis）
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release
+# 安装 NSIS 后的完整出包（自动检测 makensis；加 -RequireNSIS 在缺失时直接失败）
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release -RequireNSIS
 ```
 
-当 `makensis` 不在 `PATH` 或标准 Program Files 目录时，脚本会发出提示并优雅跳过安装包生成，不会中断二进制、便携 zip 与校验文件产出。
+- **版本锁步校验**：脚本强制校验 `-Version` 与 `internal/config/config.go` 中 `const Version` 一致，防止仅注入 `starline-svc.exe` `ServiceVersion` 导致版本漂移。
+- **NSIS 检测**：未传 `-RequireNSIS` 且 `makensis` 缺失时，脚本会发出警告并跳过安装包生成；传入 `-RequireNSIS`（CI `release.yml` 已启用）则直接失败退出。
+- **第三方声明与 GPL-3.0 校验**：脚本自动生成 `THIRD_PARTY_NOTICES.txt`（声明 Starline MIT 许可、外部 `mihomo` GPL-3.0 独立进程边界及可选 Geo 数据库/MaxMind GeoLite2 EULA 说明），将其纳入便携 zip、NSIS 安装包与 `SHA256SUMS.txt`。若显式传入 `-MihomoPath` 捆绑外部 `mihomo.exe`，脚本强制要求同时提供 `-MihomoLicensePath` 并将 GPL-3.0 许可与源码获取说明复制为 `core\LICENSE-mihomo-GPL-3.0.txt`。
+- **ARM64 提示**：`windows/arm64` 可交叉编译（WebView2 `putBounds` 已拆分 `amd64`/`arm64` ABI），但当前仓库仅提交 `cmd/starline/resource_windows_amd64.syso`；当 `-GoArch arm64` 且缺失 `resource_windows_arm64.syso` 时脚本会发出警告（ARM64 产物将缺少内嵌图标、`PerMonitorV2` 清单与 `VERSIONINFO`）。
 
-脚本还会自动在输出目录生成 `THIRD_PARTY_NOTICES.txt`（声明 Starline MIT 许可、外部 `mihomo` GPL-3.0 独立进程边界及可选 Geo 数据库/MaxMind GeoLite2 EULA 说明），并一并打入便携 zip 与打包暂存目录（`packaging/nsis/starline.nsi` 当前仅将 `LICENSE` 复制进 `$INSTDIR`）。
-
-CI 发布工作流见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，推送 `v*` tag 自动构建 3 二进制、便携 zip、NSIS 安装包、`THIRD_PARTY_NOTICES.txt` 与可选 Ed25519 自签 `manifest.json`，校验 `SHA256SUMS.txt` 后发布 GitHub Release。
+CI 发布工作流见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，推送 `v*` tag 自动执行 `go vet`、`go test`，以 `-RequireNSIS` 构建 3 二进制、便携 zip、NSIS 安装包、`THIRD_PARTY_NOTICES.txt` 与可选 Ed25519 自签 `manifest.json`，校验 `SHA256SUMS.txt` 后发布 GitHub Release。
 
 ### 复现 `cmd/starline/resource_windows_amd64.syso`
 
@@ -92,12 +93,12 @@ windres -i packaging/windows/starline.rc -O coff -o cmd/starline/resource_window
   Get-FileHash .\starline.exe -Algorithm SHA256
   ```
   确认一致后点击「更多信息」→「仍要运行」。
-- **无签名阶段诚实边界**：`starline-svc` 命名管道校验调用方映像路径并结合 SDDL DACL 与 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防抢占，但在未接入 Authenticode 签名之前不宣称具备操作系统级强签名证明。
+- **无签名阶段诚实边界**：`starline-svc` 命名管道校验调用方映像路径并结合受保护 SDDL DACL（SYSTEM 服务模式不含 `FILE_CREATE_PIPE_INSTANCE`）与 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防抢占，但在未接入 Authenticode 签名之前不宣称具备操作系统级强签名证明。
 - **后续演进**：接入 SignPath 或 OV/EV 代码签名证书后，可在 `release.yml` 签名步骤对 3 个 `.exe` 与 NSIS 安装包签名，并将 `starline-svc` 调用方校验升级为 Authenticode 强校验。
 
 ## 6. Ed25519 自签更新清单（`manifest.json`）
 
-Starline 不假设上游 `mihomo` 自带 Ed25519 签名，而是通过项目自有 Ed25519 密钥签发 `manifest.json`，由 `internal/updater.VerifyManifest` 在客户端 / 服务侧严格验签，再校验下载文件大小、SHA256 与可选预检（失败自动回滚 `*.bak`）。
+Starline 不假设上游 `mihomo` 自带 Ed25519 签名，而是通过项目自有 Ed25519 密钥签发 `manifest.json`，由 `internal/updater.VerifyManifest` 在客户端 / 服务侧严格验签（`-verify` 与在线校验均使用严格 JSON 解码，拒绝未知字段与尾随内容），再校验下载文件大小、SHA256、单调版本防降级与可选预检（失败自动回滚 `*.bak`）。
 
 签名工具为 [`scripts/sign-manifest.go`](../scripts/sign-manifest.go)（含 `//go:build ignore`，不影响常规 `go test ./...` / `go build ./...`）：
 

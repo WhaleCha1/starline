@@ -30,7 +30,7 @@ export function AddProfileDialog({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [yaml, setYaml] = useState('');
-  const [interval, setInterval] = useState('720');
+  const [interval, setInterval] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -61,13 +61,16 @@ export function AddProfileDialog({
     }
     setPending(true);
     try {
-      const intervalMin = Math.max(0, Math.trunc(Number(interval) || 0));
+      const updateIntervalMin =
+        kind === 'remote' && interval.trim() !== ''
+          ? Math.max(0, Math.trunc(Number(interval)))
+          : undefined;
       const created = await api.createProfile({
         name: name.trim(),
         kind,
         url: kind === 'remote' ? url.trim() : undefined,
         content_yaml: kind === 'local' ? yaml : undefined,
-        update_interval_min: kind === 'remote' ? intervalMin : undefined,
+        update_interval_min: updateIntervalMin,
         fetch_now: kind === 'remote',
       });
       if (isFirstProfile) {
@@ -94,6 +97,7 @@ export function AddProfileDialog({
       setName('');
       setUrl('');
       setYaml('');
+      setInterval('');
       onCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -177,6 +181,7 @@ export function AddProfileDialog({
                       onChange={setInterval}
                       ariaLabel={t('profiles.addDialog.interval')}
                       options={[
+                        { value: '', label: tr('跟随默认', 'Default') },
                         { value: '360', label: '6h' },
                         { value: '720', label: '12h' },
                         { value: '1440', label: '24h' },

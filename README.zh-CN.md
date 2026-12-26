@@ -51,13 +51,13 @@ flowchart LR
 
 1. 从 Releases 下载 `starline-v<version>-windows-amd64-setup.exe` 与 `SHA256SUMS.txt`。
 2. 校验完整性：`Get-FileHash .\starline-v<version>-windows-amd64-setup.exe -Algorithm SHA256`。
-3. 完成安装后，将官方 `mihomo.exe` 放入安装目录的 `core\mihomo.exe`（或在「设置 → 内核」中指定）。
+3. 完成安装后，将官方 `mihomo.exe` 放入安装目录的 `core\mihomo.exe`（或在「设置 → 内核与端口」中指定）。
 4. 启动 **Starline**，添加订阅（或显式导入现有 Clash 配置），按需开启系统代理或安装特权服务启用 TUN 模式。
 
 ### 方式二：便携版（免安装、零 UAC）
 
 1. 解压 `starline-v<version>-windows-amd64-portable.zip`（自带 `portable.flag`，不含 `starline-svc.exe`）。
-2. 所有配置、SQLite 历史数据与日志均隔离在 `.\data\` 与 `.\logs\` 中，不污染系统目录。
+2. 所有配置、SQLite 历史数据与日志均隔离在 `.\data\` 与 `.\logs\` 中，不污染系统目录（若不通过 `portable.flag` 而是显式传 `--portable` 启动，需同时传 `--log-dir` 才会落盘 JSONL 日志）。
 3. 放入 `core\mihomo.exe` 后直接运行 `starline.exe`。
 
 ### 命令行速览（`starlinectl.exe`）
@@ -81,7 +81,7 @@ flowchart LR
 **环境要求**：Go 1.25+（`CGO_ENABLED=0`，使用纯 Go `modernc.org/sqlite`）、Node.js 22+、`pnpm`，如需生成安装包则另装 NSIS（`makensis`）。
 
 ```powershell
-# 1. 前端校验与构建（Token 门禁 + TypeScript + Vite）
+# 1. 前端校验与构建（Token/对比度门禁 + 单元测试 + TypeScript + Vite）
 cd web
 pnpm install --frozen-lockfile
 pnpm run check
@@ -90,7 +90,7 @@ cd ..
 # 2. Go 静态检查与单元测试
 $env:CGO_ENABLED = "0"
 go vet ./...
-go test -count=1 ./...
+go test -shuffle=on -count=1 ./...
 
 # 3. 编译三个独立可执行文件
 go build -ldflags "-s -w -H windowsgui" -o starline.exe ./cmd/starline
@@ -107,18 +107,18 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 # 复用已构建的 web/dist
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
-# 包含 NSIS 安装包的完整发布构建
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release
+# 包含 NSIS 安装包的完整发布构建（CI 中加 -RequireNSIS 确保缺失 makensis 时失败）
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release -RequireNSIS
 ```
 
 ## 默认外部端点与数据源
 
 Starline 采用本地优先架构，**不包含任何遥测上报**。仅在用户主动启用相关功能时访问以下公共第三方地址：
 
-- **Geo 数据库与托管规则集**：按需从 MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) 下载（GitHub Releases / jsDelivr 镜像；`@latest`/`@release` 资源未固定静态 SHA-256）。`GeoLite2-ASN.mmdb` 受 MaxMind GeoLite2 EULA 约束。
-- **连通性探测**：仅允许白名单目标（`www.gstatic.com`、`cp.cloudflare.com`、`github.com`）。
-- **默认 DNS 回退**：当配置/TUN 请求未指定 DNS 时，编译模板默认回退至公共 DNS（`223.5.5.5`、`119.29.29.29`）。
-- **外部 Web 控制台**：可选外链默认指向社区托管的 Zashboard（`https://board.zash.run.place/`），可通过运行时配置修改或置空关闭。
+- **Geo 数据库与托管规则集**：按需从 MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) 下载（Geo 数据库镜像：GitHub Releases、`testingcf.jsdelivr.net`、`cdn.jsdelivr.net`；托管 `.mrs` 规则集镜像：`cdn.jsdelivr.net`、`raw.githubusercontent.com`；`@latest`/`@release`/`@meta` 资源未固定静态 SHA-256）。`GeoLite2-ASN.mmdb` 受 MaxMind GeoLite2 EULA 约束。
+- **连通性探测**：快捷与延迟测速严格限定白名单（`delay`：`www.gstatic.com`、`cp.cloudflare.com`；`quick`：另含 `github.com/robots.txt`）。静默 HTTPS Keep-Alive 保活探针（`POST /api/probe/idle` / `probe`）接受任意合法公网 DNS 主机名（拒绝 IP 字面量、`localhost`、`.localhost`、`.local`、`.internal`、`.home.arpa`），且不跟随 HTTP 重定向。
+- **默认 DNS 回退**：当配置/TUN 请求未指定 DNS 时，编译模板默认回退至公共 DNS（`223.5.5.5`、`119.29.29.29`，及 DoH `https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）。
+- **外部 Web 控制台**：可选外链默认指向社区托管的 Zashboard（`https://board.zash.run.place/`），可通过 `starline.profile.yaml` 的 `ui.zashboard_url` 覆写（仅支持覆写，留空仍回退至默认值）。
 
 ## 文档导航
 

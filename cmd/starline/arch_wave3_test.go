@@ -272,3 +272,47 @@ func TestConvertServiceStatusCopiesProtocolAndCapabilities(t *testing.T) {
 		t.Fatalf("expected cloned Capabilities, got %v", got.Capabilities)
 	}
 }
+
+func TestValidateAndApplyDeactivatedProfileReturnsError(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "deact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rec := store.ProfileRecord{
+		ID:     "p-inactive",
+		Name:   "Inactive",
+		Kind:   store.ProfileKindRemote,
+		Active: false,
+	}
+	if err := st.UpsertProfile(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewRuntimeCoordinator(RuntimeCoordinatorOptions{
+		Ctx: context.Background(),
+	})
+	defer coord.EventBus().Close()
+
+	commitCalled := false
+	err = validateAndApplyActiveProfileWithCommit(
+		context.Background(),
+		st,
+		coord,
+		config.DefaultConfig(),
+		t.TempDir(),
+		rec.ID,
+		[]byte("rules: []\n"),
+		func(context.Context) error {
+			commitCalled = true
+			return nil
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "deactivated") {
+		t.Fatalf("expected deactivated error, got %v", err)
+	}
+	if commitCalled {
+		t.Fatal("commit must not run for deactivated profile")
+	}
+}

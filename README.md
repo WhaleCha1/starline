@@ -51,13 +51,13 @@ flowchart LR
 
 1. Download `starline-v<version>-windows-amd64-setup.exe` and `SHA256SUMS.txt` from Releases.
 2. Verify checksum: `Get-FileHash .\starline-v<version>-windows-amd64-setup.exe -Algorithm SHA256`.
-3. Install and place an official `mihomo.exe` into `core\mihomo.exe` (or configure it in **Settings → Kernel**).
+3. Install and place an official `mihomo.exe` into `core\mihomo.exe` (or configure it in **Settings → Kernel & Ports**).
 4. Launch **Starline**, add a subscription (or explicitly import an existing Clash profile), and toggle the system proxy or install the helper service for TUN mode.
 
 ### Option 2: Portable Edition (Zero UAC)
 
 1. Extract `starline-v<version>-windows-amd64-portable.zip` (includes `portable.flag`, omits `starline-svc.exe`).
-2. All data, SQLite history, and logs remain strictly under `.\data\` and `.\logs\`.
+2. All data, SQLite history, and logs remain strictly under `.\data\` and `.\logs\` (when launching with `--portable` directly instead of `portable.flag`, pass `--log-dir` to enable disk JSONL logs).
 3. Place `mihomo.exe` into `core\mihomo.exe` and run `starline.exe`.
 
 ### CLI Snapshot (`starlinectl.exe`)
@@ -81,7 +81,7 @@ flowchart LR
 **Prerequisites**: Go 1.25+ (`CGO_ENABLED=0`, pure Go SQLite via `modernc.org/sqlite`), Node.js 22+, `pnpm`, and optionally NSIS (`makensis`) for installer builds.
 
 ```powershell
-# 1. Verify and build frontend (token gate + TypeScript + Vite)
+# 1. Verify and build frontend (token/contrast gates + unit tests + TypeScript + Vite)
 cd web
 pnpm install --frozen-lockfile
 pnpm run check
@@ -90,7 +90,7 @@ cd ..
 # 2. Run Go vet & tests
 $env:CGO_ENABLED = "0"
 go vet ./...
-go test -count=1 ./...
+go test -shuffle=on -count=1 ./...
 
 # 3. Build standalone binaries
 go build -ldflags "-s -w -H windowsgui" -o starline.exe ./cmd/starline
@@ -107,18 +107,18 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 # Reuse already-built web/dist
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
-# Full release build including NSIS installer
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release
+# Full release build including NSIS installer (add -RequireNSIS in CI to fail if makensis is absent)
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release -RequireNSIS
 ```
 
 ## External Endpoints & Defaults
 
 Starline is local-first with no built-in telemetry. Optional features contact public third-party endpoints only when invoked:
 
-- **Geo databases & rule sets**: Downloaded on demand from MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) (GitHub Releases / jsDelivr mirrors; `@latest`/`@release` assets are not pinned to a static SHA-256). `GeoLite2-ASN.mmdb` is subject to the MaxMind GeoLite2 EULA.
-- **Connectivity probes**: Restricted to an allowlist (`www.gstatic.com`, `cp.cloudflare.com`, `github.com`).
-- **Default DNS fallbacks**: When a profile/TUN request omits DNS settings, compiled templates fall back to public DNS (`223.5.5.5`, `119.29.29.29`).
-- **External web console**: Optional link defaults to the community-hosted Zashboard instance (`https://board.zash.run.place/`), configurable or disableable via runtime config.
+- **Geo databases & rule sets**: Downloaded on demand from MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) (Geo DB mirrors: GitHub Releases, `testingcf.jsdelivr.net`, and `cdn.jsdelivr.net`; managed `.mrs` rule-set mirrors: `cdn.jsdelivr.net` and `raw.githubusercontent.com`; `@latest`/`@release`/`@meta` assets are not pinned to a static SHA-256). `GeoLite2-ASN.mmdb` is subject to the MaxMind GeoLite2 EULA.
+- **Connectivity probes**: Quick/delay latency probes are strictly restricted to allowlists (`delay`: `www.gstatic.com`, `cp.cloudflare.com`; `quick`: plus `github.com/robots.txt`). Silent HTTPS keep-alive idle probes (`POST /api/probe/idle` / `probe`) accept any valid public DNS hostname (blocking IP literals, `localhost`, `.localhost`, `.local`, `.internal`, `.home.arpa`) and never follow HTTP redirects.
+- **Default DNS fallbacks**: When a profile/TUN request omits DNS settings, compiled templates fall back to public DNS (`223.5.5.5`, `119.29.29.29`, plus DoH `https://223.5.5.5/dns-query` and `https://1.12.12.12/dns-query`).
+- **External web console**: Optional link defaults to the community-hosted Zashboard instance (`https://board.zash.run.place/`). It can be overridden via `ui.zashboard_url` in `starline.profile.yaml` (override-only: an empty string falls back to the default).
 
 ## Documentation
 
