@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -351,95 +352,55 @@ func (s *Store) queryProxyDelayStatsQ(ctx context.Context, q sqlQuerier, start, 
 	}
 	whereSQL := strings.Join(dClauses, " AND ")
 
-	// 1. Exact COUNT and AVG directly in SQL using covering index idx_proxy_health_ts_delay_node.
-	aggQuery := fmt.Sprintf(`SELECT node_name, COUNT(*), AVG(delay_ms) FROM proxy_health WHERE %s GROUP BY node_name`, whereSQL)
-	aggRows, err := q.QueryContext(ctx, aggQuery, dArgs...)
+	// A single pass keeps the exact mean and a bounded reservoir per node.
+	// Unlike a fixed stride, reservoir sampling does not alias periodic probes.
+	query := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, whereSQL)
+	rows, err := q.QueryContext(ctx, query, dArgs...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
+
 	type nodeAgg struct {
-		count  int64
-		avg    float64
-		stride int64
-		seen   int64
+		count   int64
+		total   float64
+		samples []int
 	}
 	stats := make(map[string]*nodeAgg)
-	for aggRows.Next() {
-		var node string
-		var count int64
-		var avg float64
-		if err := aggRows.Scan(&node, &count, &avg); err != nil {
-			aggRows.Close()
-			return nil, err
-		}
-		if count <= 0 {
-			continue
-		}
-		stride := int64(1)
-		if count > maxDelayStatsSamplesPerNode {
-			stride = (count + maxDelayStatsSamplesPerNode - 1) / maxDelayStatsSamplesPerNode
-		}
-		stats[node] = &nodeAgg{
-			count:  count,
-			avg:    math.Round(avg*10) / 10,
-			stride: stride,
-		}
-	}
-	aggErr := aggRows.Err()
-	aggRows.Close()
-	if aggErr != nil {
-		return nil, aggErr
-	}
-	if len(stats) == 0 {
-		return map[string]delayStats{}, nil
-	}
-
-	// 2. Bounded P95 sampling over the same covering index (exact when count <= 2048).
-	sampleQuery := fmt.Sprintf(`SELECT node_name, delay_ms FROM proxy_health WHERE %s`, whereSQL)
-	dRows, err := q.QueryContext(ctx, sampleQuery, dArgs...)
-	if err != nil {
-		return nil, err
-	}
-	delays := make(map[string][]int, len(stats))
-	for dRows.Next() {
+	// A repeatable sequence keeps the same scan from producing noisy UI updates.
+	rng := rand.New(rand.NewPCG(1, 2))
+	for rows.Next() {
 		var node string
 		var delay int
-		if err := dRows.Scan(&node, &delay); err != nil {
-			dRows.Close()
+		if err := rows.Scan(&node, &delay); err != nil {
 			return nil, err
 		}
 		na := stats[node]
 		if na == nil {
-			continue
+			na = &nodeAgg{}
+			stats[node] = na
 		}
-		idx := na.seen
-		na.seen++
-		if na.stride == 1 || (idx%na.stride == 0 && len(delays[node]) < maxDelayStatsSamplesPerNode) {
-			delays[node] = append(delays[node], delay)
+		na.count++
+		na.total += float64(delay)
+		if len(na.samples) < maxDelayStatsSamplesPerNode {
+			na.samples = append(na.samples, delay)
+		} else if i := rng.Int64N(na.count); i < maxDelayStatsSamplesPerNode {
+			na.samples[i] = delay
 		}
 	}
-	dErr := dRows.Err()
-	dRows.Close()
-	if dErr != nil {
-		return nil, dErr
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	out := make(map[string]delayStats, len(stats))
 	for node, na := range stats {
-		vals := delays[node]
-		if len(vals) == 0 {
-			out[node] = delayStats{avg: na.avg}
-			continue
+		sort.Ints(na.samples)
+		// Nearest-rank P95 is exact whenever the entire node fits in the reservoir.
+		idx := int(math.Ceil(0.95*float64(len(na.samples)))) - 1
+		out[node] = delayStats{
+			avg: math.Round(na.total/float64(na.count)*10) / 10,
+			p95: float64(na.samples[idx]),
 		}
-		sort.Ints(vals)
-		p95Idx := int(math.Ceil(0.95*float64(len(vals)))) - 1
-		if p95Idx < 0 {
-			p95Idx = 0
-		}
-		if p95Idx >= len(vals) {
-			p95Idx = len(vals) - 1
-		}
-		out[node] = delayStats{avg: na.avg, p95: float64(vals[p95Idx])}
 	}
 	return out, nil
 }
