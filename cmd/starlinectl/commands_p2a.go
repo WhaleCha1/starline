@@ -1,22 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"starline/internal/apiclient"
+	"starline/internal/yamlguard"
 )
 
 /* --------------------------------------------------------------------------
-   profile {list|add|get|activate|refresh|delete|import-clash}
+   profile {list|add|get|activate|refresh|delete|migration|import-clash}
    -------------------------------------------------------------------------- */
 
 func newProfileCmd(opts *cliOptions) *cobra.Command {
@@ -31,6 +36,7 @@ func newProfileCmd(opts *cliOptions) *cobra.Command {
 		newProfileActivateCmd(opts),
 		newProfileRefreshCmd(opts),
 		newProfileDeleteCmd(opts),
+		newMigrationCmd(opts),
 		newProfileImportClashCmd(opts),
 		newProfileCompilePreviewCmd(opts),
 	)
@@ -110,14 +116,34 @@ func newProfileGetCmd(opts *cliOptions) *cobra.Command {
 	}
 }
 
+func readSubscriptionURL(in io.Reader) (string, error) {
+	// Never ask an interactive terminal to echo a subscription secret.
+	if f, ok := in.(*os.File); ok {
+		if info, err := f.Stat(); err != nil || info.Mode()&os.ModeCharDevice != 0 {
+			return "", apiclient.ValidateArgsErr("--url-stdin requires piped or redirected input")
+		}
+	}
+	const limit = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(in, limit+1))
+	if err != nil || len(raw) > limit || !utf8.Valid(raw) {
+		return "", apiclient.ValidateArgsErr("expected a UTF-8 subscription URL on stdin (max 64 KiB)")
+	}
+	return strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff")), nil
+}
+
 func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 	var name, kind, subURL, filePath, userAgent string
 	var intervalMin int
-	var fetchNow bool
+	var fetchNow, urlStdin bool
 	cmd := &cobra.Command{
 		Use:   "add",
-		Short: "新增 remote 或 local 订阅",
-		Args:  cobra.NoArgs,
+		Short: "新增 remote 或 local 订阅，不切换当前配置",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				return apiclient.ValidateArgsErr("profile add accepts flags only; use --url-stdin or --file")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind = strings.ToLower(strings.TrimSpace(kind))
 			if strings.TrimSpace(name) == "" {
@@ -132,21 +158,42 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 				"user_agent": userAgent,
 			}
 			if cmd.Flags().Changed("interval-min") {
+				if intervalMin < 0 {
+					return apiclient.ValidateArgsErr("--interval-min must be non-negative")
+				}
 				body["update_interval_min"] = intervalMin
 			}
 			if kind == "remote" {
-				if strings.TrimSpace(subURL) == "" {
-					return apiclient.ValidateArgsErr("--url is required for --kind remote")
+				if cmd.Flags().Changed("file") || urlStdin == cmd.Flags().Changed("url") {
+					return apiclient.ValidateArgsErr("--kind remote requires either --url-stdin or --url, without --file")
 				}
-				body["url"] = strings.TrimSpace(subURL)
+				source := strings.TrimSpace(subURL)
+				if urlStdin {
+					var err error
+					source, err = readSubscriptionURL(cmd.InOrStdin())
+					if err != nil {
+						return err
+					}
+				}
+				u, err := url.Parse(source)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.IndexFunc(source, unicode.IsSpace) >= 0 {
+					return apiclient.ValidateArgsErr("expected one HTTP(S) subscription URL")
+				}
+				body["url"] = source
 				body["fetch_now"] = fetchNow
 			} else {
-				if strings.TrimSpace(filePath) == "" {
-					return apiclient.ValidateArgsErr("--file is required for --kind local")
+				if strings.TrimSpace(filePath) == "" || urlStdin || cmd.Flags().Changed("url") {
+					return apiclient.ValidateArgsErr("--kind local requires --file without subscription URL flags")
 				}
-				data, err := os.ReadFile(filePath)
-				if err != nil {
-					return apiclient.WrapExitErr(apiclient.ExitBadArgs, "read local yaml file", err)
+				if strings.HasPrefix(filepath.ToSlash(filePath), "//") {
+					return apiclient.ValidateArgsErr("--file requires a local YAML file")
+				}
+				if info, err := os.Stat(filePath); err != nil || !info.Mode().IsRegular() {
+					return apiclient.ValidateArgsErr("--file must be a readable regular YAML file")
+				}
+				data, err := yamlguard.ReadFileLimited(filePath, yamlguard.DefaultMaxBytes)
+				if err != nil || !utf8.Valid(data) || len(bytes.TrimSpace(data)) == 0 {
+					return apiclient.ValidateArgsErr("expected a nonempty UTF-8 YAML file (max 10 MiB)")
 				}
 				body["content_yaml"] = string(data)
 			}
@@ -167,25 +214,52 @@ func newProfileAddCmd(opts *cliOptions) *cobra.Command {
 				})
 			}
 
-			c, err := opts.client()
-			if err != nil {
-				return err
-			}
 			var res map[string]any
-			_, raw, err := c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles", nil, body, &res)
-			if err != nil {
-				return err
+			var status int
+			c, err := opts.client()
+			if err == nil {
+				status, _, err = c.DoJSON(cmd.Context(), http.MethodPost, "/api/profiles", nil, body, &res)
 			}
-			return opts.writeJSONOr(raw, func() error {
-				fmt.Fprintf(opts.out, "added profile: id=%s name=%s kind=%s\n",
-					apiclient.AsString(res, "id"), apiclient.AsString(res, "name"), apiclient.AsString(res, "kind"))
+			if err != nil {
+				// Server errors may contain fragments of the submitted URL or YAML.
+				code := apiclient.ExitRuntimeErr
+				var ce *apiclient.CLIError
+				if errors.As(err, &ce) {
+					code = ce.Code
+				}
+				if status == 0 {
+					return apiclient.ExitErr(code, "profile creation failed; check daemon, authentication and profile list before retrying")
+				}
+				return apiclient.ExitErr(code, "profile creation failed (HTTP %d); check profile list before retrying", status)
+			}
+			// A failed first fetch still creates an inactive profile. Return an
+			// actionable receipt without echoing free-form errors or user agents.
+			id := apiclient.AsString(res, "id")
+			if id == "" {
+				return apiclient.ExitErr(apiclient.ExitRuntimeErr, "missing created profile id; check profile list before retrying")
+			}
+			hasContent := apiclient.AsBool(res, "has_content")
+			hasError := apiclient.AsString(res, "last_error") != ""
+			receipt := map[string]any{
+				"id": id, "name": body["name"], "kind": kind, "active": apiclient.AsBool(res, "active"),
+				"has_url": apiclient.AsBool(res, "has_url"), "has_content": hasContent, "has_error": hasError,
+				"update_interval_min": apiclient.AsInt(res, "update_interval_min"),
+			}
+			return opts.writeObj(receipt, func() error {
+				fmt.Fprintf(opts.out, "added profile: id=%s name=%q kind=%s has_content=%v has_error=%v\n",
+					id, body["name"], kind, hasContent, hasError)
 				return nil
 			})
 		},
 	}
+	// pflag includes the rejected value in errors (including --url-stdin=<secret>).
+	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
+		return apiclient.ValidateArgsErr("invalid profile add flags; see profile add --help and pipe secrets through --url-stdin")
+	})
 	cmd.Flags().StringVar(&name, "name", "", "profile display name")
 	cmd.Flags().StringVar(&kind, "kind", "remote", "profile kind (remote|local)")
-	cmd.Flags().StringVar(&subURL, "url", "", "subscription URL (never logged or echoed)")
+	cmd.Flags().BoolVar(&urlStdin, "url-stdin", false, "read a single subscription URL from redirected stdin, then EOF")
+	cmd.Flags().StringVar(&subURL, "url", "", "subscription URL (prefer --url-stdin to keep secrets out of command history)")
 	cmd.Flags().StringVar(&filePath, "file", "", "local YAML file path for --kind local")
 	cmd.Flags().StringVar(&userAgent, "user-agent", "", "optional User-Agent header")
 	cmd.Flags().IntVar(&intervalMin, "interval-min", 0, "auto update interval in minutes")
