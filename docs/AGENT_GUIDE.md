@@ -7,6 +7,8 @@
 
 ---
 
+首次安装、导入、激活和巡检请从 [Agent 接入指南](AGENT_SETUP.md) 开始。
+
 ## 1. 鉴权、全局参数与安全边界
 
 ### 找到配套 CLI
@@ -92,7 +94,9 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | --- | --- | --- | --- |
 | `profile list` | — | 只读 | 列出全部订阅（脱敏，无明文 URL/token/YAML） |
 | `profile get <id>` | — | 只读 | 查看单个订阅脱敏详情 |
-| `profile add` | `--name`, `--kind` (`remote\|local`), `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（省略 `--interval-min` 时继承自动更新默认间隔；显式 `0` 为仅手动） |
+| `doctor` | — | 只读 | 初始化进度、配置问题、内核连接、系统代理归属及下一步建议 |
+| `profile migration sources / preview <path> / import <path>` | 导入时传 `--selection`，可选 `--activate` | 实际导入需 `--yes` | 按预览快照导入一项。仅使用授权的本地路径 |
+| `profile add` | `--name`, `--kind` (`remote\|local`), `--url-stdin` 或 `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（省略 `--interval-min` 时继承自动更新默认间隔；显式 `0` 为仅手动） |
 | `profile activate <id>` | — | 支持 `--dry-run` | 编译、预检并原子激活订阅 |
 | `profile refresh <id>` | — | 支持 `--dry-run` | 刷新远端订阅（编译/重载失败返回非零退出码） |
 | `profile delete <id>` | — | **需 `--yes`** | 删除指定订阅 |

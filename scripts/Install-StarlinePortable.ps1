@@ -4,6 +4,7 @@
   Stage a new Windows x64 portable install without launching either executable.
 .DESCRIPTION
   Each ZIP defaults to the latest stable GitHub release with a SHA-256 digest.
+  Use -FromSource with PowerShell 7, Go, Node and pnpm in a trusted checkout.
   For local builds, pair each supplied archive with its trusted SHA-256.
   The destination's parent must already exist. Existing installs are never updated.
 .EXAMPLE
@@ -12,6 +13,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
+    [switch]$FromSource,
     [string]$StarlineZip, [string]$StarlineSha256,
     [string]$MihomoZip, [string]$MihomoSha256
 )
@@ -101,6 +103,21 @@ try {
     }
     $tmp = Join-Path $parent.FullName ('.starline-' + [guid]::NewGuid().ToString('N'))
     $stage = (New-Item -ItemType Directory -Path $tmp).FullName
+    if ($FromSource) {
+        if ($StarlineZip -or $StarlineSha256) { throw 'Choose either -FromSource or a Starline ZIP.' }
+        if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Source builds require PowerShell 7.' }
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        foreach ($tool in 'go','node','pnpm') {
+            if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing build tool: $tool" }
+        }
+        & pnpm --dir (Join-Path $repoRoot 'web') install --frozen-lockfile | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
+        if ($LASTEXITCODE -ne 0) { throw 'Web dependency installation failed.' }
+        & "$PSScriptRoot\build-release.ps1" -SkipNSIS -OutDir "$stage\build" *>&1 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
+        $packages = @(Get-ChildItem -LiteralPath "$stage\build" -File -Filter 'starline-v*-windows-amd64-portable.zip')
+        if ($packages.Count -ne 1) { throw 'Expected one locally built portable ZIP.' }
+        $StarlineZip = $packages[0].FullName
+        $StarlineSha256 = (Get-FileHash -LiteralPath $StarlineZip -Algorithm SHA256).Hash
+    }
     $app = Get-VerifiedArchive 'WhaleCha1/starline' $StarlineZip $StarlineSha256 "$stage\app.zip"
     $coreHash = Get-VerifiedArchive 'MetaCubeX/mihomo' $MihomoZip $MihomoSha256 "$stage\core.zip"
     Expand-StarlinePackage "$stage\app.zip" "$stage\portable"

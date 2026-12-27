@@ -2,12 +2,16 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"starline/internal/kernel"
 )
 
 // CI runs the built console client against a private database and fake kernel.
@@ -20,7 +24,24 @@ func TestAgentSetupCLI(t *testing.T) {
 	if !filepath.IsAbs(cli) {
 		t.Fatal("expected an absolute CLI path")
 	}
-	_, ts, k, proxy, token := newP2ATestEnv(t)
+	srv, ts, k, proxy, token := newP2ATestEnv(t)
+	// Optional local smoke test with a verified external binary. Keep the
+	// database, kernel working directory and system proxy backend isolated.
+	core := os.Getenv("STARLINE_TEST_MIHOMO")
+	if core != "" {
+		if !filepath.IsAbs(core) {
+			t.Fatal("expected absolute Mihomo path")
+		}
+		managed := kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{ExePath: core, DataDir: t.TempDir(), MixedPort: 49633, PreferredPort: 49633, ControllerPort: 49632, PortStrategy: kernel.PortStrategyStrict})
+		srv.kernel = managed
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := managed.Stop(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	run := func(input string, args ...string) map[string]any {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), cli, append([]string{"--addr", ts.URL, "--json", "--compact"}, args...)...)
@@ -71,7 +92,15 @@ func TestAgentSetupCLI(t *testing.T) {
 		t.Fatal(remote)
 	}
 	check("verify_traffic", 2)
-	if k.reloadedCount != 1 || proxy.settings.Enabled {
+	if core != "" {
+		d := run("", "doctor")
+		if d["mixed_port"] != float64(49633) || run("", "diagnose", "service", "claude")["live_available"] != true {
+			t.Fatal(d)
+		}
+		run("", "kernel", "stop")
+		check("start_kernel", 2)
+	}
+	if (core == "" && k.reloadedCount != 1) || proxy.settings.Enabled {
 		t.Fatal("unexpected kernel or proxy change")
 	}
 }

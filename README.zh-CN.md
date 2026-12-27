@@ -23,6 +23,12 @@
 
 Starline 面向依赖稳定长连接的开发者与高频 AI 用户——AI Coding Agent、流式对话、SSH/WebSocket 会话与 Colab 笔记本。它将独立托管的 `mihomo` 内核、深度断连观测分析、三层光学玻璃界面与确定性 JSON CLI 融为一体，让日常代理开箱稳用、异常断连一眼查清、AI 排障直接接管。
 
+## 让 Agent 帮你安装和维护
+
+把仓库地址发给 Agent，再告诉它配置来源和目标。例如「按[接入指南](docs/AGENT_SETUP.md)安装或复用星轨，导入我指定的配置，检查 Claude 走哪条线路，保留系统代理设置。」
+
+Agent 可直接阅读[随包 Skill](skills/starline/SKILL.md)，使用 `starlinectl doctor --json --compact` 判断初始化进度和维护事项。订阅链接可在本机输入，无需发到聊天里。
+
 ## 核心特性
 
 - **长连接断连观测与静默悬崖检测**：每秒采集活跃连接（热环缓冲 + 分钟级历史桶落盘），精准区分异常中断与正常空闲回收（`59s / 89s / 119s / 179s` 悬崖窗口），关联重试与策略组切换事件，并支持经本地代理发起静默 HTTPS Keep-Alive 保活探针（`probe`）。

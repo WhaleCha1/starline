@@ -1,12 +1,12 @@
 ---
 name: starline
 description: >-
-  Use starlinectl.exe (--json) to operate and diagnose Starline on Windows.
+  Install, initialize, maintain and diagnose Starline on Windows with starlinectl.exe (--json).
   Trigger when the user mentions Starline or asks to check proxy/daemon status,
   diagnose long-connection drops/cliff disconnects, simulate routing, switch or
   delay-test proxy groups, configure AI services, exact websites or Windows app routes, manage quick rules or declarative overrides, export a
   redacted diagnostic bundle, or operate managed kernel, system proxy, and TUN.
-  当用户提到 Starline，或要求检查代理状态、排查长连接断连、路由模拟、策略组切换/测速、
+  当用户要求首次安装星轨、导入配置、维护 Starline 订阅，或要求检查代理状态、排查长连接断连、路由模拟、策略组切换/测速、
   配置 AI 服务、网站或应用分流、一键规则或覆写配置、导出脱敏诊断包、以及运维内核/系统代理/TUN 时触发。
 ---
 
@@ -19,6 +19,16 @@ description: >-
 - Useful global flags: `--addr` (default `http://127.0.0.1:9099`, env `STARLINE_ADDR`), `--token-file` (env `STARLINE_TOKEN_FILE`, overridden by `STARLINE_AUTH_TOKEN`), `--compact`, `--window` (default `24h`), `--dry-run`, `--yes`, `--timeout` (default `30s`).
 - Leave auth resolution to `starlinectl.exe`. A sibling `portable.flag` selects `.\data\run\control.token` relative to that executable. Installed copies default to `%LOCALAPPDATA%\starline\run\control.token`. Environment overrides may select another instance. **Do not** inspect or pass the raw token in commands or replies. Check `--version`, `assignment --help` and `status --json` before changes.
 - Use `starline.exe` only for daemon-unique verbs not present in `starlinectl`: `validate [--live]`, `config check`, or `config publish`.
+
+## First run and daily maintenance
+
+For a repository URL, read `docs/AGENT_SETUP.md` in that trusted checkout. Reuse the intended installation. For a new Windows x64 source install use PowerShell 7, Go, Node 24 and the pinned pnpm, then run `pwsh -NoProfile -File ./scripts/Install-StarlinePortable.ps1 -FromSource -Destination <new-local-folder>`. Omit -FromSource for a compatible stable release. Check the JSON receipt. Only launch the verified app if needed and authorized (portable arguments `--portable --silent`). Do not change system proxy, services, TUN or startup policy implicitly.
+
+1. Use `doctor --json --compact` at entry and after each change. Inspect kernel mode, connected port, system proxy ownership, active ID, inactive candidates and issues. Respect external controllers and existing PAC settings. Reuse saved IDs after timeouts. Never infer an empty installation from an authentication failure.
+2. For an authorized local YAML or directory, use `profile migration preview <absolute-path>`. Use `profile migration sources` only if discovery is authorized. Select the intended entry, explain unsupported scripts and snapshot-only import, then run `profile migration import <path> --selection <selection> --dry-run`. With authorization repeat with --yes instead of --dry-run. Save profile.id. If stale, preview again.
+3. Alternatively pipe an authorized secret source directly to `profile add --name Work --url-stdin --json`. Never read the URL into chat or command arguments. Save id, check has_content and has_error. A failed fetch can persist a profile. Refresh that ID if authorized, never blindly add again.
+4. Record the previous active ID. Review `profile compile-preview <id>` warnings and invariants before authorized `profile activate <id>`. If doctor reports start_kernel for managed mode, start once with `kernel start` when authorized. Wait briefly for startup, then check doctor again. To restore the previous profile, preview and reactivate its ID.
+5. For maintenance, check expiry, quota and refresh errors first. Unknown provider data does not prove health. Only remote subscriptions support refresh. Verify actual traffic using the service checks below. Report what changed, what remains unverified and how to undo. Do not create unattended jobs without permission.
 
 ## 2. Core 4-Object Model & Read-Only 4-Step Diagnosis SOP
 
@@ -122,7 +132,7 @@ Preview state changes first. For `assignment` and `website` changes, `--dry-run 
 | Code | Constant | Meaning | Required Action |
 | --- | --- | --- | --- |
 | `0` | `ExitOK` | Success | Parse stdout JSON and continue |
-| `1` | `ExitRuntimeErr` | Runtime error | Report stderr error verbatim |
+| `1` | `ExitRuntimeErr` | Runtime error | Report a redacted error summary |
 | `2` | `ExitBadArgs` | Invalid command/flags | Fix arguments using `<cmd> --help` |
 | `3` | `ExitUnreachable` | Daemon/upstream unreachable | Ask user to confirm Starline is running and `--addr` |
 | `4` | `ExitConfirmRefused` | Missing `--yes` or safety gate | Present `--dry-run` impact; request approval before `--yes` |

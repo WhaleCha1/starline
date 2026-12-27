@@ -23,6 +23,10 @@
 
 Starline is built for developers and power users who rely on stable long-lived connections—AI coding agents, streaming LLM chats, SSH/WebSocket sessions, and Colab notebooks. It pairs an independently managed `mihomo` runtime with deep disconnect telemetry, optical glass craft, and a deterministic JSON CLI designed from day one for both humans and AI agents.
 
+## Start with an agent
+
+Give your agent this repository URL and ask it to follow the [setup walkthrough](docs/AGENT_SETUP.md) and [bundled Skill](skills/starline/SKILL.md). It can reuse an existing Windows instance or install a verified portable package, preview a local import, accept a subscription over stdin, activate a profile and check real traffic. You supply access to a configuration. Run `starlinectl doctor --json --compact` for a read-only setup and maintenance report.
+
 ## Why Starline?
 
 - **Long-Connection Drop Telemetry & Silent Cliff Detection**: Tracks active connections every second with hot ring buffers and minute-level history buckets. Pinpoints abnormal disconnects vs. normal idle recycles (`59s / 89s / 119s / 179s` cliff windows), correlates drops with retries and group switches, and runs silent HTTPS keep-alive probes (`probe`) through the local proxy.
