@@ -541,15 +541,15 @@ func NewActiveCmd(env *Env) *cobra.Command {
 
 // NewLogsCmd returns the shared `logs` command.
 func NewLogsCmd(env *Env) *cobra.Command {
-	var source, level, queryText, connID, group string
+	var source, level, queryText, connID, group, bucket string
 	var tail int
 	var beforeID int64
 	var follow bool
 	cmd := &cobra.Command{
 		Use: "logs",
 		Short: pickStr(env.Compact,
-			"查询或实时尾随结构化日志（SSE）",
-			"查询或实时尾随统一结构化日志流（SSE）"),
+			"查询、按时间聚合或实时尾随结构化日志（SSE）",
+			"查询、按时间聚合或实时尾随统一结构化日志流（SSE）"),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			beforeSet := cmd.Flags().Changed("before-id")
@@ -576,6 +576,12 @@ func NewLogsCmd(env *Env) *cobra.Command {
 			}
 			if group != "" {
 				q.Set("group", group)
+			}
+			if cmd.Flags().Changed("bucket") {
+				if follow || beforeSet || cmd.Flags().Changed("tail") {
+					return apiclient.ValidateArgsErr("--bucket cannot be combined with --follow, --before-id or --tail")
+				}
+				return runLogSummary(cmd, env, q, bucket)
 			}
 			if tail > 0 {
 				q.Set("limit", strconv.Itoa(tail))
@@ -650,10 +656,56 @@ func NewLogsCmd(env *Env) *cobra.Command {
 	cmd.Flags().StringVarP(&queryText, "query", "q", "", "keyword filter")
 	cmd.Flags().StringVar(&connID, "conn", "", "filter by connection ID")
 	cmd.Flags().StringVar(&group, "group", "", "filter by proxy group")
+	cmd.Flags().StringVar(&bucket, "bucket", "", "summarize buffered logs by UTC interval (5m|1h|1d), source and level within --window (1h|6h|24h|7d)")
 	cmd.Flags().IntVar(&tail, "tail", 100, "number of recent log entries")
 	cmd.Flags().Int64Var(&beforeID, "before-id", 0, "fetch log entries strictly older than this log ID")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream logs live via SSE")
 	return cmd
+}
+
+func runLogSummary(cmd *cobra.Command, env *Env, q url.Values, bucket string) error {
+	switch bucket {
+	case "5m", "1h", "1d":
+	default:
+		return apiclient.ValidateArgsErr("--bucket must be 5m, 1h or 1d")
+	}
+	switch env.window() {
+	case "1h", "6h", "24h", "7d":
+	default:
+		return apiclient.ValidateArgsErr("logs --bucket requires --window 1h, 6h, 24h or 7d")
+	}
+	q.Set("bucket", bucket)
+	q.Set("window", env.window())
+	c, err := env.client()
+	if err != nil {
+		return err
+	}
+	var summary struct {
+		Window, Bucket, Since, Until, Earliest string
+		Total                                  int
+		Truncated                              bool
+		DroppedCount                           uint64 `json:"dropped_count"`
+		Buckets                                []struct {
+			Start, Source, Level string
+			Count                int
+		}
+	}
+	_, raw, err := c.DoJSON(cmd.Context(), http.MethodGet, "/api/logs/summary", q, nil, &summary)
+	if err != nil {
+		return err
+	}
+	return env.WriteJSONOr(raw, func() error {
+		out := env.out()
+		if summary.Earliest == "" {
+			summary.Earliest = "none"
+		}
+		fmt.Fprintf(out, "buffered logs: window=%s bucket=%s total=%d truncated=%t\n", summary.Window, summary.Bucket, summary.Total, summary.Truncated)
+		fmt.Fprintf(out, "since=%s until=%s earliest_buffered=%s lifetime_dropped=%d\n", summary.Since, summary.Until, summary.Earliest, summary.DroppedCount)
+		for _, row := range summary.Buckets {
+			fmt.Fprintf(out, "%s [%-5s] %-9s %d\n", row.Start, strings.ToUpper(row.Level), row.Source, row.Count)
+		}
+		return nil
+	})
 }
 
 func printLogLine(env *Env, m map[string]any) {
