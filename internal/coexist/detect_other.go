@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// Without an owner lookup, conservatively keep reporting occupied ports.
+func managedListener(port, pid int) bool { return false }
+
 func defaultListProcesses() ([]ProcessInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

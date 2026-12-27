@@ -192,7 +192,7 @@ function WorkspaceShell() {
 
   // Port conflict confirmation dialog
   const [conflictPort, setConflictPort] = useState<number | null>(null);
-  const [suggestedPort, setSuggestedPort] = useState<string>('17897');
+  const [suggestedPort, setSuggestedPort] = useState<string | null>(null);
   const [switchPortPending, setSwitchPortPending] = useState(false);
   const [switchPortError, setSwitchPortError] = useState<string | null>(null);
 
@@ -294,9 +294,32 @@ function WorkspaceShell() {
 
   const handleOpenPortConflict = useCallback((port: number) => {
     setConflictPort(port);
-    setSuggestedPort(String(port === 7897 ? 17897 : port + 10));
+    setSuggestedPort(null);
     setSwitchPortError(null);
   }, []);
+
+  useEffect(() => {
+    if (conflictPort === null) return;
+    const controller = new AbortController();
+    void api
+      .coexistenceStatus(controller.signal)
+      .then(({ default_port, suggested_parallel_port: port }) => {
+        if (
+          !controller.signal.aborted &&
+          default_port === conflictPort &&
+          Number.isInteger(port) &&
+          port >= 1024 &&
+          port <= 65535 &&
+          port !== conflictPort
+        ) {
+          setSuggestedPort((current) => current ?? String(port));
+        }
+      })
+      .catch(() => {
+        // Manual entry remains available if detection fails.
+      });
+    return () => controller.abort();
+  }, [conflictPort]);
 
   const actionRefs = useRef<{
     toggleSysProxy: (enable: boolean) => Promise<void>;
@@ -308,8 +331,8 @@ function WorkspaceShell() {
   } | null>(null);
 
   const handleConfirmPortSwitch = useCallback(async () => {
-    const nextPort = Math.trunc(Number(suggestedPort));
-    if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+    const nextPort = Number(suggestedPort);
+    if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535 || nextPort === conflictPort) {
       if (mountedRef.current) setSwitchPortError(t('portConflict.invalidPort'));
       return;
     }
@@ -332,7 +355,7 @@ function WorkspaceShell() {
     } finally {
       if (mountedRef.current) setSwitchPortPending(false);
     }
-  }, [suggestedPort, handleRefresh, t]);
+  }, [suggestedPort, conflictPort, handleRefresh, t]);
 
   const handleToggleSysProxy = useCallback(
     async (enable: boolean) => {
@@ -933,7 +956,7 @@ function WorkspaceShell() {
                 type="number"
                 min={1024}
                 max={65535}
-                value={suggestedPort}
+                value={suggestedPort ?? ''}
                 onChange={(e) => setSuggestedPort(e.target.value)}
                 className="h-8 w-28 rounded-md border border-line bg-overlay/25 px-2.5 font-mono text-xs text-text tabular-nums"
               />

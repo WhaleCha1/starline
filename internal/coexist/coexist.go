@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	// DefaultMixedPort is the default Clash Verge Rev mixed proxy port.
+	// DefaultMixedPort is the fallback when no mixed port is configured.
 	DefaultMixedPort = 7897
 
 	ModeExclusive     = "exclusive"
@@ -244,6 +244,9 @@ func detectUncached(opts DetectOptions) Status {
 		DefaultPort: defaultPort,
 		PortInUse:   portChecker(defaultPort),
 	}
+	if st.PortInUse && opts.PortChecker == nil && opts.ManagedPID > 0 && managedListener(defaultPort, opts.ManagedPID) {
+		st.PortInUse = false
+	}
 
 	// Always pick the first free loopback TCP port above defaultPort.
 	for i := 1; i <= maxProbe; i++ {
@@ -339,7 +342,7 @@ func detectUncached(opts DetectOptions) Status {
 		st.Summary = buildConflictSummary(st)
 	} else {
 		st.RecommendedMode = ModeExclusive
-		st.Summary = fmt.Sprintf("未检测到其他代理客户端冲突，默认端口 %d 空闲，可直接使用独占模式。", st.DefaultPort)
+		st.Summary = fmt.Sprintf("未检测到其他代理客户端冲突，端口 %d 可用于独占模式。", st.DefaultPort)
 	}
 	return st
 }
@@ -353,7 +356,7 @@ func buildConflictSummary(st Status) string {
 		reasons = append(reasons, "检测到虚拟 TUN 网卡（Meta/Wintun/Clash/Mihomo）")
 	}
 	if st.PortInUse {
-		reasons = append(reasons, fmt.Sprintf("默认端口 %d 已被占用", st.DefaultPort))
+		reasons = append(reasons, fmt.Sprintf("端口 %d 已被占用", st.DefaultPort))
 	}
 	if st.ExternalSysProxyServer != "" {
 		reasons = append(reasons, fmt.Sprintf("系统代理指向外部地址 %s", st.ExternalSysProxyServer))

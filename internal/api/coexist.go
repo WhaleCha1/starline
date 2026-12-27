@@ -63,6 +63,11 @@ func (s *Server) detectCoexistence() coexist.Status {
 		DefaultPort: coexist.DefaultMixedPort,
 		ManagedPID:  managedPID,
 	}
+	if s.kernel != nil {
+		if port := s.kernel.MixedPort(); port > 0 && port <= 65535 {
+			opts.DefaultPort = port
+		}
+	}
 	ownsSysProxy := false
 	if s.sysProxy != nil {
 		st, err := s.sysProxy.Status()
