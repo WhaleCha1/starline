@@ -56,12 +56,8 @@ func prepareActiveConfigYAML(raw []byte, ctrlPort, mixedPort int, secret string)
 	// Persist selected proxy choices across restarts unless explicitly disabled.
 	ensureProfileStoreSelected(root)
 
-	// Safety guardrail for P2-A (ManageTUN is false): clamp any enabled tun block to false.
-	if tunNode := findMappingValue(root, "tun"); tunNode != nil && tunNode.Kind == yaml.MappingNode {
-		if en := findMappingValue(tunNode, "enable"); en != nil && strings.EqualFold(en.Value, "true") {
-			en.Tag = "!!bool"
-			en.Value = "false"
-		}
+	if err := disableManagedTUN(root); err != nil {
+		return nil, err
 	}
 
 	var buf bytes.Buffer
@@ -72,6 +68,39 @@ func prepareActiveConfigYAML(raw []byte, ctrlPort, mixedPort int, secret string)
 	}
 	_ = enc.Close()
 	return buf.Bytes(), nil
+}
+
+// Existing active/last-good files may predate the compiler guard. Always
+// override the effective flag, including values inherited through YAML merges.
+func disableManagedTUN(root *yaml.Node) error {
+	tun := findMappingValue(root, "tun")
+	if tun == nil && findMappingValue(root, "<<") == nil {
+		return nil
+	}
+	if tun == nil || tun.Kind == yaml.AliasNode {
+		// Resolve only the TUN section. Updating a shared alias target in
+		// place could also disable unrelated features such as DNS.
+		var effective struct {
+			TUN map[string]any `yaml:"tun"`
+		}
+		if err := root.Decode(&effective); err != nil {
+			return fmt.Errorf("resolve tun configuration: %w", err)
+		}
+		if effective.TUN == nil {
+			return nil
+		}
+		if tun == nil {
+			tun = &yaml.Node{}
+			root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "tun"}, tun)
+		}
+		if err := tun.Encode(effective.TUN); err != nil {
+			return fmt.Errorf("encode tun configuration: %w", err)
+		}
+	}
+	if tun.Kind == yaml.MappingNode {
+		setMappingScalar(tun, "enable", "!!bool", "false")
+	}
+	return nil
 }
 
 // ensureProfileStoreSelected injects `profile.store-selected: true` when the
@@ -122,7 +151,11 @@ func ensureProfileStoreSelected(root *yaml.Node) {
 
 func findMappingValue(m *yaml.Node, key string) *yaml.Node {
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
+		k := m.Content[i]
+		if k.Kind == yaml.AliasNode && k.Alias != nil {
+			k = k.Alias
+		}
+		if k.Kind == yaml.ScalarNode && k.Value == key {
 			return m.Content[i+1]
 		}
 	}

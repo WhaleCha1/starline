@@ -22,6 +22,7 @@ type fakeServiceClient struct {
 
 	startYAML      []byte
 	startMixedPort int
+	startTUN       *bool
 	startResp      ServiceStatus
 	startErr       error
 
@@ -60,6 +61,7 @@ func (f *fakeServiceClient) Start(ctx context.Context, configYAML []byte, mixedP
 	defer f.mu.Unlock()
 	f.startYAML = append([]byte(nil), configYAML...)
 	f.startMixedPort = mixedPort
+	f.startTUN = enableTUN
 	if f.startErr != nil {
 		return ServiceStatus{}, f.startErr
 	}
@@ -361,5 +363,30 @@ func TestServiceAdapterPropagatesReloadErrorAndNilClient(t *testing.T) {
 	}
 	if err := adapter.Rollback(context.Background()); err == nil {
 		t.Fatal("expected error when rolling back without prior snapshot")
+	}
+}
+
+func TestServiceTUNStartAndUncertainResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "active.yaml")
+	if err := os.WriteFile(path, []byte("tun: {enable: true}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeServiceClient{startResp: ServiceStatus{Running: true}}
+	adapter := NewServiceMihomoAdapter(fake, ServiceAdapterOptions{ActiveConfigPath: path})
+	if err := adapter.Start(t.Context()); err != nil || fake.startTUN == nil || *fake.startTUN {
+		t.Fatalf("subscription requested TUN on cold start: %v", err)
+	}
+	fake.setTUNResp = ServiceStatus{Running: true, TUNEnabled: false}
+	if err := adapter.SetTUN(t.Context(), true); err == nil || adapter.TUNEnabled() {
+		t.Fatal("accepted mismatched service response")
+	}
+	fake.setTUNErr = errors.New("connection lost")
+	fake.statusResp = ServiceStatus{Running: true, TUNEnabled: true}
+	if err := adapter.SetTUN(t.Context(), true); err == nil || !adapter.TUNEnabled() {
+		t.Fatal("did not reconcile failed toggle from service status")
+	}
+	fake.startResp = fake.statusResp
+	if err := adapter.Start(t.Context()); err != nil || fake.startTUN == nil || !*fake.startTUN {
+		t.Fatalf("lost verified TUN state on restart: %v", err)
 	}
 }

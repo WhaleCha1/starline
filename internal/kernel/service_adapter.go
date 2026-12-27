@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -332,9 +333,12 @@ func (a *ServiceMihomoAdapter) Start(ctx context.Context) error {
 
 	a.mu.Lock()
 	a.gen++
+	// A cold start must not delegate network takeover to subscription YAML.
+	// A controlled restart retains the last known service state.
+	tun := a.tunEnabled
 	a.mu.Unlock()
 
-	svcSt, err := a.svc.Start(ctx, cfgYAML, mixedPort, nil)
+	svcSt, err := a.svc.Start(ctx, cfgYAML, mixedPort, &tun)
 	if err != nil {
 		msg := sanitizeKernelText(err.Error(), oldSec)
 		a.setLastError(msg, oldSec)
@@ -485,8 +489,20 @@ func (a *ServiceMihomoAdapter) SetTUN(ctx context.Context, enabled bool) error {
 	a.mu.Unlock()
 
 	svcSt, err := a.svc.SetTUN(ctx, enabled)
+	// A status poll begun during the toggle must not later overwrite the result.
+	a.mu.Lock()
+	a.gen++
+	a.mu.Unlock()
 	if err != nil {
 		msg := sanitizeKernelText(err.Error(), oldSec)
+		// A failed IPC exchange may have changed the live adapter. Reconcile even
+		// when the caller stopped waiting, but do not retry the mutation.
+		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_, statusErr := a.Status(check)
+		cancel()
+		if statusErr != nil {
+			msg += "; TUN status could not be verified"
+		}
 		a.setLastError(msg, oldSec)
 		return errors.New(msg)
 	}
@@ -497,6 +513,11 @@ func (a *ServiceMihomoAdapter) SetTUN(ctx context.Context, enabled bool) error {
 	}
 	if clientChanged && a.opts.OnClientChange != nil {
 		a.opts.OnClientChange(newClient)
+	}
+	if svcSt.TUNEnabled != enabled || (enabled && !svcSt.Running) {
+		msg := fmt.Sprintf("service did not confirm TUN change (running=%t, requested=%t, reported=%t)", svcSt.Running, enabled, svcSt.TUNEnabled)
+		a.setLastError(msg, svcSt.Secret)
+		return errors.New(msg)
 	}
 	a.logf("info", "service kernel tun set enabled=%v", svcSt.TUNEnabled)
 	return nil

@@ -471,6 +471,23 @@ func (c *Client) GetRuleProviders(ctx context.Context) (map[string]RuleProvider,
 	return resp.Providers, nil
 }
 
+// ReadTUN requires an explicit controller value. A missing field is not proof
+// that the virtual interface was disabled.
+func (c *Client) ReadTUN(ctx context.Context) (bool, error) {
+	var raw struct {
+		TUN struct {
+			Enable *bool `json:"enable"`
+		} `json:"tun"`
+	}
+	if err := c.getJSON(ctx, "/configs", &raw); err != nil {
+		return false, err
+	}
+	if raw.TUN.Enable == nil {
+		return false, errors.New("controller did not report tun.enable")
+	}
+	return *raw.TUN.Enable, nil
+}
+
 // GetConfigs retrieves the whitelisted non-sensitive runtime configuration from GET /configs.
 func (c *Client) GetConfigs(ctx context.Context) (RuntimeConfigs, error) {
 	var raw struct {

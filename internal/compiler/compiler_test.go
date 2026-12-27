@@ -10,6 +10,36 @@ import (
 	"starline/internal/config"
 )
 
+func TestCompileTUNRequiresExplicitServiceAction(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, overlay string
+		warn                bool
+	}{
+		{"subscription", "tun: {enable: true, stack: mixed}", "", true},
+		{"override", "tun: {stack: mixed}", "tun: {enable: true}", true},
+		{"case variants", "TUN: {Enable: true, stack: mixed}", "", true},
+		{"explicit off", "tun: {enable: false, stack: mixed}", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Compile([]byte(tc.base), Options{CustomYAML: []byte(tc.overlay)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := yaml.Unmarshal(res.YAML, &doc); err != nil {
+				t.Fatal(err)
+			}
+			tun, ok := doc["tun"].(map[string]any)
+			if !ok || tun["enable"] != false || tun["stack"] != "mixed" || tun["Enable"] != nil || doc["TUN"] != nil {
+				t.Fatalf("unexpected TUN settings: %+v", tun)
+			}
+			if strings.Contains(strings.Join(res.Warnings, "\n"), "tun.enable") != tc.warn {
+				t.Fatalf("unexpected warnings: %v", res.Warnings)
+			}
+		})
+	}
+}
+
 func TestBuildExcludeFilter(t *testing.T) {
 	def := BuildExcludeFilter(TypedPatch{})
 	reDef := regexp.MustCompile(def)

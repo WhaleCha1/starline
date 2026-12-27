@@ -554,6 +554,22 @@ func deleteKeyCI(m map[string]any, target string) {
 func applySafetyGuardrails(doc map[string]any, preset string, opts Options) []string {
 	var warns []string
 
+	// A subscription or override may supply adapter options, but only an
+	// explicit service operation may turn on system-wide traffic capture.
+	if raw, ok := findKeyCI(doc, "tun"); ok {
+		if tun, ok := asStringMap(raw); ok {
+			deleteKeyCI(doc, "tun")
+			doc["tun"] = tun
+			if enabled, found := findKeyCI(tun, "enable"); found {
+				deleteKeyCI(tun, "enable")
+				tun["enable"] = false
+				if enabled != false {
+					warns = append(warns, "ignored profile tun.enable; enable TUN separately in Starline")
+				}
+			}
+		}
+	}
+
 	// 1. Force loopback external-controller and remove mixed-case duplicates.
 	requestedCtrl := strings.TrimSpace(opts.ControllerAddr)
 	if requestedCtrl == "" {

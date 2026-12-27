@@ -58,7 +58,7 @@ func mustDecodeStatus(t *testing.T, resp svcproto.Response) svcproto.StatusResul
 	return st
 }
 
-func TestStartDerivesTUNFromSanitizedYAMLAndPreservesOnReload(t *testing.T) {
+func TestStartRequiresExplicitTUNAndPreservesOnReload(t *testing.T) {
 	runDir := t.TempDir()
 	runner := &fakeRunner{}
 	h := NewHandler(HandlerConfig{
@@ -77,13 +77,18 @@ tun:
   stack: mixed
 proxies: []
 `)
-	// EnableTUN is nil; handler must read tun.enable: true from sanitized YAML.
+	cold := mustDecodeStatus(t, h.Handle(t.Context(), mustNewStartReq(t, "cold", svcproto.StartParams{YAML: startYAML}), svcpipc.PeerInfo{}))
+	if cold.TUNEnabled {
+		t.Fatal("profile enabled TUN without explicit intent")
+	}
+	on := true
 	st1 := mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
 		YAML:      startYAML,
 		MixedPort: 17897,
+		EnableTUN: &on,
 	}), svcpipc.PeerInfo{}))
 	if !st1.TUNEnabled {
-		t.Fatalf("expected TUNEnabled=true derived from YAML when EnableTUN is nil, got %+v", st1)
+		t.Fatalf("expected explicitly requested TUN, got %+v", st1)
 	}
 
 	// Subsequent reload without tun block must preserve h.tunEnabled (true).
@@ -117,6 +122,21 @@ proxies: []
 	}
 }
 
+// This profile needs no DNS or route changes at enable time. Other profiles
+// require a sanitized reload before we can claim TUN is active.
+const readyTUNProfile = `mixed-port: 7897
+tun:
+  enable: false
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack: ["any:53", "tcp://any:53"]
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+proxies: []
+`
+
 func TestSetTUNFastPathHotPatchesAndPersistsActiveYAML(t *testing.T) {
 	runDir := t.TempDir()
 	runner := &fakeRunner{}
@@ -129,7 +149,7 @@ func TestSetTUNFastPathHotPatchesAndPersistsActiveYAML(t *testing.T) {
 		RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
 	})
 
-	startYAML := []byte("mixed-port: 7897\ntun:\n  enable: false\n  stack: mixed\nproxies: []\n")
+	startYAML := []byte(readyTUNProfile)
 	stStart := mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
 		YAML:      startYAML,
 		MixedPort: 17897,
@@ -249,12 +269,21 @@ func TestSetTUNFastPathFallsBackWhenPatchFailsOrMismatches(t *testing.T) {
 				RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
 			})
 
-			startYAML := []byte("mixed-port: 7897\nproxies: []\n")
+			startYAML := []byte(readyTUNProfile)
 			stStart := mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
 				YAML: startYAML,
 			}), svcpipc.PeerInfo{}))
 
-			srv := httptest.NewServer(http.HandlerFunc(tc.handler))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				runner.lastProc.mu.Lock()
+				reloaded := len(runner.lastProc.reloaded) > 0
+				runner.lastProc.mu.Unlock()
+				if reloaded && r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"tun":{"enable":true}}`))
+					return
+				}
+				tc.handler(w, r)
+			}))
 			t.Cleanup(srv.Close)
 
 			h.mu.Lock()
@@ -482,7 +511,7 @@ func TestSetTUNRestoresPreviousStateWhenFallbackReloadFails(t *testing.T) {
 		RestrictDir:    func(dir string) error { return os.MkdirAll(dir, 0o700) },
 	})
 
-	startYAML := []byte("mixed-port: 7897\ntun:\n  enable: false\n  stack: mixed\nproxies: []\n")
+	startYAML := []byte(readyTUNProfile)
 	stStart := mustDecodeStatus(t, h.Handle(context.Background(), mustNewStartReq(t, "s1", svcproto.StartParams{
 		YAML:      startYAML,
 		MixedPort: 17897,
@@ -614,5 +643,137 @@ func TestCrashLoopGuardHelpersAndExplicitStop(t *testing.T) {
 	runner.mu.Unlock()
 	if afterProc != firstProc {
 		t.Fatal("explicit Stop must prevent pending auto-restart from spawning a new process")
+	}
+}
+
+func TestReleaseDuringCrashBackoff(t *testing.T) {
+	dir := t.TempDir()
+	runner := &fakeRunner{}
+	h := NewHandler(HandlerConfig{RunDir: dir, KernelExe: filepath.Join(dir, "mihomo.exe"), AllowTUN: true, Runner: runner, RestrictDir: func(string) error { return nil }})
+	h.restartTUN = true
+	if !h.statusSnapshot().TUNEnabled {
+		t.Fatal("pending takeover hidden from recovery")
+	}
+	st := mustDecodeStatus(t, h.Handle(t.Context(), mustNewSetTUNReq(t, "off", false), svcpipc.PeerInfo{}))
+	if st.TUNEnabled {
+		t.Fatal("pending takeover not cancelled")
+	}
+	h.attemptAutoRestart(h.watchGen, t.Context(), []byte(readyTUNProfile), 17897)
+	defer h.Shutdown(context.Background())
+	if st := h.statusSnapshot(); !st.Running || st.TUNEnabled {
+		t.Fatalf("release lost during restart: running=%v tun=%v", st.Running, st.TUNEnabled)
+	}
+}
+
+func TestTUNReloadRequiresVerifiedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, dns, readback    string
+		ok, uncertain, invalid bool
+	}{
+		{name: "inject_defaults", readback: `{"tun":{"enable":true}}`, ok: true},
+		{name: "enable_existing_dns", dns: "dns: {enable: false}", readback: `{"tun":{"enable":true}}`, ok: true},
+		{name: "invalid_dns", dns: "dns: {enable: disabled}", invalid: true},
+		{name: "readback_mismatch", readback: `{"tun":{"enable":false}}`},
+		{name: "missing_tun", readback: `{}`, uncertain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			h := NewHandler(HandlerConfig{RunDir: t.TempDir(), KernelExe: "test.exe", Runner: runner, AllowTUN: true, RestrictDir: func(string) error { return nil }})
+			defer h.Shutdown(context.Background())
+			st := mustDecodeStatus(t, h.Handle(t.Context(), mustNewStartReq(t, "s", svcproto.StartParams{YAML: []byte("proxies: []\n" + tc.dns + "\n")}), svcpipc.PeerInfo{}))
+			old, err := os.ReadFile(h.activeCfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.invalid || r.Method != http.MethodGet {
+					t.Errorf("unexpected %s before DNS is ready", r.Method)
+				}
+				_, _ = w.Write([]byte(tc.readback))
+			}))
+			defer srv.Close()
+			h.mu.Lock()
+			h.ctrlClient = mihomo.NewClient(srv.URL, st.Secret)
+			h.mu.Unlock()
+			resp := h.Handle(t.Context(), mustNewSetTUNReq(t, "t", true), svcpipc.PeerInfo{})
+			snapshot := h.statusSnapshot()
+			if resp.OK != tc.ok || snapshot.TUNEnabled != (tc.ok || tc.uncertain) {
+				t.Fatalf("ok=%t tun=%t error=%s", resp.OK, snapshot.TUNEnabled, resp.Error)
+			}
+			if tc.uncertain && (!strings.Contains(snapshot.LastError, unverifiedTUNError) || h.tunEnabled) {
+				t.Fatal("unverified result must allow release without authorizing restart")
+			}
+			if tc.invalid {
+				if resp.Code != svcproto.CodeSanitizeRejected || len(runner.lastProc.reloaded) != 0 {
+					t.Fatal("malformed DNS reached the controller")
+				}
+				return
+			}
+			if len(runner.preflightYAML) != 2 {
+				t.Fatal("missing TUN preflight")
+			}
+			cfg := runner.preflightYAML[1]
+			for _, key := range []string{"auto-route: true", "auto-detect-interface: true", "dns-hijack:", "dns:", "nameserver:"} {
+				if !strings.Contains(cfg, key) {
+					t.Errorf("missing %s", key)
+				}
+			}
+			if strings.Count(cfg, "enable: true") < 2 {
+				t.Error("TUN requires DNS to be enabled")
+			}
+			if !tc.ok {
+				if len(runner.lastProc.reloaded) != 2 {
+					t.Fatal("previous configuration was not reloaded")
+				}
+				for _, path := range []string{h.activeCfgPath, h.lastGoodPath} {
+					current, err := os.ReadFile(path)
+					if err != nil || string(current) != string(old) {
+						t.Errorf("previous configuration lost: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTUNPatchAppliedButResponseLost(t *testing.T) {
+	runner := &fakeRunner{}
+	h := NewHandler(HandlerConfig{RunDir: t.TempDir(), KernelExe: "test.exe", Runner: runner, AllowTUN: true, RestrictDir: func(string) error { return nil }})
+	defer h.Shutdown(context.Background())
+	st := mustDecodeStatus(t, h.Handle(t.Context(), mustNewStartReq(t, "s", svcproto.StartParams{YAML: []byte(readyTUNProfile)}), svcpipc.PeerInfo{}))
+	var mu sync.Mutex
+	var changes []bool
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPatch {
+			var patch map[string]map[string]bool
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				t.Error(err)
+				return
+			}
+			enabled := patch["tun"]["enable"]
+			changes = append(changes, enabled)
+			if enabled {
+				cancel()
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		_, _ = w.Write([]byte(`{"tun":{"enable":false}}`))
+	}))
+	defer srv.Close()
+	h.mu.Lock()
+	h.ctrlClient = mihomo.NewClient(srv.URL, st.Secret)
+	h.mu.Unlock()
+	resp := h.Handle(ctx, mustNewSetTUNReq(t, "t", true), svcpipc.PeerInfo{})
+	mu.Lock()
+	defer mu.Unlock()
+	if resp.OK || !reflect.DeepEqual(changes, []bool{true, false}) || len(runner.preflightYAML) != 1 || h.statusSnapshot().TUNEnabled {
+		t.Fatalf("unexpected cancellation outcome: %v %s", changes, resp.Error)
 	}
 }

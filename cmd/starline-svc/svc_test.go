@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"starline/internal/mihomo"
 	"starline/internal/svcpipc"
 	"starline/internal/svcproto"
 )
@@ -24,9 +27,9 @@ type fakeKernelProc struct {
 	stopped  bool
 }
 
-func (p *fakeKernelProc) PID() int               { return p.pid }
+func (p *fakeKernelProc) PID() int                { return p.pid }
 func (p *fakeKernelProc) Version() (string, bool) { return p.version, p.meta }
-func (p *fakeKernelProc) Wait() <-chan error     { return p.waitCh }
+func (p *fakeKernelProc) Wait() <-chan error      { return p.waitCh }
 func (p *fakeKernelProc) Reload(_ context.Context, cfgPath string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -195,7 +198,18 @@ proxies:
 		t.Fatal("expected sanitized YAML without script: to reach preflight")
 	}
 
-	// 4. Enable TUN via SetTUN.
+	// 4. Enable TUN via SetTUN. The fake process accepts the full reload;
+	// its in-memory controller must explicitly confirm the resulting value.
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s before applying TUN defaults", r.Method)
+		}
+		_, _ = w.Write([]byte(`{"tun":{"enable":true}}`))
+	}))
+	t.Cleanup(ctrl.Close)
+	h.mu.Lock()
+	h.ctrlClient = mihomo.NewClient(ctrl.URL, st1.Secret)
+	h.mu.Unlock()
 	stTUN, err := cli.SetTUN(ctx, true)
 	if err != nil {
 		t.Fatalf("SetTUN(true): %v", err)
