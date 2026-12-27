@@ -9,9 +9,9 @@ import (
 )
 
 type ServiceHistory struct {
-	Total   int64
-	Anomaly int64
-	Idle    int64
+	Total   int64 `json:"total"`
+	Anomaly int64 `json:"anomaly"`
+	Idle    int64 `json:"idle"`
 }
 
 // ServiceHistory counts closed sessions across all routes. Match only exact
