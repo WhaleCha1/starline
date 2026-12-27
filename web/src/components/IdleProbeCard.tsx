@@ -87,7 +87,7 @@ const PHASE_METAS: PhaseMeta[] = [
 
 function stripScheme(url: string | undefined): string {
   const raw = (url ?? '').trim();
-  if (!raw) return '127.0.0.1:7897';
+  if (!raw) return '—';
   return raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 }
 

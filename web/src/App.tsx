@@ -606,9 +606,9 @@ function WorkspaceShell() {
   const zashboardUrl = runtimeUi?.zashboard_url || DEFAULT_ZASHBOARD_URL;
   const mixedProxyUrl =
     kernelStatus?.mixed_proxy_url ||
-    kernelStatus?.proxy_url ||
+    (kernelStatus?.mixed_port ? `http://127.0.0.1:${kernelStatus.mixed_port}` : kernelStatus?.proxy_url) ||
     runtimeConfig?.mixed_proxy_url ||
-    (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : 'http://127.0.0.1:7897');
+    (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : '');
   const sysProxyInfo = useMemo(
     () => resolveSysProxyState(sysProxy, mixedProxyUrl),
     [sysProxy, mixedProxyUrl],
@@ -733,7 +733,7 @@ function WorkspaceShell() {
               />
             )}
 
-            {!daemonOffline && sysProxyNeedsRecovery(sysProxy, mihomoConnected) && (
+            {location.pathname !== '/' && !daemonOffline && sysProxyNeedsRecovery(sysProxy, mihomoConnected) && (
               <StatusBanner
                 tone="warn"
                 icon={<AlertTriangle className="h-5 w-5" />}
@@ -758,7 +758,15 @@ function WorkspaceShell() {
                   path="/"
                   element={
                     <HomePage
-                      health={health}
+                      mixedProxyUrl={mixedProxyUrl}
+                      sysProxyInfo={sysProxyInfo}
+                      onOpenDrops={() => {
+                        setWindowRange('24h');
+                        navigate('/diagnostics?scope=all');
+                      }}
+                      daemonHealthy={daemonHealthy}
+                      profilesLoaded={profilesLoaded}
+                      profilesFailed={Boolean(profilesError)}
                       mihomoConnected={mihomoConnected}
                       kernelStatus={kernelStatus}
                       sysProxy={sysProxy}
@@ -975,7 +983,7 @@ function WorkspaceShell() {
         onModeChange={(m) => void handleModeChange(m)}
         onToggleSidebar={toggleSidebar}
         onToggleTheme={() => setTheme(effectiveTheme === 'dark' ? 'light' : 'dark')}
-        proxyUrl={mixedProxyUrl}
+        proxyUrl={mihomoConnected ? mixedProxyUrl : ''}
         zashboardUrl={zashboardUrl}
       />
 

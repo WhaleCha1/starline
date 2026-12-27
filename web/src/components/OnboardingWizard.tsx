@@ -21,7 +21,7 @@ import type {
   QuickProbeResponse,
 } from '../types';
 import { cn, formatDelay } from '../lib/format';
-import { Badge, Button, StarlineMark } from './ui';
+import { Badge, Button, HeroOrbitMotif, StarlineMark } from './ui';
 
 export interface OnboardingWizardProps {
   open: boolean;
@@ -287,28 +287,7 @@ export function OnboardingWizard({
           className="fixed left-1/2 top-1/2 z-modal flex max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-y-auto rounded-2xl border border-line-strong bg-raised text-text shadow-overlay focus:outline-none"
         >
           <header className="relative isolate shrink-0 overflow-hidden px-6 pt-6 sm:px-8 sm:pt-8">
-            <svg
-              aria-hidden="true"
-              className="pointer-events-none absolute right-0 top-0 -z-10 hidden h-full w-auto text-accent sm:block"
-              viewBox="0 0 250 126"
-              fill="none"
-            >
-              <defs>
-                <radialGradient id="wizard-aura">
-                  <stop stopColor="currentColor" stopOpacity=".14" />
-                  <stop offset="1" stopColor="currentColor" stopOpacity="0" />
-                </radialGradient>
-              </defs>
-              <ellipse cx="156" cy="44" rx="120" ry="80" fill="url(#wizard-aura)" />
-              <g transform="rotate(-24 160 48)" stroke="currentColor" strokeWidth=".8">
-                <ellipse cx="160" cy="48" rx="115" ry="29" opacity=".32" />
-                <ellipse cx="160" cy="48" rx="140" ry="46" opacity=".16" strokeDasharray="2 5" />
-                <circle cx="91" cy="71.2" r="2.6" fill="currentColor" />
-                <circle cx="91" cy="71.2" r="6" opacity=".28" />
-              </g>
-              <path d="M160 30 Q162 46 178 48 Q162 50 160 66 Q158 50 142 48 Q158 46 160 30Z" fill="currentColor" />
-              <path d="M100 22v8m-4-4h8m104 55v6m-3-3h6" stroke="currentColor" opacity=".64" />
-            </svg>
+            <HeroOrbitMotif className="absolute right-0 top-0 -z-10 hidden h-full w-auto sm:block" />
             <Dialog.Close asChild>
               <Button variant="ghost" aria-label={l('关闭向导', 'Close wizard')} className="absolute right-3 top-3 h-8 w-8 px-0">
                 <X className="h-4 w-4" />

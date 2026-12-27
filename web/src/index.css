@@ -170,7 +170,7 @@ body {
   background-color: var(--surface-canvas);
 }
 
-/* Primary optical light layer: crisp upper-right diagonal prism shaft spanning Topbar -> Hero */
+/* Keep the ambient light behind the header, away from the reading area. */
 .starline-ambient-mesh::before {
   content: "";
   position: fixed;
@@ -178,25 +178,8 @@ body {
   z-index: -1;
   pointer-events: none;
   background-image:
-    linear-gradient(
-      136deg,
-      transparent 49%,
-      var(--prism-beam-halo) 52.5%,
-      var(--prism-beam-core) 54.5%,
-      var(--prism-beam-core) 56%,
-      var(--prism-beam-halo) 58.2%,
-      transparent 62.5%
-    ),
-    linear-gradient(
-      134deg,
-      transparent 42%,
-      var(--prism-beam-accent) 52%,
-      var(--prism-beam-halo) 56%,
-      transparent 67%
-    ),
+    radial-gradient(70% 54% at 92% 0%, var(--accent-hero-sheen), transparent 78%),
     radial-gradient(620px 460px at 95% -6%, var(--ambient-glow-1), transparent 68%);
-  mask-image: radial-gradient(128% 118% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 42%, transparent 90%);
-  -webkit-mask-image: radial-gradient(128% 118% at 92% 4%, var(--text-primary) 0%, var(--text-primary) 42%, transparent 90%);
 }
 
 /* Secondary volumetric refraction / calm glacial mist layer (softened via radial falloff, zero full-screen blur) */
@@ -563,27 +546,10 @@ html[data-surface="solid"][data-has-custom-bg="1"] .starline-ambient-mesh::befor
   }
 }
 
-/* Subtle diagonal optical sheen strictly reserved for Home hero surface */
 .starline-hero-card {
   position: relative;
   overflow: hidden;
-  background-image: linear-gradient(
-    136deg,
-    transparent 42%,
-    var(--prism-beam-halo) 53%,
-    var(--prism-beam-core) 56%,
-    transparent 67%
-  );
-}
-
-[data-theme="light"] .starline-hero-card {
-  background-image: linear-gradient(
-    136deg,
-    var(--glass-glint-soft) 0%,
-    transparent 42%,
-    var(--prism-beam-halo) 68%,
-    transparent 92%
-  );
+  background-image: linear-gradient(110deg, transparent 30%, var(--accent-hero-sheen));
 }
 
 [data-surface="solid"] .starline-hero-card {

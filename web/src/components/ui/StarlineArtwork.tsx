@@ -57,90 +57,30 @@ export function StarlineMark({ className }: { className?: string }) {
   );
 }
 
-/**
- * Restrained orbital telemetry astrolabe backdrop for the HomePage Hero card.
- * Uses CSS tokens + radial fade mask so dark and light themes stay calm and legible.
- */
 export function HeroOrbitMotif({ className }: { className?: string }) {
-  const uid = useId();
-  const fadeMaskId = `hero-orbit-mask-${uid}`;
-  const fadeGradId = `hero-orbit-grad-${uid}`;
-  const glowGradId = `hero-orbit-glow-${uid}`;
-
+  const aura = useId();
   return (
     <svg
-      viewBox="0 0 420 200"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={cn(
-        'pointer-events-none select-none absolute right-0 top-0 h-full w-auto max-w-[48%] opacity-30',
-        className,
-      )}
       aria-hidden="true"
+      className={cn('pointer-events-none text-accent', className)}
+      viewBox="0 0 250 126"
+      fill="none"
     >
       <defs>
-        <radialGradient id={fadeGradId} cx="82%" cy="28%" r="64%">
-          <stop offset="0%" stopColor="white" stopOpacity="1" />
-          <stop offset="60%" stopColor="white" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="white" stopOpacity="0" />
-        </radialGradient>
-        <mask id={fadeMaskId}>
-          <rect width="420" height="200" fill={`url(#${fadeGradId})`} />
-        </mask>
-        <radialGradient id={glowGradId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="var(--text-primary)" stopOpacity="0.06" />
-          <stop offset="100%" stopColor="var(--text-primary)" stopOpacity="0" />
+        <radialGradient id={aura}>
+          <stop stopColor="currentColor" stopOpacity=".14" />
+          <stop offset="1" stopColor="currentColor" stopOpacity="0" />
         </radialGradient>
       </defs>
-
-      <g mask={`url(#${fadeMaskId})`}>
-        {/* Whisper optical aura behind focal node (avoids competing with prism beam) */}
-        <circle cx="336" cy="44" r="76" fill={`url(#${glowGradId})`} />
-
-        {/* Outer engraved meridian */}
-        <circle
-          cx="336"
-          cy="44"
-          r="142"
-          stroke="var(--border-subtle)"
-          strokeWidth="0.85"
-        />
-
-        {/* Slanted primary elliptical trajectory */}
-        <ellipse
-          cx="330"
-          cy="52"
-          rx="184"
-          ry="72"
-          transform="rotate(-18 330 52)"
-          stroke="var(--border-default)"
-          strokeOpacity="0.62"
-          strokeWidth="0.85"
-        />
-
-        {/* Inner dashed telemetry ring */}
-        <circle
-          cx="336"
-          cy="44"
-          r="62"
-          stroke="var(--border-subtle)"
-          strokeOpacity="0.7"
-          strokeWidth="0.8"
-          strokeDasharray="2 6"
-        />
-
-        {/* Restraint geometric Polaris glint at focal center */}
-        <path
-          d="M336 33 Q337.3 42.7 347 44 Q337.3 45.3 336 55 Q334.7 45.3 325 44 Q334.7 42.7 336 33 Z"
-          fill="var(--text-secondary)"
-          fillOpacity="0.16"
-        />
-
-        {/* Orbital satellite pearls */}
-        <circle cx="246" cy="94" r="2.2" fill="var(--text-secondary)" fillOpacity="0.34" />
-        <circle cx="246" cy="94" r="5.5" stroke="var(--border-default)" strokeOpacity="0.45" strokeWidth="0.75" />
-        <circle cx="392" cy="24" r="1.75" fill="var(--text-secondary)" fillOpacity="0.24" />
+      <ellipse cx="156" cy="44" rx="120" ry="80" fill={`url(#${aura})`} />
+      <g transform="rotate(-24 160 48)" stroke="currentColor" strokeWidth=".8">
+        <ellipse cx="160" cy="48" rx="115" ry="29" opacity=".32" />
+        <ellipse cx="160" cy="48" rx="140" ry="46" opacity=".16" strokeDasharray="2 5" />
+        <circle cx="91" cy="71.2" r="2.6" fill="currentColor" />
+        <circle cx="91" cy="71.2" r="6" opacity=".28" />
       </g>
+      <path d="M160 30 Q162 46 178 48 Q162 50 160 66 Q158 50 142 48 Q158 46 160 30Z" fill="currentColor" />
+      <path d="M100 22v8m-4-4h8m104 55v6m-3-3h6" stroke="currentColor" opacity=".64" />
     </svg>
   );
 }

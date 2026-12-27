@@ -65,7 +65,7 @@ export function CommandPalette({
   onModeChange,
   onToggleSidebar,
   onToggleTheme,
-  proxyUrl = 'http://127.0.0.1:7897',
+  proxyUrl = '',
   zashboardUrl = DEFAULT_ZASHBOARD_URL,
   extraActions = [],
 }: CommandPaletteProps) {
@@ -206,6 +206,7 @@ export function CommandPalette({
               >
                 <Command.Item
                   value={`${t('cmd.tool.powershell')} powershell env proxy`}
+                  disabled={!proxyUrl}
                   onSelect={() => run(() => void copyProxySnippet('powershell', proxyUrl))}
                   className={itemClass}
                 >
@@ -214,6 +215,7 @@ export function CommandPalette({
                 </Command.Item>
                 <Command.Item
                   value={`${t('cmd.tool.bash')} bash curl env proxy`}
+                  disabled={!proxyUrl}
                   onSelect={() => run(() => void copyProxySnippet('bash', proxyUrl))}
                   className={itemClass}
                 >

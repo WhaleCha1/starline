@@ -1,9 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useRef, useMemo, useState } from 'react';
 import { usePageQuery } from '../lib/pageQuery';
 import { useNavigate } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
+  Globe,
+  AppWindow,
+  Sparkles,
   ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
@@ -28,7 +31,6 @@ import { ApiError, api } from '../api';
 import { useI18n } from '../i18n';
 import { usePreferences } from '../lib/preferences';
 import type {
-  HealthResponse,
   KernelStatusResponse,
   ProfileItem,
   ProxyGroup,
@@ -52,14 +54,13 @@ import {
 import {
   Badge,
   Button,
-  EmptyStateGlyph,
   GLOSSARY,
   HelpTip,
   HeroOrbitMotif,
   KpiSlab,
   Panel,
   PanelHeader,
-  resolveSysProxyState,
+  type resolveSysProxyState,
   Switch,
   sysProxyNeedsRecovery,
 } from '../components/ui';
@@ -90,7 +91,12 @@ export function resolveFinalHop(
 }
 
 export interface HomePageProps {
-  health: HealthResponse | null;
+  mixedProxyUrl: string;
+  sysProxyInfo: ReturnType<typeof resolveSysProxyState>;
+  onOpenDrops: () => void;
+  daemonHealthy: boolean;
+  profilesLoaded: boolean;
+  profilesFailed: boolean;
   mihomoConnected: boolean;
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
@@ -113,6 +119,12 @@ export interface HomePageProps {
 }
 
 export function HomePage({
+  mixedProxyUrl,
+  sysProxyInfo,
+  onOpenDrops,
+  daemonHealthy,
+  profilesLoaded,
+  profilesFailed,
   mihomoConnected,
   kernelStatus,
   sysProxy,
@@ -155,11 +167,12 @@ export function HomePage({
     interval: 6_000,
     refreshTick,
   });
-  const overview = overviewQuery.data;
+  const overview = overviewQuery.isError || !daemonHealthy ? undefined : overviewQuery.data;
   const overviewError = overviewQuery.error?.message;
   const loading = overviewQuery.isPending;
 
-  const checkCoexistence = !mihomoConnected && profiles.length > 0;
+  const activeProfile = profiles.find((profile) => profile.active);
+  const checkCoexistence = daemonHealthy && !mihomoConnected && Boolean(activeProfile);
   const coexistenceQuery = usePageQuery({
     queryKey: ['coexistence', profiles.length],
     read: (signal) => api.coexistenceStatus(signal),
@@ -169,11 +182,26 @@ export function HomePage({
   });
   const coexistence = checkCoexistence && !coexistenceQuery.isError ? coexistenceQuery.data : null;
 
+  const probeGeneration = useRef(0);
+  useEffect(() => {
+    setProbeResult(null);
+    setProbeError(null);
+    setProbePending(false);
+    return () => { probeGeneration.current++; };
+  }, [activeProfile?.id, mihomoConnected, kernelStatus?.pid, kernelStatus?.mixed_port, mode]);
+
   const handleRunQuickProbe = async () => {
+    const generation = probeGeneration.current;
+    setProbeResult(null);
     setProbePending(true);
     setProbeError(null);
     try {
       const res = await api.quickProbe();
+      if (generation !== probeGeneration.current) return;
+      if (!res.results?.length) {
+        setProbeError(l('没有可用的检测结果，请稍后重试。', 'No probe results. Try again later.'));
+        return;
+      }
       setProbeResult(res);
       const okCount = res.results.filter((r) => r.ok).length;
       if (okCount === res.results.length) {
@@ -200,6 +228,7 @@ export function HomePage({
         );
       }
     } catch (err) {
+      if (generation !== probeGeneration.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setProbeError(msg);
       toast.error(
@@ -207,7 +236,7 @@ export function HomePage({
         { duration: 8000 },
       );
     } finally {
-      setProbePending(false);
+      if (generation === probeGeneration.current) setProbePending(false);
     }
   };
 
@@ -233,22 +262,13 @@ export function HomePage({
     }
   };
 
-  const mixedProxyUrl =
-    kernelStatus?.mixed_proxy_url ||
-    kernelStatus?.proxy_url ||
-    runtimeConfig?.mixed_proxy_url ||
-    (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : 'http://127.0.0.1:7897');
-
-  const todayUp = overview?.today_up_bytes ?? 0;
-  const todayDown = overview?.today_down_bytes ?? 0;
-  const todayAnomaly =
-    overview?.today_anomaly_drop_count ??
-    overview?.today_cliff_drop_count ??
-    overview?.anomaly_drop_count ??
-    overview?.cliff_drop_count ??
-    0;
-  const todayIdleRecycle =
-    overview?.today_idle_recycle_count ?? overview?.idle_recycle_count ?? 0;
+  const currentMixedPort = kernelStatus?.mixed_port || runtimeConfig?.mixed_port;
+  const todayUp = overview?.today_up_bytes;
+  const todayDown = overview?.today_down_bytes;
+  const hasTraffic = todayUp != null && todayDown != null;
+  const drops = overview?.anomaly_drop_count ?? overview?.cliff_drop_count;
+  const hasSamples = (overview?.closed_count ?? 0) > 0;
+  const showMetrics = daemonHealthy && (mihomoConnected || hasSamples || (hasTraffic && todayUp + todayDown > 0));
 
   const groupByName = useMemo(
     () => new Map(proxyGroups.map((g) => [g.name, g])),
@@ -294,144 +314,106 @@ export function HomePage({
   );
 
   const serviceAvailable = Boolean(serviceStatus?.available);
-  const tunEnabled = Boolean(serviceStatus?.tun_enabled);
+  const tunEnabled = !serviceStatusFailed && Boolean(serviceStatus?.tun_enabled);
   const canOneClickInstall = Boolean(serviceStatus?.can_one_click_install);
   const portAutoShifted = Boolean(kernelStatus?.port_auto_shifted);
   const preferredPort = kernelStatus?.preferred_port ?? 7897;
-  const currentMixedPort = kernelStatus?.mixed_port ?? runtimeConfig?.mixed_port ?? 7898;
-
-  const fastest = useMemo(() => {
-    if (overview?.fastest_business_group?.name) {
-      return overview.fastest_business_group;
-    }
-    const candidates = businessGroups
-      .filter((g) => g.alive && g.delay_ms > 0)
-      .sort((a, b) => a.delay_ms - b.delay_ms);
-    if (candidates.length === 0) return null;
-    const f = candidates[0];
-    return { name: f.name, now: f.now, delay_ms: f.delay_ms, alive: f.alive };
-  }, [overview?.fastest_business_group, businessGroups]);
-
   const modeLabel =
     mode === 'rule'
       ? l('规则分流', 'Rule Mode')
       : mode === 'global'
         ? l('全局代理', 'Global Mode')
         : l('直连模式', 'Direct Mode');
-  const activeProfile = profiles.find((p) => p.active) ?? null;
-  const sysProxyInfo = useMemo(
-    () => resolveSysProxyState(sysProxy, mixedProxyUrl),
-    [sysProxy, mixedProxyUrl],
-  );
-
-  // Determine hero status state in plain language
-  const heroState = useMemo(() => {
+  const heroState = ((): {
+    title: string;
+    summary: string;
+    action: 'wait' | 'recover' | 'settings' | 'retry' | 'wizard' | 'profiles' | 'start' | 'probe';
+    tone?: string;
+  } => {
+    if (!daemonHealthy) return { title: l('正在连接本地服务', 'Connecting to local service'), summary: '', action: 'wait' };
     if (sysProxyNeedsRecovery(sysProxy, mihomoConnected)) {
-      return {
-        tone: 'warn' as const,
-        beaconClass: 'bg-warn',
-        badgeText: l('需恢复网络', 'Recovery Needed'),
-        title: t('banner.sysproxyResidue.title'),
-        summary: t('banner.sysproxyResidue.summary'),
-        primaryAction: 'recover' as const,
-      };
-    }
-    if (kernelStatus?.state === 'degraded') {
-      return {
-        tone: 'err' as const,
-        beaconClass: 'bg-err',
-        badgeText: l('内核已熔断', 'Kernel Degraded'),
-        title: l('托管内核连续启动失败', 'Managed kernel failed repeatedly'),
-        summary: l(
-          '已自动暂停重试以保护系统稳定。可查看详情、回滚配置或重新启动。',
-          'Automatic retries paused for stability. Inspect details, roll back config, or restart.',
-        ),
-        primaryAction: 'start' as const,
-      };
+      return { title: t('banner.sysproxyResidue.title'), summary: t('banner.sysproxyResidue.summary'), action: 'recover', tone: 'warn' };
     }
     if (!mihomoConnected) {
+      if (kernelStatus?.state === 'starting') {
+        return { title: l('正在启动内核', 'Starting the kernel'), summary: '', action: 'wait' };
+      }
+      if (kernelStatus?.state === 'degraded' || kernelStatus?.binary_available === false ||
+          kernelStatus?.state === 'external' || kernelStatus?.state === 'running') {
+        return {
+          title: kernelStatus.binary_available === false && kernelStatus.mode !== 'external'
+            ? l('找不到内核文件', 'Kernel binary unavailable')
+            : kernelStatus.state === 'degraded'
+              ? l('内核连续启动失败', 'Repeated kernel startup failures')
+              : l('无法连接内核控制端口', 'Kernel control port unreachable'),
+          summary: l('检查内核和端口设置后重试。', 'Check kernel and port settings before retrying.'),
+          action: 'settings', tone: 'err',
+        };
+      }
+      if (profilesFailed) return { title: l('无法读取配置', 'Could not load profiles'), summary: '', action: 'retry', tone: 'warn' };
+      if (!profilesLoaded) return { title: t('common.loading'), summary: '', action: 'wait' };
+      if (!profiles.length) return {
+        title: t('wizard.title'),
+        summary: l('添加订阅链接或本地配置，即可开始连接。', 'Add a subscription URL or a local profile to get started.'),
+        action: 'wizard',
+      };
+      if (!activeProfile) return {
+        title: l('选择要使用的配置', 'Choose a profile'),
+        summary: l('在订阅页启用一份配置，再启动内核。', 'Activate a profile before starting the kernel.'),
+        action: 'profiles',
+      };
       return {
-        tone: 'offline' as const,
-        beaconClass: 'bg-text-faint',
-        badgeText:
-          kernelStatus?.state === 'starting'
-            ? l('正在启动', 'Starting')
-            : l('内核未启动', 'Kernel Stopped'),
-        title: profiles.length === 0 ? t('wizard.title') : t('home.hero.stopped'),
-        summary:
-          profiles.length === 0
-            ? l(
-                '添加订阅链接或本地配置，即可开始连接。',
-                'Add a subscription URL or local profile to get connected.',
-              )
-            : l(
-                '启动本地托管内核后，即可连接节点并开启系统代理。',
-                'Start the managed local kernel to connect nodes and enable the system proxy.',
-              ),
-        primaryAction: (profiles.length === 0 ? 'wizard' : 'start') as 'wizard' | 'start',
+        title: l('配置已就绪', 'Profile ready'),
+        summary: l('启动内核后，可以检测线路连通性或开启系统代理。', 'Start the kernel to test connectivity or enable the system proxy.'),
+        action: 'start',
       };
     }
-    const qh = overview?.quick_health ?? 'ok';
-    if (qh === 'err') {
-      return {
-        tone: 'err' as const,
-        beaconClass: 'bg-err',
-        badgeText: l('部分异常', 'Degraded'),
-        title: l('部分线路当前不可达', 'Some lines are unreachable'),
-        summary: l(
-          '建议执行连通性检测或切换至备用线路。',
-          'Run a connectivity check or switch to a backup line.',
-        ),
-        primaryAction: 'probe' as const,
-      };
-    }
-    if (qh === 'warn' || todayAnomaly > 0) {
-      return {
-        tone: 'warn' as const,
-        beaconClass: 'bg-warn',
-        badgeText: l('运行中 · 需关注', 'Running · Attention'),
-        title: l('网络运行正常，存在稳定性提醒', 'Online with stability notices'),
-        summary: l(
-          '可前往诊断页查看异常连接分布与节点可靠性。',
-          'Open Diagnostics to inspect abnormal connection drops and node reliability.',
-        ),
-        primaryAction: 'probe' as const,
-      };
-    }
-    return {
-      tone: 'ok' as const,
-      beaconClass: 'bg-accent starline-beacon',
-      badgeText:
-        kernelStatus?.state === 'external'
-          ? t('home.hero.external')
-          : l('星轨在线', 'Starline Online'),
-      title: t('home.hero.connected'),
-      // Avoid repeating the external-proxy notice when the blue port-shift banner is already visible
-      summary:
-        !portAutoShifted && sysProxyInfo.state === 'external'
-          ? t('home.hero.externalProxyHint', { server: sysProxyInfo.actualServer })
-          : '',
-      primaryAction: 'probe' as const,
-    };
-  }, [
-    sysProxy,
-    sysProxyInfo,
-    portAutoShifted,
-    kernelStatus,
-    mihomoConnected,
-    profiles.length,
-    overview?.quick_health,
-    todayAnomaly,
-    isEn,
-    t,
-  ]);
+
+    const title = mode === 'direct'
+      ? l('当前使用直连模式', 'Direct mode is active')
+      : tunEnabled
+        ? l('TUN 已开启', 'TUN is enabled')
+        : !sysProxy
+          ? l('系统代理状态未知', 'System proxy status unknown')
+          : sysProxyInfo.state === 'self'
+            ? l('星轨已接管系统代理', 'Starline controls the system proxy')
+            : sysProxyInfo.state === 'external'
+              ? l('系统代理由其他程序管理', 'Another app controls the system proxy')
+              : l('系统代理未开启', 'System proxy is off');
+    const summary = overview?.quick_health === 'err'
+      ? l('当前没有可用的业务线路，请检测连通性或切换线路。', 'No business routes are available. Test connectivity or change routes.')
+      : overview?.quick_health === 'warn'
+        ? l('线路或近期连接有异常，建议检测连通性并查看诊断。', 'Recent connections or routes need attention. Test connectivity and review Diagnostics.')
+        : mode === 'direct'
+          ? l('流经内核的请求将直连。切换到规则模式可使用定向分流。', 'Requests through the kernel go direct. Switch to Rule mode for targeted routing.')
+          : sysProxyInfo.state === 'external'
+            ? t('home.hero.externalProxyHint', { server: sysProxyInfo.actualServer })
+            : !tunEnabled && sysProxy && sysProxyInfo.state === 'off'
+              ? l('可在顶部开启系统代理，也可以单独为终端配置代理。', 'Enable the system proxy above, or configure a terminal separately.')
+              : l('检测当前线路到常用站点的连通性。', 'Test whether common destinations are reachable on this route.');
+    return { title, summary, action: 'probe', tone: overview?.quick_health };
+  })();
+  const primaryLabel = {
+    wizard: l('开始配置', 'Start setup'),
+    recover: t('home.hero.recoverNetwork'),
+    start: t('home.hero.startKernel'),
+    profiles: t('nav.profiles'),
+    settings: t('settings.anchor.kernel'),
+    retry: t('common.retry'),
+    probe: l('检测连通性', 'Test connectivity'),
+    wait: '',
+  }[heroState.action];
 
   const handlePrimaryHeroAction = async () => {
-    if (heroState.primaryAction === 'wizard') {
+    if (heroState.action === 'profiles') return navigate('/profiles');
+    if (heroState.action === 'settings') return navigate('/settings#kernel-ports');
+    if (heroState.action === 'retry') return onRefresh();
+    if (heroState.action === 'wait') return;
+    if (heroState.action === 'wizard') {
       onOpenWizard();
       return;
     }
-    if (heroState.primaryAction === 'recover') {
+    if (heroState.action === 'recover') {
       setActionBusy(true);
       try {
         await onRecoverSysProxy();
@@ -440,7 +422,7 @@ export function HomePage({
       }
       return;
     }
-    if (heroState.primaryAction === 'start') {
+    if (heroState.action === 'start') {
       setActionBusy(true);
       try {
         await onStartKernel();
@@ -519,7 +501,7 @@ export function HomePage({
   const showParallelTrial =
     !mihomoConnected &&
     profiles.length > 0 &&
-    heroState.primaryAction === 'start' &&
+    heroState.action === 'start' &&
     Boolean(coexistence?.conflict_detected && coexistence.suggested_parallel_port > 0);
 
   const conflictTags = useMemo(() => {
@@ -560,41 +542,20 @@ export function HomePage({
       {/* Starline Orbital Hero Status Card (optical glass surface, graceful solid fallback) */}
       <section
         className={cn(
-          'starline-hero-card starline-glass-panel starline-glint-strong rounded-xl border p-4 sm:px-5 sm:py-4 min-w-0 space-y-3',
+          'starline-hero-card starline-glass-panel rounded-2xl border p-5 sm:px-7 sm:py-6 min-w-0 space-y-3',
           heroState.tone === 'warn' && 'border-warn-border',
           heroState.tone === 'err' && 'border-err-border',
         )}
       >
-        <HeroOrbitMotif />
+        <HeroOrbitMotif className="absolute right-0 top-0 hidden w-[38%] max-w-[400px] lg:block" />
 
-        {/* Band 1: Header row (quiet optical metadata + hero title + primary action) */}
-        <div className="relative z-base flex flex-wrap items-start justify-between gap-5 min-w-0">
-          <div className="space-y-2 min-w-0 flex-1">
+        <div className="relative z-base flex flex-col items-start gap-4 min-w-0 lg:w-[65%]">
+          <div className="space-y-2 min-w-0 w-full">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-3">
-              <span
-                className={cn('h-1.5 w-1.5 rounded-full shrink-0', heroState.beaconClass)}
-                aria-hidden="true"
-              />
-              <span
-                role="status"
-                aria-live="polite"
-                className={cn(
-                  'font-medium',
-                  heroState.tone === 'warn'
-                    ? 'text-warn'
-                    : heroState.tone === 'err'
-                      ? 'text-err'
-                      : heroState.tone === 'ok'
-                        ? 'text-text-2'
-                        : 'text-text-3',
-                )}
-              >
-                {heroState.badgeText}
-              </span>
-              <span className="text-text-faint select-none" aria-hidden="true">
-                ·
-              </span>
-              <span>{modeLabel}</span>
+              <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full shrink-0',
+                heroState.tone === 'err' ? 'bg-err' : heroState.tone === 'warn' ? 'bg-warn' :
+                  mihomoConnected ? 'bg-accent starline-beacon' : 'bg-text-faint')} />
+              <span>{mihomoConnected ? (kernelStatus?.state === 'external' ? t('home.hero.external') : modeLabel) : l('当前配置', 'Current profile')}</span>
               {activeProfile && (
                 <>
                   <span className="text-text-faint select-none" aria-hidden="true">
@@ -607,14 +568,14 @@ export function HomePage({
               )}
             </div>
 
-            <h2 className="text-hero font-semibold tracking-tight text-text cjk-label">
+            <h2 role="status" className="text-hero font-semibold tracking-tight text-text cjk-label">
               {heroState.title}
             </h2>
 
             {(heroSubtitle || showTakeoverLink) && (
               <p
                 className={cn(
-                  'text-xs text-text-3 leading-relaxed',
+                  'text-sm text-text-2 leading-relaxed',
                   !showTakeoverLink && 'max-w-[68ch]',
                 )}
               >
@@ -639,7 +600,7 @@ export function HomePage({
             )}
           </div>
 
-          <div className="relative z-base flex flex-wrap items-center gap-2 shrink-0">
+          <div className="relative z-base flex flex-wrap items-center gap-2 shrink-0 empty:hidden">
             {showParallelTrial && coexistence ? (
               <>
                 <Button
@@ -666,7 +627,7 @@ export function HomePage({
                   {l('直接启动', 'Start Directly')}
                 </Button>
               </>
-            ) : (
+            ) : heroState.action !== 'wait' && (
               <Button
                 variant="solid"
                 size="md"
@@ -674,25 +635,16 @@ export function HomePage({
                 disabled={parallelBusy}
                 onClick={() => void handlePrimaryHeroAction()}
               >
-                {heroState.primaryAction === 'recover' ? (
-                  <RotateCcw className="h-3.5 w-3.5" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-                {heroState.primaryAction === 'wizard'
-                  ? l('开始 2 步配置', 'Start 2-Step Setup')
-                  : heroState.primaryAction === 'recover'
-                    ? t('home.hero.recoverNetwork')
-                    : heroState.primaryAction === 'start'
-                      ? t('home.hero.startKernel')
-                      : l('一键连通性检测', 'Run Connectivity Check')}
+                {heroState.action === 'recover' ? <RotateCcw className="h-3.5 w-3.5" /> :
+                  heroState.action === 'probe' ? <Activity className="h-3.5 w-3.5" /> :
+                  heroState.action === 'start' ? <Play className="h-3.5 w-3.5" /> : <ArrowRight className="h-3.5 w-3.5" />}
+                {primaryLabel}
               </Button>
             )}
           </div>
         </div>
 
-        {/* Band 2: Full-width recessed optical glass troughs */}
-        {portAutoShifted && (
+        {mihomoConnected && portAutoShifted && currentMixedPort && (
           <div className="relative z-base flex flex-wrap items-center justify-between gap-3 rounded-lg starline-glass-trough px-3.5 py-2.5 text-xs text-text-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <Info className="h-3.5 w-3.5 text-text-3 shrink-0" />
@@ -748,173 +700,145 @@ export function HomePage({
           </div>
         )}
 
-        {/* Band 3: Slim horizontal utility strip (TUN + anomaly notice + terminal env) */}
-        <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-2.5">
-          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
-            {serviceStatusFailed || !serviceStatus ? (
-              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
-                <Shield className="h-3.5 w-3.5 shrink-0" />
-                <span role="status">
-                  {serviceStatusFailed ? t('settings.service.statusFailed') : t('common.loading')}
-                </span>
-                {serviceStatusFailed && (
-                  <Button variant="ghost" size="xs" onClick={onRefresh}>{t('common.retry')}</Button>
-                )}
-              </div>
-            ) : serviceAvailable ? (
-              <div className="inline-flex min-h-7 items-center gap-2 text-xs">
-                <Shield
-                  className={cn(
-                    'h-3.5 w-3.5 shrink-0',
-                    tunEnabled ? 'text-accent' : 'text-text-3',
+        {(mihomoConnected || externalTunConflict) && (
+          <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-2.5">
+            <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
+              {serviceStatusFailed || !serviceStatus ? (
+                <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
+                  <Shield className="h-3.5 w-3.5 shrink-0" />
+                  <span role="status">
+                    {serviceStatusFailed ? t('settings.service.statusFailed') : t('common.loading')}
+                  </span>
+                  {serviceStatusFailed && (
+                    <Button variant="ghost" size="xs" onClick={onRefresh}>{t('common.retry')}</Button>
                   )}
-                />
-                <label
-                  htmlFor="home-tun-switch"
-                  className={cn(
-                    'font-medium text-text-2',
-                    !tunPending && onToggleTun ? 'cursor-pointer hover:text-text' : 'cursor-not-allowed opacity-70',
-                  )}
-                >
-                  {t('home.tun.title')}
-                </label>
-                <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
-                  <Switch
-                    id="home-tun-switch"
-                    checked={tunEnabled}
-                    disabled={tunPending || !onToggleTun}
-                    onCheckedChange={(checked) => {
-                      if (onToggleTun) void onToggleTun(checked);
-                    }}
-                    ariaLabel={t('home.tun.title')}
-                    size="sm"
-                    className="after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-['']"
+                </div>
+              ) : serviceAvailable ? (
+                <div className="inline-flex min-h-7 items-center gap-2 text-xs">
+                  <Shield
+                    className={cn(
+                      'h-3.5 w-3.5 shrink-0',
+                      tunEnabled ? 'text-accent' : 'text-text-3',
+                    )}
                   />
-                </span>
-                <span className="font-mono text-xs text-text-faint">
-                  {tunPending
-                    ? l('切换中…', 'Switching…')
-                    : tunEnabled
-                      ? t('common.enabled')
-                      : t('common.disabled')}
-                </span>
-              </div>
-            ) : externalTunConflict ? (
-              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
-                <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
-                <span>
-                  {l(
-                    '检测到外部 TUN，并行试用暂不接管',
-                    'External TUN detected; parallel trial keeps it untouched',
-                  )}
-                </span>
-                <span className="text-text-faint select-none" aria-hidden="true">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={() => navigate('/settings#service-tun')}
-                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
-                >
-                  <span>{l('服务设置', 'Service Settings')}</span>
-                  <ArrowRight className="h-3 w-3" />
-                </button>
-              </div>
-            ) : canOneClickInstall ? (
-              <button
-                type="button"
-                onClick={() => navigate('/settings#service-tun')}
-                className="group inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-2 hover:text-text transition-colors cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5 shrink-0 text-text-3 group-hover:text-accent transition-colors" />
-                <span className="font-medium">{t('home.tun.title')}</span>
-                <span className="text-text-faint select-none" aria-hidden="true">
-                  ·
-                </span>
-                <span className="inline-flex items-center gap-1 text-accent group-hover:text-accent-hover transition-colors">
-                  <span>{t('settings.service.install')}</span>
-                  <ArrowRight className="h-3 w-3" />
-                </span>
-              </button>
-            ) : (
-              <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
-                <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
-                <span>
-                  {t('home.tun.title')} ({t('home.tun.needService')})
-                </span>
-                <span className="text-text-faint select-none" aria-hidden="true">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={() => navigate('/settings#service-tun')}
-                  className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
-                >
-                  <span>{t('nav.settings')}</span>
-                  <ArrowRight className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-
-            {todayAnomaly > 0 && (
-              <>
-                <span className="hidden sm:block h-3.5 w-px bg-line-subtle shrink-0" aria-hidden="true" />
-                <button
-                  type="button"
-                  onClick={() => navigate('/diagnostics?tab=connections&cliff=1')}
-                  className="inline-flex min-h-7 items-center gap-1.5 text-xs text-warn hover:underline transition-colors cursor-pointer"
-                >
-                  <Activity className="h-3.5 w-3.5 shrink-0" />
-                  <span className="tabular-nums">
+                  <label
+                    htmlFor="home-tun-switch"
+                    className={cn(
+                      'font-medium text-text-2',
+                      !tunPending && onToggleTun ? 'cursor-pointer hover:text-text' : 'cursor-not-allowed opacity-70',
+                    )}
+                  >
+                    {t('home.tun.title')}
+                  </label>
+                  <span className="inline-flex min-h-6 min-w-9 items-center justify-center shrink-0">
+                    <Switch
+                      id="home-tun-switch"
+                      checked={tunEnabled}
+                      disabled={tunPending || !onToggleTun}
+                      onCheckedChange={(checked) => {
+                        if (onToggleTun) void onToggleTun(checked);
+                      }}
+                      ariaLabel={t('home.tun.title')}
+                      size="sm"
+                      className="after:absolute after:-inset-x-1 after:-inset-y-1.5 after:content-['']"
+                    />
+                  </span>
+                  <span className="font-mono text-xs text-text-faint">
+                    {tunPending
+                      ? l('切换中…', 'Switching…')
+                      : tunEnabled
+                        ? t('common.enabled')
+                        : t('common.disabled')}
+                  </span>
+                </div>
+              ) : externalTunConflict ? (
+                <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
+                  <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
+                  <span>
                     {l(
-                      `近 24h 异常中断 ${todayAnomaly} 次`,
-                      `${todayAnomaly} abnormal drops in 24h`,
+                      '检测到外部 TUN，并行试用暂不接管',
+                      'External TUN detected; parallel trial keeps it untouched',
                     )}
                   </span>
-                  <ArrowRight className="h-3 w-3" />
+                  <span className="text-text-faint select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings#service-tun')}
+                    className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
+                  >
+                    <span>{l('服务设置', 'Service Settings')}</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : canOneClickInstall ? (
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings#service-tun')}
+                  className="group inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-2 hover:text-text transition-colors cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0 text-text-3 group-hover:text-accent transition-colors" />
+                  <span className="font-medium">{t('home.tun.title')}</span>
+                  <span className="text-text-faint select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-accent group-hover:text-accent-hover transition-colors">
+                    <span>{t('settings.service.install')}</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </span>
                 </button>
-              </>
-            )}
-            {todayAnomaly === 0 && todayIdleRecycle > 0 && (
-              <>
-                <span className="hidden sm:block h-3.5 w-px bg-line-subtle shrink-0" aria-hidden="true" />
-                <span className="text-xs text-text-faint tabular-nums">
-                  {l(
-                    `近 24h 含 ${todayIdleRecycle} 次正常空闲回收`,
-                    `${todayIdleRecycle} normal idle recycles in 24h`,
-                  )}
-                </span>
-              </>
-            )}
-          </div>
+              ) : (
+                <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
+                  <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
+                  <span>
+                    {t('home.tun.title')} ({t('home.tun.needService')})
+                  </span>
+                  <span className="text-text-faint select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings#service-tun')}
+                    className="inline-flex min-h-6 items-center gap-1 font-medium text-text-2 hover:text-accent transition-colors cursor-pointer"
+                  >
+                    <span>{t('nav.settings')}</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
 
-          <div className="flex items-center gap-1 shrink-0">
-            {showStopKernelBtn && onStopKernel && (
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {showStopKernelBtn && onStopKernel && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={stopBusy}
+                  onClick={() => {
+                    setStopBusy(true);
+                    void onStopKernel().finally(() => setStopBusy(false));
+                  }}
+                  className="h-7 px-2 text-xs text-text-2 hover:text-text"
+                >
+                  <Square className="h-3 w-3 text-text-3" />
+                  {t('home.hero.stopKernel')}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
-                loading={stopBusy}
-                onClick={() => {
-                  setStopBusy(true);
-                  void onStopKernel().finally(() => setStopBusy(false));
-                }}
+                disabled={!mihomoConnected || !mixedProxyUrl}
+                onClick={() => setEnvModalOpen(true)}
                 className="h-7 px-2 text-xs text-text-2 hover:text-text"
               >
-                <Square className="h-3 w-3 text-text-3" />
-                {t('home.hero.stopKernel')}
+                <Terminal className="h-3.5 w-3.5 text-text-3" />
+                {t('home.proxyEnv.title')}
               </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setEnvModalOpen(true)}
-              className="h-7 px-2 text-xs text-text-2 hover:text-text"
-            >
-              <Terminal className="h-3.5 w-3.5 text-text-3" />
-              {t('home.proxyEnv.title')}
-            </Button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Technical details collapsed for calm trust */}
         {kernelStatus?.last_error && (
@@ -984,319 +908,259 @@ export function HomePage({
         </div>
       )}
 
-      {/* 3-cell Telemetry KPI Slab (system proxy lives solely in Topbar) */}
-      <KpiSlab
-        columns={3}
-        className="[&_.kpi-cell]:py-3.5"
-        loading={loading && !overview}
-        items={[
-          {
-            label: l('最快可用线路', 'Fastest Available Line'),
-            value: fastest ? Math.round(fastest.delay_ms) : '—',
-            unit: fastest ? 'ms' : undefined,
-            tone: fastest
-              ? resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'warn'
-                ? 'warn'
-                : resolveDelayHealth(undefined, fastest.alive, fastest.delay_ms) === 'err'
-                  ? 'err'
-                  : 'default'
-              : 'default',
-            hint: fastest
-              ? `${parseProxyLabel(fastest.name).cleanName} · ${parseProxyLabel(fastest.now).cleanName}`
-              : mihomoConnected
-                ? l('暂无已测速线路', 'No tested lines yet')
-                : l('内核启动后自动测速', 'Auto-tested after kernel starts'),
-            onClick: () =>
-              navigate(
-                fastest ? `/proxies?group=${encodeURIComponent(fastest.name)}` : '/proxies',
+      {daemonHealthy && activeProfile && (
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-line-subtle bg-raised px-5 py-3">
+          <div className="mr-auto">
+            <h3 className="text-sm font-semibold text-text">{l('定向分流', 'Targeted routing')}</h3>
+            <p className="mt-1 text-xs text-text-3">{l('为指定服务、网站或应用选择线路。', 'Choose a route for a service, website or app.')}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {([
+              ['service', Sparkles, l('AI 服务', 'AI service')],
+              ['website', Globe, l('网站', 'Website')],
+              ['process', AppWindow, l('应用', 'App')],
+            ] as const).map(([kind, Icon, label]) => (
+              <Button key={kind} variant="secondary" size="sm" onClick={() => navigate(`/rules?kind=${kind}`)}>
+                <Icon className="h-3.5 w-3.5 text-accent" />{label}
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showMetrics && !overviewError && (
+        <KpiSlab
+          columns={3}
+          className="[&_.kpi-cell]:py-3.5"
+          loading={loading && !overview}
+          items={[
+            {
+              label: l('活跃连接', 'Active connections'),
+              value: mihomoConnected ? overview?.active_count ?? '—' : '—',
+              hint: mihomoConnected ? l('查看实时连接', 'View connections') : l('内核未连接', 'Kernel disconnected'),
+              onClick: mihomoConnected ? () => navigate('/diagnostics?tab=connections') : undefined,
+            },
+            {
+              label: l('今日流量', "Today's traffic"),
+              value: hasTraffic ? formatBytes(todayUp + todayDown) : '—',
+              hint: hasTraffic
+                ? `↑ ${formatBytes(todayUp)} · ↓ ${formatBytes(todayDown)}`
+                : l('等待采样', 'Awaiting samples'),
+            },
+            {
+              label: (
+                <span className="inline-flex items-center gap-1">
+                  <span>{t('home.kpi.drops')}</span>
+                  <HelpTip
+                    text={GLOSSARY.cliff_drop.summary}
+                    label={l('异常中断与空闲回收的区别', 'Difference between abnormal drops and idle recycles')}
+                  />
+                </span>
               ),
-          },
-          {
-            label: l('今日流量', "Today's Traffic"),
-            value: overview ? formatBytes(todayUp + todayDown) : '—',
-            hint: overview
-              ? `↑ ${formatBytes(todayUp)} · ↓ ${formatBytes(todayDown)}`
-              : l('本地当日 00:00 起统计', 'Counted from local midnight'),
-          },
-          {
-            label: (
-              <span className="inline-flex items-center gap-1">
-                <span>{t('home.kpi.drops')}</span>
-                <HelpTip
-                  text={GLOSSARY.cliff_drop.summary}
-                  label={l('异常中断与空闲回收的区别', 'Difference between abnormal drops and idle recycles')}
-                />
-              </span>
-            ),
-            value: overview ? todayAnomaly : '—',
-            unit: overview ? l('次', '') : undefined,
-            tone: todayAnomaly > 0 ? 'warn' : 'default',
-            hint:
-              todayAnomaly > 0
-                ? l('点击前往诊断页查详情', 'Click to inspect in Diagnostics')
-                : t('home.diag.allCalm'),
-            onClick: () => navigate('/diagnostics?tab=connections&cliff=1'),
-          },
-        ]}
-      />
-
-      {/* Full-width Quick Line Switch */}
-      <Panel className="starline-glint-soft h-auto gap-2.5" padding="md">
-        <PanelHeader
-          icon={<GitBranch className="h-4 w-4" />}
-          title={t('home.quickSwitch.title')}
-          actions={
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => navigate('/proxies')}
-              className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
-            >
-              {t('home.quickSwitch.viewAll')}
-              <ArrowRight className="h-3 w-3" />
-            </Button>
-          }
+              value: hasSamples ? drops ?? '—' : '—',
+              unit: hasSamples && drops != null ? l('次', '') : undefined,
+              tone: hasSamples && drops ? 'warn' : 'default',
+              hint: !hasSamples || drops == null
+                ? l('等待连接结束', 'Awaiting closed connections')
+                : drops > 0 ? l('查看中断详情', 'Inspect drops') : t('home.diag.allCalm'),
+              onClick: onOpenDrops,
+            },
+          ]}
         />
+      )}
 
-        {/* Quick pills for primary measured business group (pinned nodes first) */}
-        {showPrimaryQuickCard && primaryGroup && (
-          <div
-            className={cn(
-              'space-y-2.5',
-              remainingGroups.length > 0 && 'border-b border-line-subtle pb-3',
-            )}
-          >
-            <div className="flex items-center justify-between gap-2 text-xs text-text-3">
-              <button
-                type="button"
-                onClick={() =>
-                  navigate(`/proxies?group=${encodeURIComponent(primaryGroup.name)}`)
-                }
-                className="flex min-h-6 items-center gap-2 min-w-0 hover:text-accent transition-colors cursor-pointer"
+      {mihomoConnected && businessGroups.length > 0 && (
+        <Panel className="starline-glint-soft h-auto gap-2.5" padding="md">
+          <PanelHeader
+            icon={<GitBranch className="h-4 w-4" />}
+            title={t('home.quickSwitch.title')}
+            actions={
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => navigate('/proxies')}
+                className="h-7 px-2 text-xs text-accent hover:text-accent-hover"
               >
+                {t('home.quickSwitch.viewAll')}
+                <ArrowRight className="h-3 w-3" />
+              </Button>
+            }
+          />
+
+          {/* Quick pills for primary measured business group (pinned nodes first) */}
+          {showPrimaryQuickCard && primaryGroup && (
+            <div
+              className={cn(
+                'space-y-2.5',
+                remainingGroups.length > 0 && 'border-b border-line-subtle pb-3',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-text-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate(`/proxies?group=${encodeURIComponent(primaryGroup.name)}`)
+                  }
+                  className="flex min-h-6 items-center gap-2 min-w-0 hover:text-accent transition-colors cursor-pointer"
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full shrink-0',
+                      primaryGroup.alive ? 'bg-ok' : 'bg-err',
+                    )}
+                  />
+                  <span className="font-medium text-text-2 cjk-truncate" title={primaryGroup.name}>
+                    {parseProxyLabel(primaryGroup.name).cleanName}
+                  </span>
+                  {AUTO_GROUP_TYPES.has(primaryGroup.type) && (
+                    <span className="text-micro text-text-faint shrink-0">
+                      {formatGroupTypeLabel(primaryGroup.type, locale)}
+                    </span>
+                  )}
+                </button>
                 <span
                   className={cn(
-                    'h-1.5 w-1.5 rounded-full shrink-0',
-                    primaryGroup.alive ? 'bg-ok' : 'bg-err',
+                    'font-mono tabular-nums shrink-0',
+                    primaryGroup.delay_ms > 0
+                      ? delayHealthTextClass(
+                          resolveDelayHealth(primaryGroup.delay_health, primaryGroup.alive, primaryGroup.delay_ms),
+                        )
+                      : 'text-micro text-text-faint',
                   )}
-                />
-                <span className="font-medium text-text-2 cjk-truncate" title={primaryGroup.name}>
-                  {parseProxyLabel(primaryGroup.name).cleanName}
+                >
+                  {primaryGroup.delay_ms > 0 ? formatDelay(primaryGroup.delay_ms) : t('proxies.untested')}
                 </span>
-                {AUTO_GROUP_TYPES.has(primaryGroup.type) && (
-                  <span className="text-micro text-text-faint shrink-0">
-                    {formatGroupTypeLabel(primaryGroup.type, locale)}
-                  </span>
-                )}
-              </button>
-              <span
-                className={cn(
-                  'font-mono tabular-nums shrink-0',
-                  primaryGroup.delay_ms > 0
-                    ? delayHealthTextClass(
-                        resolveDelayHealth(primaryGroup.delay_health, primaryGroup.alive, primaryGroup.delay_ms),
-                      )
-                    : 'text-micro text-text-faint',
-                )}
-              >
-                {primaryGroup.delay_ms > 0 ? formatDelay(primaryGroup.delay_ms) : t('proxies.untested')}
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {primaryMembers.slice(0, 6).map((member) => {
-                const active = member === primaryGroup.now;
-                const busy = switchingKey === `${primaryGroup.name}::${member}`;
-                const isPinned = primaryPinnedSet.has(member);
-                const parsedMember = parseProxyLabel(
-                  member,
-                  primaryGroup.member_meta?.[member]?.type,
-                );
-                return (
-                  <button
-                    key={member}
-                    type="button"
-                    disabled={active || busy}
-                    title={member}
-                    onClick={() => void handleQuickSwitch(primaryGroup, member)}
-                    className={cn(
-                      'relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors max-w-full',
-                      active
-                        ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight cursor-default'
-                        : 'border-transparent bg-hover/20 text-text-2 hover:bg-hover/42 hover:text-text cursor-pointer',
-                    )}
-                  >
-                    <span
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {primaryMembers.slice(0, 6).map((member) => {
+                  const active = member === primaryGroup.now;
+                  const busy = switchingKey === `${primaryGroup.name}::${member}`;
+                  const isPinned = primaryPinnedSet.has(member);
+                  const parsedMember = parseProxyLabel(
+                    member,
+                    primaryGroup.member_meta?.[member]?.type,
+                  );
+                  return (
+                    <button
+                      key={member}
+                      type="button"
+                      disabled={active || busy}
+                      title={member}
+                      onClick={() => void handleQuickSwitch(primaryGroup, member)}
                       className={cn(
-                        'inline-flex items-center gap-1.5 max-w-full',
-                        busy && 'invisible',
+                        'relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors max-w-full',
+                        active
+                          ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight cursor-default'
+                          : 'border-transparent bg-hover/20 text-text-2 hover:bg-hover/42 hover:text-text cursor-pointer',
                       )}
                     >
-                      {isPinned ? (
-                        <Star
-                          className="h-3 w-3 shrink-0 text-warn fill-current"
-                          aria-label={t('home.quickSwitch.pinned')}
-                        />
-                      ) : (
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1.5 max-w-full',
+                          busy && 'invisible',
+                        )}
+                      >
+                        {isPinned ? (
+                          <Star
+                            className="h-3 w-3 shrink-0 text-warn fill-current"
+                            aria-label={t('home.quickSwitch.pinned')}
+                          />
+                        ) : (
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full shrink-0',
+                              active ? 'bg-accent' : 'bg-transparent',
+                            )}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="cjk-truncate max-w-[180px]">{parsedMember.cleanName}</span>
+                      </span>
+                      {busy && (
+                        <span className="absolute inset-0 inline-flex items-center justify-center">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {remainingGroups.length > 0 && (
+            <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] content-start gap-x-3 divide-y divide-line-subtle">
+              {remainingGroups.map((g) => {
+                const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
+                const isAuto = AUTO_GROUP_TYPES.has(g.type);
+                const pinnedList = pinnedNodes[g.name] ?? [];
+                const hasPinned = pinnedList.length > 0;
+                const groupLabel = parseProxyLabel(g.name);
+                const hasValidDelay = Number.isFinite(g.delay_ms) && g.delay_ms > 0;
+                return (
+                  <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/proxies?group=${encodeURIComponent(g.name)}`)}
+                      className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2.5 py-2 text-left hover:bg-hover/35 transition-colors cursor-pointer min-w-0"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
                         <span
                           className={cn(
                             'h-1.5 w-1.5 rounded-full shrink-0',
-                            active ? 'bg-accent' : 'bg-transparent',
+                            g.alive ? 'bg-ok' : 'bg-err',
                           )}
-                          aria-hidden="true"
                         />
+                        <div className="min-w-0 flex-1 overflow-hidden">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-medium text-text cjk-truncate" title={g.name}>
+                              {groupLabel.cleanName}
+                            </span>
+                            {hasPinned && (
+                              <Star
+                                className="h-3 w-3 shrink-0 text-warn fill-current"
+                                aria-label={t('home.quickSwitch.pinned')}
+                              />
+                            )}
+                          </div>
+                          <ChainPathStrip
+                            group={g}
+                            groupByName={groupByName}
+                            variant="compact"
+                          />
+                        </div>
+                      </div>
+                      {isAuto ? (
+                        <span className="text-micro text-text-faint whitespace-nowrap">
+                          {formatGroupTypeLabel(g.type, locale)}
+                        </span>
+                      ) : (
+                        <span aria-hidden="true" />
                       )}
-                      <span className="cjk-truncate max-w-[180px]">{parsedMember.cleanName}</span>
-                    </span>
-                    {busy && (
-                      <span className="absolute inset-0 inline-flex items-center justify-center">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {businessGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-4 py-8 text-center text-xs text-text-3 gap-2.5">
-            {profiles.length === 0 ? (
-              <>
-                <EmptyStateGlyph variant="profiles" />
-                <p>{t('home.hero.noProfile')}</p>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => navigate('/profiles')}
-                >
-                  {l('前往订阅页导入', 'Import in Profiles')}
-                </Button>
-              </>
-            ) : !mihomoConnected ? (
-              <>
-                <EmptyStateGlyph variant="standby" />
-                <p>{l('内核启动后将自动加载当前配置的策略组', 'Proxy groups load automatically once the kernel starts')}</p>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="h-7 px-2.5 text-xs text-text-2 hover:text-text"
-                  onClick={() => navigate('/profiles')}
-                >
-                  {t('home.sub.manage')}
-                </Button>
-              </>
-            ) : (
-              <>
-                <EmptyStateGlyph variant="proxies" />
-                <p>{t('home.quickSwitch.empty')}</p>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => navigate('/profiles')}
-                >
-                  {l('检查订阅配置', 'Inspect Profiles')}
-                </Button>
-              </>
-            )}
-          </div>
-        ) : remainingGroups.length > 0 ? (
-          <ul className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] content-start gap-x-3 divide-y divide-line-subtle">
-            {remainingGroups.map((g) => {
-              const health = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
-              const isAuto = AUTO_GROUP_TYPES.has(g.type);
-              const pinnedList = pinnedNodes[g.name] ?? [];
-              const hasPinned = pinnedList.length > 0;
-              const groupLabel = parseProxyLabel(g.name);
-              const hasValidDelay = Number.isFinite(g.delay_ms) && g.delay_ms > 0;
-              return (
-                <li key={g.name} className="col-span-4 grid grid-cols-subgrid min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/proxies?group=${encodeURIComponent(g.name)}`)}
-                    className="group col-span-4 grid grid-cols-subgrid items-center rounded-md px-2.5 py-2 text-left hover:bg-hover/35 transition-colors cursor-pointer min-w-0"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0 overflow-hidden">
                       <span
                         className={cn(
-                          'h-1.5 w-1.5 rounded-full shrink-0',
-                          g.alive ? 'bg-ok' : 'bg-err',
+                          'font-mono text-xs tabular-nums whitespace-nowrap text-right',
+                          !hasValidDelay
+                            ? 'text-micro text-text-faint'
+                            : health === 'ok'
+                              ? 'text-text-2'
+                              : delayHealthTextClass(health),
                         )}
-                      />
-                      <div className="min-w-0 flex-1 overflow-hidden">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-xs font-medium text-text cjk-truncate" title={g.name}>
-                            {groupLabel.cleanName}
-                          </span>
-                          {hasPinned && (
-                            <Star
-                              className="h-3 w-3 shrink-0 text-warn fill-current"
-                              aria-label={t('home.quickSwitch.pinned')}
-                            />
-                          )}
-                        </div>
-                        <ChainPathStrip
-                          group={g}
-                          groupByName={groupByName}
-                          variant="compact"
-                        />
-                      </div>
-                    </div>
-                    {isAuto ? (
-                      <span className="text-micro text-text-faint whitespace-nowrap">
-                        {formatGroupTypeLabel(g.type, locale)}
+                      >
+                        {hasValidDelay ? formatDelay(g.delay_ms) : t('proxies.untested')}
                       </span>
-                    ) : (
-                      <span aria-hidden="true" />
-                    )}
-                    <span
-                      className={cn(
-                        'font-mono text-xs tabular-nums whitespace-nowrap text-right',
-                        !hasValidDelay
-                          ? 'text-micro text-text-faint'
-                          : health === 'ok'
-                            ? 'text-text-2'
-                            : delayHealthTextClass(health),
-                      )}
-                    >
-                      {hasValidDelay ? formatDelay(g.delay_ms) : t('proxies.untested')}
-                    </span>
-                    <ArrowRight className="h-3.5 w-3.5 text-text-faint opacity-40 group-hover:opacity-100 group-hover:text-accent transition-all shrink-0" />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-xs text-text-faint">
-            <span>
-              {l(
-                '当前仅检测到 1 个常用策略组，点击上方节点即可快速切换。',
-                'Only 1 primary group detected; click any node above to switch immediately.',
-              )}
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                navigate(
-                  primaryGroup
-                    ? `/proxies?group=${encodeURIComponent(primaryGroup.name)}`
-                    : '/proxies',
-                )
-              }
-              className="inline-flex min-h-6 items-center gap-1 shrink-0 font-medium text-text-3 hover:text-accent transition-colors cursor-pointer"
-            >
-              <span>{l('测速与管理', 'Test & Manage')}</span>
-              <ArrowRight className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-      </Panel>
+                      <ArrowRight className="h-3.5 w-3.5 text-text-faint opacity-40 group-hover:opacity-100 group-hover:text-accent transition-all shrink-0" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Panel>
+      )}
 
       {/* Terminal Proxy Env Dialog */}
-      <Dialog.Root open={envModalOpen} onOpenChange={setEnvModalOpen}>
+      <Dialog.Root open={envModalOpen && mihomoConnected && Boolean(mixedProxyUrl)} onOpenChange={setEnvModalOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-modal starline-modal-backdrop" />
           <Dialog.Content
@@ -1313,7 +1177,7 @@ export function HomePage({
                 </Button>
               </Dialog.Close>
             </div>
-            <p className="text-xs text-text-3 leading-relaxed">
+            <p className="text-sm text-text-2 leading-relaxed">
               {isEn ? (
                 <>
                   When CLI tools (<code className="font-mono">git</code>,{' '}
