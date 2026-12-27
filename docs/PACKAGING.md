@@ -82,7 +82,14 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/re
 - [`packaging/windows/starline.manifest`](../packaging/windows/starline.manifest)
 - [`assets/starline.ico`](../assets/starline.ico)
 
-使用 MinGW-w64 `windres`（或 LLVM `llvm-windres`）生成：
+若修改了 [网页端标志](../web/public/starline.svg) 或托盘配色，先在 Python 3.10+ 虚拟环境中生成应用与托盘图标。常规打包直接使用仓库内的产物。NSIS 安装器和卸载器都读取 `assets/starline.ico`。
+
+```powershell
+python -m pip install Pillow==12.0.0 resvg-py==0.6.0
+python .\scripts\build-icons.py --preview dist\icons.png
+```
+
+随后用 MinGW-w64 的 `windres`（或 LLVM 的 `llvm-windres`）更新可执行文件资源。
 
 ```powershell
 # 在仓库根目录执行（需安装 windres / mingw-w64）

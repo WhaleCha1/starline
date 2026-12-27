@@ -116,14 +116,14 @@
 
 ## 6. 全链路品牌与图标体系
 
-由单一几何规范驱动（纤细内凹四角北极星 + `-40°` 倾斜星轨环 + 右上卫星光点），统一生成与维护：
+[starline.svg](public/starline.svg) 定义四角星、单条弧线和右上星点。浏览器和应用内直接使用该文件，Windows 图标沿用相同轮廓并增加深色圆角底板。
 
 | 资产 / 组件 | 规格与生成方式 | 用途 |
 | --- | --- | --- |
-| `assets/starline-icon-512.png` | 512×512 透明底圆角矩形（Squircle）玻璃主图 | README 门面、文档与构建源图 |
-| `assets/starline.ico` | 7 尺寸复合图标（`256/128/64/48` 光学玻璃层 + `32/24/16` 像素级锐利矢量层） | Windows 可执行文件、任务栏、安装器与快捷方式 |
+| `assets/starline-icon-512.png` | 512×512 透明底圆角图标 | README 与文档 |
+| `assets/starline.ico` | 9 尺寸复合图标（`256/128/64/48/40/32/24/20/16` 像素） | Windows 可执行文件、任务栏、安装器与快捷方式 |
 | `internal/winapp/assets/tray_{online,offline,warn}.png` | 32×32 HiDPI **三态**托盘图标（深曜石衬底适配深/浅任务栏：薄荷绿在线 / 冷静灰离线 / 琥珀金告警） | Windows 系统托盘状态指示 |
-| `scripts/build-icons.py` | 8× 超采样抗锯齿一键生成脚本 | 统一产出 512px PNG、多尺寸 `.ico` 与三态托盘 PNG |
+| `scripts/build-icons.py` | resvg 渲染 SVG，Pillow 缩放与封装 | 统一产出 512px PNG、多尺寸 `.ico` 与三态托盘 PNG |
 | `web/src/components/ui/StarlineArtwork.tsx` | 纯 `currentColor` / CSS Token 矢量组件（零裸色） | `StarlineMark`（品牌标）、`HeroOrbitMotif`（首页背景星轨微光）、`EmptyStateGlyph`（`standby` / `profiles` / `proxies` / `calm` 44×44 空态玻璃徽章） |
 
 ---

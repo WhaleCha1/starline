@@ -6,7 +6,7 @@ Thank you for helping improve Starline! Please review the guidelines and guardra
 
 - **Go 1.25+** (`CGO_ENABLED=0`; uses pure Go SQLite via `modernc.org/sqlite`)
 - **Node.js 22+** and **pnpm** (default Node.js package manager)
-- Optional: **NSIS (`makensis`)** for installer builds; **Python 3 + Pillow** for regenerating icons via `scripts/build-icons.py`
+- Installer builds use **NSIS (`makensis`)**. Regenerating native icons requires **Python 3.10+** and **MinGW-w64 windres**.
 
 ## Repository Layout
 
@@ -16,7 +16,7 @@ cmd/starlinectl/       Standalone console JSON CLI (HTTP thin client)
 cmd/starline-svc/      Optional Windows privileged helper service (TUN & updates)
 internal/              Core engine (api, compiler, yamlguard, store, secret, netguard, updater, svcpipc, winapp, ...)
 web/                   React 19 + TypeScript + Tailwind v4 frontend
-assets/                Master icon (starline-icon-512.png) and multi-size starline.ico
+assets/                Generated README icon and multi-size starline.ico
 scripts/               build-release.ps1, build-icons.py, sign-manifest.go
 docs/                  ARCHITECTURE.md, PACKAGING.md, AGENT_GUIDE.md
 ```
@@ -45,10 +45,12 @@ pnpm run check
 cd ..
 ```
 
-If you modify brand icons or tray assets:
+The shared logo lives in [web/public/starline.svg](web/public/starline.svg). After changing it or the tray colors, regenerate the icons and the [Windows resource](docs/PACKAGING.md) from the repository root using a Python virtual environment.
 
 ```powershell
-python .\scripts\build-icons.py
+python -m pip install Pillow==12.0.0 resvg-py==0.6.0
+python .\scripts\build-icons.py --preview dist\icons.png
+windres -i packaging/windows/starline.rc -O coff -o cmd/starline/resource_windows_amd64.syso
 ```
 
 ## Non-Negotiable Guardrails
