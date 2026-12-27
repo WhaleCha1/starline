@@ -173,7 +173,7 @@ body {
 /* Keep the ambient light behind the header, away from the reading area. */
 .starline-ambient-mesh::before {
   content: "";
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
@@ -185,7 +185,7 @@ body {
 /* Secondary volumetric refraction / calm glacial mist layer (softened via radial falloff, zero full-screen blur) */
 .starline-ambient-mesh::after {
   content: "";
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
@@ -272,25 +272,31 @@ html[data-has-custom-bg="1"] .starline-ambient-mesh::before {
 @layer components {
   .starline-glass-sidebar {
     background-color: var(--surface-glass-sidebar);
-    -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
-    backdrop-filter: blur(14px) saturate(var(--glass-saturate));
     border-color: var(--glass-rim-border);
   }
 
   .starline-glass-topbar {
     background-color: var(--surface-glass-topbar);
-    -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
-    backdrop-filter: blur(14px) saturate(var(--glass-saturate));
     border-bottom-color: var(--border-subtle);
   }
 
   .starline-glass-panel {
     position: relative;
     background-color: var(--surface-glass);
-    -webkit-backdrop-filter: blur(16px) saturate(var(--glass-saturate));
-    backdrop-filter: blur(16px) saturate(var(--glass-saturate));
     border-color: var(--glass-rim-border);
     box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-rim-top);
+  }
+
+  /* The built-in gradients are already soft. Only photos need a live
+     backdrop filter beneath fixed panels. Overlays still blur page content. */
+  html[data-has-custom-bg="1"] :is(.starline-glass-sidebar, .starline-glass-topbar) {
+    -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturate));
+    backdrop-filter: blur(14px) saturate(var(--glass-saturate));
+  }
+
+  html[data-has-custom-bg="1"] .starline-glass-panel {
+    -webkit-backdrop-filter: blur(16px) saturate(var(--glass-saturate));
+    backdrop-filter: blur(16px) saturate(var(--glass-saturate));
   }
 
   /* Focused directional 1px optical glint strictly reserved for Hero / optical panels */

@@ -2,6 +2,7 @@ import {
   Component,
   Suspense,
   lazy,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -54,7 +55,7 @@ const OnboardingWizard = lazy(() =>
   import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard })),
 );
 const ProxiesPage = lazy(() =>
-  import('./pages/ProxiesPage').then((m) => ({ default: m.ProxiesPage })),
+  import('./pages/ProxiesPage').then((m) => ({ default: memo(m.ProxiesPage) })),
 );
 const ProfilesPage = lazy(() =>
   import('./pages/ProfilesPage').then((m) => ({ default: m.ProfilesPage })),
