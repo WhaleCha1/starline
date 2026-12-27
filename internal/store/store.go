@@ -39,7 +39,7 @@ func ParseTime(s string) (time.Time, error) {
 }
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version managed by this binary.
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 // Retention policy constants (days).
 const (
@@ -533,7 +533,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateV3(ctx, tx); err != nil {
 			return err
 		}
-		return s.migrateV4(ctx, tx)
+		if err := s.migrateV4(ctx, tx); err != nil {
+			return err
+		}
+		return s.migrateV5(ctx, tx)
 	})
 }
 

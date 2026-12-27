@@ -5,7 +5,7 @@
 ## 1. 总体定位与技术栈
 
 - **定位**：日常开箱稳用、排障一眼查清、Agent 一等公民。
-- **核心技术栈**：Go 1.25（`CGO_ENABLED=0`）+ 纯 Go SQLite（`modernc.org/sqlite`，WAL 模式，`PRAGMA user_version = 4`）+ 纯 Go Win32 原生宿主与按需 WebView2（`internal/winapp`，已拆分 `amd64`/`arm64` `putBounds` ABI）+ React 19 / Vite / TypeScript / Tailwind CSS / `@tanstack/react-virtual`（`pnpm`）+ 外部 `mihomo` 独立子进程。
+- **核心技术栈**：Go 1.25（`CGO_ENABLED=0`）+ 纯 Go SQLite（`modernc.org/sqlite`，WAL 模式，`PRAGMA user_version = 5`）+ 纯 Go Win32 原生宿主与按需 WebView2（`internal/winapp`，已拆分 `amd64`/`arm64` `putBounds` ABI）+ React 19 / Vite / TypeScript / Tailwind CSS / `@tanstack/react-virtual`（`pnpm`）+ 外部 `mihomo` 独立子进程。
 - **开源许可边界**：主仓采用 MIT License；不静态链接、不内嵌 `mihomo` Go 源码，严守 GPL-3.0 独立进程边界。
 
 ## 2. 进程拓扑与特权分离
@@ -15,7 +15,7 @@ flowchart LR
     UI["starline.exe (Win32 + WebView2 + Daemon + Tray)"] -->|"Loopback HTTP (Cookie + CSRF) / SSE"| CORE["RuntimeCoordinator & apply.Coordinator"]
     CLI["starlinectl.exe (Console, --json)"] -->|"Loopback HTTP (Bearer)"| CORE
     CORE -->|"events.Bus (Ring 256)"| SSE["GET /api/events (SSE)"]
-    CORE -->|"CurrentUser DPAPI BLOB"| DB["SQLite (user_version = 4)"]
+    CORE -->|"CurrentUser DPAPI BLOB"| DB["SQLite (user_version = 5)"]
     CORE -->|"Compiled YAML Bytes (No Paths)"| SVC["starline-svc.exe (Windows Service)"]
     SVC -->|"CREATE_SUSPENDED + Job Object"| MIHOMO["mihomo.exe (Isolated Child, GPL-3.0)"]
     UI -.->|"Pure Proxy Mode (KILL_ON_JOB_CLOSE)"| MIHOMO
@@ -58,7 +58,7 @@ flowchart LR
 - `ApplyYAMLLocked` 执行标准事务：`WriteTempYAML`（`0o600` + `fsync` 临时文件）→ `Kernel.ReloadConfig` → `Commit`（失败时使用 `context.WithoutCancel` 5s 超时执行 `Rollback` 并显式上报 `rollback_error`）→ `OnApplied` → 发布 `config_reloaded` 事件。
 - 覆写接口 `GET/PUT /api/profiles/{id}/overrides` 提供弱 `ETag` / `If-Match` 乐观并发控制（冲突返回 `412 etag_mismatch`），`POST /api/profiles/{id}/compile-preview` 执行纯内存脱敏编译预览（前 200 条脱敏规则 + 不变量摘要）；控制面另提供 `POST /api/providers/rules/{name}/refresh`、`POST /api/cache/flush` 及 `GET /api/proxies?compact=1&group=<name>`。
 
-### 3.4 模块化内核管理（`internal/kernel/`）与 SQLite Schema v4
+### 3.4 模块化内核管理（`internal/kernel/`）与 SQLite Schema v5
 - **`managed.go` / `managed_config.go` / `managed_ports.go`**：`watchLoop` 与 `opMu` 串行化且可由 `Stop(ctx)` 抢占终止；`Rollback()` 受 `ErrKernelStarting` 保护并用实时 `(ctrlPort, mixedPort, secret)` 重打补丁；双栈（`127.0.0.1` + `[::1]`）探测；`SwitchableManager` 透传 `SetPortPolicy`/`PortPolicy` 与 `SupportsUpgradeKernel()` / `ServiceVersion()` / `ProtocolVersion()`。
 - **`internal/store/store.go`（`CurrentSchemaVersion = 4`）**：`migrateV4` 新增 `proxy_health` 覆盖索引 `idx_proxy_health_node_ts_id_delay`、`idx_proxy_health_ts_delay_node` 及 `idx_system_logs_source_level_id`，移除冗余 `idx_conn_sessions_close_ts`、`idx_proxy_health_ts`；分析型多语句查询包在只读 WAL 快照事务内；`CleanupRetention()` 定期清理 `proxy_switches`；`conn_tracker`/`proxy_poller` 使用 `clientEpoch` + `pollMu` 防脏写。
 
@@ -71,7 +71,7 @@ flowchart LR
 ## 5. 安全边界与配置编译管线
 
 1. **Fail-Closed 鉴权与 CSP**：控制面仅监听回环地址（含 `[::1]`）；`starline_sid` Cookie 与派生的 `X-Starline-CSRF` 分离，统一返回 `nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `script-src 'self'` CSP（启动脚本外置为 `/theme-boot.js`）。
-2. **数据目录与迁移**：默认 `%LOCALAPPDATA%\starline\`（支持 `portable.flag` / `STARLINE_PORTABLE=1` / `--portable`）；SQLite 使用 `PRAGMA user_version`（`v4`）迁移并拒绝高版本降级打开；单实例互斥锁按用户隔离且不包含端口。
+2. **数据目录与迁移**：默认 `%LOCALAPPDATA%\starline\`（支持 `portable.flag` / `STARLINE_PORTABLE=1` / `--portable`）；SQLite 使用 `PRAGMA user_version`（`v5`）迁移并拒绝高版本降级打开；单实例互斥锁按用户隔离且不包含端口。v5 新增 `website_rules`，以配置 ID 和精确域名为主键，独立保存策略组及最近一次可撤销变更。删除配置时级联清除。
 3. **SSRF 与 YAML 炸弹防护（`internal/netguard`、`internal/yamlguard`）**：仅允许 `http`/`https`，阻断 `https→http` 重定向降级，拦截私网/RFC 6890/IPv4-in-IPv6 前缀（保留 `198.18.0.0/15` 供 `fake-ip` 使用），拨号期固定 IP；共享 `internal/yamlguard` 为所有 YAML 入口提供深度/节点/别名/循环炸弹防护。
 4. **通用脱敏与零盲扫**：`internal/redact` 统一清洗 URL userinfo、Basic/Bearer 令牌、连字符敏感键与代理 URI 查询参数，并限制动态黑名单正则上限；默认启动绝不盲扫宿主机 `*clash*` 目录。
 5. **声明式配置编译管线**：

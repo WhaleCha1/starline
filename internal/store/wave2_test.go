@@ -19,8 +19,8 @@ func TestSchemaV4IndexesAndCacheSize(t *testing.T) {
 
 	ctx := context.Background()
 	ver, err := st.schemaVersion(ctx)
-	if err != nil || ver != 4 {
-		t.Fatalf("user_version=%d err=%v, want 4", ver, err)
+	if err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("user_version=%d err=%v, want %d", ver, err, CurrentSchemaVersion)
 	}
 
 	var cacheSize int
