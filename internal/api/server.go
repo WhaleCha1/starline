@@ -301,6 +301,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/events", s.handleEventsStream)
 
 	// Existing 10 read/probe endpoints (backward compatible)
+	s.mux.HandleFunc("GET /api/doctor", s.handleDoctor)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/active", s.handleActive)

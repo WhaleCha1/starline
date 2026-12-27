@@ -58,6 +58,13 @@ jobs:
           go build -trimpath -ldflags "-s -w" -o starlinectl.exe ./cmd/starlinectl
           go build -trimpath -ldflags "-s -w" -o starline-svc.exe ./cmd/starline-svc
 
+      - name: Check portable setup and first-run CLI against an isolated API
+        shell: pwsh
+        run: |
+          ./scripts/test-install-portable.ps1
+          $env:STARLINE_TEST_CLI = (Resolve-Path -LiteralPath ./starlinectl.exe).Path
+          go test -count=1 -run '^TestAgentSetupCLI$' ./internal/api
+
   web-check:
     name: Web Check (pnpm) & embed_web Build
     runs-on: ubuntu-latest
