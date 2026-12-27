@@ -147,6 +147,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | 命令 | 局部标志 | 确认门 | 说明 |
 | --- | --- | --- | --- |
 | `service status` | — | 只读 | 查看 `starline-svc` 可用性、连接态、TUN 状态、版本/协议号与 `can_upgrade_kernel` |
+| `network recover` | `--dry-run` | 执行需 `--yes` | 关闭星轨管理的 TUN，还原星轨接管的系统代理。可能改为直连。分别核对 `tun`、`system_proxy` 和 `ok`，启动设置不变 |
 | `tun status` | — | 只读 | 查看当前 TUN 开关与服务可用性 |
 | `tun enable\|disable` | — | **需 `--yes`** | 开关 TUN 增强模式 |
 

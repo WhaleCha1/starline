@@ -87,6 +87,8 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	ctx := r.Context()
 
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
 	var recoveredPtr *bool
 	var opErr error
 	switch action {
@@ -144,20 +146,24 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 		Status:         st,
 		ExpectedServer: s.expectedProxyServer(),
 	}
+	s.publishProxyState(action, st)
+	s.writeAudit(ctx, r, "sysproxy."+action, action, nil, map[string]any{"enabled": st.Enabled, "dirty": st.Dirty}, "ok", started, "")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) publishProxyState(action string, st sysproxy.Status) {
 	if s.publishSysProxyStateFn != nil {
 		s.publishSysProxyStateFn(st)
 	} else {
 		s.publishEvent(events.TypeSysProxyState, map[string]any{
 			"action":    action,
 			"enabled":   st.Enabled,
-			"owned":     st.Enabled && st.Dirty,
+			"owned":     st.Owned,
 			"dirty":     st.Dirty,
 			"server":    st.Server,
 			"supported": st.Supported,
 		})
 	}
-	s.writeAudit(ctx, r, "sysproxy."+action, action, nil, map[string]any{"enabled": st.Enabled, "dirty": st.Dirty}, "ok", started, "")
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // POST /api/diag/export

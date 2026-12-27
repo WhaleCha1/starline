@@ -97,6 +97,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		newAssignmentCmd(opts),
 		kernelCmd,
 		newSysproxyCmd(opts),
+		newNetworkCmd(opts),
 		newCoexistenceCmd(opts),
 		newRollbackCmd(opts),
 		newExportDiagCmd(opts),

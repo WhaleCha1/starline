@@ -32,6 +32,9 @@ func defaultListProcesses() ([]ProcessInfo, error) {
 			})
 		}
 		if err := windows.Process32Next(snap, &entry); err != nil {
+			if err != windows.ERROR_NO_MORE_FILES {
+				return nil, fmt.Errorf("Process32Next: %w", err)
+			}
 			break
 		}
 	}

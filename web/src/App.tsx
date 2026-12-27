@@ -434,10 +434,16 @@ function WorkspaceShell() {
         toast.success(nextEnabled ? t('toast.tunOn') : t('toast.tunOff'));
         handleRefresh();
       } catch (err) {
+        handleRefresh();
+        const code = err instanceof ApiError ? (err.payload as { code?: string } | undefined)?.code : undefined;
+        if (code === 'tun_preflight_failed' || code === 'service_unavailable') {
+          toast.error(t(code === 'tun_preflight_failed' ? 'toast.tunCheckFailed' : 'toast.tunUnavailable'), { duration: 8000 });
+          return;
+        }
         const isTunConflict =
           err instanceof ApiError &&
           err.status === 409 &&
-          ((err.payload as { code?: string } | undefined)?.code === 'tun_conflict' ||
+          (code === 'tun_conflict' ||
             /tun_conflict|已有.*(代理|内核|TUN)/i.test(err.message));
         if (isTunConflict) {
           toast.error(t('toast.tunConflict'), { duration: 8000 });

@@ -64,6 +64,7 @@ import {
   Switch,
   sysProxyNeedsRecovery,
 } from '../components/ui';
+import { NetworkRecovery } from '../components/NetworkRecovery';
 import { ChainPathStrip } from '../components/ChainPathStrip';
 import { ProxyEnvCopy } from '../components/ProxyEnvCopy';
 
@@ -316,6 +317,7 @@ export function HomePage({
   const serviceAvailable = Boolean(serviceStatus?.available);
   const tunEnabled = !serviceStatusFailed && Boolean(serviceStatus?.tun_enabled);
   const canOneClickInstall = Boolean(serviceStatus?.can_one_click_install);
+  const canRelease = daemonHealthy && (tunEnabled || serviceStatusFailed || sysProxyInfo.state === 'self' || sysProxy?.dirty);
   const portAutoShifted = Boolean(kernelStatus?.port_auto_shifted);
   const preferredPort = kernelStatus?.preferred_port ?? 7897;
   const modeLabel =
@@ -700,7 +702,7 @@ export function HomePage({
           </div>
         )}
 
-        {(mihomoConnected || externalTunConflict) && (
+        {(mihomoConnected || externalTunConflict || canRelease) && (
           <div className="relative z-base flex flex-wrap items-center justify-between gap-2.5 border-t border-line-subtle pt-2.5">
             <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 min-w-0">
               {serviceStatusFailed || !serviceStatus ? (
@@ -813,6 +815,9 @@ export function HomePage({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {canRelease && (
+                <NetworkRecovery disabled={tunPending || actionBusy || stopBusy} onRefresh={onRefresh} />
+              )}
               {showStopKernelBtn && onStopKernel && (
                 <Button
                   variant="ghost"

@@ -154,6 +154,15 @@ export const systemApi = {
     }),
   coexistenceStatus: (signal?: AbortSignal) =>
     fetchJson<CoexistenceStatusResponse>('/api/coexistence/status', { signal }),
+  recoverNetwork: () =>
+    fetchJson<{
+      ok: boolean;
+      system_proxy: 'restored' | 'unchanged' | 'failed';
+      tun: 'disabled' | 'already_off' | 'not_managed' | 'failed';
+    }>('/api/network/recover', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    }),
   setTun: (body: TunToggleRequest) =>
     fetchJson<TunToggleResponse>('/api/tun', {
       method: 'POST',

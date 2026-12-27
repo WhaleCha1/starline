@@ -44,6 +44,7 @@ type Status struct {
 	ExternalAutoConfigURL  string   `json:"external_auto_config_url,omitempty"`
 	ExternalKernels        []string `json:"external_kernels,omitempty"`
 	HasWintunAdapter       bool     `json:"has_wintun_adapter"`
+	ChecksIncomplete       bool     `json:"checks_incomplete,omitempty"`
 	ConflictDetected       bool     `json:"conflict_detected"`
 	RecommendedMode        string   `json:"recommended_mode"`
 	Summary                string   `json:"summary"`
@@ -51,6 +52,8 @@ type Status struct {
 
 // DetectOptions configures Detect and supports dependency injection for unit tests.
 type DetectOptions struct {
+	// TUNPreflight requires fresh OS state and does not probe unrelated TCP ports.
+	TUNPreflight        bool
 	DefaultPort         int
 	OwnPID              int
 	ManagedPID          int
@@ -152,19 +155,18 @@ func makeDetectCacheKey(opts DetectOptions, defaultPort, ownPID, maxProbe int) d
 }
 
 var knownExternalKernels = map[string]struct{}{
-	"verge-mihomo.exe":        {},
-	"verge-mihomo-alpha.exe":  {},
-	"clash-verge.exe":         {},
-	"clash-verge-service.exe": {},
-	"clash-meta.exe":          {},
-	"mihomo.exe":              {},
-	"clash.exe":               {},
-	"flclash.exe":             {},
-	"flclashcore.exe":         {},
-	"verge-mihomo":            {},
-	"clash-verge":             {},
-	"clash-meta":              {},
-	"mihomo":                  {},
+	"verge-mihomo.exe":       {},
+	"verge-mihomo-alpha.exe": {},
+	"clash-verge.exe":        {},
+	"clash-meta.exe":         {},
+	"mihomo.exe":             {},
+	"clash.exe":              {},
+	"flclash.exe":            {},
+	"flclashcore.exe":        {},
+	"verge-mihomo":           {},
+	"clash-verge":            {},
+	"clash-meta":             {},
+	"mihomo":                 {},
 }
 
 var tunAdapterKeywords = []string{"wintun", "clash", "mihomo"}
@@ -173,7 +175,7 @@ var tunAdapterKeywords = []string{"wintun", "clash", "mihomo"}
 // It never writes registry keys, binds ports persistently, starts TUN, or signals processes.
 // Default OS-backed calls are cached for 2.5s to avoid repeated process/interface/registry polling.
 func Detect(opts DetectOptions) Status {
-	useCache := opts.PortChecker == nil && opts.ProcessLister == nil && opts.AdapterLister == nil && opts.SysProxyReader == nil && opts.AutoConfigURLReader == nil
+	useCache := !opts.TUNPreflight && opts.PortChecker == nil && opts.ProcessLister == nil && opts.AdapterLister == nil && opts.SysProxyReader == nil && opts.AutoConfigURLReader == nil
 	if useCache {
 		return detectWithCache(opts, &defaultDetectCache, defaultDetectCacheTTL, time.Now)
 	}
@@ -240,23 +242,23 @@ func detectUncached(opts DetectOptions) Status {
 		adapterLister = defaultListAdapters
 	}
 
-	st := Status{
-		DefaultPort: defaultPort,
-		PortInUse:   portChecker(defaultPort),
-	}
-	if st.PortInUse && opts.PortChecker == nil && opts.ManagedPID > 0 && managedListener(defaultPort, opts.ManagedPID) {
-		st.PortInUse = false
-	}
-
-	// Always pick the first free loopback TCP port above defaultPort.
-	for i := 1; i <= maxProbe; i++ {
-		cand := defaultPort + i
-		if cand > 65535 {
-			break
+	st := Status{DefaultPort: defaultPort}
+	if !opts.TUNPreflight {
+		st.PortInUse = portChecker(defaultPort)
+		if st.PortInUse && opts.PortChecker == nil && opts.ManagedPID > 0 && managedListener(defaultPort, opts.ManagedPID) {
+			st.PortInUse = false
 		}
-		if !portChecker(cand) {
-			st.SuggestedParallelPort = cand
-			break
+
+		// Always pick the first free loopback TCP port above defaultPort.
+		for i := 1; i <= maxProbe; i++ {
+			cand := defaultPort + i
+			if cand > 65535 {
+				break
+			}
+			if !portChecker(cand) {
+				st.SuggestedParallelPort = cand
+				break
+			}
 		}
 	}
 
@@ -278,10 +280,14 @@ func detectUncached(opts DetectOptions) Status {
 		if opts.AutoConfigURLReader != nil {
 			if pac, pacErr := opts.AutoConfigURLReader(); pacErr == nil {
 				proxyPAC = pac
+			} else {
+				st.ChecksIncomplete = true
 			}
 		}
 	}
-	if proxyErr == nil && proxyEnabled {
+	if proxyErr != nil {
+		st.ChecksIncomplete = true
+	} else if proxyEnabled {
 		trimmed := strings.TrimSpace(proxyServer)
 		if trimmed != "" && !sameLoopbackServer(trimmed, opts.ExpectedProxyServer) {
 			st.ExternalSysProxy = true
@@ -312,6 +318,8 @@ func detectUncached(opts DetectOptions) Status {
 			st.ExternalKernels = append(st.ExternalKernels, base)
 		}
 		sort.Strings(st.ExternalKernels)
+	} else {
+		st.ChecksIncomplete = true
 	}
 
 	// Read-only network adapter inspection.
@@ -334,12 +342,17 @@ func detectUncached(opts DetectOptions) Status {
 				break
 			}
 		}
+	} else {
+		st.ChecksIncomplete = true
 	}
 
 	st.ConflictDetected = st.PortInUse || st.ExternalSysProxy || len(st.ExternalKernels) > 0 || st.HasWintunAdapter
 	if st.ConflictDetected {
 		st.RecommendedMode = ModeParallelTrial
 		st.Summary = buildConflictSummary(st)
+	} else if st.ChecksIncomplete {
+		st.RecommendedMode = ModeParallelTrial
+		st.Summary = "部分本机代理或网卡状态无法读取，请稍后重试。"
 	} else {
 		st.RecommendedMode = ModeExclusive
 		st.Summary = fmt.Sprintf("未检测到其他代理客户端冲突，端口 %d 可用于独占模式。", st.DefaultPort)
@@ -452,13 +465,20 @@ func defaultListAdapters() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return activeAdapterNames(ifaces), nil
+}
+
+func activeAdapterNames(ifaces []net.Interface) []string {
 	out := make([]string, 0, len(ifaces))
 	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
 		if name := strings.TrimSpace(iface.Name); name != "" {
 			out = append(out, name)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func defaultReadSysProxy() (bool, string, error) {

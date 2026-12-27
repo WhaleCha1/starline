@@ -606,10 +606,16 @@ func (s *Server) AutoStartActiveProfile(ctx context.Context) error {
 // strictly conflict-immune so external kernels, Wintun adapters, or foreign
 // system proxies are never overwritten.
 func (s *Server) ApplyStartupTakeover(ctx context.Context, cfg AutomationConfig) {
-	if !s.portable && cfg.AutoEnableTUN {
-		s.applyStartupTUN(ctx)
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
+	if ctx.Err() != nil {
+		return
 	}
-	if cfg.AutoEnableSysProxy {
+	// Do not take over via a different mechanism after a failed TUN attempt.
+	if !s.portable && cfg.AutoEnableTUN && !s.applyStartupTUN(ctx) {
+		return
+	}
+	if cfg.AutoEnableSysProxy && ctx.Err() == nil {
 		s.applyStartupSysProxy()
 	}
 }
@@ -620,32 +626,23 @@ func (s *Server) logStartupTakeover(level, msg string) {
 	}
 }
 
-func (s *Server) applyStartupTUN(ctx context.Context) {
-	if !s.isServiceAvailable() || s.kernel == nil || !s.kernel.Capabilities().ManageTUN {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling TUN because privileged service is unavailable")
-		return
-	}
-	if s.kernel.Mode() == "service" && s.managedKernelPID() == 0 {
-		cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		_, _ = s.kernel.Status(cctx)
-		cancel()
-	}
-	prev := s.kernelTUNEnabled()
-	coSt := s.detectCoexistence()
-	if len(coSt.ExternalKernels) > 0 || (coSt.HasWintunAdapter && !prev) {
-		s.logStartupTakeover("warn", fmt.Sprintf("startup takeover: skipped enabling TUN due to conflict (external_kernels=%v, has_wintun_adapter=%v)", coSt.ExternalKernels, coSt.HasWintunAdapter))
-		return
+func (s *Server) applyStartupTUN(ctx context.Context) bool {
+	prev, blocked := s.checkTUNTransition(ctx, true, false)
+	if blocked != nil {
+		s.logStartupTakeover("warn", fmt.Sprintf("startup takeover: skipped enabling TUN (%s): %s", blocked.Code, blocked.Error))
+		return false
 	}
 	if prev {
 		s.logStartupTakeover("info", "startup takeover: TUN is already enabled")
-		return
+		return true
 	}
 	if err := s.kernel.SetTUN(ctx, true); err != nil {
 		s.logStartupTakeover("warn", "startup takeover: failed to enable TUN: "+redact.Text(err.Error()))
-		return
+		return false
 	}
 	s.refreshCollectorsFromKernel(ctx)
 	s.logStartupTakeover("info", "startup takeover: enabled TUN automatically")
+	return true
 }
 
 func (s *Server) applyStartupSysProxy() {
@@ -662,8 +659,8 @@ func (s *Server) applyStartupSysProxy() {
 		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because platform is unsupported")
 		return
 	}
-	if st.Enabled && !st.Dirty {
-		s.logStartupTakeover("warn", fmt.Sprintf("startup takeover: skipped enabling system proxy because external proxy is active (%s)", redact.Text(st.Server)))
+	if !st.Owned && (st.Enabled || st.Dirty || strings.TrimSpace(st.AutoConfigURL) != "") {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because external proxy or PAC settings were detected")
 		return
 	}
 	server := s.expectedProxyServer()

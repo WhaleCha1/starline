@@ -57,7 +57,7 @@ func (s *Server) managedKernelPID() int {
 	return 0
 }
 
-func (s *Server) detectCoexistence() coexist.Status {
+func (s *Server) coexistenceOptions() coexist.DetectOptions {
 	managedPID := s.managedKernelPID()
 	opts := coexist.DetectOptions{
 		DefaultPort: coexist.DefaultMixedPort,
@@ -95,7 +95,11 @@ func (s *Server) detectCoexistence() coexist.Status {
 	if s.kernel != nil && s.kernel.Mode() == "service" && s.kernelTUNEnabled() {
 		opts.OwnAdapterNames = []string{"Meta", "Mihomo", "Starline"}
 	}
-	return currentCoexistDetector()(opts)
+	return opts
+}
+
+func (s *Server) detectCoexistence() coexist.Status {
+	return currentCoexistDetector()(s.coexistenceOptions())
 }
 
 // GET /api/coexistence/status

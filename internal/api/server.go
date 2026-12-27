@@ -140,6 +140,7 @@ type Server struct {
 	fetcher                *profile.Fetcher
 	dataDir                string
 	configDir              string
+	tunMu                  sync.Mutex
 	serviceAvailMu         sync.RWMutex
 	serviceAvailSet        bool
 	serviceAvailable       bool
@@ -394,6 +395,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/sysproxy", s.handleGetSysProxy)
 	s.mux.HandleFunc("POST /api/sysproxy", s.handlePostSysProxy)
+	s.mux.HandleFunc("POST /api/network/recover", s.handleNetworkRecover)
 
 	s.mux.HandleFunc("POST /api/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /api/diag/export", s.handleDiagExport)

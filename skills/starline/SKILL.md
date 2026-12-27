@@ -113,6 +113,7 @@ Preview state changes first. For `assignment` and `website` changes, `--dry-run 
 | `switch <group> <target> [--close-conns]` | **`--yes` required** for `Fallback`/`URLTest` auto groups or `--close-conns` (fails closed if group lookup fails) | Pins auto group (`fixed`); use `unpin <group>` to restore failover |
 | `kill --scope <host\|group\|process\|all> [--value <v>]` | **`--yes` required** | Bulk close (`--value` required unless `all`; exact case-sensitive hop for `group`); single `kill <conn_id>` only needs `--dry-run` first |
 | `rules global set [--rules ...\|--file ...]` | **`--yes` required** when shrinking or clearing existing global rules | Replaces all global pinned rules |
+| `network recover` | **`--yes` required** | For authorized recovery, release only Starline TUN and its system proxy. Traffic may go direct. Check both `tun` and `system_proxy` results even on partial failure. Startup settings stay unchanged. |
 | `tun enable\|disable` | **`--yes` required** | Check `service status --json` and `tun status --json` first |
 | `kernel switch-port --port <1..65535>` | **`--yes` required** | Explicitly changes `mixed-port` |
 | `kernel upgrade <semver>` | **`--yes` required** | Self-signed manifest upgrade; semver only (check `can_upgrade_kernel` in `service status`) |

@@ -17,7 +17,8 @@ const (
 	defaultServiceInstallHint = "以管理员身份运行 starline-svc.exe install 安装特权服务以启用 TUN 增强模式"
 	codeServiceUnavailable    = "service_unavailable"
 	codeTUNConflict           = "tun_conflict"
-	tunConflictMessage        = "检测到宿主机已有其他代理内核或 TUN 网卡正在运行，同时开启 TUN 会导致路由冲突断网。请先退出旧客户端后再开启。"
+	codeTUNPreflightFailed    = "tun_preflight_failed"
+	tunConflictMessage        = "检测到其他代理客户端、活动 TUN 网卡或外部系统代理。请先退出旧客户端并检查系统代理和 PAC 设置，再开启 TUN。"
 )
 
 type tunRequestBody struct {
@@ -26,11 +27,13 @@ type tunRequestBody struct {
 }
 
 type tunConflictResponse struct {
-	OK              bool     `json:"ok"`
-	TUNEnabled      bool     `json:"tun_enabled"`
-	Error           string   `json:"error"`
-	Code            string   `json:"code"`
-	ExternalKernels []string `json:"external_kernels"`
+	OK               bool     `json:"ok"`
+	TUNEnabled       bool     `json:"tun_enabled"`
+	Error            string   `json:"error"`
+	Code             string   `json:"code"`
+	ExternalKernels  []string `json:"external_kernels"`
+	ExternalSysProxy bool     `json:"external_sysproxy,omitempty"`
+	HasWintunAdapter bool     `json:"has_wintun_adapter,omitempty"`
 }
 
 // KernelUpgrader executes a signed kernel upgrade by locked semver version string only.
@@ -199,6 +202,51 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildServiceStatusResponse(r.Context()))
 }
 
+// checkTUNTransition runs under tunMu. Always refresh the service PID and
+// current TUN state before taking over, even when a prior PID was cached.
+// Disabling must remain possible when the status probe or OS checks fail.
+func (s *Server) checkTUNTransition(ctx context.Context, enabled, force bool) (bool, *tunConflictResponse) {
+	prev := s.kernelTUNEnabled()
+	if s.kernel == nil || !s.kernel.Capabilities().ManageTUN || (enabled && !s.isServiceAvailable()) {
+		return prev, &tunConflictResponse{TUNEnabled: prev, Code: codeServiceUnavailable, Error: "privileged service is not installed or unavailable"}
+	}
+	if !enabled {
+		return prev, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	st, err := s.kernel.Status(cctx)
+	cancel()
+	prev = s.kernelTUNEnabled()
+	if err != nil || st.State != kernel.StateRunning || !st.Connected {
+		return prev, &tunConflictResponse{TUNEnabled: prev, Code: codeServiceUnavailable, Error: "connect the privileged service and start the kernel before enabling TUN"}
+	}
+	// After an unverified rollback the service conservatively exposes TUN as
+	// enabled so the user can release it. Never report a successful no-op in
+	// that state or use it to authorize another automatic takeover.
+	if prev && st.LastError != "" {
+		return prev, &tunConflictResponse{TUNEnabled: true, Code: codeTUNPreflightFailed, Error: "TUN may already be active; release it before retrying"}
+	}
+	if prev || force {
+		return prev, nil
+	}
+	opts := s.coexistenceOptions()
+	opts.TUNPreflight = true
+	co := currentCoexistDetector()(opts)
+	if len(co.ExternalKernels) > 0 || co.HasWintunAdapter || co.ExternalSysProxy {
+		return prev, &tunConflictResponse{
+			Code:             codeTUNConflict,
+			Error:            tunConflictMessage,
+			ExternalKernels:  append([]string{}, co.ExternalKernels...),
+			ExternalSysProxy: co.ExternalSysProxy,
+			HasWintunAdapter: co.HasWintunAdapter,
+		}
+	}
+	if co.ChecksIncomplete {
+		return prev, &tunConflictResponse{Code: codeTUNPreflightFailed, Error: "could not verify local proxy, process or adapter state; retry before enabling TUN"}
+	}
+	return prev, nil
+}
+
 // POST /api/tun
 func (s *Server) handleSetTUN(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
@@ -221,45 +269,23 @@ func (s *Server) handleSetTUN(w http.ResponseWriter, r *http.Request) {
 	}
 	enabled := *req.Enabled
 	ctx := r.Context()
-	prev := s.kernelTUNEnabled()
-
-	if !s.isServiceAvailable() || s.kernel == nil || !s.kernel.Capabilities().ManageTUN {
-		errMsg := "privileged service is not installed or unavailable"
-		s.writeAudit(ctx, r, "tun_toggle", "tun", map[string]any{"tun_enabled": prev}, map[string]any{"tun_enabled": enabled}, "err", started, errMsg)
-		writeJSON(w, http.StatusConflict, TUNResponse{
-			OK:         false,
-			TUNEnabled: prev,
-			Error:      errMsg,
-			Code:       codeServiceUnavailable,
-		})
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
-
-	if enabled && !req.Force {
-		// In service mode, prime adapter PID and TUN state if starline restarted
-		// while starline-svc was already supervising a mihomo process.
-		if s.kernel.Mode() == "service" && s.managedKernelPID() == 0 {
-			cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			_, _ = s.kernel.Status(cctx)
-			cancel()
-			prev = s.kernelTUNEnabled()
-		}
-		coSt := s.detectCoexistence()
-		if len(coSt.ExternalKernels) > 0 || (coSt.HasWintunAdapter && !prev) {
-			kernels := coSt.ExternalKernels
-			if kernels == nil {
-				kernels = []string{}
-			}
-			s.writeAudit(ctx, r, "tun_toggle", "tun", map[string]any{"tun_enabled": prev}, map[string]any{"tun_enabled": enabled, "external_kernels": kernels, "has_wintun_adapter": coSt.HasWintunAdapter}, "err", started, codeTUNConflict)
-			writeJSON(w, http.StatusConflict, tunConflictResponse{
-				OK:              false,
-				TUNEnabled:      prev,
-				Error:           tunConflictMessage,
-				Code:            codeTUNConflict,
-				ExternalKernels: kernels,
-			})
-			return
-		}
+	prev, blocked := s.checkTUNTransition(ctx, enabled, req.Force)
+	if blocked != nil {
+		s.writeAudit(ctx, r, "tun_toggle", "tun", map[string]any{"tun_enabled": prev}, map[string]any{
+			"tun_enabled": enabled, "external_kernels": blocked.ExternalKernels,
+			"has_wintun_adapter": blocked.HasWintunAdapter, "external_sysproxy": blocked.ExternalSysProxy,
+		}, "err", started, blocked.Code)
+		writeJSON(w, http.StatusConflict, blocked)
+		return
+	}
+	if enabled && prev {
+		writeJSON(w, http.StatusOK, TUNResponse{OK: true, TUNEnabled: true})
+		return
 	}
 
 	if err := s.kernel.SetTUN(ctx, enabled); err != nil {
