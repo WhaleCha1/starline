@@ -8,7 +8,7 @@ var (
 )
 
 // SetWindowVisibilityHandler registers an optional callback invoked when the
-// native window becomes visible (true) or hides to tray / suspends WebView2 /
+// native window becomes visible (true) or minimizes, hides to tray, suspends WebView2 or
 // closes (false). Pass nil to clear the handler. Safe to call concurrently.
 // Implementations should be fast and non-blocking because the callback may run
 // on the native window message-loop thread.

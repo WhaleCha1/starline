@@ -222,6 +222,26 @@ func TestSuspendIdempotentAndStaleRecreate(t *testing.T) {
 	}
 }
 
+func TestMinimizePreservesDocumentAndOnlySignalsTransitions(t *testing.T) {
+	var events []bool
+	SetWindowVisibilityHandler(func(visible bool) { events = append(events, visible) })
+	defer SetWindowVisibilityHandler(nil)
+
+	w := &nativeWindow{wvState: wvStateReady, wvGen: 3}
+	w.setMinimized(false)
+	w.setMinimized(true)
+	w.setMinimized(true)
+	w.setMinimized(false)
+	w.wvHidden = true
+	w.setMinimized(true)
+	if len(events) != 2 || events[0] || !events[1] {
+		t.Fatalf("visibility transitions = %v, want [false true]", events)
+	}
+	if w.wvState != wvStateReady || w.wvGen != 3 || w.wvMinimized {
+		t.Fatal("minimizing must preserve the live document")
+	}
+}
+
 func TestWindowVisibilityHandler(t *testing.T) {
 	var events []bool
 	SetWindowVisibilityHandler(func(visible bool) {

@@ -153,6 +153,7 @@ type nativeWindow struct {
 	wvState           wvLifecycleState
 	wvGen             uintptr
 	wvHidden          bool
+	wvMinimized       bool
 	recreateScheduled bool
 	lastDestroy       time.Time
 	lastTrimAt        time.Time
@@ -622,6 +623,7 @@ func (w *nativeWindow) onControllerReady(gen uintptr, hr uintptr, ctrl *wvContro
 		return
 	}
 	w.wvState = wvStateReady
+	w.wvMinimized = false
 	alreadyInit = w.initDone
 	w.initDone = true
 	aborted := w.destroying || w.wvHidden
@@ -838,6 +840,26 @@ func (w *nativeWindow) saveWindowState() {
 	statePath := w.statePath
 	w.mu.Unlock()
 	persistWindowState(hwnd, statePath)
+}
+
+// Minimizing keeps the document and its drafts alive. WebView2 needs an
+// explicit visibility change to pause page polling and event streams.
+func (w *nativeWindow) setMinimized(minimized bool) {
+	w.mu.Lock()
+	if w.wvState != wvStateReady || w.destroying || w.wvHidden || w.wvMinimized == minimized {
+		w.mu.Unlock()
+		return
+	}
+	w.wvMinimized = minimized
+	ctrl := w.controller
+	w.mu.Unlock()
+
+	if ctrl != nil {
+		if err := ctrl.putIsVisible(!minimized); err != nil {
+			log.Printf("starline: set WebView2 visibility: %v", err)
+		}
+	}
+	notifyWindowVisibility(!minimized)
 }
 
 func (w *nativeWindow) syncBounds() {
@@ -1086,7 +1108,11 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmSize:
-		if w != nil && wParam != sizeMinimized {
+		if w != nil {
+			w.setMinimized(wParam == sizeMinimized)
+			if wParam == sizeMinimized {
+				return 0
+			}
 			w.syncBounds()
 			w.pushWindowState(false)
 		}
