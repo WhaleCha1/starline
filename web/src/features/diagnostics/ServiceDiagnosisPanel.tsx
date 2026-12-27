@@ -2,10 +2,10 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { ArrowRight, Check, RefreshCw } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../../api';
-import type { ServiceDiagnosis } from '../../api/observe';
+import type { ServiceComparison, ServiceDiagnosis } from '../../api/observe';
 import { Badge, Button, Panel, SegmentedSwitch } from '../../components/ui';
 import { useI18n } from '../../i18n';
-import { cn } from '../../lib/format';
+import { cn, formatDateTimeShort, formatPct, formatSeconds } from '../../lib/format';
 
 export function ServiceDiagnosisPanel({ refreshTick }: { refreshTick: number }) {
   const { locale } = useI18n();
@@ -146,6 +146,62 @@ function DiagnosisResult({ data }: { data: ServiceDiagnosis }) {
           </dl>
         )}
       </section>
+      {!!data.comparison?.hosts.length && (
+        <GroupComparison comparison={data.comparison} group={group} />
+      )}
     </>
+  );
+}
+
+function GroupComparison({ comparison, group }: { comparison: ServiceComparison; group: string }) {
+  const { locale } = useI18n();
+  const l = (zh: string, en: string) => locale === 'en-US' ? en : zh;
+  const { changed_at, previous_group, window_seconds, minimum_samples, hosts } = comparison;
+  const trendText = {
+    lower: l('占比下降', 'Lower rate'),
+    higher: l('占比上升', 'Higher rate'),
+    unclear: l('变化不明确', 'Inconclusive'),
+    insufficient: l('样本不足', 'Too few samples'),
+  };
+  const duration = formatSeconds(window_seconds);
+  return (
+    <section className="space-y-2 border-t border-line-subtle pt-4 text-xs">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold">{l('切换前后的异常断连占比', 'Abnormal drop rate before and after the switch')}</h3>
+        <span className="tabular-nums text-text-3">
+          <time dateTime={changed_at}>{formatDateTimeShort(changed_at)}</time> · {l(`前后各 ${duration}`, `${duration} on each side`)}
+        </span>
+      </div>
+      <p className="break-all text-text-2">{previous_group} → {group}</p>
+      <div className="divide-y divide-line-subtle border-y border-line-subtle">
+        {hosts.map(({ host, before, after, trend }) => (
+          <div key={host} className="grid items-center gap-x-4 gap-y-2 py-2 @min-[46rem]:grid-cols-[minmax(336px,1fr)_minmax(0,1.5fr)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="break-all font-mono">{host}</span>
+              <Badge tone={trend === 'higher' ? 'warn' : trend === 'lower' ? 'ok' : 'neutral'}>{trendText[trend]}</Badge>
+            </div>
+            <dl className="grid grid-cols-2 gap-x-4">
+              {[before, after].map(({ total, anomaly }, i) => (
+                <div key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                  <dt className="text-text-3">{i ? l('切换后', 'After') : l('切换前', 'Before')}</dt>
+                  <dd className="flex flex-wrap gap-x-2 font-mono tabular-nums">
+                    {total ? <>
+                      <span>{formatPct(100 * anomaly / total)}</span>
+                      <span className="break-all text-text-3">{anomaly}/{total}</span>
+                    </> : <span className="text-text-3">{l('无样本', 'No samples')}</span>}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ))}
+      </div>
+      <p className="leading-relaxed text-text-3">
+        {l(
+          `统计所有配置中精确命中域名和策略组的完整代理连接。每个域名前后各需至少 ${minimum_samples} 条。空闲回收不算异常，占比变化无法说明原因。`,
+          `Only complete proxied sessions matching the exact domain and group count, across all profiles. Each side needs ${minimum_samples} or more per domain. Idle recycling is excluded from drops. Rates alone cannot explain the cause.`,
+        )}
+      </p>
+    </section>
   );
 }

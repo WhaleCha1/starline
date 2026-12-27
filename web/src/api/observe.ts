@@ -20,6 +20,25 @@ import type {
 import { buildQuery, fetchJson, fetchSessionToken } from './client';
 import type { AssignmentRule, AssignmentService } from './assignments';
 
+interface ServiceHistory {
+  total: number;
+  anomaly: number;
+  idle: number;
+}
+
+export interface ServiceComparison {
+  changed_at: string;
+  previous_group: string;
+  window_seconds: number;
+  minimum_samples: number;
+  hosts: {
+    host: string;
+    before: ServiceHistory;
+    after: ServiceHistory;
+    trend: 'insufficient' | 'lower' | 'higher' | 'unclear';
+  }[];
+}
+
 export interface ServiceDiagnosis {
   services: AssignmentService[];
   service: string;
@@ -29,7 +48,8 @@ export interface ServiceDiagnosis {
   status: 'unassigned' | AssignmentRule['status'];
   matched_hosts: string[];
   routes: { host: string; chain: string[]; count: number }[];
-  history: { total: number; anomaly: number; idle: number } | null;
+  history: ServiceHistory | null;
+  comparison?: ServiceComparison;
   next_step: 'start_core' | 'reconnect' | 'review_rules' | 'inspect_drops' | 'observe';
 }
 
