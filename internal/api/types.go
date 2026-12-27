@@ -234,6 +234,8 @@ type ProxyMemberMetaDTO struct {
 }
 
 type ProxyGroupDTO struct {
+	Scenario         string                         `json:"scenario,omitempty"`
+	ScenarioReady    bool                           `json:"scenario_ready,omitempty"`
 	Name             string                         `json:"name"`
 	Type             string                         `json:"type"`
 	Tier             string                         `json:"tier,omitempty"`

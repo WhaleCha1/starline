@@ -344,6 +344,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/providers/rules/{name}/refresh", s.handleRefreshRuleProvider)
 	s.mux.HandleFunc("POST /api/cache/flush", s.handleFlushCache)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
+	s.mux.HandleFunc("GET /api/logs/summary", s.handleLogSummary)
 	s.mux.HandleFunc("GET /api/logs/stream", s.handleLogsStream)
 	s.mux.HandleFunc("PUT /api/system/log-level", s.handleSetLogLevel)
 	s.mux.HandleFunc("POST /api/system/cleanup", s.handleSystemCleanup)
@@ -1274,7 +1275,10 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		if !compact {
 			memberMeta = buildProxyMemberMeta(proxyMap, nodeMetaMap, all, memberIndex)
 		}
+		scenario := routeScenario(name, info)
 		groups = append(groups, ProxyGroupDTO{
+			Scenario:         scenario,
+			ScenarioReady:    scenario != "" && usableScenarioChain(resolvedChain),
 			Name:             name,
 			Type:             info.Type,
 			Tier:             graph.tier(name, info.Type, hasProviderUse),
