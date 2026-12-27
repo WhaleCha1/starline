@@ -29,11 +29,10 @@ export function pollDemand(pathname: string, search: string, legacyProbeBadge: b
   const path = pathname.replace(/\/+$/, '').toLowerCase();
   const tab = new URLSearchParams(search).get('tab');
   const diagnostics = path === '/diagnostics';
-  // Embedded rules use local tabs. Only the exact standalone route exposes its live tab in the URL.
   const active =
     path === '/routing' ||
-    (diagnostics && (tab === 'connections' || tab === 'rules')) ||
-    (path === '/rules' && (pathname !== '/rules' || tab === 'live'));
+    (diagnostics && tab === 'connections') ||
+    (path === '/rules' && tab === 'live');
   // Unknown diagnostics tabs fall back to the overview, matching DiagnosticsPage.parseTab.
   const overview = diagnostics && tab !== 'connections' && tab !== 'rules' && tab !== 'logs';
   return { active, probes: legacyProbeBadge || overview, compact: path !== '/proxies' };

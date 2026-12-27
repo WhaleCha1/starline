@@ -1,11 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePageQuery, usePageVisible } from '../lib/pageQuery';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
   Activity,
   ArrowUpRight,
-  ListFilter,
   ScrollText,
   ShieldCheck,
   Stethoscope,
@@ -45,14 +44,14 @@ import {
   type TimelineFilter,
 } from '../components/CorrelationTimeline';
 import { ConnectionsPage } from './ConnectionsPage';
-import { RulesPage } from './RulesPage';
+import { DiagnosticSummary, histogramCounts } from '../features/diagnostics/DiagnosticSummary';
 import { LogsPage } from './LogsPage';
 
 const DurationHistogram = lazy(() =>
   import('../components/DurationHistogram').then((module) => ({ default: module.DurationHistogram })),
 );
 
-export type DiagnosticsTab = 'drops' | 'connections' | 'rules' | 'logs';
+export type DiagnosticsTab = 'drops' | 'connections' | 'logs';
 
 export interface DiagnosticsPageProps {
   windowRange: TimeWindow;
@@ -86,7 +85,7 @@ const WINDOW_OPTIONS: Array<{ value: TimeWindow; label: string }> = [
 ];
 
 function parseTab(raw: string | null): DiagnosticsTab {
-  if (raw === 'connections' || raw === 'rules' || raw === 'logs') return raw;
+  if (raw === 'connections' || raw === 'logs') return raw;
   return 'drops';
 }
 
@@ -100,7 +99,17 @@ function useNowTicker(intervalMs = 1000, enabled = true) {
   return now;
 }
 
-export function DiagnosticsPage({
+export function DiagnosticsPage(props: DiagnosticsPageProps) {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  if (params.get('tab') === 'rules') {
+    params.set('tab', 'stack');
+    return <Navigate replace to={{ pathname: '/rules', search: params.toString(), hash: location.hash }} state={location.state} />;
+  }
+  return <DiagnosticsViews {...props} />;
+}
+
+function DiagnosticsViews({
   windowRange,
   onWindowRangeChange,
   probes,
@@ -151,7 +160,14 @@ export function DiagnosticsPage({
     [searchParams, setSearchParams],
   );
 
-  const [scope, setScope] = useState<DiagScope>('proxy');
+  const requestedScope = searchParams.get('scope');
+  const scope: DiagScope = requestedScope === 'all' || requestedScope === 'direct' ? requestedScope : 'proxy';
+  function setScope(value: DiagScope) {
+    const next = new URLSearchParams(searchParams);
+    if (value === 'proxy') next.delete('scope');
+    else next.set('scope', value);
+    setSearchParams(next, { replace: true });
+  }
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [selectedProcess, setSelectedProcess] = useState('');
   const [selectedBucket, setSelectedBucket] = useState<SelectedBucket | null>(null);
@@ -168,20 +184,10 @@ export function DiagnosticsPage({
     [pick, t],
   );
 
-  const scopeLabelMap = useMemo<Record<DiagScope, string>>(
-    () => ({
-      proxy: pick('代理', 'Proxied'),
-      all: t('common.all'),
-      direct: pick('直连', 'Direct'),
-    }),
-    [pick, t],
-  );
-
   const tabs = useMemo<Array<{ id: DiagnosticsTab; label: string; icon: typeof Stethoscope }>>(
     () => [
       { id: 'drops', label: t('diag.tab.overview'), icon: Stethoscope },
       { id: 'connections', label: t('diag.tab.connections'), icon: Activity },
-      { id: 'rules', label: t('diag.tab.rules'), icon: ListFilter },
       { id: 'logs', label: t('diag.tab.logs'), icon: ScrollText },
     ],
     [t],
@@ -467,7 +473,13 @@ export function DiagnosticsPage({
     [groupNameSet, navigate, pick, t],
   );
 
+  const counts = histogramCounts(histogram);
+  const hasSamples = counts.total !== null && counts.total > 0;
+  const showTimeline = hasSamples || timeline.length > 0 || timelineError ||
+    timelineFilter !== 'all' || selectedProcess || selectedBucket;
   const showCalmBanner =
+    hasSamples &&
+    counts.anomalies === 0 &&
     !reliabilityLoading &&
     !reliabilityError &&
     !histogramLoading &&
@@ -479,7 +491,6 @@ export function DiagnosticsPage({
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Compact 4-View Diagnostics Tab Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle pb-2.5">
         <div
           role="tablist"
@@ -545,6 +556,12 @@ export function DiagnosticsPage({
               ariaLabel={pick('诊断时间窗口', 'Diagnostics time window')}
               options={WINDOW_OPTIONS}
             />
+            <DiagnosticSummary
+              counts={counts}
+              range={windowRange}
+              scope={scope}
+              disabled={histogramLoading || Boolean(histogramError)}
+            />
           </div>
         )}
       </div>
@@ -560,18 +577,54 @@ export function DiagnosticsPage({
           {/* Histogram + Idle Probe */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             <div className="xl:col-span-7 min-w-0 h-full">
-              <Suspense fallback={<div role="status" className="min-h-64 p-4 text-sm text-text-3">{t('common.loading')}</div>}>
-                <DurationHistogram
-                  buckets={histogram}
-                  loading={histogramLoading}
-                  error={histogramError}
-                  onSelectDanger={handleSelectDangerBucket}
-                  windowLabel={windowRange}
-                  detectionConfig={detectionConfig}
-                  selectedBucket={selectedBucket}
-                  onSelectBucket={setSelectedBucket}
-                />
-              </Suspense>
+              {histogramLoading || histogramError || !hasSamples ? (
+                <Panel>
+                  <PanelHeader title={t('hist.title')} />
+                  <div className="flex min-h-52 flex-1 flex-col items-center justify-center gap-3 py-6 text-center text-xs text-text-3">
+                    {histogramLoading ? (
+                      <span role="status">{t('common.loading')}</span>
+                    ) : histogramError || counts.total === null ? (
+                      <>
+                        <p role="alert" className="break-all text-err">
+                          {t('hist.loadError', { error: histogramError || pick('样本计数无效', 'Invalid sample count') })}
+                        </p>
+                        <Button onClick={onRefresh}>{pick('重试', 'Retry')}</Button>
+                      </>
+                    ) : (
+                      <>
+                        <EmptyStateGlyph variant="standby" className="h-14 w-14" />
+                        <div className="space-y-1">
+                          <h3 className="text-sm font-medium text-text">{pick('还没有已结束的连接', 'No closed connections yet')}</h3>
+                          <p>{pick('当前范围内的连接结束后，这里会显示时长分布。', 'Durations appear here when connections in this scope close.')}</p>
+                        </div>
+                        <div className="flex flex-wrap justify-center gap-2">
+                          <Button variant="primary" onClick={() => setActiveTab('connections')}>
+                            {pick('查看实时连接', 'View live connections')}
+                          </Button>
+                          {windowRange !== '7d' && (
+                            <Button variant="ghost" onClick={() => onWindowRangeChange('7d')}>
+                              {pick('扩大至 7 天', 'Show 7 days')}
+                            </Button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </Panel>
+              ) : (
+                <Suspense fallback={<div role="status" className="min-h-64 p-4 text-sm text-text-3">{t('common.loading')}</div>}>
+                  <DurationHistogram
+                    buckets={histogram}
+                    loading={histogramLoading}
+                    error={histogramError}
+                    onSelectDanger={handleSelectDangerBucket}
+                    windowLabel={windowRange}
+                    detectionConfig={detectionConfig}
+                    selectedBucket={selectedBucket}
+                    onSelectBucket={setSelectedBucket}
+                  />
+                </Suspense>
+              )}
             </div>
             <div className="xl:col-span-5 min-w-0 h-full">
               <IdleProbeCard
@@ -595,8 +648,9 @@ export function DiagnosticsPage({
             <Panel padding="sm" className="h-auto flex-row items-center gap-3.5">
               <EmptyStateGlyph variant="calm" className="h-10 w-10" />
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-ok">{t('diag.calm.title')}</div>
-                <p className="text-micro text-text-3 mt-0.5">{t('diag.calm.desc')}</p>
+                <div className="text-xs font-semibold text-ok">
+                  {pick(`当前 ${counts.total} 条连接样本中未检测到异常断连`, `No abnormal drops detected in ${counts.total} closed connections`)}
+                </div>
               </div>
               <Badge tone="ok" size="xs" mono>
                 0 {pick('异常', 'drops')}
@@ -605,62 +659,64 @@ export function DiagnosticsPage({
           )}
 
           {/* Correlation Timeline */}
-          <CorrelationTimeline
-            events={timeline}
-            loading={timelineLoading}
-            error={timelineError}
-            filter={timelineFilter}
-            onFilterChange={setTimelineFilter}
-            hostFilterChips={hostFilterChips}
-            onSelectConn={(connId) => navigate(`/routing?conn_id=${encodeURIComponent(connId)}`)}
-            availableProcesses={availableProcesses}
-            selectedProcess={selectedProcess}
-            onProcessChange={setSelectedProcess}
-            selectedBucket={selectedBucket}
-            onClearBucket={() => setSelectedBucket(null)}
-            windowLabel={windowRange}
-            scopeLabel={scopeLabelMap[scope]}
-          />
+          {showTimeline && (
+            <CorrelationTimeline
+              events={timeline}
+              loading={timelineLoading}
+              error={timelineError}
+              filter={timelineFilter}
+              onFilterChange={setTimelineFilter}
+              hostFilterChips={hostFilterChips}
+              onSelectConn={(connId) => navigate(`/routing?conn_id=${encodeURIComponent(connId)}`)}
+              availableProcesses={availableProcesses}
+              selectedProcess={selectedProcess}
+              onProcessChange={setSelectedProcess}
+              selectedBucket={selectedBucket}
+              onClearBucket={() => setSelectedBucket(null)}
+            />
+          )}
 
           {/* Node Reliability Table */}
-          <Panel padding="none" className="h-auto overflow-hidden">
-            <PanelHeader
-              bordered
-              padded
-              icon={<ShieldCheck className="h-4 w-4" />}
-              title={pick('节点可靠性', 'Node reliability')}
-              meta={
-                <Badge tone="neutral" size="xs" mono>
-                  {reliability.length}
-                </Badge>
-              }
-            />
+          {(hasSamples || reliability.length > 0 || reliabilityError) && (
+            <Panel padding="none" className="h-auto overflow-hidden">
+              <PanelHeader
+                bordered
+                padded
+                icon={<ShieldCheck className="h-4 w-4" />}
+                title={pick('节点可靠性', 'Node reliability')}
+                meta={
+                  <Badge tone="neutral" size="xs" mono>
+                    {reliability.length}
+                  </Badge>
+                }
+              />
 
-            <DataTable<NodeReliability>
-              data={reliability}
-              columns={reliabilityColumns}
-              getRowId={(n) => `${n.name}-${n.chain_head}`}
-              initialSorting={[{ id: 'over_60s_survival_pct', desc: true }]}
-              loading={reliabilityLoading}
-              error={reliabilityError}
-              onRetry={onRefresh}
-              emptyTitle={t('diag.calm.title')}
-              emptyHint={pick(
-                '当前时间窗口内暂无节点会话统计；产生流量后此处会自动汇总节点可靠性。',
-                'No node session telemetry in this window yet. Browse or run a check to collect stats.',
-              )}
-              emptyAction={
-                <div className="flex flex-col items-center gap-2.5">
-                  <EmptyStateGlyph variant="calm" />
-                  <Button variant="primary" size="sm" onClick={() => navigate('/')}>
-                    {pick('前往首页发起连通性检测', 'Go to Home to run a check')}
-                  </Button>
-                </div>
-              }
-              maxHeightClass="max-h-[420px]"
-              className="border-0 rounded-none"
-            />
-          </Panel>
+              <DataTable<NodeReliability>
+                data={reliability}
+                columns={reliabilityColumns}
+                getRowId={(n) => `${n.name}-${n.chain_head}`}
+                initialSorting={[{ id: 'over_60s_survival_pct', desc: true }]}
+                loading={reliabilityLoading}
+                error={reliabilityError}
+                onRetry={onRefresh}
+                emptyTitle={pick('暂无节点统计', 'No node statistics yet')}
+                emptyHint={pick(
+                  '当前时间窗口内暂无节点会话统计；产生流量后此处会自动汇总节点可靠性。',
+                  'No node session telemetry in this window yet. Browse or run a check to collect stats.',
+                )}
+                emptyAction={
+                  <div className="flex flex-col items-center gap-2.5">
+                    <EmptyStateGlyph variant="calm" />
+                    <Button variant="primary" size="sm" onClick={() => navigate('/')}>
+                      {pick('前往首页发起连通性检测', 'Go to Home to run a check')}
+                    </Button>
+                  </div>
+                }
+                maxHeightClass="max-h-[420px]"
+                className="border-0 rounded-none"
+              />
+            </Panel>
+          )}
         </div>
       )}
 
@@ -677,15 +733,6 @@ export function DiagnosticsPage({
           initialCliffOnly={cliffOnly}
           proxyGroups={proxyGroups}
           defaultGroup={defaultGroup}
-        />
-      )}
-
-      {activeTab === 'rules' && (
-        <RulesPage
-          hostFilterChips={hostFilterChips}
-          activeConns={activeConns}
-          proxyGroups={proxyGroups}
-          onRefresh={onRefresh}
         />
       )}
 

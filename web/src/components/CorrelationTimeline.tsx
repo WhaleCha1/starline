@@ -2,16 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowUpRight,
-  Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   GitCompareArrows,
   ListFilter,
   RefreshCw,
   X,
 } from 'lucide-react';
-import { toast } from 'sonner';
 import { useI18n, type TranslateFn } from '../i18n';
 import type { TimelineEvent } from '../types';
 import {
@@ -41,16 +38,9 @@ interface CorrelationTimelineProps {
   onProcessChange?: (proc: string) => void;
   selectedBucket?: SelectedBucket | null;
   onClearBucket?: () => void;
-  windowLabel?: string;
-  scopeLabel?: string;
 }
 
 const RETRY_GROUP_GAP_MS = 120_000; // 2 minutes
-const IPV4_IN_TEXT_RE = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
-
-function maskSummaryText(raw: string | undefined | null): string {
-  return sanitizeHint(raw).replace(IPV4_IN_TEXT_RE, '[IP]');
-}
 
 function isAnomalyEvent(ev: TimelineEvent): boolean {
   if (ev.kind !== 'conn_drop') return false;
@@ -132,79 +122,6 @@ function groupEvents(list: TimelineEvent[]): TimelineRow[] {
   return rows;
 }
 
-function buildDiagnosticMarkdown(
-  params: {
-    windowLabel?: string;
-    scopeLabel?: string;
-    filter: TimelineFilter;
-    selectedProcess: string;
-    selectedBucket?: SelectedBucket | null;
-    counts: { anomaly: number; idleRecycle: number; retries: number };
-    visibleEvents: TimelineEvent[];
-  },
-  t: TranslateFn,
-): string {
-  const filters: string[] = [];
-  if (params.filter === 'anomaly_only') filters.push(t('timeline.anomalyOnly'));
-  else if (params.filter !== 'all') {
-    filters.push(t('timeline.md.filterHost', { host: maskSummaryText(params.filter) }));
-  }
-  if (params.selectedProcess) {
-    filters.push(t('timeline.md.filterProc', { proc: params.selectedProcess }));
-  }
-  if (params.selectedBucket) {
-    filters.push(t('timeline.md.filterBucket', { bucket: params.selectedBucket.label }));
-  }
-
-  const lines: string[] = [
-    t('timeline.md.heading'),
-    t('timeline.md.window', {
-      window: params.windowLabel || '—',
-      scope: params.scopeLabel || t('timeline.md.defaultScope'),
-    }),
-    t('timeline.md.filter', {
-      filters: filters.length > 0 ? filters.join(' · ') : t('timeline.allChip'),
-    }),
-    t('timeline.md.stats', {
-      anomaly: params.counts.anomaly,
-      recycle: params.counts.idleRecycle,
-      retries: params.counts.retries,
-      visible: params.visibleEvents.length,
-    }),
-  ];
-
-  const sample = params.visibleEvents.slice(0, 10);
-  if (sample.length > 0) {
-    lines.push('', t('timeline.md.recent'));
-    for (const ev of sample) {
-      const ts = formatDateTimeShort(ev.ts);
-      const reason = ev.kind === 'conn_drop' ? resolveCloseReason(ev) : ev.kind;
-      const target = maskSummaryText(ev.host || ev.title);
-      const proc = (ev.process ?? '').trim();
-      const dur =
-        ev.duration_ms && ev.duration_ms > 0
-          ? t('timeline.dur', { duration: formatDuration(ev.duration_ms) })
-          : '';
-      const idle =
-        ev.idle_ms && ev.idle_ms > 0
-          ? t('timeline.idle', { duration: formatDuration(ev.idle_ms) })
-          : '';
-      const rule = ev.rule ? t('timeline.md.rulePrefix', { rule: ev.rule }) : '';
-      const chain =
-        ev.chain && ev.chain.length > 0
-          ? t('timeline.md.chainPrefix', { chain: ev.chain.slice(-2).join(' › ') })
-          : '';
-      const extras = [proc && t('timeline.md.procPrefix', { proc }), dur, idle, rule, chain]
-        .filter(Boolean)
-        .join(' · ');
-      lines.push(`- \`${ts}\` [${reason}] ${target}${extras ? ` (${extras})` : ''}`);
-    }
-  } else {
-    lines.push('', t('timeline.md.empty'));
-  }
-  return lines.join('\n');
-}
-
 export function CorrelationTimeline({
   events,
   loading,
@@ -218,30 +135,22 @@ export function CorrelationTimeline({
   onProcessChange,
   selectedBucket,
   onClearBucket,
-  windowLabel,
-  scopeLabel,
 }: CorrelationTimelineProps) {
   const { t } = useI18n();
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [hideIdleRecycle, setHideIdleRecycle] = useState(false);
   const [seenHosts, setSeenHosts] = useState<string[]>([]);
-  const [copied, setCopied] = useState(false);
 
   const counts = useMemo(() => {
     let anomaly = 0;
     let idleRecycle = 0;
-    let retries = 0;
     for (const ev of events) {
-      if (ev.kind === 'agy_retry') {
-        retries += 1;
-        continue;
-      }
       if (ev.kind !== 'conn_drop') continue;
       const reason = resolveCloseReason(ev);
       if (reason === 'anomaly_drop') anomaly += 1;
       else if (reason === 'idle_recycle') idleRecycle += 1;
     }
-    return { anomaly, idleRecycle, retries };
+    return { anomaly, idleRecycle };
   }, [events]);
 
   const processOptions = useMemo(() => {
@@ -333,30 +242,6 @@ export function CorrelationTimeline({
     onClearBucket?.();
   };
 
-  const handleCopySummary = async () => {
-    const md = buildDiagnosticMarkdown(
-      {
-        windowLabel,
-        scopeLabel,
-        filter,
-        selectedProcess,
-        selectedBucket,
-        counts,
-        visibleEvents,
-      },
-      t,
-    );
-    try {
-      await navigator.clipboard.writeText(md);
-      setCopied(true);
-      toast.success(t('timeline.copiedToast'));
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(t('timeline.copyFailed', { error: msg }));
-    }
-  };
-
   return (
     <Panel padding="md" className="h-auto space-y-3">
       <PanelHeader
@@ -375,34 +260,16 @@ export function CorrelationTimeline({
             )}
           </div>
         }
-        actions={
-          <div className="flex flex-wrap items-center gap-1.5">
-            {onProcessChange && (
-              <Select
-                value={selectedProcess}
-                onValueChange={onProcessChange}
-                options={processSelectOptions}
-                ariaLabel={t('timeline.processAria')}
-                size="sm"
-                className="max-w-[160px] font-mono"
-              />
-            )}
-            <Button
-              variant="secondary"
-              size="xs"
-              onClick={() => void handleCopySummary()}
-              title={t('timeline.copySummaryTitle')}
-              className="h-7 px-2.5 text-micro"
-            >
-              {copied ? (
-                <Check className="h-3 w-3 text-ok" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              <span>{copied ? t('timeline.copied') : t('timeline.copySummary')}</span>
-            </Button>
-          </div>
-        }
+        actions={onProcessChange && (
+          <Select
+            value={selectedProcess}
+            onValueChange={onProcessChange}
+            options={processSelectOptions}
+            ariaLabel={t('timeline.processAria')}
+            size="sm"
+            className="max-w-[160px] font-mono"
+          />
+        )}
       />
 
       {/* Filter chip bar */}

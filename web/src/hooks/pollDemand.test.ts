@@ -7,7 +7,9 @@ describe('route polling', () => {
     const active = (path: string, search = '') => pollDemand(path, search, false).active;
     assert.equal(active('/routing'), true);
     assert.equal(active('/diagnostics', '?tab=connections&scope=all'), true);
-    assert.equal(active('/diagnostics', '?tab=rules'), true); // local sub-tabs
+    assert.equal(active('/diagnostics', '?tab=rules'), false); // redirects to the rule stack
+    assert.equal(active('/Rules/', '?tab=stack'), false);
+    assert.equal(active('/Rules/', '?tab=live'), true);
     assert.equal(active('/rules', '?tab=live'), true);
     assert.equal(active('/rules', '?tab=simulate'), false);
     assert.equal(active('/rules'), false);
