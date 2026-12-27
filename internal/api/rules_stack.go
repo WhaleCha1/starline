@@ -158,6 +158,14 @@ func (s *Server) loadRuleLayerSets(ctx context.Context) (globalSet map[ruleSig]s
 				}
 			}
 		}
+		if sites, err := s.store.WebsiteRules(ctx, activeID); err == nil && len(sites) > 0 {
+			if profileOverrideSet == nil {
+				profileOverrideSet = make(map[ruleSig]struct{}, len(sites))
+			}
+			for host, rule := range sites {
+				profileOverrideSet[ruleSig{ruleType: "DOMAIN", payload: normalizeRulePayloadKey(host), proxy: rule.Group}] = struct{}{}
+			}
+		}
 	}
 	return globalSet, profileOverrideSet, ruleTemplate
 }
@@ -284,6 +292,9 @@ func validateUserRuleLines(lines []string) ([]string, error) {
 				return nil, fmt.Errorf("rule at index %d is malformed: expected TYPE,PAYLOAD,TARGET (or MATCH,TARGET)", i)
 			}
 			rType := strings.ToUpper(strings.TrimSpace(parts[0]))
+			if (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") && strings.ContainsAny(parts[1], "/\\@?#:") {
+				return nil, fmt.Errorf("rule at index %d requires a domain, not a URL", i)
+			}
 			if rType == "" {
 				return nil, fmt.Errorf("rule at index %d has empty rule type", i)
 			}

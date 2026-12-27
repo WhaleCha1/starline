@@ -620,7 +620,12 @@ func validateAndApplyActiveProfileLocked(
 		patch.MixedPort = km.MixedPort()
 	}
 
+	websites, err := st.WebsiteRules(ctx, rec.ID)
+	if err != nil {
+		return fmt.Errorf("load website rules: %w", err)
+	}
 	compiled, err := compiler.Compile(yamlBody, compiler.Options{
+		Websites:           store.WebsiteTargets(websites),
 		Preset:             preset,
 		Patch:              patch,
 		GlobalPrependRules: globalRules,

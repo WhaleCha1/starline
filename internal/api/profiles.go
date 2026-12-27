@@ -355,7 +355,7 @@ func (s *Server) compileProfileWithPreview(ctx context.Context, rec store.Profil
 			return compiler.CompileResult{}, fmt.Errorf("load global rules: %w", err)
 		}
 	}
-	return s.compileProfileWithOptions(rec, ov, compiler.Options{GlobalPrependRules: globalRules, Preview: preview})
+	return s.compileProfileWithWebsites(ctx, rec, ov, compiler.Options{GlobalPrependRules: globalRules, Preview: preview})
 }
 
 func controllerAddrFromURL(rawURL string) string {
@@ -382,8 +382,19 @@ func redactWarnings(in []string) []string {
 	return out
 }
 
-func (s *Server) compileProfileWithGlobalRules(_ context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, error) {
-	return s.compileProfileWithOptions(rec, ov, compiler.Options{GlobalPrependRules: globalRules, InspectRules: true})
+func (s *Server) compileProfileWithGlobalRules(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, globalRules []string) (compiler.CompileResult, error) {
+	return s.compileProfileWithWebsites(ctx, rec, ov, compiler.Options{GlobalPrependRules: globalRules, InspectRules: true})
+}
+
+func (s *Server) compileProfileWithWebsites(ctx context.Context, rec store.ProfileRecord, ov store.ProfileOverrideRecord, opts compiler.Options) (compiler.CompileResult, error) {
+	if s.store != nil {
+		rules, err := s.store.WebsiteRules(ctx, rec.ID)
+		if err != nil {
+			return compiler.CompileResult{}, fmt.Errorf("load website rules: %w", err)
+		}
+		opts.Websites = store.WebsiteTargets(rules)
+	}
+	return s.compileProfileWithOptions(rec, ov, opts)
 }
 
 func (s *Server) compileProfileWithOptions(rec store.ProfileRecord, ov store.ProfileOverrideRecord, opts compiler.Options) (compiler.CompileResult, error) {
