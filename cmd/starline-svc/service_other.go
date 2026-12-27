@@ -41,8 +41,8 @@ func ensureExclusiveRunDir(dir string) error {
 type svcJobObject struct{}
 
 func newSvcJobObject() (*svcJobObject, error) { return &svcJobObject{}, nil }
-func (*svcJobObject) attach(int) error       { return nil }
-func (*svcJobObject) close() error           { return nil }
+func (*svcJobObject) attach(int) error        { return nil }
+func (*svcJobObject) close() error            { return nil }
 
 type spawnedProcess struct {
 	cmd      *exec.Cmd
@@ -106,12 +106,13 @@ type runConfig struct {
 }
 
 type installConfig struct {
-	RunDir           string
-	KernelExe        string
-	AllowedUserSID   string
-	AllowedCallerDir string
-	NoStart          bool
-	Reinstall        bool
+	RunDir              string
+	KernelExe           string
+	AllowedUserSID      string
+	AllowedCallerDir    string
+	NoStart             bool
+	Reinstall           bool
+	VerifyManagedKernel bool
 }
 
 func runService(runConfig) error          { return errWindowsOnly }

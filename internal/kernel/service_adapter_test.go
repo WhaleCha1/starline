@@ -390,3 +390,30 @@ func TestServiceTUNStartAndUncertainResult(t *testing.T) {
 		t.Fatalf("lost verified TUN state on restart: %v", err)
 	}
 }
+
+func TestServiceCoreAvailabilityAcrossHelperVersions(t *testing.T) {
+	svc := &fakeServiceClient{}
+	mgr := NewSwitchableManager(NewServiceMihomoAdapter(svc, ServiceAdapterOptions{}))
+	check := func(want, known bool) {
+		t.Helper()
+		if _, err := mgr.Status(t.Context()); (err == nil) != (svc.statusErr == nil) {
+			t.Fatalf("status: %v", err)
+		}
+		if got, ok := mgr.ServiceCoreAvailable(); got != want || ok != known {
+			t.Fatalf("availability = %v, %v; want %v, %v", got, ok, want, known)
+		}
+	}
+	check(false, false)
+	available := false
+	svc.statusResp.CoreAvailable = &available
+	check(false, true)
+	available = true
+	check(true, true)
+	svc.statusErr = errors.New("helper unavailable")
+	check(false, false)
+	svc.statusErr = nil
+	svc.statusResp = ServiceStatus{Running: true, ControllerURL: "http://127.0.0.1:19090"}
+	check(true, true)
+	svc.statusResp = ServiceStatus{}
+	check(false, false)
+}

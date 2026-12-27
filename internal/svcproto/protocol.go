@@ -144,6 +144,7 @@ type UWPExemptParams struct {
 // Secret is an ephemeral per-start credential returned exclusively over the
 // authenticated Named Pipe and MUST NEVER be written to logs.
 type StatusResult struct {
+	CoreAvailable   *bool    `json:"core_available,omitempty"`
 	Running         bool     `json:"running"`
 	State           string   `json:"state"`
 	PID             int      `json:"pid,omitempty"`

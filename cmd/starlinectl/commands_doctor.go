@@ -23,8 +23,9 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 					Active   bool
 					Issues   []string
 				}
-				KernelMode  string `json:"kernel_mode"`
-				KernelState string `json:"kernel_state"`
+				KernelMode  string       `json:"kernel_mode"`
+				KernelState string       `json:"kernel_state"`
+				KernelSetup *kernelSetup `json:"kernel_setup"`
 				Connected   bool
 				SystemProxy string `json:"system_proxy"`
 				NextStep    string `json:"next_step"`
@@ -35,6 +36,9 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 			}
 			return opts.writeJSONOr(raw, func() error {
 				fmt.Fprintf(opts.out, "kernel: %s/%s connected=%v system_proxy=%s\n", d.KernelMode, d.KernelState, d.Connected, d.SystemProxy)
+				if setup := d.KernelSetup; setup != nil {
+					fmt.Fprintf(opts.out, "kernel setup: %s can_install=%t\n", setup.State, setup.CanInstall)
+				}
 				for _, p := range d.Profiles {
 					fmt.Fprintf(opts.out, "%s %s active=%v issues=[%s]\n", p.ID, p.Kind, p.Active, strings.Join(p.Issues, ", "))
 				}

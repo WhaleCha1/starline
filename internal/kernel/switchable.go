@@ -253,6 +253,14 @@ func (s *SwitchableManager) TUNEnabled() bool {
 	return false
 }
 
+// ServiceCoreAvailable forwards the current helper observation, when available.
+func (s *SwitchableManager) ServiceCoreAvailable() (available, known bool) {
+	if r, ok := s.Current().(interface{ ServiceCoreAvailable() (bool, bool) }); ok {
+		return r.ServiceCoreAvailable()
+	}
+	return false, false
+}
+
 // ServiceVersion forwards to the current Manager if it exposes ServiceVersion(), otherwise returns "".
 func (s *SwitchableManager) ServiceVersion() string {
 	cur := s.Current()

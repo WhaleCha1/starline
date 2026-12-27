@@ -124,6 +124,9 @@ func isMutatingMethod(method string) bool {
 }
 
 func isAllowedMutatingContentType(method, urlPath, mediaType string) bool {
+	if method == http.MethodPost && urlPath == "/api/kernel/install" && strings.EqualFold(mediaType, "application/zip") {
+		return true
+	}
 	if strings.EqualFold(mediaType, "application/json") {
 		return true
 	}
@@ -137,6 +140,9 @@ func isAllowedMutatingContentType(method, urlPath, mediaType string) bool {
 }
 
 func allowedMutatingContentTypeMsg(method, urlPath string) string {
+	if method == http.MethodPost && urlPath == "/api/kernel/install" {
+		return "Content-Type must be application/json or application/zip"
+	}
 	if method == http.MethodPut && urlPath == "/api/theme/custom.css" {
 		return "Content-Type must be application/json, text/css, or text/plain"
 	}

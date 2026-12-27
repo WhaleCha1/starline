@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 func TestDoctorSetupAndMaintenance(t *testing.T) {
 	s, ts, k, osProxy, token := newP2ATestEnv(t)
+	s.mihomoExePath, _ = os.Executable()
 	ctx := t.Context()
 	osProxy.settings.AutoConfigURL = "https://private-value.invalid/pac"
 	check := func(step string) doctorReport {

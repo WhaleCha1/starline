@@ -520,6 +520,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		Assets:               assetsMgr,
 		Fetcher:              subFetcher,
 		DataDir:              dataDir,
+		MihomoExePath:        cfg.MihomoExePath,
 		ConfigDir:            configDir,
 		ServiceAvailableFn:   coord.ServiceAvailable,
 		SetServiceAvailable:  coord.SetServiceAvailable,

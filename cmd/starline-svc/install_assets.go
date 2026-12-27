@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"starline/internal/coreinstall"
 )
 
 const (
@@ -51,6 +53,17 @@ func (p *pendingStagedAssets) rename(src, dst string) error {
 		return p.renameFn(src, dst)
 	}
 	return renameWithRetry(src, dst, stageRenameAttempts, stageRenameDelay)
+}
+
+// Verify the protected copy before stopping any working service. The
+// source in the user directory may have changed during UAC approval.
+func (p *pendingStagedAssets) verifyManagedKernel() error {
+	for _, pair := range p.pairs {
+		if pair.final == p.KernelExe && pair.pending != "" {
+			return coreinstall.VerifyBinary(pair.pending)
+		}
+	}
+	return errors.New("managed kernel was not staged")
 }
 
 func (p *pendingStagedAssets) cleanup() {

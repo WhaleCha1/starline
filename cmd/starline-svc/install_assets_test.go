@@ -57,8 +57,8 @@ func TestStageServiceAssetsCopiesBinariesAndGeoAssets(t *testing.T) {
 	}
 
 	for path, want := range map[string]string{
-		wantSvc:                              "svc-bin",
-		wantKernel:                           "kernel-bin",
+		wantSvc:                               "svc-bin",
+		wantKernel:                            "kernel-bin",
 		filepath.Join(runDir, "geoip.metadb"): "geoip",
 		filepath.Join(runDir, "geosite.dat"):  "geosite",
 	} {
@@ -298,3 +298,36 @@ func TestCopyAndValidateFileRejectsSymlinkSource(t *testing.T) {
 	}
 }
 
+func TestManagedStagingRejectsInvalidCopyBeforePromotion(t *testing.T) {
+	base := t.TempDir()
+	srcSvc := filepath.Join(base, "starline-svc.exe")
+	srcKernel := filepath.Join(base, "mihomo.exe")
+	binDir := filepath.Join(base, "bin")
+	if err := os.Mkdir(binDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(binDir, "mihomo.exe")
+	for _, p := range []string{srcSvc, srcKernel, old} {
+		if err := os.WriteFile(p, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := stageServiceAssetsToPending(srcSvc, srcKernel, binDir, filepath.Join(base, "run"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.cleanup()
+	if err := os.WriteFile(pending.KernelExe+".new", []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.verifyManagedKernel(); err == nil {
+		t.Fatal("tampered staged kernel passed verification")
+	}
+	pending.cleanup()
+	if got, err := os.ReadFile(old); err != nil || string(got) != "original" {
+		t.Fatalf("previous kernel changed: %q, %v", got, err)
+	}
+	if _, err := os.Stat(old + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected pending copy: %v", err)
+	}
+}

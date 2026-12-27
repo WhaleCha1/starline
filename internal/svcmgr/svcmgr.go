@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	"starline/internal/coreinstall"
 	"starline/internal/svcpipc"
 )
 
@@ -147,16 +148,16 @@ func NewManager(opts ...Option) *Manager {
 //  1. <exeDir>\core\
 //  2. <exeDir>\
 //  3. %ProgramFiles%\Starline\
-//  4. <dataDir>\core\
+//  4. <dataDir>\core\ (managed kernel only, never an elevation helper)
 func LocateBinaries(dataDir string) (svcExe, mihomoExe string) {
 	var exeDir string
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
 	}
-	return locateBinariesInDirs(binarySearchDirs(dataDir, exeDir, os.Getenv("ProgramFiles")))
+	return locateBinariesInDirs(binarySearchDirs(exeDir, os.Getenv("ProgramFiles")), dataDir)
 }
 
-func binarySearchDirs(dataDir, exeDir, programFiles string) []string {
+func binarySearchDirs(exeDir, programFiles string) []string {
 	var dirs []string
 	if d := strings.TrimSpace(exeDir); d != "" {
 		dirs = append(dirs, filepath.Join(d, "core"), d)
@@ -164,13 +165,10 @@ func binarySearchDirs(dataDir, exeDir, programFiles string) []string {
 	if pf := strings.TrimSpace(programFiles); pf != "" {
 		dirs = append(dirs, filepath.Join(pf, "Starline"))
 	}
-	if d := strings.TrimSpace(dataDir); d != "" {
-		dirs = append(dirs, filepath.Join(d, "core"))
-	}
 	return dirs
 }
 
-func locateBinariesInDirs(dirs []string) (svcExe, mihomoExe string) {
+func locateBinariesInDirs(dirs []string, dataDir string) (svcExe, mihomoExe string) {
 	svcNames := svcCandidateNames()
 	kernelNames := kernelCandidateNames()
 
@@ -185,7 +183,18 @@ func locateBinariesInDirs(dirs []string) (svcExe, mihomoExe string) {
 			break
 		}
 	}
+	if mihomoExe == "" && strings.TrimSpace(dataDir) != "" {
+		mihomoExe = findRegularInDir(filepath.Join(dataDir, "core"), kernelNames)
+	}
 	return svcExe, mihomoExe
+}
+
+func isManagedKernel(dataDir, path string) bool {
+	if strings.TrimSpace(dataDir) == "" || path == "" {
+		return false
+	}
+	dir, err := filepath.Abs(filepath.Join(dataDir, "core"))
+	return err == nil && strings.EqualFold(dir, filepath.Dir(path))
 }
 
 func svcCandidateNames() []string {
@@ -249,6 +258,14 @@ func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 		SvcExePath:         svcExe,
 		KernelExePath:      mihomoExe,
 	}
+	var candidateHash string
+	if info.CanOneClickInstall && isManagedKernel(dataDir, mihomoExe) {
+		if err := coreinstall.VerifyBinary(mihomoExe); err != nil {
+			info.CanOneClickInstall = false
+		} else {
+			candidateHash = coreinstall.BinarySHA256
+		}
+	}
 	if svcFound && isRegularNonSymlink(svcExe) {
 		if h, err := fileSHA256Hex(svcExe); err == nil {
 			info.StagedHash = h
@@ -267,8 +284,11 @@ func (m *Manager) BinaryStatus(dataDir string) BinaryInfo {
 		stagedKernel := filepath.Join(filepath.Dir(info.InstalledSvcPath), "mihomo.exe")
 		if !isRegularNonSymlink(stagedKernel) {
 			info.NeedsUpgrade = true
-		} else if candHash, err1 := fileSHA256Hex(mihomoExe); err1 == nil {
-			if instHash, err2 := fileSHA256Hex(stagedKernel); err2 == nil && candHash != instHash {
+		} else if info.CanOneClickInstall {
+			if candidateHash == "" {
+				candidateHash, _ = fileSHA256Hex(mihomoExe)
+			}
+			if instHash, err2 := fileSHA256Hex(stagedKernel); err2 == nil && candidateHash != "" && candidateHash != instHash {
 				info.NeedsUpgrade = true
 			}
 		}
@@ -318,6 +338,13 @@ func (m *Manager) Install(ctx context.Context, opts InstallOptions) error {
 		return err
 	}
 
+	managed := strings.TrimSpace(opts.KernelExe) == "" && isManagedKernel(dataDir, kernelExe)
+	if managed {
+		if err := coreinstall.VerifyBinary(kernelExe); err != nil {
+			return fmt.Errorf("%w: verify managed kernel before elevation: %v", ErrInvalidArg, err)
+		}
+	}
+
 	userSID := strings.TrimSpace(opts.AllowedUserSID)
 	if userSID == "" {
 		userSID, err = m.currentSIDFn()
@@ -347,6 +374,9 @@ func (m *Manager) Install(ctx context.Context, opts InstallOptions) error {
 		"--allowed-user-sid", userSID,
 		"--allowed-caller-dir", callerDir,
 		"--kernel-exe", kernelExe,
+	}
+	if managed {
+		args = append(args, "--verify-managed-kernel")
 	}
 	if strings.TrimSpace(opts.RunDir) != "" {
 		runDir, err := validateCleanArgPath(opts.RunDir, "run-dir")

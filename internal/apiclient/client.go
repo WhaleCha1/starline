@@ -89,7 +89,7 @@ func (c *Client) buildURL(path string, query url.Values) string {
 	return b.String()
 }
 
-// Mutating requests always send Content-Type: application/json and NEVER send Origin.
+// JSON is the default for mutations. Binary uploads override Content-Type.
 func (c *Client) applyAuthAndJSONHeaders(req *http.Request, method, accept string) {
 	if accept != "" {
 		req.Header.Set("Accept", accept)
@@ -131,7 +131,26 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, que
 		}
 	}
 	c.applyAuthAndJSONHeaders(req, method, "application/json")
+	return c.doJSONRequest(req, path, out)
+}
 
+// UploadZIP streams a bounded local archive without transmitting its filename.
+func (c *Client) UploadZIP(ctx context.Context, path string, archive io.Reader, size int64, out any) ([]byte, error) {
+	if archive == nil || size <= 0 || size > 32<<20 {
+		return nil, ValidateArgsErr("expected a non-empty ZIP up to 32 MiB")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.buildURL(path, nil), io.LimitReader(archive, size))
+	if err != nil {
+		return nil, WrapExitErr(ExitBadArgs, "build ZIP upload", err)
+	}
+	req.ContentLength = size
+	c.applyAuthAndJSONHeaders(req, req.Method, "application/json")
+	req.Header.Set("Content-Type", "application/zip")
+	_, data, _, err := c.doJSONRequest(req, path, out)
+	return data, err
+}
+
+func (c *Client) doJSONRequest(req *http.Request, path string, out any) (int, []byte, http.Header, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, nil, nil, classifyTransportErr(err, c.baseURL)
@@ -150,7 +169,7 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, que
 
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return resp.StatusCode, data, resp.Header.Clone(), WrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", method, path), err)
+			return resp.StatusCode, data, resp.Header.Clone(), WrapExitErr(ExitRuntimeErr, fmt.Sprintf("decode response from %s %s", req.Method, path), err)
 		}
 	}
 	return resp.StatusCode, data, resp.Header.Clone(), nil

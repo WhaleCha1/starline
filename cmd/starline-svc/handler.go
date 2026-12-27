@@ -826,7 +826,6 @@ func (h *Handler) attemptAutoRestart(gen uint64, watchCtx context.Context, raw [
 
 func (h *Handler) statusSnapshot() svcproto.StatusResult {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	pid := 0
 	if h.proc != nil {
 		pid = h.proc.PID()
@@ -838,7 +837,7 @@ func (h *Handler) statusSnapshot() svcproto.StatusResult {
 		}
 		lastError += unverifiedTUNError
 	}
-	return svcproto.StatusResult{
+	st := svcproto.StatusResult{
 		Running:        h.running,
 		State:          h.state,
 		PID:            pid,
@@ -852,6 +851,21 @@ func (h *Handler) statusSnapshot() svcproto.StatusResult {
 		ServiceVersion: ServiceVersion,
 		Warnings:       append([]string(nil), h.lastWarnings...),
 	}
+	kernelExe := h.cfg.KernelExe
+	h.mu.RUnlock()
+	if !st.Running {
+		// A permission or transient I/O error cannot establish absence.
+		info, err := os.Lstat(kernelExe)
+		if kernelExe != "" && err != nil && !errors.Is(err, os.ErrNotExist) {
+			return st
+		}
+		available := err == nil && info.Mode().IsRegular() && info.Size() > 0
+		st.CoreAvailable = &available
+	} else {
+		available := true
+		st.CoreAvailable = &available
+	}
+	return st
 }
 
 func (h *Handler) setLastError(msg string) {

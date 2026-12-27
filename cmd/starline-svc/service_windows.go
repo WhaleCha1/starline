@@ -469,12 +469,13 @@ type runConfig struct {
 }
 
 type installConfig struct {
-	RunDir           string
-	KernelExe        string
-	AllowedUserSID   string
-	AllowedCallerDir string
-	NoStart          bool
-	Reinstall        bool
+	RunDir              string
+	KernelExe           string
+	AllowedUserSID      string
+	AllowedCallerDir    string
+	NoStart             bool
+	Reinstall           bool
+	VerifyManagedKernel bool
 }
 
 type winServiceHandler struct {
@@ -962,6 +963,15 @@ func installService(cfg installConfig) error {
 		return fmt.Errorf("stage privileged binaries: %w", err)
 	}
 
+	if cfg.VerifyManagedKernel {
+		if err := pending.verifyManagedKernel(); err != nil {
+			pending.cleanup()
+			if existing != nil {
+				_ = existing.Close()
+			}
+			return fmt.Errorf("verify staged managed kernel: %w", err)
+		}
+	}
 	if existing != nil {
 		// Stop and delete only after new assets are staged and validated, and abort
 		// without deleting if the existing service refuses to reach STOPPED.

@@ -46,15 +46,17 @@ func main() {
 		allowedSID := fs.String("allowed-user-sid", "", "Interactive user SID recorded for Named Pipe DACL")
 		allowedCallerDir := fs.String("allowed-caller-dir", "", "Directory prefix restricting caller executable")
 		noStart := fs.Bool("no-start", false, "Register service without starting immediately")
+		verifyManaged := fs.Bool("verify-managed-kernel", false, "Verify the pinned managed kernel after staging")
 		reinstall := fs.Bool("reinstall", false, "Stop and remove existing service before reinstalling")
 		_ = fs.Parse(args)
 		err = installService(installConfig{
-			RunDir:           *runDir,
-			KernelExe:        *kernelExe,
-			AllowedUserSID:   *allowedSID,
-			AllowedCallerDir: *allowedCallerDir,
-			NoStart:          *noStart,
-			Reinstall:        *reinstall,
+			RunDir:              *runDir,
+			KernelExe:           *kernelExe,
+			AllowedUserSID:      *allowedSID,
+			AllowedCallerDir:    *allowedCallerDir,
+			NoStart:             *noStart,
+			Reinstall:           *reinstall,
+			VerifyManagedKernel: *verifyManaged,
 		})
 		if err == nil {
 			fmt.Printf("installed %s\n", ServiceName)

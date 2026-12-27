@@ -6,8 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
+
+	"starline/internal/coreinstall"
 )
 
 type fakeElevator struct {
@@ -55,8 +59,8 @@ func TestLocateBinariesOrder(t *testing.T) {
 		}
 	}
 
-	dirs := binarySearchDirs(dataDir, exeDir, pfDir)
-	gotSvc, gotKernel := locateBinariesInDirs(dirs)
+	dirs := binarySearchDirs(exeDir, pfDir)
+	gotSvc, gotKernel := locateBinariesInDirs(dirs, dataDir)
 	if gotSvc != exeCoreSvc {
 		t.Fatalf("expected exe/core starline-svc.exe %q, got %q", exeCoreSvc, gotSvc)
 	}
@@ -68,7 +72,10 @@ func TestLocateBinariesOrder(t *testing.T) {
 	if err := os.Remove(pfMihomo); err != nil {
 		t.Fatal(err)
 	}
-	_, gotKernelFallback := locateBinariesInDirs(dirs)
+	if svc, _ := locateBinariesInDirs(nil, dataDir); svc != "" {
+		t.Fatalf("unexpected elevation helper from user data: %q", svc)
+	}
+	_, gotKernelFallback := locateBinariesInDirs(dirs, dataDir)
 	if gotKernelFallback != dataMihomo {
 		t.Fatalf("expected fallback data/core mihomo.exe %q, got %q", dataMihomo, gotKernelFallback)
 	}
@@ -76,8 +83,8 @@ func TestLocateBinariesOrder(t *testing.T) {
 
 func TestManagerBinaryStatusAndInstallUninstallMocked(t *testing.T) {
 	base := t.TempDir()
-	coreDir := filepath.Join(base, "core")
 	callerDir := filepath.Join(base, "Starline App")
+	coreDir := filepath.Join(callerDir, "core")
 	if err := os.MkdirAll(coreDir, 0o700); err != nil {
 		t.Fatalf("mkdir core: %v", err)
 	}
@@ -353,4 +360,56 @@ func TestBinaryStatusHashDriftDetection(t *testing.T) {
 	if stNoStaged.NeedsUpgrade || stNoStaged.StagedHash != "" {
 		t.Fatalf("expected NeedsUpgrade=false and empty StagedHash when candidate missing, got %+v", stNoStaged)
 	}
+}
+
+func TestManagedKernelInstallValidatesBeforeElevation(t *testing.T) {
+	base := t.TempDir()
+	svc := filepath.Join(base, "starline-svc.exe")
+	kernel := filepath.Join(base, "core", "mihomo.exe")
+	if err := os.Mkdir(filepath.Dir(kernel), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{svc, kernel} {
+		if err := os.WriteFile(p, []byte("unverified"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	elev := &fakeElevator{}
+	mgr := NewManager(WithDataDir(base), WithElevator(elev), WithPlatformSupported(true),
+		WithBinaryLocator(func(string) (string, string) { return svc, kernel }),
+		WithCurrentSID(func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }),
+		WithCallerDir(func() (string, error) { return base, nil }))
+	if mgr.BinaryStatus(base).CanOneClickInstall {
+		t.Fatal("unverified managed kernel advertised for install")
+	}
+	if err := mgr.Install(t.Context(), InstallOptions{}); !errors.Is(err, ErrInvalidArg) || len(elev.calls) != 0 {
+		t.Fatalf("unverified managed kernel: err=%v, calls=%v", err, elev.calls)
+	}
+	// A trusted, explicitly selected local binary is a separate installation path.
+	if err := mgr.Install(t.Context(), InstallOptions{KernelExe: kernel}); err != nil || len(elev.calls) != 1 || slices.Contains(elev.calls[0].args, "--verify-managed-kernel") {
+		t.Fatalf("explicit custom kernel: err=%v, calls=%v", err, elev.calls)
+	}
+	t.Run("pinned release", func(t *testing.T) {
+		path := os.Getenv("STARLINE_TEST_MIHOMO_ZIP")
+		if path == "" || runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+			t.Skip("requires pinned ZIP on Windows amd64")
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := os.Remove(kernel); err != nil {
+			t.Fatal(err)
+		}
+		if err := coreinstall.Install(t.Context(), base, f); err != nil {
+			t.Fatal(err)
+		}
+		if !mgr.BinaryStatus(base).CanOneClickInstall {
+			t.Fatal("verified kernel not offered for installation")
+		}
+		if err := mgr.Install(t.Context(), InstallOptions{}); err != nil || len(elev.calls) != 2 || !slices.Contains(elev.calls[1].args, "--verify-managed-kernel") || !slices.Contains(elev.calls[1].args, "--reinstall") {
+			t.Fatalf("verified reinstall: err=%v, calls=%v", err, elev.calls)
+		}
+	})
 }

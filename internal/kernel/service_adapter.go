@@ -20,6 +20,7 @@ import (
 // ServiceStatus mirrors the status payload returned by the privileged helper service.
 // Secret is an ephemeral per-start credential kept strictly in memory and never logged or serialized.
 type ServiceStatus struct {
+	CoreAvailable   *bool    `json:"core_available,omitempty"`
 	Running         bool     `json:"running"`
 	State           string   `json:"state"`
 	PID             int      `json:"pid,omitempty"`
@@ -99,6 +100,8 @@ type ServiceMihomoAdapter struct {
 	kernelVersion    string
 	meta             bool
 	serviceVersion   string
+	coreAvailable    bool
+	coreKnown        bool
 	protocolVersion  int
 	capabilities     []string
 	lastError        string
@@ -210,6 +213,17 @@ func (a *ServiceMihomoAdapter) ServiceVersion() string {
 	return a.serviceVersion
 }
 
+// ServiceCoreAvailable reports the last helper observation. Older helpers
+// only prove availability while a connected kernel is running.
+func (a *ServiceMihomoAdapter) ServiceCoreAvailable() (available, known bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.state == StateRunning && a.client != nil {
+		return true, true
+	}
+	return a.coreAvailable, a.coreKnown
+}
+
 // ProtocolVersion returns the last observed starline-svc IPC protocol revision.
 func (a *ServiceMihomoAdapter) ProtocolVersion() int {
 	a.mu.RLock()
@@ -262,6 +276,7 @@ func (a *ServiceMihomoAdapter) Status(ctx context.Context) (Status, error) {
 			a.mu.Unlock()
 			return st, nil
 		}
+		a.coreAvailable, a.coreKnown = false, false
 		sec := a.secret
 		oldState := a.state
 		msg := sanitizeKernelText(err.Error(), sec)
@@ -812,6 +827,8 @@ func (a *ServiceMihomoAdapter) applyServiceStatusLocked(checkGen bool, reqGen ui
 	a.tunEnabled = svcSt.TUNEnabled
 	a.kernelVersion = svcSt.KernelVersion
 	a.meta = svcSt.Meta
+	a.coreKnown = svcSt.CoreAvailable != nil
+	a.coreAvailable = a.coreKnown && *svcSt.CoreAvailable
 	if svcSt.ServiceVersion != "" {
 		a.serviceVersion = svcSt.ServiceVersion
 	}

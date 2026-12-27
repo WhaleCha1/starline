@@ -31,6 +31,7 @@ func convertServiceStatus(s svcproto.StatusResult) kernel.ServiceStatus {
 	}
 	return kernel.ServiceStatus{
 		Running:         s.Running,
+		CoreAvailable:   s.CoreAvailable,
 		State:           s.State,
 		PID:             s.PID,
 		ControllerURL:   s.ControllerURL,
@@ -207,6 +208,10 @@ func (r *kernelRuntime) TryConnectService(ctx context.Context) (bool, error) {
 	probeCancel()
 	if probeErr != nil {
 		return false, probeErr
+	}
+
+	if !svcSt.Running && svcSt.CoreAvailable != nil && !*svcSt.CoreAvailable {
+		return false, fmt.Errorf("service kernel is missing, reinstall the service with a kernel before switching")
 	}
 
 	// Always stop the userspace managed kernel (even if still in StateStarting with PID==0)

@@ -27,13 +27,17 @@ func TestAgentSetupCLI(t *testing.T) {
 	srv, ts, k, proxy, token := newP2ATestEnv(t)
 	// Optional local smoke test with a verified external binary. Keep the
 	// database, kernel working directory and system proxy backend isolated.
+	srv.mihomoExePath, _ = os.Executable()
 	core := os.Getenv("STARLINE_TEST_MIHOMO")
-	if core != "" {
-		if !filepath.IsAbs(core) {
+	archive := os.Getenv("STARLINE_TEST_MIHOMO_ZIP")
+	runInstalled := archive != "" && core == "" && os.Getenv("STARLINE_TEST_RUN_INSTALLED_CORE") == "1"
+	if core != "" || runInstalled {
+		if !runInstalled && !filepath.IsAbs(core) {
 			t.Fatal("expected absolute Mihomo path")
 		}
-		managed := kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{ExePath: core, DataDir: t.TempDir(), MixedPort: 49633, PreferredPort: 49633, ControllerPort: 49632, PortStrategy: kernel.PortStrategyStrict})
+		managed := kernel.NewManagedMihomoAdapter(kernel.ManagedOptions{ExePath: core, DataDir: srv.dataDir, MixedPort: 49633, PreferredPort: 49633, ControllerPort: 49632, PortStrategy: kernel.PortStrategyStrict})
 		srv.kernel = managed
+		srv.mihomoExePath = core
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -67,6 +71,13 @@ func TestAgentSetupCLI(t *testing.T) {
 		d := run("", "doctor")
 		if d["next_step"] != step || d["system_proxy"] != "off" || len(d["profiles"].([]any)) != count {
 			t.Fatal(d)
+		}
+	}
+	if archive != "" && core == "" {
+		srv.mihomoExePath = ""
+		check("install_kernel", 0)
+		if result := run("", "kernel", "install", "--archive", archive, "--yes"); result["state"] != "ready" || result["can_install"] != false {
+			t.Fatal(result)
 		}
 	}
 	check("choose_source", 0)
@@ -107,7 +118,7 @@ func TestAgentSetupCLI(t *testing.T) {
 		t.Fatal(remote)
 	}
 	check("verify_traffic", 2)
-	if core != "" {
+	if core != "" || runInstalled {
 		d := run("", "doctor")
 		if d["mixed_port"] != float64(49633) || run("", "diagnose", "service", "claude")["live_available"] != true {
 			t.Fatal(d)
@@ -121,7 +132,7 @@ func TestAgentSetupCLI(t *testing.T) {
 		run("", "kernel", "stop")
 		check("start_kernel", 2)
 	}
-	if (core == "" && k.reloadedCount != 1) || proxy.settings.Enabled {
+	if (core == "" && !runInstalled && k.reloadedCount != 1) || proxy.settings.Enabled {
 		t.Fatal("unexpected kernel or proxy change")
 	}
 }

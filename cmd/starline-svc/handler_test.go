@@ -777,3 +777,30 @@ func TestTUNPatchAppliedButResponseLost(t *testing.T) {
 		t.Fatalf("unexpected cancellation outcome: %v %s", changes, resp.Error)
 	}
 }
+
+func TestStatusReportsStagedCoreWithoutExposingPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mihomo.exe")
+	h := NewHandler(HandlerConfig{RunDir: dir, KernelExe: path})
+	check := func(want bool) {
+		t.Helper()
+		resp := h.handleStatus(svcproto.Request{ID: "status"})
+		st := mustDecodeStatus(t, resp)
+		if st.CoreAvailable == nil || *st.CoreAvailable != want || strings.Contains(string(resp.Result), "mihomo.exe") {
+			t.Fatalf("unexpected status: %s", resp.Result)
+		}
+	}
+	check(false)
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.WriteFile(path, []byte("kernel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

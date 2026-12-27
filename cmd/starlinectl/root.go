@@ -64,7 +64,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	pf.DurationVar(&opts.timeout, "timeout", 30*time.Second, "HTTP request timeout")
 
 	kernelCmd := newKernelCmd(opts)
-	kernelCmd.AddCommand(newKernelUpgradeCmd(opts))
+	kernelCmd.AddCommand(newKernelUpgradeCmd(opts), newKernelSetupCmd(opts), newKernelInstallCmd(opts))
 
 	env := opts.cmdEnv()
 	root.AddCommand(

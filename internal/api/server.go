@@ -69,6 +69,7 @@ type Deps struct {
 	Assets               *assets.Manager
 	Fetcher              *profile.Fetcher
 	DataDir              string
+	MihomoExePath        string
 	ConfigDir            string
 	ServiceAvailable     *bool
 	ServiceAvailableFn   func() bool
@@ -139,6 +140,9 @@ type Server struct {
 	assets                 *assets.Manager
 	fetcher                *profile.Fetcher
 	dataDir                string
+	mihomoExePath          string
+	installMu              sync.Mutex
+	installCore            coreInstaller
 	configDir              string
 	tunMu                  sync.Mutex
 	serviceAvailMu         sync.RWMutex
@@ -238,6 +242,8 @@ func NewServerWithDeps(deps Deps) *Server {
 		assets:                 deps.Assets,
 		fetcher:                deps.Fetcher,
 		dataDir:                deps.DataDir,
+		mihomoExePath:          strings.TrimSpace(deps.MihomoExePath),
+		installCore:            platformInstaller(),
 		configDir:              deps.ConfigDir,
 		kernelUpgrader:         deps.KernelUpgrader,
 		uwpExempter:            deps.UWPExempter,
@@ -388,6 +394,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/theme/assets", s.handleUploadThemeAsset)
 	s.mux.HandleFunc("DELETE /api/theme/assets/{name}", s.handleDeleteThemeAsset)
 
+	s.mux.HandleFunc("GET /api/kernel/setup", s.handleKernelSetup)
+	s.mux.HandleFunc("POST /api/kernel/install", s.handleKernelInstall)
 	s.mux.HandleFunc("GET /api/kernel/status", s.handleKernelStatus)
 	s.mux.HandleFunc("POST /api/kernel/start", s.handleKernelStart)
 	s.mux.HandleFunc("POST /api/kernel/stop", s.handleKernelStop)

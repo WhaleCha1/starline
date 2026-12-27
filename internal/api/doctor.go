@@ -22,14 +22,15 @@ type doctorProfile struct {
 }
 
 type doctorReport struct {
-	RecentServiceChanges []string        `json:"recent_service_changes"`
-	Profiles             []doctorProfile `json:"profiles"`
-	KernelMode           string          `json:"kernel_mode"`
-	KernelState          string          `json:"kernel_state"`
-	Connected            bool            `json:"connected"`
-	MixedPort            int             `json:"mixed_port,omitempty"`
-	SystemProxy          string          `json:"system_proxy"`
-	NextStep             string          `json:"next_step"`
+	KernelSetup          kernelSetupReport `json:"kernel_setup"`
+	RecentServiceChanges []string          `json:"recent_service_changes"`
+	Profiles             []doctorProfile   `json:"profiles"`
+	KernelMode           string            `json:"kernel_mode"`
+	KernelState          string            `json:"kernel_state"`
+	Connected            bool              `json:"connected"`
+	MixedPort            int               `json:"mixed_port,omitempty"`
+	SystemProxy          string            `json:"system_proxy"`
+	NextStep             string            `json:"next_step"`
 }
 
 func summarizeProfile(p store.ProfileSummary, now time.Time) doctorProfile {
@@ -83,6 +84,19 @@ func (d doctorReport) next() string {
 	if d.KernelMode == "" {
 		return "inspect_kernel"
 	}
+	if d.KernelState == kernel.StateStarting {
+		return "wait_for_kernel"
+	}
+	switch d.KernelSetup.State {
+	case "missing":
+		return "install_kernel"
+	case "repair_service":
+		return "repair_service"
+	case "custom_missing":
+		return "check_kernel_path"
+	case "unknown", "unsupported":
+		return "inspect_kernel"
+	}
 	if len(d.Profiles) == 0 {
 		return "choose_source"
 	}
@@ -92,9 +106,6 @@ func (d doctorReport) next() string {
 		}
 		if !p.HasContent || len(p.Issues) > 0 {
 			return "review_profile"
-		}
-		if d.KernelState == kernel.StateStarting {
-			return "wait_for_kernel"
 		}
 		if d.KernelState == kernel.StateStopped {
 			return "start_kernel"
@@ -117,7 +128,7 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "cannot inspect profiles")
 		return
 	}
-	d := doctorReport{RecentServiceChanges: []string{}, Profiles: make([]doctorProfile, 0, len(rows)), SystemProxy: s.proxyOwnership()}
+	d := doctorReport{KernelSetup: s.setupDefaults(), RecentServiceChanges: []string{}, Profiles: make([]doctorProfile, 0, len(rows)), SystemProxy: s.proxyOwnership()}
 	now := time.Now()
 	for _, row := range rows {
 		d.Profiles = append(d.Profiles, summarizeProfile(row, now))
@@ -130,6 +141,10 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		st, err := s.kernel.Status(ctx)
 		d.KernelMode, d.KernelState = st.Mode, st.State
+		d.KernelSetup = s.describeKernelSetup(st, err)
+		if err != nil {
+			d.KernelState = "unknown"
+		}
 		d.Connected = err == nil && st.Connected
 		if d.Connected {
 			d.MixedPort = st.MixedPort
