@@ -3,9 +3,11 @@ package compiler
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +16,7 @@ import (
 
 	"starline/internal/cfgcheck"
 	"starline/internal/config"
+	"starline/internal/website"
 	"starline/internal/yamlguard"
 )
 
@@ -82,10 +85,12 @@ type Options struct {
 	Preset             string
 	Patch              TypedPatch
 	GlobalPrependRules []string
-	CustomYAML         []byte
-	ControllerAddr     string
-	Secret             string
-	Isolation          []config.IsolationRule
+	// Websites maps exact canonical hosts to policy groups in this profile.
+	Websites       map[string]string
+	CustomYAML     []byte
+	ControllerAddr string
+	Secret         string
+	Isolation      []config.IsolationRule
 	// InspectRules requests an index even when there are no prepend rules.
 	InspectRules bool
 	// Preview requests a selective decode from the independently checked output.
@@ -213,8 +218,21 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 		skipGroupFilt = true
 	}
 
-	// Layer 3: TypedPatch + GlobalPrependRules (Layer 1a above Layer 1b above base/template)
-	patchFiltered, patchWarns, err := applyTypedPatch(doc, opts.Patch, opts.GlobalPrependRules, skipGroupFilt)
+	// Layer 3: global rules > profile prepends > websites > base/template.
+	patch := opts.Patch
+	var hosts []string
+	if len(opts.Websites) > 0 {
+		hosts = slices.Sorted(maps.Keys(opts.Websites))
+		patch.PrependRules = slices.Clip(patch.PrependRules)
+		for _, host := range hosts {
+			group := opts.Websites[host]
+			if !website.ValidHost(host) || !ValidWebsiteGroup(group) {
+				return CompileResult{}, errors.New("invalid website host or policy group")
+			}
+			patch.PrependRules = append(patch.PrependRules, "DOMAIN,"+host+","+group)
+		}
+	}
+	patchFiltered, patchWarns, err := applyTypedPatch(doc, patch, opts.GlobalPrependRules, skipGroupFilt)
 	if err != nil {
 		return CompileResult{}, err
 	}
@@ -230,6 +248,9 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 			return CompileResult{}, fmt.Errorf("parse custom YAML: %w", err)
 		}
 		if overlay != nil {
+			if _, replacesRules := overlay["rules"]; replacesRules && len(hosts) > 0 {
+				return CompileResult{}, errors.New("custom YAML replaces website rules; use prepend-rules or append-rules")
+			}
 			warnings = append(warnings, stripUnsupportedScriptFields(overlay, "custom_yaml")...)
 			var overlayWarns []string
 			doc, overlayWarns = applyCustomYAMLOverlay(doc, overlay)
@@ -244,8 +265,16 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 
 	// Audit L1 (global) and L1b (profile patch) prepend rules for dangling targets (non-fatal warnings only; never mutate user rules).
 	var targets RuleTargets
-	if opts.InspectRules || len(opts.GlobalPrependRules) > 0 || len(opts.Patch.PrependRules) > 0 {
+	if opts.InspectRules || len(opts.GlobalPrependRules) > 0 || len(patch.PrependRules) > 0 {
 		targets = indexRuleTargets(doc)
+	}
+	if len(hosts) > 0 {
+		rules, _ := doc["rules"].([]any)
+		siteWarnings, err := auditWebsites(rules, targets, hosts, opts.Websites)
+		if err != nil {
+			return CompileResult{}, err
+		}
+		warnings = append(warnings, siteWarnings...)
 	}
 	warnedRules := make(map[string]struct{})
 	for _, d := range targets.Audit(opts.GlobalPrependRules) {

@@ -205,13 +205,15 @@ func findRuleTargetSpan(line string) (target string, start int, end int, ok bool
 
 // RuleTargets is a request-local index of names, not the full subscription.
 type RuleTargets struct {
-	valid     map[string]struct{}
-	suggested string
+	GroupNames []string
+	groups     map[string]struct{}
+	valid      map[string]struct{}
+	suggested  string
 }
 
 func indexRuleTargets(doc map[string]any) RuleTargets {
 	valid, groups, names := collectValidRuleTargets(doc)
-	return RuleTargets{valid: valid, suggested: pickSuggestedGroup(doc, valid, groups, names)}
+	return RuleTargets{GroupNames: names, groups: groups, valid: valid, suggested: pickSuggestedGroup(doc, valid, groups, names)}
 }
 
 func (t RuleTargets) IsValid(target string) bool {
