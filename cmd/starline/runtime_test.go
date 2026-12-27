@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"starline/internal/events"
@@ -32,14 +33,18 @@ type recoveryStubKernel struct {
 	startCalls  atomic.Int32
 	startErr    error
 	statusCalls atomic.Int32
+	onStatus    func(context.Context, int32) (kernel.Status, error)
 	onStart     func()
 }
 
 func (s *recoveryStubKernel) Mode() string                      { return s.status.Mode }
 func (s *recoveryStubKernel) ProxyURL() string                  { return "" }
 func (s *recoveryStubKernel) Capabilities() kernel.Capabilities { return s.caps }
-func (s *recoveryStubKernel) Status(context.Context) (kernel.Status, error) {
-	s.statusCalls.Add(1)
+func (s *recoveryStubKernel) Status(ctx context.Context) (kernel.Status, error) {
+	n := s.statusCalls.Add(1)
+	if s.onStatus != nil {
+		return s.onStatus(ctx, n)
+	}
 	return s.status, nil
 }
 func (s *recoveryStubKernel) Client() *mihomo.Client { return s.client }
@@ -230,6 +235,105 @@ func TestRuntimeCoordinatorRecoverDebounceFlushAndDegradedStart(t *testing.T) {
 		case <-timeout:
 			t.Fatalf("missing events: sawKernel=%v sawRecovery=%v", sawKernel, sawRecovery)
 		}
+	}
+}
+
+func TestRecoveryConfirmsServiceStateBeforeRestart(t *testing.T) {
+	degraded := kernel.Status{Mode: "service", State: kernel.StateDegraded}
+	running := kernel.Status{Mode: "service", State: kernel.StateRunning, Connected: true}
+	stopped := kernel.Status{Mode: "service", State: kernel.StateStopped}
+	type reply struct {
+		status kernel.Status
+		err    error
+	}
+	timeout := reply{degraded, context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name    string
+		replies []reply
+		starts  int32
+		ok      bool
+	}{
+		{"transient pipe failure", []reply{timeout, {status: running}}, 0, true},
+		{"pipe unavailable", []reply{timeout, timeout}, 0, false},
+		{"intentionally stopped", []reply{{status: stopped}}, 0, true},
+		{"confirmed degraded", []reply{timeout, {status: degraded}, {status: running}}, 1, true},
+		{"failed verification", []reply{{status: degraded}, {running, context.DeadlineExceeded}}, 1, false},
+		{"stopped after start", []reply{{status: degraded}, {status: stopped}}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			km := &recoveryStubKernel{caps: kernel.Capabilities{ManageLifecycle: true}}
+			km.onStatus = func(_ context.Context, n int32) (kernel.Status, error) {
+				r := tc.replies[n-1]
+				return r.status, r.err
+			}
+			coord := NewRuntimeCoordinator(RuntimeCoordinatorOptions{KernelMgr: km})
+			sub, cancel := coord.EventBus().Subscribe(events.TypeRecovery)
+			defer cancel()
+			ok, detail := coord.Recover(t.Context(), "resume")
+			if ok != tc.ok || km.startCalls.Load() != tc.starts || int(km.statusCalls.Load()) != len(tc.replies) {
+				t.Fatalf("ok=%v detail=%q starts=%d status=%d", ok, detail, km.startCalls.Load(), km.statusCalls.Load())
+			}
+			ev := (<-sub.C()).Data.(map[string]any)
+			if ev["ok"] != ok || (!ok && (ev["connected"] == true || strings.Contains(detail, "started_from_degraded"))) {
+				t.Fatalf("misleading recovery event: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestRecoveryVerifiesSlowStartWithFreshDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		km := &recoveryStubKernel{caps: kernel.Capabilities{ManageLifecycle: true}}
+		km.onStatus = func(ctx context.Context, n int32) (kernel.Status, error) {
+			if n == 1 {
+				return kernel.Status{State: kernel.StateDegraded}, nil
+			}
+			return kernel.Status{State: kernel.StateRunning, Connected: true}, ctx.Err()
+		}
+		km.onStart = func() { time.Sleep(6 * time.Second) }
+		coord := NewRuntimeCoordinator(RuntimeCoordinatorOptions{KernelMgr: km})
+		if ok, detail := coord.Recover(t.Context(), "netchange"); !ok || !strings.Contains(detail, "started_from_degraded") {
+			t.Fatalf("slow start not verified: ok=%v detail=%q", ok, detail)
+		}
+	})
+}
+
+func TestNetworkChangeDuringFailedResumeRetriesOnlyOnce(t *testing.T) {
+	km := &recoveryStubKernel{caps: kernel.Capabilities{ManageLifecycle: true}}
+	checking := make(chan struct{})
+	release := make(chan struct{})
+	km.onStatus = func(_ context.Context, n int32) (kernel.Status, error) {
+		if n == 2 {
+			close(checking)
+			<-release
+		}
+		if n <= 2 {
+			return kernel.Status{State: kernel.StateDegraded}, context.DeadlineExceeded
+		}
+		return kernel.Status{State: kernel.StateRunning, Connected: true}, nil
+	}
+	now := time.Now()
+	coord := NewRuntimeCoordinator(RuntimeCoordinatorOptions{
+		KernelMgr: km, RecoverNowFn: func() time.Time { return now },
+	})
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := coord.Recover(t.Context(), "resume")
+		done <- ok
+	}()
+	<-checking
+	// The interface settles during wake, before the 2s cooldown expires.
+	change := make(chan bool, 1)
+	go func() {
+		ok, _ := coord.Recover(t.Context(), "netchange")
+		change <- ok
+	}()
+	close(release)
+	if <-done || !<-change || km.startCalls.Load() != 0 || km.statusCalls.Load() != 3 {
+		t.Fatalf("unexpected recovery sequence: starts=%d status=%d", km.startCalls.Load(), km.statusCalls.Load())
+	}
+	if ok, detail := coord.Recover(t.Context(), "netchange"); ok || detail != "debounced" {
+		t.Fatalf("duplicate recovery not suppressed: %v %s", ok, detail)
 	}
 }
 

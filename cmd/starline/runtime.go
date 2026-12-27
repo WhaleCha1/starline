@@ -79,6 +79,7 @@ type RuntimeCoordinator struct {
 
 	recoverMu          sync.Mutex
 	lastRecoverAt      time.Time
+	retryAfterResume   bool
 	recoverMinInterval time.Duration
 	recoverNowFn       func() time.Time
 }
@@ -383,26 +384,33 @@ func (rc *RuntimeCoordinator) PublishSysProxyState(st sysproxy.Status) {
 // status check -> optional controlled Start if degraded -> client resync -> best-effort
 // DNS/FakeIP cache flush -> immediate collector polls -> recovery event -> tray refresh.
 func (rc *RuntimeCoordinator) Recover(ctx context.Context, trigger string) (bool, string) {
-	if !rc.recoverMu.TryLock() {
+	// The watcher coalesces interface changes on its own worker. A wake can
+	// still be in progress when the first usable interface comes back.
+	if trigger == "netchange" {
+		rc.recoverMu.Lock()
+	} else if !rc.recoverMu.TryLock() {
 		return false, "recovery already in progress"
 	}
 	defer rc.recoverMu.Unlock()
 
-	now := rc.recoverNowFn()
-	if !rc.lastRecoverAt.IsZero() && now.Sub(rc.lastRecoverAt) < rc.recoverMinInterval {
-		return false, "debounced"
-	}
-	rc.lastRecoverAt = now
-
-	if trigger == "" {
-		trigger = "manual"
-	}
 	baseCtx := ctx
 	if baseCtx == nil {
 		baseCtx = rc.ctx
 	}
-	rctx, rcancel := context.WithTimeout(baseCtx, 5*time.Second)
-	defer rcancel()
+	if err := baseCtx.Err(); err != nil {
+		return false, err.Error()
+	}
+	now := rc.recoverNowFn()
+	retry := trigger == "netchange" && rc.retryAfterResume
+	if !retry && !rc.lastRecoverAt.IsZero() && now.Sub(rc.lastRecoverAt) < rc.recoverMinInterval {
+		return false, "debounced"
+	}
+	rc.lastRecoverAt = now
+	rc.retryAfterResume = false
+
+	if trigger == "" {
+		trigger = "manual"
+	}
 
 	rc.mu.RLock()
 	km := rc.kernelMgr
@@ -434,16 +442,30 @@ func (rc *RuntimeCoordinator) Recover(ctx context.Context, trigger string) (bool
 
 	logInfo(fmt.Sprintf("recovery started (trigger=%s)", trigger))
 
-	status, err := km.Status(rctx)
 	var details []string
-	if err != nil {
-		msg := redact.Text(err.Error())
-		logWarn(fmt.Sprintf("recovery (%s) kernel status check warning: %s", trigger, msg))
-		details = append(details, "status_err="+msg)
+	checkStatus := func() (kernel.Status, error) {
+		// A controlled start can outlast the initial status deadline.
+		sctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		defer cancel()
+		st, err := km.Status(sctx)
+		if err != nil {
+			msg := redact.Text(err.Error())
+			logWarn(fmt.Sprintf("recovery (%s) kernel status check warning: %s", trigger, msg))
+			details = append(details, "status_err="+msg)
+			st.Connected = false
+		}
+		return st, err
 	}
 
-	// If kernel is degraded and lifecycle is managed, attempt a single controlled Start.
-	if status.State == kernel.StateDegraded && km.Capabilities().ManageLifecycle {
+	status, err := checkStatus()
+	// IPC errors can mark a healthy service degraded. Start would replace
+	// the running kernel and its TUN, so require a successful status first.
+	if err != nil && baseCtx.Err() == nil {
+		status, err = checkStatus()
+	}
+	restart := err == nil && status.State == kernel.StateDegraded && !status.Connected &&
+		km.Capabilities().ManageLifecycle && baseCtx.Err() == nil
+	if restart {
 		logWarn(fmt.Sprintf("recovery (%s): kernel degraded; attempting controlled start", trigger))
 		sctx, scancel := context.WithTimeout(baseCtx, 10*time.Second)
 		startErr := km.Start(sctx)
@@ -453,9 +475,11 @@ func (rc *RuntimeCoordinator) Recover(ctx context.Context, trigger string) (bool
 			logWarn(fmt.Sprintf("recovery (%s): controlled start failed: %s", trigger, msg))
 			details = append(details, "start_err="+msg)
 		} else {
-			details = append(details, "started_from_degraded")
-			if nextSt, stErr := km.Status(rctx); stErr == nil {
-				status = nextSt
+			status, err = checkStatus()
+			if err == nil && status.Connected {
+				details = append(details, "started_from_degraded")
+			} else {
+				details = append(details, "start_unverified")
 			}
 		}
 	}
@@ -491,7 +515,10 @@ func (rc *RuntimeCoordinator) Recover(ctx context.Context, trigger string) (bool
 		}
 	}
 
-	ok := err == nil && (status.Connected || status.State == kernel.StateStopped)
+	// An intentionally stopped kernel is fine, but a stopped kernel after
+	// Start is not proof of a successful recovery.
+	ok := err == nil && (status.Connected || (!restart && status.State == kernel.StateStopped))
+	rc.retryAfterResume = trigger == "resume" && !ok
 	if len(details) == 0 {
 		details = append(details, fmt.Sprintf("state=%s connected=%v", status.State, status.Connected))
 	}
