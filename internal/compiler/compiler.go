@@ -86,7 +86,9 @@ type Options struct {
 	Patch              TypedPatch
 	GlobalPrependRules []string
 	// Websites maps exact canonical hosts to policy groups in this profile.
-	Websites       map[string]string
+	Websites map[string]string
+	// Processes maps Windows executable basenames to groups, after exact hosts.
+	Processes      map[string]string
 	CustomYAML     []byte
 	ControllerAddr string
 	Secret         string
@@ -218,18 +220,26 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 		skipGroupFilt = true
 	}
 
-	// Layer 3: global rules > profile prepends > websites > base/template.
+	// Layer 3: global rules > profile prepends > websites > processes > base/template.
 	patch := opts.Patch
-	var hosts []string
-	if len(opts.Websites) > 0 {
+	var hosts, processes []string
+	if n := len(opts.Websites) + len(opts.Processes); n > 0 {
 		hosts = slices.Sorted(maps.Keys(opts.Websites))
-		patch.PrependRules = slices.Clip(patch.PrependRules)
+		processes = slices.Sorted(maps.Keys(opts.Processes))
+		patch.PrependRules = slices.Grow(slices.Clip(patch.PrependRules), n)
 		for _, host := range hosts {
 			group := opts.Websites[host]
 			if !website.ValidHost(host) || !ValidWebsiteGroup(group) {
 				return CompileResult{}, errors.New("invalid website host or policy group")
 			}
 			patch.PrependRules = append(patch.PrependRules, "DOMAIN,"+host+","+group)
+		}
+		for _, process := range processes {
+			group := opts.Processes[process]
+			if process == "" || website.NormalizeProcess(process) != process || !ValidWebsiteGroup(group) {
+				return CompileResult{}, errors.New("invalid process name or policy group")
+			}
+			patch.PrependRules = append(patch.PrependRules, "PROCESS-NAME,"+process+","+group)
 		}
 	}
 	patchFiltered, patchWarns, err := applyTypedPatch(doc, patch, opts.GlobalPrependRules, skipGroupFilt)
@@ -248,8 +258,8 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 			return CompileResult{}, fmt.Errorf("parse custom YAML: %w", err)
 		}
 		if overlay != nil {
-			if _, replacesRules := overlay["rules"]; replacesRules && len(hosts) > 0 {
-				return CompileResult{}, errors.New("custom YAML replaces website rules; use prepend-rules or append-rules")
+			if _, replacesRules := overlay["rules"]; replacesRules && len(hosts)+len(processes) > 0 {
+				return CompileResult{}, errors.New("custom YAML replaces website or process rules; use prepend-rules or append-rules")
 			}
 			warnings = append(warnings, stripUnsupportedScriptFields(overlay, "custom_yaml")...)
 			var overlayWarns []string
@@ -275,6 +285,13 @@ func Compile(baseYAML []byte, opts Options) (CompileResult, error) {
 			return CompileResult{}, err
 		}
 		warnings = append(warnings, siteWarnings...)
+	}
+	if len(processes) > 0 {
+		processWarnings, err := auditProcesses(doc, targets, processes, opts.Processes, opts.Websites)
+		if err != nil {
+			return CompileResult{}, err
+		}
+		warnings = append(warnings, processWarnings...)
 	}
 	warnedRules := make(map[string]struct{})
 	for _, d := range targets.Audit(opts.GlobalPrependRules) {
