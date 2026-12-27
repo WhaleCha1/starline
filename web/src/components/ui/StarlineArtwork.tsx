@@ -1,59 +1,13 @@
 import { useId } from 'react';
 import { cn } from '../../lib/format';
 
-/**
- * Canonical geometric Starline brand mark (synchronized with desktop .ico & favicon):
- * Slender concave 4-point Polaris star intersected by a -40deg translucent orbital arc
- * and upper-right satellite pearl. Pure currentColor / CSS tokens (zero raw colors).
- */
 export function StarlineMark({ className }: { className?: string }) {
-  const uid = useId();
-  const starGradId = `starline-star-${uid}`;
-  const orbitGradId = `starline-orbit-${uid}`;
-
   return (
-    <svg
-      viewBox="0 0 28 28"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={cn('h-6 w-6 shrink-0', className)}
+    <span
       aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={starGradId} x1="6" y1="4" x2="22" y2="24" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
-          <stop offset="100%" stopColor="currentColor" stopOpacity="0.68" />
-        </linearGradient>
-        <linearGradient id={orbitGradId} x1="4" y1="22" x2="24" y2="6" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="currentColor" stopOpacity="0.32" />
-          <stop offset="55%" stopColor="currentColor" stopOpacity="0.86" />
-          <stop offset="100%" stopColor="currentColor" stopOpacity="0.45" />
-        </linearGradient>
-      </defs>
-
-      {/* Back half of slanted orbital ring (-40 deg) */}
-      <ellipse
-        cx="14"
-        cy="14"
-        rx="10.8"
-        ry="4.2"
-        transform="rotate(-40 14 14)"
-        stroke={`url(#${orbitGradId})`}
-        strokeWidth="1.45"
-      />
-
-      {/* Slender concave 4-point Polaris star */}
-      <path
-        d="M14 3.4 Q15.35 12.65 24.6 14 Q15.35 15.35 14 24.6 Q12.65 15.35 3.4 14 Q12.65 12.65 14 3.4 Z"
-        fill={`url(#${starGradId})`}
-      />
-
-      {/* Crisp center glass highlight */}
-      <circle cx="14" cy="14" r="1.45" fill="currentColor" fillOpacity="0.35" />
-
-      {/* Upper-right satellite pearl dot on orbital trajectory */}
-      <circle cx="20.4" cy="7.5" r="1.65" fill="currentColor" />
-    </svg>
+      className={cn('inline-block h-6 w-6 shrink-0 bg-current', className)}
+      style={{ mask: 'url(/starline.svg) center / contain no-repeat' }}
+    />
   );
 }
 

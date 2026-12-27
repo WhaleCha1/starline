@@ -1,5 +1,5 @@
 import { useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { NavLink } from 'react-router-dom';
+import { Link, useMatch } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import {
@@ -221,45 +221,41 @@ function NavRow({
   const { t } = useI18n();
   const Icon = item.icon;
   const label = item.labelKey ? t(item.labelKey) : item.label;
+  // Radix asChild merges className as a string, so resolve active styles before slotting.
+  const isActive = Boolean(useMatch({ path: item.to, end: item.to === '/' }));
   const link = (
-    <NavLink
+    <Link
       to={item.to}
-      end={item.to === '/'}
       onClick={onNavigate}
       aria-label={collapsed ? label : undefined}
-      className={({ isActive }) =>
-        cn(
-          'group relative flex items-center h-9 rounded-lg border text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-150 select-none',
-          collapsed ? 'justify-center px-0' : 'gap-2.5 px-3',
-          isActive
-            ? 'starline-glass-nav-active text-text'
-            : 'border-transparent text-text-2 hover:bg-hover/45 hover:text-text',
-        )
-      }
+      aria-current={isActive ? 'page' : undefined}
+      className={cn(
+        'group relative flex items-center h-9 rounded-lg border text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-150 select-none',
+        collapsed ? 'justify-center px-0' : 'gap-2.5 px-3',
+        isActive
+          ? 'starline-glass-nav-active text-text'
+          : 'border-transparent text-text-2 hover:bg-hover/45 hover:text-text',
+      )}
     >
-      {({ isActive }) => (
+      <Icon
+        className={cn(
+          'h-4 w-4 shrink-0 transition-colors duration-150',
+          isActive ? 'text-accent' : 'text-text-3 group-hover:text-text-2',
+        )}
+        strokeWidth={isActive ? 1.85 : 1.65}
+      />
+      {!collapsed && (
         <>
-          <Icon
-            className={cn(
-              'h-4 w-4 shrink-0 transition-colors duration-150',
-              isActive ? 'text-accent' : 'text-text-3 group-hover:text-text-2',
-            )}
-            strokeWidth={isActive ? 1.85 : 1.65}
-          />
-          {!collapsed && (
-            <>
-              <span className="flex-1 min-w-0 cjk-truncate">{label}</span>
-              <StatusDot state={badge} title={badgeTitle} />
-            </>
-          )}
-          {collapsed && badge !== 'none' && (
-            <span className="absolute right-1.5 top-1.5">
-              <StatusDot state={badge} title={badgeTitle} />
-            </span>
-          )}
+          <span className="flex-1 min-w-0 cjk-truncate">{label}</span>
+          <StatusDot state={badge} title={badgeTitle} />
         </>
       )}
-    </NavLink>
+      {collapsed && badge !== 'none' && (
+        <span className="absolute right-1.5 top-1.5 flex">
+          <StatusDot state={badge} title={badgeTitle} />
+        </span>
+      )}
+    </Link>
   );
 
   if (!collapsed) return link;
@@ -339,7 +335,7 @@ function SidebarContent({
             {brandSlot ?? (
               <>
                 <span className="inline-flex h-6 w-6 items-center justify-center rounded-md text-accent shrink-0">
-                  <StarlineMark className="h-[18px] w-[18px]" />
+                  <StarlineMark className="h-[22px] w-[22px]" />
                 </span>
                 <div className="min-w-0 leading-none">
                   <span className="block text-sm font-semibold tracking-tight text-text cjk-truncate">
