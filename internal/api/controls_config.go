@@ -53,6 +53,42 @@ type logsPagedResponse struct {
 	NextBeforeID int64 `json:"next_before_id,omitempty"`
 }
 
+// GET /api/logs/summary
+func (s *Server) handleLogSummary(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	for _, param := range []string{"limit", "before_id", "since_id"} {
+		if q.Has(param) {
+			writeError(w, http.StatusBadRequest, "log summaries do not support pagination")
+			return
+		}
+	}
+	window, span, err := parseWindowStrict(q.Get("window"), "24h", 24*time.Hour)
+	if err != nil || (window != "1h" && window != "6h" && window != "24h" && window != "7d") {
+		writeError(w, http.StatusBadRequest, "window must be 1h, 6h, 24h or 7d")
+		return
+	}
+	bucket, step, err := parseWindowStrict(q.Get("bucket"), "1h", time.Hour)
+	if err != nil || (bucket != "5m" && bucket != "1h" && bucket != "1d") {
+		writeError(w, http.StatusBadRequest, "bucket must be 5m, 1h or 1d")
+		return
+	}
+	filter := parseLogFilter(r)
+	switch strings.ToLower(filter.Level) {
+	case "", "all", "debug", "info", "warn", "warning", "error", "err":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid log level")
+		return
+	}
+	now := time.Now().UTC()
+	result := struct {
+		Window string `json:"window"`
+		Bucket string `json:"bucket"`
+		logging.Summary
+	}{window, bucket, s.logs.Summarize(filter, now.Add(-span), now, step)}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, result)
+}
+
 // GET /api/logs
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if s.logs == nil {
