@@ -11,6 +11,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { Link } from 'react-router-dom';
+import { websiteHost } from '../../lib/websiteHost';
 import { useI18n } from '../../i18n';
 import type { ActiveConnection, ConnSession, RuleSourceLayer } from '../../types';
 import {
@@ -174,6 +176,7 @@ export function ConnectionDetailDrawer({
   const ruleText = conn ? formatRuleDisplay(conn.rule, conn.rule_payload) : '—';
   const ruleLayer = conn ? resolveLayer(conn.rule, conn.rule_payload) : null;
   const quickRuleDomain = conn ? extractQuickRuleDomain(conn.host) : null;
+  const website = websiteHost(conn?.host ?? '');
   const closeReason = selection?.kind === 'session' ? resolveCloseReason(selection.session) : null;
   const closeSubtitle =
     selection?.kind === 'session' && closeReason
@@ -437,10 +440,16 @@ export function ConnectionDetailDrawer({
                       )}
                     </div>
                   )}
+                  {website && (
+                    <Link to="/rules" state={{ website }} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
+                      {pick('为此网站指定线路', 'Choose a route for this website')}
+                      <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  )}
                   {quickRuleDomain && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2">
                       <span className="text-micro text-text-3">
-                        {pick('快捷覆盖分流', 'Quick override')}
+                        {pick('全局快捷规则（含子域名）', 'Global rules including subdomains')}
                       </span>
                       <QuickRuleButtons
                         rowKey={`drawer:${routingConnId}`}
