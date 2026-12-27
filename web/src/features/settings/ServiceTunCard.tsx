@@ -100,8 +100,8 @@ export function ServiceTunCard({
           </p>
           <p className="max-w-[68ch] text-xs text-text-3">
             {tr(
-              '两个版本默认分开保存配置。切换后，请在安装版中导入订阅或配置文件，再检查增强服务的连接状态。',
-              'The editions store settings separately by default. Import your subscription or profile in the installed app, then check the service connection.',
+              '请退出便携版，在安装版的「迁移配置」中选择原目录，再检查增强服务的连接状态。',
+              'Exit Portable, choose its folder under Migrate profiles in the installed app, then check the service connection.',
             )}
           </p>
         </div>

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, FolderSearch, Loader2 } from 'lucide-react';
-import { api } from '../../api';
+import { ApiError, api } from '../../api';
 import { useI18n } from '../../i18n';
 import type { MigrationPreview, MigrationSelection, MigrationSource } from '../../types';
 import { Button } from '../../components/ui';
@@ -58,18 +58,26 @@ export function MigrationPicker({ value, onChange }: Props) {
       if (result.profiles.length === 1) {
         onChange({ path: candidate.path, selection: result.profiles[0].selection });
       }
-    } catch {
+    } catch (err) {
       if (ctrl.signal.aborted) return;
       setSource(undefined);
-      setError(l('无法读取配置。请检查路径或改用导出的 YAML 文件。', 'Cannot read profiles. Check the path or use an exported YAML file.'));
+      setError(err instanceof ApiError && err.status === 423
+        ? l('请完全退出星轨便携版后再试。', 'Exit Starline Portable and try again.')
+        : l('无法读取配置。请选择便携版根目录或兼容的 YAML 文件。', 'Select the Starline Portable folder or a compatible YAML file.'));
     }
   }
 
   return (
     <div className="space-y-3 text-sm">
       <p className="leading-relaxed text-text-2">
-        {l('只复制一份配置，不改动原应用。如需自动更新，请改用订阅链接。',
-          'Copies one profile without changing the original app. Use a subscription URL for automatic updates.')}
+        {preview?.portable
+          ? l('保留订阅、配置覆写和专属分流。全局规则、系统代理和 TUN 设置保持不变。',
+            'Keeps subscriptions, overrides and profile routes. Global rules, system proxy and TUN settings stay unchanged.')
+          : source
+            ? l('只复制一份本地配置。需要自动更新时，请使用订阅链接。',
+              'Copies a local snapshot. Use a subscription URL for automatic updates.')
+            : l('从星轨便携版或其他应用复制一份配置，原文件保持不变。请先退出便携版。',
+              'Copy a profile from Starline Portable or another app. Exit Portable first. Original files stay unchanged.')}
       </p>
       {source ? (
         <>
@@ -90,7 +98,18 @@ export function MigrationPicker({ value, onChange }: Props) {
                       <input type="radio" name="migration-selection" className="accent-accent"
                         checked={value?.selection === item.selection}
                         onChange={() => onChange({ path: source.path, selection: item.selection })} />
-                      <span className="min-w-0 flex-1 break-words">{item.name}</span>
+                      <span className="min-w-0 flex-1 break-words">
+                        {item.name}
+                        {preview.portable && (
+                          <span className="mt-1 block text-xs text-text-3">
+                            {[
+                              item.subscription ? l('订阅', 'Subscription') : l('本地配置', 'Local profile'),
+                              item.has_override && l('包含覆写', 'Overrides'),
+                              !!item.route_count && l(`${item.route_count} 条分流`, `${item.route_count} routes`),
+                            ].filter(Boolean).join(' · ')}
+                          </span>
+                        )}
+                      </span>
                       {item.current && <span className="text-xs text-accent">{l('正在使用', 'Current')}</span>}
                     </label>
                   ))}
@@ -116,13 +135,13 @@ export function MigrationPicker({ value, onChange }: Props) {
               </button>
             )) : !error && (
               <p role="status" className="rounded-lg bg-sunken p-3 text-text-2">
-                {l('未找到支持的应用。可以从原应用导出兼容的 YAML，再选择「本地文件」。',
-                  'No supported apps found. Export a compatible YAML file, then choose Local file.')}
+                {l('未发现配置。可粘贴含 portable.flag 的星轨目录，或指定兼容的 YAML 文件。',
+                  'Enter the Starline folder containing portable.flag or a compatible YAML file.')}
               </p>
             )}
           {sources && (
             <details open={!sources.length}>
-              <summary className="cursor-pointer text-text-2">{l('手动指定配置目录或 YAML 路径', 'Enter a profile folder or YAML path')}</summary>
+              <summary className="cursor-pointer text-text-2">{l('手动填写便携版目录、配置目录或 YAML 路径', 'Enter a portable folder, profile folder or YAML path')}</summary>
               <div className="mt-2 flex gap-2">
                 <input className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3"
                   aria-label={l('配置路径', 'Profile path')} value={path} autoComplete="off"

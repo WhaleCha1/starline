@@ -58,7 +58,9 @@ flowchart LR
 3. Install and place an official `mihomo.exe` into `core\mihomo.exe` (or configure it in **Settings → Kernel & Ports**).
 4. Launch **Starline**, paste a subscription URL or import a Mihomo-compatible YAML file, and toggle the system proxy or install the helper service for TUN mode.
 
-**Migrate from another app** checks common Clash Verge and Clash Verge Rev folders only when selected. You can also enter a compatible YAML file or folder path. Preview and select one profile to save a local copy. Starline leaves the source app unchanged and skips its scripts. Use a subscription URL for automatic updates.
+**Migrate profiles** is available during setup and under **Subscriptions → Add profile**. To move from Starline Portable, exit it and use the installed edition under the same Windows account. Choose the detected folder or enter the folder containing `portable.flag`. Select one profile to copy its subscription and update interval, overrides, website rules, and service and app routes. Global rules and system settings stay separate. Repeat for additional profiles.
+
+For other apps, choose a detected Clash Verge or Clash Verge Rev folder or supply a compatible YAML path. This creates a local snapshot and skips scripts. Use a subscription URL for automatic updates.
 
 **Rules → Custom routes** assigns ChatGPT, Claude, Gemini, individual websites or Windows executables to a group in the active profile. Review the exact hosts or process name before applying. Saved service scopes stay pinned when the catalog changes. Exact hosts take priority over process names, which match all executables of that name. Start a new request and refresh to verify live matches. Agents can use the same workflow through the [assignment CLI](docs/AGENT_GUIDE.md).
 

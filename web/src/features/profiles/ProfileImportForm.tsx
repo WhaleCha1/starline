@@ -15,7 +15,7 @@ interface Props {
   pending: boolean;
   setPending: (pending: boolean) => void;
   onCancel: () => void;
-  onImported: (profile: ProfileItem, warnings: string[], conflict?: number) => void;
+  onImported: (profile: ProfileItem, warnings: string[], conflict?: number, portable?: boolean) => void;
 }
 
 export function ProfileImportForm({ wizard, activate, pending, setPending, onCancel, onImported }: Props) {
@@ -34,7 +34,7 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
   const sources = [
     { mode: 'remote', icon: Link2, label: t('wizard.mode.remote') },
     { mode: 'local', icon: FileText, label: l('本地文件', 'Local file') },
-    { mode: 'migration', icon: FolderInput, label: l('从其他应用迁移', 'Migrate from another app') },
+    { mode: 'migration', icon: FolderInput, label: l('迁移配置', 'Migrate profiles') },
   ] as const;
 
   async function submit() {
@@ -46,7 +46,7 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
         if (!selection) return;
         const result = await api.importMigration({ ...selection, name: name.trim() || undefined, activate });
         const warnings = result.warnings ?? [];
-        onImported(result.profile, result.reload_error ? [...warnings, result.reload_error] : warnings);
+        onImported(result.profile, result.reload_error ? [...warnings, result.reload_error] : warnings, undefined, result.portable);
         return;
       }
 
@@ -94,6 +94,10 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
         setSelection(null);
         setPreviewRevision(revision => revision + 1);
         setError(l('来源已变化，请重新查看并选择配置。', 'The source changed. Preview it again and choose a profile.'));
+      } else if (source === 'migration' && err instanceof ApiError && err.status === 423) {
+        setError(l('请完全退出星轨便携版后再试。', 'Exit Starline Portable and try again.'));
+      } else if (source === 'migration' && err instanceof ApiError && err.status === 422) {
+        setError(l('无法读取这份配置。请使用原 Windows 账户，并确认配置在便携版中可用。', 'Use the original Windows account and verify this profile in Starline Portable.'));
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }

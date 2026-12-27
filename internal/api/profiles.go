@@ -1234,9 +1234,16 @@ func (s *Server) saveImportedProfile(w http.ResponseWriter, r *http.Request, sta
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.finishProfileImport(w, r, started, req, rec, action, warnings, hasScripts)
+}
+
+// Called with apply locked after a successful insert. Activation is optional.
+func (s *Server) finishProfileImport(w http.ResponseWriter, r *http.Request, started time.Time, req ImportClashRequest, rec store.ProfileRecord, action string, warnings []string, hasScripts bool) {
+	ctx := r.Context()
 	s.invalidateProfileMeta(rec.ID)
 
 	resp := ImportClashResponse{
+		Portable:              action == portableImportAction,
 		ImportedCount:         1,
 		HasUnsupportedScripts: hasScripts,
 		Warnings:              warnings,

@@ -46,7 +46,7 @@ export function OnboardingWizard({
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
 
   // Step 2: Preset, optional probe & start
-  const [preset, setPreset] = useState<OverridePreset>('long_conn');
+  const [preset, setPreset] = useState<OverridePreset | null>('long_conn');
   const [probePending, setProbePending] = useState(false);
   const [probeResult, setProbeResult] = useState<QuickProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -124,7 +124,7 @@ export function OnboardingWizard({
   };
 
   const savePresetQuietly = async (apply: boolean): Promise<{ conflictPort?: number }> => {
-    if (!createdProfile) return {};
+    if (!createdProfile || preset === null) return {};
     try {
       const res = await api.updateProfileOverrides(createdProfile.id, {
         preset,
@@ -319,7 +319,8 @@ export function OnboardingWizard({
                 pending={importing}
                 setPending={setImporting}
                 onCancel={() => handleDialogOpenChange(false)}
-                onImported={(profile, warnings) => {
+                onImported={(profile, warnings, _conflict, portable) => {
+                  setPreset(portable ? null : 'long_conn');
                   setCreatedProfile(profile);
                   setImportWarnings(warnings);
                   setStep(2);
@@ -348,68 +349,74 @@ export function OnboardingWizard({
                   </div>
                 )}
 
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-text-2">
-                      {l('选择推荐优化预设', 'Choose Optimization Preset')}
-                    </span>
-                    {createdProfile && (
-                      <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
-                        {l('当前配置：', 'Profile: ')}
-                        <span className="text-text">{createdProfile.name}</span>
+                {preset === null ? (
+                  <p className="rounded-lg bg-sunken p-3 text-sm text-text-2">
+                    {l('已保留便携版的配置和分流设置。', 'Your portable profile and routing settings have been preserved.')}
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-text-2">
+                        {l('选择推荐优化预设', 'Choose Optimization Preset')}
                       </span>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setPreset('long_conn')}
-                      className={cn(
-                        'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
-                        preset === 'long_conn'
-                          ? 'border-accent-border bg-selected'
-                          : 'border-line bg-sunken hover:border-line-strong',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-text">
-                          {t('profiles.overridesDrawer.presetLongConn')}
+                      {createdProfile && (
+                        <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
+                          {l('当前配置：', 'Profile: ')}
+                          <span className="text-text">{createdProfile.name}</span>
                         </span>
-                        <Badge tone="accent" size="xs">{l('推荐', 'Recommended')}</Badge>
-                      </div>
-                      <p className="text-xs text-text-3 leading-relaxed">
-                        {l(
-                          '启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。',
-                          'Enables keep-alive heartbeats, unified delay checks, and active relay guards to prevent unexpected streaming drops.',
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreset('long_conn')}
+                        className={cn(
+                          'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                          preset === 'long_conn'
+                            ? 'border-accent-border bg-selected'
+                            : 'border-line bg-sunken hover:border-line-strong',
                         )}
-                      </p>
-                    </button>
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-text">
+                            {t('profiles.overridesDrawer.presetLongConn')}
+                          </span>
+                          <Badge tone="accent" size="xs">{l('推荐', 'Recommended')}</Badge>
+                        </div>
+                        <p className="text-xs text-text-3 leading-relaxed">
+                          {l(
+                            '启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。',
+                            'Enables keep-alive heartbeats, unified delay checks, and active relay guards to prevent unexpected streaming drops.',
+                          )}
+                        </p>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setPreset('balanced')}
-                      className={cn(
-                        'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
-                        preset === 'balanced'
-                          ? 'border-accent-border bg-selected'
-                          : 'border-line bg-sunken hover:border-line-strong',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-text">
-                          {t('profiles.overridesDrawer.presetBalanced')}
-                        </span>
-                        <Badge tone="neutral" size="xs">{l('轻量', 'Light')}</Badge>
-                      </div>
-                      <p className="text-xs text-text-3 leading-relaxed">
-                        {l(
-                          '并发握手与基础保活，适合日常浏览、下载与多终端办公场景。',
-                          'Concurrent handshakes and basic keep-alive tuned for everyday browsing, downloads, and office work.',
+                      <button
+                        type="button"
+                        onClick={() => setPreset('balanced')}
+                        className={cn(
+                          'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                          preset === 'balanced'
+                            ? 'border-accent-border bg-selected'
+                            : 'border-line bg-sunken hover:border-line-strong',
                         )}
-                      </p>
-                    </button>
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-text">
+                            {t('profiles.overridesDrawer.presetBalanced')}
+                          </span>
+                          <Badge tone="neutral" size="xs">{l('轻量', 'Light')}</Badge>
+                        </div>
+                        <p className="text-xs text-text-3 leading-relaxed">
+                          {l(
+                            '并发握手与基础保活，适合日常浏览、下载与多终端办公场景。',
+                            'Concurrent handshakes and basic keep-alive tuned for everyday browsing, downloads, and office work.',
+                          )}
+                        </p>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Optional quick probe */}
                 <div className="rounded-lg bg-sunken p-3 space-y-2">

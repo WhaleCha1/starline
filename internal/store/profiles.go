@@ -292,6 +292,10 @@ WHERE id = ?`, strings.TrimSpace(id))
 
 // UpsertProfile inserts or updates a profile record. On conflict, created_at is preserved.
 func (s *Store) UpsertProfile(ctx context.Context, p ProfileRecord) error {
+	return saveProfile(ctx, s.db, p, true)
+}
+
+func saveProfile(ctx context.Context, db sqlExecer, p ProfileRecord, update bool) error {
 	p.ID = strings.TrimSpace(p.ID)
 	p.Name = strings.TrimSpace(p.Name)
 	p.Kind = strings.TrimSpace(p.Kind)
@@ -318,13 +322,15 @@ func (s *Store) UpsertProfile(ctx context.Context, p ProfileRecord) error {
 	if p.Active {
 		activeInt = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
+	query := `
 INSERT INTO profiles (
 	id, name, kind, url_enc, user_agent, update_interval_min,
 	etag, last_updated_at, last_error,
 	upload_bytes, download_bytes, total_bytes, expire_at,
 	active, content_yaml_enc, warnings_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if update {
+		query += `
 ON CONFLICT(id) DO UPDATE SET
 	name = excluded.name,
 	kind = excluded.kind,
@@ -341,7 +347,9 @@ ON CONFLICT(id) DO UPDATE SET
 	active = excluded.active,
 	content_yaml_enc = excluded.content_yaml_enc,
 	warnings_json = excluded.warnings_json,
-	updated_at = excluded.updated_at`,
+	updated_at = excluded.updated_at`
+	}
+	_, err := db.ExecContext(ctx, query,
 		p.ID, p.Name, p.Kind, p.URLEnc, p.UserAgent, p.UpdateIntervalMin,
 		p.ETag, FormatTime(p.LastUpdatedAt), redact.Text(p.LastError),
 		p.UploadBytes, p.DownloadBytes, p.TotalBytes, FormatTime(p.ExpireAt),
@@ -405,6 +413,10 @@ WHERE profile_id = ?`, strings.TrimSpace(profileID)).Scan(
 
 // UpsertProfileOverride saves declarative override settings for an existing profile.
 func (s *Store) UpsertProfileOverride(ctx context.Context, o ProfileOverrideRecord) error {
+	return saveProfileOverride(ctx, s.db, o)
+}
+
+func saveProfileOverride(ctx context.Context, db sqlExecer, o ProfileOverrideRecord) error {
 	o.ProfileID = strings.TrimSpace(o.ProfileID)
 	if o.ProfileID == "" {
 		return errors.New("profile_id is required")
@@ -419,7 +431,7 @@ func (s *Store) UpsertProfileOverride(ctx context.Context, o ProfileOverrideReco
 	if o.UpdatedAt.IsZero() {
 		o.UpdatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO profile_overrides (profile_id, preset, patch_json, custom_yaml, updated_at)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(profile_id) DO UPDATE SET

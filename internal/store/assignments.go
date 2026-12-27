@@ -95,6 +95,10 @@ func assignmentHosts(kind, group string, hosts []string) (string, error) {
 
 // SaveAssignment changes one target atomically. An empty group removes it.
 func (s *Store) SaveAssignment(ctx context.Context, profileID string, a Assignment) error {
+	return saveAssignment(ctx, s.db, profileID, a)
+}
+
+func saveAssignment(ctx context.Context, db sqlExecer, profileID string, a Assignment) error {
 	profileID = strings.TrimSpace(profileID)
 	switch a.Kind {
 	case "process":
@@ -111,7 +115,7 @@ func (s *Store) SaveAssignment(ctx context.Context, profileID string, a Assignme
 		return errors.New("assignment requires a profile, kind and target name")
 	}
 	if a.Group == "" {
-		_, err := s.db.ExecContext(ctx, "DELETE FROM route_assignments WHERE profile_id = ? AND kind = ? AND target = ?", profileID, a.Kind, a.Target)
+		_, err := db.ExecContext(ctx, "DELETE FROM route_assignments WHERE profile_id = ? AND kind = ? AND target = ?", profileID, a.Kind, a.Target)
 		return err
 	}
 	hosts, err := assignmentHosts(a.Kind, a.Group, a.Hosts)
@@ -125,7 +129,7 @@ func (s *Store) SaveAssignment(ctx context.Context, profileID string, a Assignme
 	if a.ChangedAt.IsZero() {
 		a.ChangedAt = time.Now().UTC()
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 INSERT INTO route_assignments (profile_id, kind, target, group_name, change_id, previous_group, hosts_json, previous_hosts_json, changed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, kind, target) DO UPDATE SET

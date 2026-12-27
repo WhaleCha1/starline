@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,13 +14,17 @@ import (
 )
 
 type migrationCandidate struct {
-	Selection  string `json:"selection"`
-	Name       string `json:"name"`
-	Current    bool   `json:"current"`
-	HasScripts bool   `json:"has_scripts"`
+	Subscription bool   `json:"subscription,omitempty"`
+	HasOverride  bool   `json:"has_override,omitempty"`
+	RouteCount   int    `json:"route_count,omitempty"`
+	Selection    string `json:"selection"`
+	Name         string `json:"name"`
+	Current      bool   `json:"current"`
+	HasScripts   bool   `json:"has_scripts"`
 }
 
 type migrationPreview struct {
+	Portable              bool                 `json:"portable,omitempty"`
 	Profiles              []migrationCandidate `json:"profiles"`
 	HasUnsupportedScripts bool                 `json:"has_unsupported_scripts"`
 }
@@ -47,7 +50,7 @@ func migrationName(p profile.ImportedProfile, index int) string {
 
 func readMigrationSource(w http.ResponseWriter, path string) (profile.ImportedBundle, bool) {
 	path = strings.TrimSpace(path)
-	if !filepath.IsAbs(path) || isMaliciousImportPath(path) || strings.HasPrefix(strings.ReplaceAll(path, "\\", "/"), "//") {
+	if !validMigrationPath(path) {
 		writeError(w, http.StatusBadRequest, "expected an absolute local migration path")
 		return profile.ImportedBundle{}, false
 	}
@@ -66,6 +69,9 @@ func (s *Server) handleMigrationPreview(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := decodeJSONBody(w, r, 16<<10, &req, true); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid migration preview request")
+		return
+	}
+	if s.tryPortableMigration(w, r, ImportClashRequest{Path: req.Path}, "", time.Time{}) {
 		return
 	}
 	bundle, ok := readMigrationSource(w, req.Path)
@@ -99,6 +105,9 @@ func (s *Server) handleMigrationImport(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(w, r, 16<<10, &req, true); err != nil || strings.TrimSpace(req.Selection) == "" {
 		writeError(w, http.StatusBadRequest, "a migration selection is required")
+		return
+	}
+	if s.tryPortableMigration(w, r, req.ImportClashRequest, req.Selection, started) {
 		return
 	}
 	bundle, ok := readMigrationSource(w, req.Path)

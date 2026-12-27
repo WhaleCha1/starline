@@ -870,6 +870,7 @@ type ImportClashRequest struct {
 }
 
 type ImportClashResponse struct {
+	Portable              bool       `json:"portable,omitempty"`
 	Profile               ProfileDTO `json:"profile"`
 	ImportedCount         int        `json:"imported_count"`
 	HasUnsupportedScripts bool       `json:"has_unsupported_scripts"`

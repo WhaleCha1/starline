@@ -63,19 +63,23 @@ FROM website_rules WHERE profile_id = ?`, strings.TrimSpace(profileID))
 
 // SaveWebsiteRule changes just one host. An empty group removes the rule.
 func (s *Store) SaveWebsiteRule(ctx context.Context, profileID string, rule WebsiteRule) error {
+	return saveWebsiteRule(ctx, s.db, profileID, rule)
+}
+
+func saveWebsiteRule(ctx context.Context, db sqlExecer, profileID string, rule WebsiteRule) error {
 	profileID = strings.TrimSpace(profileID)
 	rule.Host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rule.Host)), ".")
 	if profileID == "" || rule.Host == "" || strings.ContainsAny(rule.Host, "/\\:@?#, \r\n\t\x00") {
 		return errors.New("website rule requires a profile ID and a bare hostname")
 	}
 	if rule.Group == "" {
-		_, err := s.db.ExecContext(ctx, "DELETE FROM website_rules WHERE profile_id = ? AND host = ?", profileID, rule.Host)
+		_, err := db.ExecContext(ctx, "DELETE FROM website_rules WHERE profile_id = ? AND host = ?", profileID, rule.Host)
 		return err
 	}
 	if rule.ChangedAt.IsZero() {
 		rule.ChangedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO website_rules (profile_id, host, group_name, change_id, previous_group, changed_at)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, host) DO UPDATE SET

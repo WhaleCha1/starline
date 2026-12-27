@@ -122,7 +122,16 @@ export interface MigrationSource {
 }
 
 export interface MigrationPreview {
-  profiles: { selection: string; name: string; current: boolean; has_scripts: boolean }[];
+  portable?: boolean;
+  profiles: {
+    selection: string;
+    name: string;
+    current: boolean;
+    has_scripts: boolean;
+    subscription?: boolean;
+    has_override?: boolean;
+    route_count?: number;
+  }[];
   has_unsupported_scripts: boolean;
 }
 
@@ -132,6 +141,7 @@ export interface MigrationSelection {
 }
 
 export interface MigrationResult {
+  portable?: boolean;
   profile: ProfileItem;
   warnings?: string[];
   activated: boolean;

@@ -15,11 +15,15 @@ import (
 const migrationRoot = "/api/profiles/migration/"
 
 type migrationPreview struct {
+	Portable bool `json:"portable,omitempty"`
 	Profiles []struct {
-		Selection  string `json:"selection"`
-		Name       string `json:"name"`
-		Current    bool   `json:"current"`
-		HasScripts bool   `json:"has_scripts"`
+		Selection    string `json:"selection"`
+		Name         string `json:"name"`
+		Current      bool   `json:"current"`
+		HasScripts   bool   `json:"has_scripts"`
+		Subscription bool   `json:"subscription,omitempty"`
+		HasOverride  bool   `json:"has_override,omitempty"`
+		RouteCount   int    `json:"route_count,omitempty"`
 	} `json:"profiles"`
 	HasUnsupportedScripts bool `json:"has_unsupported_scripts"`
 }
@@ -38,6 +42,12 @@ func migrationRequest(cmd *cobra.Command, opts *cliOptions, action string, body,
 	if err == nil {
 		return nil
 	}
+	if status == http.StatusLocked {
+		return apiclient.ExitErr(apiclient.ExitValidationFail, "exit Starline Portable before migrating")
+	}
+	if status == http.StatusUnprocessableEntity {
+		return apiclient.ExitErr(apiclient.ExitValidationFail, "verify the portable profile using the original Windows account")
+	}
 	if status == http.StatusConflict {
 		return apiclient.ExitErr(apiclient.ExitValidationFail, "migration selection changed; preview the source again")
 	}
@@ -53,7 +63,7 @@ func migrationRequest(cmd *cobra.Command, opts *cliOptions, action string, body,
 }
 
 func newMigrationCmd(opts *cliOptions) *cobra.Command {
-	root := &cobra.Command{Use: "migration", Short: "发现、预览并选择兼容的本地配置快照"}
+	root := &cobra.Command{Use: "migration", Short: "发现、预览并迁移便携版或其他应用的配置"}
 	root.AddCommand(&cobra.Command{
 		Use: "sources", Short: "按需查找已知配置目录（结果包含本机路径）", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -113,12 +123,16 @@ func newMigrationCmd(opts *cliOptions) *cobra.Command {
 		return opts.writeObj(res, func() error {
 			fmt.Fprintf(opts.out, "profiles: %d unsupported_scripts=%t\n", len(res.Profiles), res.HasUnsupportedScripts)
 			for _, p := range res.Profiles {
+				if res.Portable {
+					fmt.Fprintf(opts.out, "%q portable=true current=%t subscription=%t override=%t routes=%d selection=%s\n", p.Name, p.Current, p.Subscription, p.HasOverride, p.RouteCount, p.Selection)
+					continue
+				}
 				fmt.Fprintf(opts.out, "%q current=%t scripts=%t selection=%s\n", p.Name, p.Current, p.HasScripts, p.Selection)
 			}
 			return nil
 		})
 	}
-	root.AddCommand(&cobra.Command{Use: "preview <path>", Short: "只读预览本地 YAML 或配置目录", Args: cobra.ExactArgs(1), RunE: run})
+	root.AddCommand(&cobra.Command{Use: "preview <path>", Short: "只读预览星轨便携版目录、本地 YAML 或配置目录", Args: cobra.ExactArgs(1), RunE: run})
 	imp := &cobra.Command{Use: "import <path>", Short: "导入预览中选定的一份配置（需 --yes）", Args: cobra.ExactArgs(1), RunE: run}
 	imp.Flags().StringVar(&selection, "selection", "", "exact selection returned by preview")
 	imp.Flags().BoolVar(&activate, "activate", false, "activate after import")
