@@ -12,6 +12,19 @@ import (
 	"starline/internal/store"
 )
 
+func TestPortableDatabaseRejectsRedirectedData(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "starline.db"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "data")); err != nil {
+		t.Skip("directory links unavailable")
+	}
+	if _, ok := portableDatabase(root); ok {
+		t.Fatal("followed redirected data directory")
+	}
+}
+
 func TestPortableMigration(t *testing.T) {
 	s, ts, k, _, token := newP2ATestEnv(t)
 	if secret.Available() {

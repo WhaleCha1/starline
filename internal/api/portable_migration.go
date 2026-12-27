@@ -74,15 +74,33 @@ func portableCandidate(path string, p store.PortableProfile, i int) migrationCan
 	}
 }
 
+func portableDatabase(root string) (string, bool) {
+	dir := filepath.Join(root, "data")
+	for p := dir; p != filepath.Dir(p); p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || !validMigrationPath(resolved) {
+		return "", false
+	}
+	db := filepath.Join(resolved, "data", "starline.db")
+	realDB, err := filepath.EvalSymlinks(db)
+	return db, err == nil && strings.EqualFold(db, realDB) && portableFile(db)
+}
+
 // Only accept a marked portable installation, never an arbitrary SQLite file.
 func (s *Server) tryPortableMigration(w http.ResponseWriter, r *http.Request, req ImportClashRequest, selection string, started time.Time) bool {
 	root := strings.TrimSpace(req.Path)
 	if !validMigrationPath(root) || !portableFile(filepath.Join(root, "portable.flag")) {
 		return false
 	}
-	db := filepath.Join(root, "data", "starline.db")
-	resolved, err := filepath.EvalSymlinks(db)
-	if s.portable || err != nil || !strings.EqualFold(resolved, db) || !portableFile(db) || strings.EqualFold(filepath.Clean(s.dataDir), filepath.Dir(db)) {
+	// EvalSymlinks expands Windows 8.3 names (including RUNNER~1). Check
+	// links separately and use the canonical path for both requests.
+	db, ok := portableDatabase(root)
+	if s.portable || !ok || strings.EqualFold(filepath.Clean(s.dataDir), filepath.Dir(db)) {
 		writeError(w, http.StatusBadRequest, "select a separate Starline portable folder from the installed edition")
 		return true
 	}
