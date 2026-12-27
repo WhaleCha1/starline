@@ -2,10 +2,16 @@
 
 package winapp
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"testing"
+)
 
 func TestSingleInstanceMutex(t *testing.T) {
-	release, already, err := AcquireSingleInstance()
+	// A running desktop instance must not affect this lifecycle test.
+	name := fmt.Sprintf("%s-test-%d", MutexName(), os.Getpid())
+	release, already, err := acquireNamedMutex(name)
 	if err != nil {
 		t.Fatalf("first acquire failed: %v", err)
 	}
@@ -16,7 +22,7 @@ func TestSingleInstanceMutex(t *testing.T) {
 		t.Fatalf("expected non-nil release func")
 	}
 
-	release2, already2, err := AcquireSingleInstance()
+	release2, already2, err := acquireNamedMutex(name)
 	if err != nil {
 		release()
 		t.Fatalf("second acquire failed: %v", err)
@@ -33,7 +39,7 @@ func TestSingleInstanceMutex(t *testing.T) {
 	// Releasing twice must be safe.
 	release()
 
-	release3, already3, err := AcquireSingleInstance()
+	release3, already3, err := acquireNamedMutex(name)
 	if err != nil {
 		t.Fatalf("third acquire after release failed: %v", err)
 	}

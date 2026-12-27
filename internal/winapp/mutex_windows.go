@@ -26,7 +26,10 @@ func MutexName() string {
 // If another serve instance already owns the mutex, alreadyRunning is true and release is nil.
 // Only daemon (`serve`) mode should call this; thin CLI subcommands must never acquire it.
 func AcquireSingleInstance() (release func(), alreadyRunning bool, err error) {
-	name := MutexName()
+	return acquireNamedMutex(MutexName())
+}
+
+func acquireNamedMutex(name string) (release func(), alreadyRunning bool, err error) {
 	namePtr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, false, err
