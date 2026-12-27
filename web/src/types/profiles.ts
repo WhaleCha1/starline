@@ -194,7 +194,7 @@ export interface CompilePreviewResponse {
 
 export interface UpdateProfileOverrideRequest {
   preset: OverridePreset;
-  patch: ProfileTypedPatch;
+  patch?: ProfileTypedPatch;
   custom_yaml?: string;
   apply?: boolean;
 }

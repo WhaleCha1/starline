@@ -128,7 +128,6 @@ export function OnboardingWizard({
     try {
       const res = await api.updateProfileOverrides(createdProfile.id, {
         preset,
-        patch: {},
         apply,
       });
       if (res.reload_error) {

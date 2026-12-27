@@ -26,6 +26,7 @@ import type {
 } from '../../types';
 import { cn } from '../../lib/format';
 import { parseRuleLine } from '../../lib/rules';
+import { quickRuleTarget, type QuickRuleType } from '../../lib/websiteHost';
 import {
   Badge,
   Button,
@@ -42,7 +43,6 @@ import {
   templateConfigEqual,
 } from './ruleMeta';
 
-type QuickRuleType = 'DOMAIN-SUFFIX' | 'DOMAIN' | 'DOMAIN-KEYWORD' | 'IP-CIDR' | 'PROCESS-NAME';
 type ManagedModuleId = 'ai' | 'dev' | 'streaming' | 'im' | 'ads_block' | 'china_direct';
 
 const QUICK_RULE_TYPE_OPTIONS: ReadonlyArray<{ value: QuickRuleType; label: string }> = [
@@ -282,14 +282,13 @@ export function RulesStackTab({
   );
 
   const handleAddGlobalRule = async () => {
-    const target = newRuleTarget.trim();
-    if (!target || !stack) return;
-    if (/[,\r\n\0]/.test(target)) {
+    if (!stack) return;
+    const target = quickRuleTarget(newRuleType, newRuleTarget);
+    if (!target) {
       toast.warning(
-        pick(
-          '目标值不能包含逗号、换行或控制字符',
-          'Target must not contain commas, newlines, or control characters',
-        ),
+        newRuleType === 'DOMAIN' || newRuleType === 'DOMAIN-SUFFIX'
+          ? pick('请输入完整域名或不含登录信息的 HTTP(S) 网址。', 'Enter a domain or an HTTP(S) URL without credentials.')
+          : pick('请填写对应类型的规则目标。网址仅支持域名规则。', 'Enter a target for this rule type. URLs are only accepted for domain rules.'),
         { duration: 5000 },
       );
       return;
@@ -514,6 +513,8 @@ export function RulesStackTab({
           />
           <input
             type="text"
+            autoComplete="off"
+            spellCheck={false}
             value={newRuleTarget}
             onChange={(e) => setNewRuleTarget(e.target.value)}
             placeholder={t('rules.global.targetPlaceholder')}
