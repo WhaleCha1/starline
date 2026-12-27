@@ -851,6 +851,8 @@ function WorkspaceShell() {
                   path="/settings"
                   element={
                     <SettingsPage
+                      runtime={runtimeConfig}
+                      mixedProxyUrl={mihomoConnected ? mixedProxyUrl : ''}
                       theme={theme}
                       density={density}
                       onThemeChange={setTheme}

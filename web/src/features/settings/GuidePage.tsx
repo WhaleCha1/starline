@@ -1,16 +1,18 @@
-import { useNavigate } from 'react-router-dom';
-import { BookOpen, Keyboard, RotateCcw, Sparkles, Terminal } from 'lucide-react';
+import { BookOpen, Copy, ExternalLink, Keyboard, Sparkles, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import { useI18n, type TranslationKey } from '../../i18n';
-import type { RuntimeConfigResponse } from '../../types';
 import { Button, Panel, PanelHeader } from '../../components/ui';
-import { writeOnboardingDismissed } from '../../lib/preferences';
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
+import { safeHttpUrl } from '../../lib/format';
+import { copyTextToClipboard } from '../diagnostics/connectionExport';
 
 export interface GuidePageProps {
-  runtimeConfig: RuntimeConfigResponse | null;
-  onReopenOnboarding?: () => void;
+  proxyUrl: string;
+  zashboardUrl: string;
+  onReopenOnboarding: () => void;
 }
+
+const statusCommand = '.\\starlinectl.exe status --window 24h --json --compact';
 
 const SHORTCUT_KEYS: ReadonlyArray<{ keys: string; actionKey: TranslationKey }> = [
   { keys: 'Ctrl + K', actionKey: 'guide.shortcut.cmdPalette' },
@@ -28,45 +30,60 @@ const GLOSSARY_IDS = [
   'over_60s_survival',
 ] as const;
 
-export function GuidePage({ runtimeConfig, onReopenOnboarding }: GuidePageProps) {
-  const navigate = useNavigate();
-  const { t } = useI18n();
-  const proxyUrl =
-    runtimeConfig?.mixed_proxy_url ||
-    (runtimeConfig?.mixed_port ? `http://127.0.0.1:${runtimeConfig.mixed_port}` : 'http://127.0.0.1:7897');
+export function GuidePage({ proxyUrl, zashboardUrl, onReopenOnboarding }: GuidePageProps) {
+  const { t, locale } = useI18n();
+  const tr = (zh: string, en: string) => locale === 'en-US' ? en : zh;
+  const consoleUrl = safeHttpUrl(zashboardUrl);
 
-  const handleReopen = () => {
-    writeOnboardingDismissed(false);
-    onReopenOnboarding?.();
-    toast.success(t('guide.reopenToast'));
-    navigate('/');
-  };
+  async function copyCommand() {
+    if (await copyTextToClipboard(statusCommand)) {
+      toast.success(tr('已复制只读命令', 'Read-only command copied'));
+    } else {
+      toast.error(tr('请选中命令手动复制。', 'Select and copy the command manually.'));
+    }
+  }
 
   return (
-    <div className="space-y-4 w-full min-w-0">
-      {/* Onboarding Reopen Slab */}
-      <Panel padding="md" className="h-auto">
-        <PanelHeader
-          icon={<Sparkles className="h-4 w-4" />}
-          title={t('guide.onboardingTitle')}
-          subtitle={t('guide.onboardingSubtitle')}
-          actions={
-            <Button variant="primary" size="sm" onClick={handleReopen}>
-              <RotateCcw className="h-3.5 w-3.5" />
-              {t('guide.reopenBtn')}
-            </Button>
-          }
-        />
-      </Panel>
-
-      {/* Terminal Proxy Env Snippet */}
-      <Panel padding="md" className="h-auto space-y-2.5">
+    <div id="guide" className="space-y-4 min-w-0">
+      <Panel className="h-auto gap-3">
         <PanelHeader
           icon={<Terminal className="h-4 w-4" />}
-          title={t('guide.proxyEnvTitle')}
-          subtitle={t('guide.proxyEnvSubtitle')}
+          title={tr('让 Agent 检查网络', 'Check your network with an agent')}
         />
-        <ProxyEnvCopy hideHeader proxyUrl={proxyUrl} />
+        <p className="text-sm text-text-2 leading-relaxed">
+          {tr('在星轨安装目录打开 PowerShell，或让本地 Agent 在该目录运行以下命令。它只读取状态，不会修改配置。',
+            'Open PowerShell in the Starline folder, or ask a local agent to run this command there. It reads status without changing settings.')}
+        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
+          <code className="select-text break-all font-mono text-xs text-text">{statusCommand}</code>
+          <Button size="sm" variant="secondary" onClick={copyCommand}>
+            <Copy className="h-3.5 w-3.5" />{tr('复制命令', 'Copy command')}
+          </Button>
+        </div>
+        <p className="text-xs leading-relaxed text-text-3">
+          {tr('支持 Skill 的 Agent 可读取随附的 skills/starline/SKILL.md。命令输出可能含本机信息，分享时建议使用诊断页的汇总摘要。',
+            'Agents that support skills can read the bundled skills/starline/SKILL.md. Output can include local details. Use the summary in Diagnostics when sharing results.')}
+        </p>
+      </Panel>
+
+      <Panel className="h-auto gap-3">
+        <PanelHeader icon={<Sparkles className="h-4 w-4" />} title={t('guide.onboardingTitle')} />
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" size="sm" onClick={onReopenOnboarding}>{t('guide.reopenBtn')}</Button>
+          {consoleUrl && (
+            <a href={consoleUrl} target="_blank" rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-2 text-xs font-medium text-accent hover:underline">
+              {tr('打开 Zashboard', 'Open Zashboard')} <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          )}
+        </div>
+      </Panel>
+
+      <Panel className="h-auto gap-3">
+        <PanelHeader icon={<Terminal className="h-4 w-4" />} title={t('guide.proxyEnvTitle')} />
+        {proxyUrl ? <ProxyEnvCopy hideHeader proxyUrl={proxyUrl} /> : (
+          <p className="text-xs text-text-3">{tr('连接内核并确认代理地址后，可在这里复制终端命令。', 'Terminal commands appear once the kernel is connected and its address is known.')}</p>
+        )}
       </Panel>
 
       {/* Glossary */}

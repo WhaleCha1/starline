@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
-  ExternalLink,
   FileCode2,
   Image as ImageIcon,
   Layers,
-  Loader2,
   Monitor,
   Moon,
   Palette,
@@ -23,10 +20,7 @@ import { toast } from 'sonner';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
 import type {
-  AutomationSettingsResponse,
-  RuntimeConfigResponse,
   ThemeAssetItem,
-  UpdateAutomationSettingsRequest,
 } from '../../types';
 import {
   usePreferences,
@@ -37,9 +31,8 @@ import {
   type ThemeMode,
   type ThemePreset,
 } from '../../lib/preferences';
-import { cn, DEFAULT_ZASHBOARD_URL, formatBytes, safeHttpUrl } from '../../lib/format';
+import { cn, formatBytes } from '../../lib/format';
 import { Badge, Button, Panel, PanelHeader, SegmentedSwitch, SettingRow, Switch } from '../../components/ui';
-import { GuidePage } from './GuidePage';
 
 export interface AppearanceCardProps {
   theme: ThemeMode;
@@ -48,11 +41,6 @@ export interface AppearanceCardProps {
   onDensityChange: (d: DensityMode) => void;
   proMode?: boolean;
   onProModeChange?: (next: boolean) => void;
-  automation?: AutomationSettingsResponse | null;
-  automationBusy?: boolean;
-  onUpdateAutomation?: (patch: UpdateAutomationSettingsRequest) => Promise<void>;
-  zashboardUrl?: string;
-  runtime: RuntimeConfigResponse | null;
   onOpenWizard: () => void;
 }
 
@@ -91,17 +79,11 @@ export function AppearanceCard({
   onDensityChange,
   proMode = false,
   onProModeChange,
-  automation = null,
-  automationBusy = false,
-  onUpdateAutomation,
-  zashboardUrl = DEFAULT_ZASHBOARD_URL,
-  runtime,
   onOpenWizard,
 }: AppearanceCardProps) {
   const { t, locale, setLocale } = useI18n();
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
-  const safeZashboardUrl = safeHttpUrl(zashboardUrl);
 
   const {
     effectiveTheme,
@@ -120,16 +102,8 @@ export function AppearanceCard({
     resetAppearance,
   } = usePreferences();
 
-  const launchAtLogin = Boolean(automation?.launch_at_login);
-  const launchAtLoginSupported = automation?.launch_at_login_supported !== false;
-
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [guideOpen, setGuideOpen] = useState(
-    () => typeof window !== 'undefined' && window.location.hash === '#guide',
-  );
-
   // Custom CSS & local theme assets state
-  const [cssLoading, setCssLoading] = useState(false);
   const [cssSaving, setCssSaving] = useState(false);
   const [cssDraft, setCssDraft] = useState('');
   const [cssBaseline, setCssBaseline] = useState('');
@@ -140,47 +114,34 @@ export function AppearanceCard({
   const [assetsUploading, setAssetsUploading] = useState(false);
   const [deletingAsset, setDeletingAsset] = useState<string | null>(null);
   const [assetError, setAssetError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const cssDirty = cssDraft !== cssBaseline;
 
-  const loadThemeWorkspace = useCallback(async () => {
-    setCssLoading(true);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  useEffect(() => {
+    if (!advancedOpen || loadedOnce) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadError(null);
     setCssError(null);
     setAssetError(null);
-    try {
-      const [statusRes, cssText] = await Promise.all([
-        api.themeStatus(),
-        api.getCustomCss().catch(() => ''),
-      ]);
-      setAssets(statusRes.assets ?? []);
-      setHasCustomCss(Boolean(statusRes.has_custom_css));
-      setCssDraft(cssText);
-      setCssBaseline(cssText);
-      setLoadedOnce(true);
-    } catch (err) {
-      setAssetError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCssLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (advancedOpen && !loadedOnce) {
-      void loadThemeWorkspace();
-    }
-  }, [advancedOpen, loadedOnce, loadThemeWorkspace]);
-
-  useEffect(() => {
-    const onHashChange = () => {
-      if (window.location.hash === '#guide') {
-        setGuideOpen(true);
-      }
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+    void Promise.all([api.themeStatus(signal), api.getCustomCss(signal)])
+      .then(([status, cssText]) => {
+        if (signal.aborted) return;
+        setAssets(status.assets ?? []);
+        setHasCustomCss(Boolean(status.has_custom_css));
+        setCssDraft(cssText);
+        setCssBaseline(cssText);
+        setLoadedOnce(true);
+      })
+      .catch((err) => {
+        if (!signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => controller.abort();
+  }, [advancedOpen, loadedOnce, loadAttempt]);
 
   const handleSaveCss = async () => {
     setCssSaving(true);
@@ -301,7 +262,7 @@ export function AppearanceCard({
       sub:
         effectiveTheme === 'light'
           ? tr('冷调微透 · 银蓝棱镜', 'Cool Frost · Prism')
-          : tr('烟熏曜石 · 银蓝棱镜', 'Smoked Dark · Prism'),
+          : tr('深灰底色 · 柔和微光', 'Dark slate · Soft glow'),
     },
     {
       id: 'arctic',
@@ -314,7 +275,7 @@ export function AppearanceCard({
     {
       id: 'graphite',
       label: t('appearance.preset.graphite'),
-      sub: tr('纯粹中性 · 零光效', 'Pure Neutral · Matte'),
+      sub: tr('纯粹中性 · 低反光', 'Pure Neutral · Matte'),
     },
   ];
 
@@ -327,11 +288,10 @@ export function AppearanceCard({
 
   return (
     <div id="appearance" className="space-y-4 scroll-mt-16">
-      <Panel padding="md" className="h-auto space-y-4">
+      <Panel padding="md" className="h-auto space-y-2.5">
         <PanelHeader
           icon={<Palette className="h-4 w-4" />}
           title={t('appearance.title')}
-          subtitle={t('appearance.subtitle')}
           actions={
             <Button
               variant="secondary"
@@ -339,7 +299,7 @@ export function AppearanceCard({
               onClick={onOpenWizard}
             >
               <Sparkles className="h-3.5 w-3.5 text-accent" />
-              {tr('重开首次向导', 'Reopen wizard')}
+              {tr('配置向导', 'Reopen wizard')}
             </Button>
           }
         />
@@ -449,54 +409,12 @@ export function AppearanceCard({
                       item.id === 'arctic' ? 'border-info-border' : 'border-line',
                     )}
                   >
-                    {/* Distinct lighting signature per preset */}
-                    {item.id === 'obsidian' && (
-                      <>
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            backgroundImage:
-                              'linear-gradient(128deg, transparent 22%, var(--glass-glint-soft) 44%, var(--glass-glint-peak) 50%, var(--glass-glint-soft) 56%, transparent 74%)',
-                          }}
-                          className="pointer-events-none absolute inset-0 opacity-60"
-                        />
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            background:
-                              'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 32%, var(--glass-glint-peak) 58%, transparent 100%)',
-                          }}
-                          className="pointer-events-none absolute top-0 left-1 right-1 h-px"
-                        />
-                      </>
-                    )}
-                    {item.id === 'arctic' && (
-                      <>
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            background:
-                              'radial-gradient(circle at 86% 14%, var(--status-info-fg) 0%, transparent 62%)',
-                          }}
-                          className="pointer-events-none absolute inset-0 opacity-45"
-                        />
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            background:
-                              'radial-gradient(circle at 18% 92%, var(--accent-primary) 0%, transparent 60%)',
-                          }}
-                          className="pointer-events-none absolute inset-0 opacity-30"
-                        />
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            background:
-                              'linear-gradient(90deg, transparent 0%, var(--glass-glint-soft) 28%, var(--glass-glint-peak) 55%, transparent 100%)',
-                          }}
-                          className="pointer-events-none absolute top-0 left-1 right-1 h-px opacity-80"
-                        />
-                      </>
+                    {item.id !== 'graphite' && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0"
+                        style={{ background: 'radial-gradient(ellipse at top right, var(--ambient-glow-1), transparent 80%)' }}
+                      />
                     )}
                     <div
                       className={cn(
@@ -600,32 +518,6 @@ export function AppearanceCard({
           />
         </div>
 
-        {/* Launch at Login */}
-        <SettingRow
-          title={tr('开机静默自启', 'Launch at login')}
-          description={
-            launchAtLoginSupported
-              ? tr(
-                  '登录系统后静默启动至托盘，无需管理员权限。',
-                  'Starts minimized to the system tray on login without elevation.',
-                )
-              : tr(
-                  '当前平台不支持开机自启设置。',
-                  'Launch at login is not supported on this platform.',
-                )
-          }
-          control={
-            <Switch
-              checked={launchAtLogin}
-              disabled={!launchAtLoginSupported || !automation || !onUpdateAutomation || automationBusy}
-              onCheckedChange={(checked) => {
-                if (onUpdateAutomation) void onUpdateAutomation({ launch_at_login: checked });
-              }}
-              ariaLabel={tr('开机静默自启', 'Launch at login')}
-            />
-          }
-        />
-
         {/* Pro Mode */}
         <SettingRow
           title={t('settings.proMode.label')}
@@ -679,7 +571,17 @@ export function AppearanceCard({
             </div>
           )}
 
-          {advancedOpen && (
+          {advancedOpen && !loadedOnce && (
+            <div role="status" className="flex items-center justify-between gap-3 text-xs text-text-2">
+              {loadError ? (
+                <>
+                  <span className="break-all text-err">{loadError}</span>
+                  <Button size="sm" onClick={() => setLoadAttempt(v => v + 1)}>{t('common.retry')}</Button>
+                </>
+              ) : t('common.loading')}
+            </div>
+          )}
+          {advancedOpen && loadedOnce && (
             <div className="space-y-4 border-t border-line-subtle pt-3">
               {/* Custom CSS Toggle */}
               <SettingRow
@@ -708,21 +610,16 @@ export function AppearanceCard({
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={cssLoading || cssSaving}
+                    disabled={cssSaving}
                     onClick={handleInsertTemplate}
                   >
                     {t('appearance.advanced.insertTemplate')}
                   </Button>
                 </div>
 
-                {cssLoading ? (
-                  <div className="flex items-center gap-2 py-6 text-xs text-text-3 justify-center">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    {t('common.loading')}
-                  </div>
-                ) : (
                   <textarea
                     id="custom-css-editor"
+                    disabled={cssSaving}
                     rows={8}
                     value={cssDraft}
                     onChange={(e) => {
@@ -733,7 +630,6 @@ export function AppearanceCard({
                     spellCheck={false}
                     className="w-full rounded-lg border border-line bg-sunken p-3 font-mono text-xs text-text placeholder:text-text-faint resize-y"
                   />
-                )}
 
                 {cssError && (
                   <div className="rounded-md border border-err-border bg-err-soft px-3 py-2 text-xs text-err">
@@ -775,7 +671,7 @@ export function AppearanceCard({
                       variant="primary"
                       size="xs"
                       loading={cssSaving}
-                      disabled={cssLoading || (!cssDirty && hasCustomCss)}
+                      disabled={!cssDirty || cssSaving}
                       onClick={() => void handleSaveCss()}
                     >
                       <Save className="h-3 w-3" />
@@ -932,54 +828,6 @@ export function AppearanceCard({
             </div>
           )}
         </div>
-      </Panel>
-
-      {safeZashboardUrl && (
-        <Panel padding="md" className="h-auto space-y-3">
-          <PanelHeader
-            icon={<ExternalLink className="h-4 w-4" />}
-            title={tr('高级工具与外链', 'External tools')}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3 text-xs">
-            <div className="font-medium text-text">
-              {tr('Zashboard 外部控制台', 'Zashboard external console')}
-            </div>
-            <a
-              href={safeZashboardUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 h-8 rounded-md starline-glass-trough px-3 text-xs font-medium text-text-2 hover:text-text transition-colors"
-            >
-              <span>{tr('打开 Zashboard', 'Open Zashboard')}</span>
-              <ExternalLink className="h-3.5 w-3.5 text-text-3" />
-            </a>
-          </div>
-        </Panel>
-      )}
-
-      <Panel id="guide" padding="md" className="h-auto space-y-3">
-        <button
-          type="button"
-          aria-expanded={guideOpen}
-          onClick={() => setGuideOpen((v) => !v)}
-          className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <BookOpen className="h-4 w-4 text-accent shrink-0" />
-            <span className="text-sm font-semibold text-text">{t('settings.guide.title')}</span>
-          </div>
-          {guideOpen ? (
-            <ChevronDown className="h-4 w-4 text-text-3 shrink-0" />
-          ) : (
-            <ChevronRight className="h-4 w-4 text-text-3 shrink-0" />
-          )}
-        </button>
-
-        {guideOpen && (
-          <div className="border-t border-line-subtle pt-4">
-            <GuidePage runtimeConfig={runtime} onReopenOnboarding={onOpenWizard} />
-          </div>
-        )}
       </Panel>
     </div>
   );

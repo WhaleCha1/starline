@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useCallback, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { usePageQuery } from '../../lib/pageQuery';
+import { GuidePage } from './GuidePage';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
 import type {
-  AutomationSettingsResponse,
   KernelStatusResponse,
   RuntimeConfigResponse,
   ServiceStatusResponse,
@@ -19,7 +21,7 @@ import { DetectionCard } from './DetectionCard';
 import { AssetsCard } from './AssetsCard';
 import { AppearanceCard } from './AppearanceCard';
 
-type SettingsSectionId = 'appearance' | 'kernel-ports' | 'service-tun' | 'detection' | 'assets';
+type SettingsSectionId = 'appearance' | 'kernel-ports' | 'service-tun' | 'detection' | 'assets' | 'guide';
 
 function resolveTabFromHash(hash: string): SettingsSectionId {
   switch (hash) {
@@ -32,6 +34,7 @@ function resolveTabFromHash(hash: string): SettingsSectionId {
     case '#assets':
       return 'assets';
     case '#guide':
+      return 'guide';
     case '#appearance':
     default:
       return 'appearance';
@@ -39,6 +42,8 @@ function resolveTabFromHash(hash: string): SettingsSectionId {
 }
 
 export interface SettingsPageProps {
+  runtime: RuntimeConfigResponse | null;
+  mixedProxyUrl: string;
   theme: ThemeMode;
   density: DensityMode;
   onThemeChange: (t: ThemeMode) => void;
@@ -58,6 +63,8 @@ export interface SettingsPageProps {
 }
 
 export function SettingsPage({
+  runtime,
+  mixedProxyUrl,
   theme,
   density,
   onThemeChange,
@@ -80,13 +87,16 @@ export function SettingsPage({
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
-  const [runtime, setRuntime] = useState<RuntimeConfigResponse | null>(null);
-  const [automation, setAutomation] = useState<AutomationSettingsResponse | null>(null);
-  const [automationError, setAutomationError] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const activeTab = resolveTabFromHash(location.hash);
+  const client = useQueryClient();
   const [automationBusy, setAutomationBusy] = useState(false);
-  const [activeTab, setActiveTab] = useState<SettingsSectionId>(() =>
-    resolveTabFromHash(typeof window !== 'undefined' ? window.location.hash : ''),
-  );
+  const automation = usePageQuery({
+    queryKey: ['automation'],
+    read: api.automationSettings,
+    enabled: activeTab === 'kernel-ports',
+    interval: false,
+  });
 
   const sections: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
     { id: 'appearance', label: t('settings.anchor.appearance') },
@@ -94,44 +104,22 @@ export function SettingsPage({
     { id: 'service-tun', label: t('settings.anchor.service') },
     { id: 'detection', label: t('settings.anchor.detection') },
     { id: 'assets', label: t('settings.anchor.assets') },
+    { id: 'guide', label: t('settings.anchor.guide') },
   ];
 
-  const selectTab = useCallback((id: SettingsSectionId) => {
-    setActiveTab(id);
-    if (typeof window !== 'undefined') {
-      const nextHash = `#${id}`;
-      if (window.location.hash !== nextHash) {
-        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
-      }
+  function selectTab(id: SettingsSectionId) {
+    if (activeTab !== id) {
+      navigate({ search: location.search, hash: `#${id}` }, { replace: true });
     }
-  }, []);
-
-  const loadRuntime = useCallback(async () => {
-    try {
-      const res = await api.runtimeConfig();
-      setRuntime(res);
-    } catch {
-      // keep fallback
-    }
-  }, []);
-
-  const loadAutomation = useCallback(async () => {
-    try {
-      const res = await api.automationSettings();
-      setAutomation(res);
-      setAutomationError(null);
-    } catch (err) {
-      setAutomationError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
+  }
 
   const handleUpdateAutomation = useCallback(
     async (patch: UpdateAutomationSettingsRequest) => {
       setAutomationBusy(true);
       try {
+        await client.cancelQueries({ queryKey: ['automation'] });
         const res = await api.updateAutomationSettings(patch);
-        setAutomation(res);
-        setAutomationError(null);
+        client.setQueryData(['automation'], res);
         toast.success(tr('自动策略已保存', 'Automation settings saved'));
         if (patch.port_strategy !== undefined || patch.preferred_port !== undefined) {
           onRefreshGlobal();
@@ -148,19 +136,8 @@ export function SettingsPage({
         setAutomationBusy(false);
       }
     },
-    [onRefreshGlobal, isEn],
+    [client, onRefreshGlobal, isEn],
   );
-
-  useEffect(() => {
-    void loadRuntime();
-    void loadAutomation();
-  }, [loadRuntime, loadAutomation]);
-
-  useEffect(() => {
-    if (location.hash) {
-      setActiveTab(resolveTabFromHash(location.hash));
-    }
-  }, [location.hash]);
 
   const tabRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
 
@@ -228,11 +205,6 @@ export function SettingsPage({
             onDensityChange={onDensityChange}
             proMode={proMode}
             onProModeChange={onProModeChange}
-            automation={automation}
-            automationBusy={automationBusy}
-            onUpdateAutomation={handleUpdateAutomation}
-            zashboardUrl={zashboardUrl}
-            runtime={runtime}
             onOpenWizard={onOpenWizard}
           />
         )}
@@ -241,11 +213,13 @@ export function SettingsPage({
           <KernelSettingsCard
             kernelStatus={kernelStatus}
             sysProxy={sysProxy}
-            runtime={runtime}
-            automation={automation}
-            automationError={automationError}
+            proxyUrl={mixedProxyUrl}
+            automation={automation.isError ? null : automation.data}
+            automationError={automation.error?.message}
+            onPortChanged={() => void client.invalidateQueries({ queryKey: ['automation'] })}
             automationBusy={automationBusy}
-            onRetryAutomation={() => void loadAutomation()}
+            automationLoading={automation.isFetching}
+            onRetryAutomation={() => void automation.refetch()}
             onUpdateAutomation={handleUpdateAutomation}
             onRefreshGlobal={onRefreshGlobal}
             onPortConflict={onPortConflict}
@@ -264,8 +238,12 @@ export function SettingsPage({
 
         {activeTab === 'detection' && <DetectionCard />}
 
+        {activeTab === 'guide' && (
+          <GuidePage proxyUrl={mixedProxyUrl} onReopenOnboarding={onOpenWizard} zashboardUrl={zashboardUrl} />
+        )}
+
         {activeTab === 'assets' && (
-          <AssetsCard runtime={runtime} onRuntimeChanged={() => void loadRuntime()} />
+          <AssetsCard runtime={runtime} onRuntimeChanged={onRefreshGlobal} />
         )}
       </div>
     </div>

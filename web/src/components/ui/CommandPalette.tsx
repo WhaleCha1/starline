@@ -54,7 +54,8 @@ const NAV_COMMANDS: ReadonlyArray<{
   { path: '/rules', labelKey: 'cmd.nav.rules', keywords: ['rule', 'stack', 'template', 'match', 'simulate', '规则', '分流'], icon: ListFilter },
   { path: '/profiles', labelKey: 'cmd.nav.profiles', keywords: ['profile', 'subscription', 'sub', 'import', 'override', '订阅'], icon: Rss },
   { path: '/diagnostics', labelKey: 'cmd.nav.diagnostics', keywords: ['diag', 'cliff', 'probe', 'histogram', 'connections', 'logs', '诊断'], icon: Stethoscope },
-  { path: '/settings', labelKey: 'cmd.nav.settings', keywords: ['setting', 'theme', 'density', 'guide', 'config', 'tun', '设置'], icon: Settings },
+  { path: '/settings', labelKey: 'cmd.nav.settings', keywords: ['setting', 'theme', 'density', 'config', 'tun', '设置'], icon: Settings },
+  { path: '/settings#guide', labelKey: 'settings.anchor.guide', keywords: ['agent', 'guide', 'cli', 'skill', 'starlinectl', '指南'], icon: Terminal },
   { path: '/routing', labelKey: 'cmd.nav.routing', keywords: ['route', 'flow', 'topology', '路由'], icon: GitBranch },
 ];
 
