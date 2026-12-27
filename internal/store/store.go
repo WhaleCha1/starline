@@ -185,7 +185,7 @@ func appendScopeClause(clauses []string, scope string) []string {
 var (
 	longConnMu sync.RWMutex
 
-	defaultLongConnHostKeywords = []string{
+	defaultLongConnDomains = []string{
 		"openai.com",
 		"chatgpt.com",
 		"anthropic.com",
@@ -201,7 +201,7 @@ var (
 
 // SetLongConnWatch configures profile-driven long-lived connection watch rules
 // used for cliff-drop attribution and activity ring eviction priority.
-// Passing all empty slices restores the minimal generic default host keywords.
+// Passing all empty slices restores the built-in domain rules.
 func SetLongConnWatch(hosts, hostKeywords, groupKeywords []string) {
 	hs := make(map[string]struct{}, len(hosts))
 	for _, h := range hosts {
@@ -234,6 +234,7 @@ func SetLongConnWatch(hosts, hostKeywords, groupKeywords []string) {
 // LongConnMatcher evaluates configured long-lived connection watch rules against
 // a single lock-free snapshot captured per polling tick.
 type LongConnMatcher struct {
+	domains       []string
 	hosts         map[string]struct{}
 	hostKeywords  []string
 	groupKeywords []string
@@ -245,7 +246,7 @@ func SnapshotLongConnMatcher() LongConnMatcher {
 	hs, hks, gks := watchHosts, watchHostKeywords, watchGroupKeywords
 	longConnMu.RUnlock()
 	if len(hs) == 0 && len(hks) == 0 && len(gks) == 0 {
-		hks = defaultLongConnHostKeywords
+		return LongConnMatcher{domains: defaultLongConnDomains}
 	}
 	return LongConnMatcher{hosts: hs, hostKeywords: hks, groupKeywords: gks}
 }
@@ -254,6 +255,15 @@ func SnapshotLongConnMatcher() LongConnMatcher {
 func (m LongConnMatcher) Match(host string, chain []string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h != "" {
+		if len(m.domains) > 0 {
+			h = strings.TrimSuffix(h, ".")
+			for _, domain := range m.domains {
+				if prefix, ok := strings.CutSuffix(h, domain); ok && (prefix == "" || strings.HasSuffix(prefix, ".")) {
+					return true
+				}
+			}
+			return false
+		}
 		if _, ok := m.hosts[h]; ok {
 			return true
 		}

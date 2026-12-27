@@ -170,15 +170,16 @@ var (
 	multiSepRe      = regexp.MustCompile(`[\-_|·/:：]{2,}`)
 	urlRe           = regexp.MustCompile(`(?i)https?://\S+`)
 
-	expiryDateRe = regexp.MustCompile(`202\d[-/]\d{2}[-/]\d{2}`)
+	expiryDateRe   = regexp.MustCompile(`20\d{2}[-/]\d{2}[-/]\d{2}`)
+	trafficQuotaRe = regexp.MustCompile(`\d+(?:\.\d+)?\s*(?:[kmgtp]i?b?\b|字节|%)`)
 )
 
 var infoASCIIKeywords = []string{
-	"expire", "traffic", "remaining", "reset", "renew", "website",
+	"expire", "remaining", "reset", "renew", "website",
 }
 
 var infoCJKKeywords = []string{
-	"剩余", "到期", "流量", "官网", "重置", "套餐", "续费", "订阅",
+	"剩余", "到期", "官网", "重置", "套餐", "续费", "订阅",
 	"失联", "公告", "通知", "网址", "客服", "群组", "过期", "距离下次",
 }
 
@@ -514,6 +515,9 @@ func containsASCIIWholeWord(lower, kw string) bool {
 
 func detectInfoNode(rawName string) bool {
 	lower := strings.ToLower(rawName)
+	if (strings.Contains(lower, "流量") || containsASCIIWholeWord(lower, "traffic")) && trafficQuotaRe.MatchString(lower) {
+		return true
+	}
 	for _, kw := range infoCJKKeywords {
 		if strings.Contains(lower, kw) {
 			return true

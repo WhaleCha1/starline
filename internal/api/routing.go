@@ -177,13 +177,13 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if groupName == "" && s.profile.UI.DefaultGroup != "" {
-		if _, ok := proxyMap[s.profile.UI.DefaultGroup]; ok {
+		if info, ok := proxyMap[s.profile.UI.DefaultGroup]; ok && mihomo.IsGroupType(info.Type) {
 			groupName = s.profile.UI.DefaultGroup
 		}
 	}
 	if groupName == "" {
 		for _, g := range s.profile.Classification.PriorityGroups {
-			if _, ok := proxyMap[g]; ok {
+			if info, ok := proxyMap[g]; ok && mihomo.IsGroupType(info.Type) {
 				groupName = g
 				break
 			}

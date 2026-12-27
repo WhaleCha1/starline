@@ -611,6 +611,17 @@ func TestCloseConnectionsConfirmationAndDryRun(t *testing.T) {
 	}
 }
 
+func TestRoutingPreferencesSkipLeafNodes(t *testing.T) {
+	env := newMockAPIEnv(t)
+	env.srv.profile.UI.DefaultGroup = "Exit-Primary"
+	env.srv.profile.Classification.PriorityGroups = []string{"Edge-HK", "Custom-Group"}
+	res, raw := env.doReq(http.MethodGet, "/api/routing?window=15m", nil, nil)
+	var rt RoutingResponse
+	if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &rt) != nil || rt.Group == nil || rt.Group.Name != "Custom-Group" {
+		t.Fatalf("expected first valid policy group, got status=%d group=%+v", res.StatusCode, rt.Group)
+	}
+}
+
 func TestRoutingPayloadAndSoftSort(t *testing.T) {
 	env := newMockAPIEnv(t)
 

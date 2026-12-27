@@ -239,6 +239,8 @@ func TestParseNodeLabel_InfoNodes(t *testing.T) {
 		"距离下次重置剩余：15 天",
 		"Expire: 2027-01-15",
 		"Traffic Remaining 88GB",
+		"Traffic: 125 GiB",
+		"流量：50%",
 		"Please renew subscription",
 		"Valid until 2027-03-01",
 		"截止 2026-11-30",
@@ -266,6 +268,8 @@ func TestParseNodeLabel_InfoNodes(t *testing.T) {
 		"SG-01 [0.5x]",
 		"UK-London-HY2",
 		"US-Preset-01",
+		"US Traffic Optimized",
+		"HK低流量专线",
 		"DE-Frankfurt-Express-2026",
 		"CA-Toronto-01",
 	}

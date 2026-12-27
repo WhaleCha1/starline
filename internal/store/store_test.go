@@ -141,6 +141,10 @@ func TestStoreCRUDAndQueries(t *testing.T) {
 
 func TestLongConnWatchProfileOverride(t *testing.T) {
 	t.Cleanup(func() { SetLongConnWatch(nil, nil, nil) })
+	SetLongConnWatch(nil, nil, nil)
+	if !IsAIHost("CLAUDE.AI.", nil) || IsAIHost("notopenai.com", nil) || IsAIHost("claude.ai.example", nil) {
+		t.Fatal("built-in watch rules must respect DNS label boundaries")
+	}
 
 	if !IsAIHost("api.openai.com", nil) {
 		t.Fatalf("expected generic default openai.com match")
