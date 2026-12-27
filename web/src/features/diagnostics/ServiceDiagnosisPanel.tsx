@@ -72,7 +72,9 @@ function DiagnosisResult({ data }: { data: ServiceDiagnosis }) {
   };
   const suggestion = {
     start_core: l('暂时读不到活跃连接。请检查内核运行状态后刷新。', 'Live connections unavailable. Check the core and refresh.'),
-    reconnect: l('重新访问下方域名或发起 API 请求，趁连接活跃时刷新诊断。', 'Revisit a listed domain or make an API request, then refresh while connected.'),
+    reconnect: status === 'partial'
+      ? l('只使用网页或 API 时，部分命中很常见。如需验证其余域名，请在对应连接活跃时刷新。', 'Partial matches are common when using only the website or API. To verify other domains, refresh while their connections are active.')
+      : l('重新访问下方域名或发起 API 请求，趁连接活跃时刷新诊断。', 'Revisit a listed domain or make an API request, then refresh while connected.'),
     review_rules: l('检查规则优先级和指定的策略组，调整后用新连接验证。', 'Review rule priority and the assigned group. Verify changes with a new connection.'),
     inspect_drops: l('历史记录中有异常断连。可在断连分析中核对时间和线路，确认是否与本次问题相关。', 'Historical drops were detected. Compare times and routes in Drops before attributing them to this issue.'),
     observe: l('若问题再次出现，请在连接活跃时刷新，对比实际出口。', 'If the issue returns, refresh while connected to compare exits.'),
@@ -105,7 +107,7 @@ function DiagnosisResult({ data }: { data: ServiceDiagnosis }) {
           {hosts.map(host => {
             const routes = data.routes.filter(route => route.host === host);
             return (
-              <div key={host} className="grid items-baseline gap-x-5 gap-y-1.5 py-3 text-xs @min-[34rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)]">
+              <div key={host} className="grid items-baseline gap-x-5 gap-y-1.5 py-3 text-xs @min-[34rem]:grid-cols-[minmax(260px,1fr)_minmax(0,1.5fr)]">
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   <span className="break-all font-mono">{host}</span>
                   {matched.includes(host) && <Check className="h-3.5 w-3.5 shrink-0 text-ok" aria-label={l('已观察到命中', 'Match observed')} />}
