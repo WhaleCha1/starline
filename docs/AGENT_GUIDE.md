@@ -110,7 +110,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | --- | --- | --- | --- |
 | `profile list` | — | 只读 | 列出全部订阅（脱敏，无明文 URL/token/YAML） |
 | `profile get <id>` | — | 只读 | 查看单个订阅脱敏详情 |
-| `doctor` | — | 只读 | 初始化进度、配置问题、内核连接、系统代理归属及下一步建议 |
+| `doctor` | — | 只读 | 初始化进度、配置问题、内核连接、系统代理归属及 `next_step`。未发版的 `main` 另含 `kernel_setup` |
 | `profile migration sources / preview <path> / import <path>` | 导入时传 `--selection`，可选 `--subscription`、`--link-profile <id>`、`--activate` | 实际导入需 `--yes` | 仅使用授权的本地路径。便携版先退出，同一 Windows 账户下指定含 `portable.flag` 的目录。`portable: true` 自动保留订阅、覆写和专属分流。其他来源默认复制本地快照 |
 | `profile add` | `--name`, `--kind` (`remote\|local`), `--url-stdin` 或 `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（省略 `--interval-min` 时继承自动更新默认间隔；显式 `0` 为仅手动） |
 | `profile activate <id>` | — | 支持 `--dry-run` | 编译、预检并原子激活订阅 |
@@ -138,6 +138,8 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `rules global repair` | `--target-group` | 支持 `--dry-run` | 修复指向当前订阅不存在策略组的悬空全局规则（`POST /api/rules/global/repair`） |
 | `rules template` | `--mode` (`preserve\|starline_standard`, 必填), `--profile`, `--mirror` (`jsdelivr\|github`), `--ai`, `--dev`, `--streaming`, `--im`, `--ads`, `--china-direct`, `--no-apply` | 支持 `--dry-run` | 切换规则模板模式及托管模块开关（仅发送显式传入的标志，保留未指定开关原值） |
 | `kernel status` | — | 只读 | 查看托管内核状态、模式、版本、`mixed_port` 与重启次数 |
+| `kernel setup`（未发版） | — | 只读 | 检查 `state`、`can_install`、指定的官方 ZIP 和 SHA-256 |
+| `kernel install`（未发版） | `--archive <path>` | 执行需 `--yes` | 默认从 GitHub 首次安装。离线传指定的原版 ZIP。`--dry-run` 只检查状态，不读取文件 |
 | `kernel start\|stop\|restart\|reload` | — | 支持 `--dry-run` | 控制托管 Mihomo 内核生命周期 |
 | `kernel switch-port` | `--port` (`1..65535`) | **需 `--yes`** | 显式切换 `mixed-port` |
 | `kernel upgrade <version>` | — | **需 `--yes`** | 经 Ed25519 自签清单升级托管内核（仅接受安全 semver；未配置签名源时 `can_upgrade_kernel: false`） |
@@ -160,6 +162,8 @@ starlinectl profile migration import "$directory" --selection $selection --subsc
 确认后把 `--dry-run` 换成 `--yes`，保留其余参数。默认不切换生效配置。
 
 ### 2.4 特权服务与 TUN 增强模式
+
+v0.2.2 不含上述首次安装命令。`main` 版 `doctor` 若返回 `next_step=repair_service`，请提示用户在向导或内核设置中点「以管理员身份修复」并确认 UAC。服务重启可能短暂中断连接。`kernel install` 不会提权或重启服务。详见[首次安装内核](AGENT_SETUP.md#首次安装内核)。
 
 | 命令 | 局部标志 | 确认门 | 说明 |
 | --- | --- | --- | --- |

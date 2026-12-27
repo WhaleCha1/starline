@@ -40,12 +40,31 @@ Start-Process -FilePath (Join-Path $dir 'starline.exe') -WorkingDirectory $dir -
 
 | doctor 的 next_step | Agent 操作 |
 | --- | --- |
+| install_kernel | 检查 `kernel_setup.can_install`，按下文首次安装内核，然后复查 `doctor`。 |
+| repair_service | 安装版需用户在向导或内核设置中点「以管理员身份修复」并确认 UAC。重启服务可能短暂断网。复查 `service status --json` 和 `doctor`。 |
+| check_kernel_path | 核对用户指定的内核路径，保留自定义设置。 |
 | choose_source | 按授权选择一种来源。没有来源时只询问配置位置。 |
 | review_candidates | 已保存但未激活。按之前的 ID 继续，不重复导入。 |
 | review_profile | 核对 issues。处理内容缺失、拉取错误或额度和有效期问题。 |
 | start_kernel / wait_for_kernel | 已激活。获准启动且为托管模式时运行一次 `kernel start`。启动中只做限时复查。 |
 | inspect_external / inspect_kernel | 检查模式、内核文件及端口。保留外部实例。 |
 | verify_traffic | 控制面可达，按第 4 步验证真实流量。 |
+
+### 首次安装内核
+
+以下功能仅在尚未发版的 `main` 上可用。v0.2.2 没有 `kernel_setup` 字段或下列命令，沿用[手动安装或便携脚本](../README.zh-CN.md#在-windows-上安装)。脚本已准备内核时无需重复安装。先确认配套 CLI 和守护进程支持该功能。
+
+```powershell
+& $ctl kernel setup --json
+& $ctl kernel install --dry-run --json
+```
+
+预演只查看状态，不下载或校验本地文件。仅在 `can_install=true` 且获准安装时二选一。
+
+- 在线执行 `& $ctl kernel install --yes --json`。
+- 离线按 `download_url` 获取 `archive_name` 对应的原版 ZIP，核对 `sha256`，将本机文件路径赋给 `$zip`，执行 `& $ctl kernel install --archive $zip --yes --json`。不要解压或重新打包。
+
+安装不会启动内核或提权。完成或超时后先复查 `doctor --json --compact`，按新的 `next_step` 继续。`kernel_setup.state=ready` 只说明内核可用，实际连通性仍需验证。
 
 ## 3. 选择一种来源，再编译和激活
 

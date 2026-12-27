@@ -18,7 +18,7 @@ Starline 便携版使用说明（Portable Edition）
 2. 能力与模式边界
 -----------------
 - 便携版默认以非提权「系统代理 / 纯代理模式」运行（HTTP/SOCKS 混合端口）。
-- 如需开启 TUN 增强模式，请使用 NSIS 安装版，或手动部署 starline-svc.exe 服务。
+- 如需开启 TUN 增强模式，请使用安装版。便携版不连接增强服务。
 - 若需连接已运行的外部 Mihomo 控制器，可通过环境变量或命令行参数指定
   --mihomo-url / --proxy-url / STARLINE_MIHOMO_SECRET。
 
@@ -26,8 +26,11 @@ Starline 便携版使用说明（Portable Edition）
 ---------------------------------
 - Starline 主仓采用 MIT License。
 - 运行时调用的 mihomo 内核遵循 GPL-3.0 协议，作为独立外部子进程运行。
-- 本项目不静态链接、不内嵌 mihomo Go 源码；请从官方渠道获取对应平台
-  mihomo.exe 放入 .\core\ 目录，并自行核对 SHA256 校验值。
+- 本项目不静态链接、不内嵌 mihomo Go 源码。首次启动可在向导下载并校验官方
+  ZIP，或按向导显示的版本和 SHA256 选择离线原包。内核写入 .\data\core\。
+- 也可运行 .\starlinectl.exe kernel setup --json 检查状态，确认后运行
+  .\starlinectl.exe kernel install --yes。安装不会自动接管系统代理。
+- 如已有自行核验的 mihomo.exe，仍可放在 .\core\ 目录。
 
 4. 校验完整性与 SmartScreen 提示
 --------------------------------

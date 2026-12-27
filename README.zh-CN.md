@@ -27,8 +27,10 @@
 | 便携版 `*-portable.zip` | 只用系统代理，无需安装服务或管理员授权，不支持 TUN。 | 程序旁的 `.\data` |
 
 1. 下载相应版本和 `SHA256SUMS.txt`。将命令中的文件名换成实际下载的文件名，用 `Get-FileHash -LiteralPath .\文件名 -Algorithm SHA256` 核对校验值。安装包尚未签名，Windows 可能提示未知发布者。
-2. 安装或解压星轨。首次使用时，下载 Windows x64 版 Mihomo，核对上游校验值，解压后放到 `starline.exe` 同级目录下的 `core\mihomo.exe`。如果先安装了服务、后补内核，请重新运行安装包，让服务获取内核后再开启 TUN。
+2. **v0.2.2** 安装或解压星轨。下载 Windows x64 版 Mihomo ZIP，核对上游校验值，解压后将可执行文件放到 `starline.exe` 同级目录下的 `core\mihomo.exe`。如果先安装了服务、后补内核，请重新运行安装包，让服务获取内核后再开启 TUN。
 3. 打开星轨，导入配置，选好策略组后开启系统代理。如果应用不遵循系统代理，可在安装版的「设置 → 服务与 TUN」启用 TUN。请先退出其他正在接管网络的 TUN 客户端。
+
+**`main` 源码构建（尚未发版）** 第 2 步可在配置向导或内核设置中点「下载并安装」。离线时，按「离线包与校验值」列出的信息获取原版 ZIP，再点「选择离线包」。也可用 `starlinectl kernel setup --json` 查看指定版本和 SHA-256。如提示「以管理员身份修复」，需单独确认 UAC，服务重启可能短暂中断连接。详见 [CLI 接入指南](docs/AGENT_SETUP.md)。
 
 想一次装好便携版和内核？先查看[便携版安装脚本](scripts/Install-StarlinePortable.ps1)，再从仓库根目录运行以下命令。脚本会下载并校验两份发布包，目标目录须尚不存在。
 
@@ -141,6 +143,7 @@ flowchart LR
 
 星轨在本机保存连接历史。启用订阅更新后，星轨会按计划访问你的订阅地址。以下功能还可能访问第三方服务。
 
+- **Mihomo 首次安装（尚未发版）** 仅在选择在线安装时从 MetaCubeX 的 GitHub 发布页下载指定版本 ZIP。
 - **Geo 数据库与托管规则集**：按需从 MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) 下载（Geo 数据库镜像：GitHub Releases、`testingcf.jsdelivr.net`、`cdn.jsdelivr.net`；托管 `.mrs` 规则集镜像：`cdn.jsdelivr.net`、`raw.githubusercontent.com`；`@latest`/`@release`/`@meta` 资源未固定静态 SHA-256）。`GeoLite2-ASN.mmdb` 受 MaxMind GeoLite2 EULA 约束。
 - **连通性探测**：快捷与延迟测速严格限定白名单（`delay`：`www.gstatic.com`、`cp.cloudflare.com`；`quick`：另含 `github.com/robots.txt`）。静默 HTTPS Keep-Alive 保活探针（`POST /api/probe/idle` / `probe`）接受任意合法公网 DNS 主机名（拒绝 IP 字面量、`localhost`、`.localhost`、`.local`、`.internal`、`.home.arpa`），且不跟随 HTTP 重定向。
 - **默认 DNS 回退**：当配置/TUN 请求未指定 DNS 时，编译模板默认回退至公共 DNS（`223.5.5.5`、`119.29.29.29`，及 DoH `https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）。

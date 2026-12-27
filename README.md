@@ -27,8 +27,10 @@ Bring a Mihomo-compatible YAML file or a subscription URL. Starline provides the
 | `*-portable.zip` | System proxy without a service or admin prompt. No TUN. | `.\data` next to the app |
 
 1. Download the package and `SHA256SUMS.txt`. In PowerShell, replace `your-download.exe` in `Get-FileHash -LiteralPath .\your-download.exe -Algorithm SHA256` with your actual filename and compare the result with the matching entry. Windows may flag the unsigned installer.
-2. Install or extract Starline. On a fresh setup, verify the Windows x64 Mihomo binary against its upstream checksum, extract it and place it at `core\mihomo.exe` beside `starline.exe`. If you added the core after installing the helper service, rerun the installer to stage the core for TUN.
+2. **v0.2.2** — Install or extract Starline. Verify the Windows x64 Mihomo ZIP against its upstream checksum, extract the executable and place it at `core\mihomo.exe` beside `starline.exe`. If you added the core after installing the helper service, rerun the installer to stage the core for TUN.
 3. Open Starline and import your profile. Choose a proxy group and enable the system proxy. For apps that ignore the system proxy, use the installed edition and enable TUN under **Settings → Service & TUN**. Exit any conflicting TUN client first.
+
+**Unreleased builds from `main`** — For step 2, open the setup wizard or kernel settings. Choose **Download and install** or **Choose ZIP** for the exact original archive listed under **Offline package and checksum**. Run `starlinectl kernel setup --json` to see the same pinned version and SHA-256. If prompted, **Repair as administrator** requires separate UAC approval and may briefly interrupt connections. [CLI setup guide](docs/AGENT_SETUP.md)
 
 Prefer a scripted portable setup? The [portable installer script](scripts/Install-StarlinePortable.ps1) downloads and verifies both packages in a new directory. Review the script before running it from the repository root.
 
@@ -141,6 +143,7 @@ flowchart LR
 
 Connection history stays on your device. Scheduled updates contact your subscription provider. The following features can also contact external services.
 
+- **Mihomo setup** (unreleased) downloads the pinned ZIP from MetaCubeX on GitHub only when you choose the online option.
 - **Geo databases & rule sets**: Downloaded on demand from MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) (Geo DB mirrors: GitHub Releases, `testingcf.jsdelivr.net`, and `cdn.jsdelivr.net`; managed `.mrs` rule-set mirrors: `cdn.jsdelivr.net` and `raw.githubusercontent.com`; `@latest`/`@release`/`@meta` assets are not pinned to a static SHA-256). `GeoLite2-ASN.mmdb` is subject to the MaxMind GeoLite2 EULA.
 - **Connectivity probes**: Quick/delay latency probes are strictly restricted to allowlists (`delay`: `www.gstatic.com`, `cp.cloudflare.com`; `quick`: plus `github.com/robots.txt`). Silent HTTPS keep-alive idle probes (`POST /api/probe/idle` / `probe`) accept any valid public DNS hostname (blocking IP literals, `localhost`, `.localhost`, `.local`, `.internal`, `.home.arpa`) and never follow HTTP redirects.
 - **Default DNS fallbacks**: When a profile/TUN request omits DNS settings, compiled templates fall back to public DNS (`223.5.5.5`, `119.29.29.29`, plus DoH `https://223.5.5.5/dns-query` and `https://1.12.12.12/dns-query`).

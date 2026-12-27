@@ -17,6 +17,12 @@
 
 > **关键设计**：`starlinectl.exe` 保持 Console 子系统，`starline.exe` 使用 `-H windowsgui` 消除启动黑框；两者分离保证管道重定向与 `--json` 输出永不丢失。
 
+### 首次获取 Mihomo（`main` 尚未发版）
+
+v0.2.2 仍按 [README](../README.zh-CN.md#在-windows-上安装) 手动放置内核或使用便携脚本。`main` 的默认包仍不捆绑内核。Windows x64 用户可在向导、内核设置或通过 [CLI](AGENT_SETUP.md#首次安装内核) 在线安装，也可提交同一份原版 ZIP。两条路径都校验压缩包和可执行文件的大小与 SHA-256，写入数据目录下的 `core\mihomo.exe`，不会覆盖已有内核。更新固定版本时同步核对 [coreinstall](../internal/coreinstall/install.go) 中的版本、文件名、大小和摘要。已有内核升级仍走第 6 节的签名清单。
+
+若 `doctor` 提示 `repair_service`，由用户单独选择「以管理员身份修复」并批准 UAC，服务重启可能短暂中断连接。修复后用 `starlinectl service status --json` 和 `starlinectl doctor --json` 复查。便携版无需修复服务。
+
 ## 2. NSIS 安装与干净卸载
 
 脚本位于 [`packaging/nsis/starline.nsi`](../packaging/nsis/starline.nsi)。
@@ -165,3 +171,16 @@ go run ./scripts/sign-manifest.go -verify -in .\dist\release\manifest.json -pubk
 1. **核心与宿主解耦**：`internal/*`（编译管线、事件总线、事务管线、DPAPI、SQLite 迁移、`netguard`、`redact`、`updater`、`svcproto`、`svcpipc`、`kernel`）、`cmd/starlinectl` 与 `cmd/starline-svc` 均不依赖窗口宿主。
 2. **按需创建与低内存常驻**：托盘隐藏时释放 WebView2 COM 实例并收缩工作集内存，重新唤醒时重建；具备 `ProcessFailed` 自动恢复（60s 内最多 3 次）与 `window-state.json` 多显示器位置恢复；缺少 WebView2 Runtime 时自动回退至 `OpenBrowserAppWindow`。
 3. **单一前端与打包管线**：React 19 界面经 `embed.FS` 同源托管（保留 Cookie + CSRF 鉴权边界），`scripts/build-release.ps1`、`packaging/nsis/starline.nsi` 与 `.github/workflows/release.yml` 均以标准 `CGO_ENABLED=0 go build` 出包。
+
+### 隔离验证首次安装
+
+Windows x64 上可用本次构建的 CLI 和指定版本的官方 ZIP 运行下列测试。用两个文件的绝对路径替换示例。测试使用临时数据库、模拟系统代理和本地直连配置，端口 49632、49633 需空闲。
+
+~~~powershell
+$env:STARLINE_TEST_CLI = 'D:\test\starlinectl.exe'
+$env:STARLINE_TEST_MIHOMO_ZIP = 'D:\test\mihomo.zip'
+$env:STARLINE_TEST_RUN_INSTALLED_CORE = '1'
+go test -count=1 -run '^TestAgentSetupCLI$' ./internal/api
+~~~
+
+在独立的 PowerShell 会话中运行，保持 STARLINE_TEST_MIHOMO 未设置。省略 STARLINE_TEST_RUN_INSTALLED_CORE 可仅验证真实解包并用模拟内核完成后续步骤。真实服务安装、UAC、系统代理与 TUN 仍需在干净的 Windows 环境中验收。
