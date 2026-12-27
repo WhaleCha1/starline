@@ -134,8 +134,8 @@ func (s *Server) tryPortableMigration(w http.ResponseWriter, r *http.Request, re
 		}
 		rec.LastError, rec.Warnings = "", nil
 		s.apply.Lock()
+		defer s.apply.Unlock()
 		if err := s.store.ImportPortableProfile(r.Context(), p); err != nil {
-			s.apply.Unlock()
 			writeError(w, http.StatusInternalServerError, "could not save the portable profile and its rules")
 			return true
 		}

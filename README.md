@@ -60,7 +60,9 @@ flowchart LR
 
 **Migrate profiles** is available during setup and under **Subscriptions → Add profile**. To move from Starline Portable, exit it and use the installed edition under the same Windows account. Choose the detected folder or enter the folder containing `portable.flag`. Select one profile to copy its subscription and update interval, overrides, website rules, and service and app routes. Global rules and system settings stay separate. Repeat for additional profiles.
 
-For other apps, choose a detected Clash Verge or Clash Verge Rev folder or supply a compatible YAML path. This creates a local snapshot and skips scripts. Use a subscription URL for automatic updates.
+For other apps, choose a detected Clash Verge or Clash Verge Rev folder. If its index identifies a remote subscription, keep the link to retain its update schedule or clear the checkbox for a local snapshot. A unique, identical snapshot can be linked in place without reloading. Standalone YAML files remain snapshots. Migration skips scripts.
+
+Linked profiles start with the cached configuration. Manual schedules stay manual. Missing intervals use Starline’s default. Scheduled refreshes also update inactive subscriptions. Only changes to the active profile trigger a reload. Failed downloads leave the previous configuration in place.
 
 **Rules → Custom routes** assigns ChatGPT, Claude, Gemini, individual websites or Windows executables to a group in the active profile. Review the exact hosts or process name before applying. Saved service scopes stay pinned when the catalog changes. Exact hosts take priority over process names, which match all executables of that name. Start a new request and refresh to verify live matches. Agents can use the same workflow through the [assignment CLI](docs/AGENT_GUIDE.md).
 

@@ -319,7 +319,14 @@ export function OnboardingWizard({
                 pending={importing}
                 setPending={setImporting}
                 onCancel={() => handleDialogOpenChange(false)}
-                onImported={(profile, warnings, _conflict, portable) => {
+                onImported={(profile, warnings, _conflict, portable, linked) => {
+                  if (profile.has_content === false || linked) {
+                    if (warnings.length) toast.warning(warnings.join('\n'), { duration: 8000 });
+                    if (linked) toast.success(l('已关联订阅，保留当前设置。', 'Subscription linked. Current settings preserved.'));
+                    onCompleted();
+                    onOpenChange(false);
+                    return;
+                  }
                   setPreset(portable ? null : 'long_conn');
                   setCreatedProfile(profile);
                   setImportWarnings(warnings);

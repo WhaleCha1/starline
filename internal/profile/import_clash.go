@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,13 +28,15 @@ const customJSWarningFmt = "已跳过自定义 JS 脚本 %s（未执行，可在
 // ImportedProfile represents a single YAML config or subscription file imported
 // from a user-supplied local path.
 type ImportedProfile struct {
-	Name        string            `json:"name"`
-	Current     bool              `json:"-"`
-	SourceFile  string            `json:"source_file"`
-	ContentYAML []byte            `json:"-"`
-	Warnings    []string          `json:"warnings,omitempty"`
-	HasScripts  bool              `json:"has_scripts,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	Name              string            `json:"name"`
+	Current           bool              `json:"-"`
+	SubscriptionURL   string            `json:"-"`
+	UpdateIntervalMin *int              `json:"-"`
+	SourceFile        string            `json:"source_file"`
+	ContentYAML       []byte            `json:"-"`
+	Warnings          []string          `json:"warnings,omitempty"`
+	HasScripts        bool              `json:"has_scripts,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
 }
 
 // ImportedBundle summarizes the result of ImportClashDir. Scripts are NEVER
@@ -331,8 +334,8 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	return (&sourceScan{}).scan(dirOrFile)
 }
 
-// InspectMigrationSource accepts compatible YAML snapshots only. It never
-// executes scripts, imports URLs, edits the source, or writes to the store.
+// InspectMigrationSource reads compatible YAML and associated subscription
+// metadata. It never contacts providers, executes scripts, or modifies files.
 func InspectMigrationSource(path string) (ImportedBundle, error) {
 	return (&sourceScan{migration: true}).scan(path)
 }
@@ -467,12 +470,18 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 	currentFiles := make(map[string]bool)
 	seenScripts := make(map[string]bool)
 	hasProfilesIndex := false
+	var index profilesIndex
+	indexCount := 0
 	// First check if a Clash Verge style profiles.yaml index exists in dirOrFile.
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		if strings.EqualFold(entry.Name(), "profiles.yaml") || strings.EqualFold(entry.Name(), "profiles.yml") {
+			indexCount++
+			if scan.migration && entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
 			indexPath := filepath.Join(absPath, entry.Name())
 			safeIdx, ok := isContainedSymlinkFreeTarget(evalRoot, indexPath)
 			if !ok {
@@ -480,20 +489,30 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 				continue
 			}
 			hasProfilesIndex = true
-			metaNames, activeFile, scriptRefs, warns, err := scan.inspectProfilesIndex(safeIdx, evalRoot)
+			idx, scriptRefs, err := scan.inspectProfilesIndex(safeIdx, evalRoot)
 			if errors.Is(err, errSourceLimit) {
 				return ImportedBundle{}, err
 			}
 			if err != nil {
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("failed to parse %s: %v", entry.Name(), err))
+				// Index decode errors can include private subscription data.
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("failed to parse %s", entry.Name()))
 				continue
 			}
-			for k, v := range metaNames {
-				nameByFile[k] = v
-			}
-			if activeFile != "" {
-				currentFiles[strings.ToLower(filepath.Base(activeFile))] = true
-				currentFiles[strings.ToLower(filepath.ToSlash(activeFile))] = true
+			if scan.migration {
+				index = idx
+			} else {
+				for _, it := range idx.Items {
+					file, name := strings.TrimSpace(it.File), strings.TrimSpace(it.Name)
+					if file != "" && name != "" {
+						nameByFile[strings.ToLower(filepath.Base(file))] = name
+						nameByFile[strings.ToLower(filepath.ToSlash(file))] = name
+					}
+					if current := strings.TrimSpace(idx.Current); current != "" && current == strings.TrimSpace(it.UID) && file != "" {
+						clear(currentFiles)
+						currentFiles[strings.ToLower(filepath.Base(file))] = true
+						currentFiles[strings.ToLower(filepath.ToSlash(file))] = true
+					}
+				}
 			}
 			for _, ref := range scriptRefs {
 				key := normalizeScriptKey(ref)
@@ -507,7 +526,6 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 				bundle.ScriptFiles = append(bundle.ScriptFiles, ref)
 				bundle.Warnings = append(bundle.Warnings, formatCustomJSWarning(ref))
 			}
-			bundle.Warnings = append(bundle.Warnings, warns...)
 		}
 	}
 
@@ -532,6 +550,10 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 		}
 	}
 
+	var indexed map[string]migrationEntry
+	if scan.migration && indexCount == 1 {
+		indexed = index.migrationEntries(hasProfilesSub, entries)
+	}
 	for _, sd := range scanDirs {
 		dirEntries := entries
 		if sd.prefix != "" {
@@ -543,6 +565,18 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 		if err != nil {
 			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skip unreadable directory %s: %v", sd.prefix, err))
 			continue
+		}
+		// Windows resolves names case-insensitively. A case-sensitive source
+		// may contain two files that map to one indexed path.
+		if len(indexed) > 0 {
+			seen := map[string]bool{}
+			for _, entry := range dirEntries {
+				key := strings.ToLower(sd.prefix + entry.Name())
+				if _, listed := indexed[key]; listed && seen[key] {
+					indexed[key] = migrationEntry{}
+				}
+				seen[key] = true
+			}
 		}
 		for _, entry := range dirEntries {
 			if entry.IsDir() {
@@ -591,6 +625,14 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 				continue
 			}
 
+			key := strings.ToLower(relName)
+			meta, listed := indexed[key]
+			if len(indexed) > 0 && !listed {
+				continue
+			}
+			if scan.migration && entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
 			safeYAML, ok := isContainedSymlinkFreeTarget(evalRoot, fullPath)
 			if !ok {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped symlink/escaping YAML %s", relName))
@@ -599,6 +641,12 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 			displayName := nameByFile[strings.ToLower(name)]
 			if displayName == "" {
 				displayName = nameByFile[strings.ToLower(relName)]
+			}
+			if listed {
+				displayName = meta.name
+				if !strings.EqualFold(safeYAML, filepath.Join(evalRoot, relName)) {
+					continue
+				}
 			}
 			prof, isMihomo, err := scan.loadImportedYAMLChecked(safeYAML, relName, displayName)
 			if errors.Is(err, errSourceLimit) {
@@ -618,24 +666,20 @@ func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 			if prof.HasScripts {
 				bundle.HasUnsupportedScripts = true
 			}
+			if listed {
+				prof.Current = meta.current
+				prof.SubscriptionURL = meta.url
+				prof.UpdateIntervalMin = meta.interval
+			}
 			bundle.Warnings = append(bundle.Warnings, prof.Warnings...)
 			bundle.Profiles = append(bundle.Profiles, prof)
 		}
 	}
 
-	currentCount := 0
-	for i := range bundle.Profiles {
-		p := &bundle.Profiles[i]
-		p.Current = currentFiles[strings.ToLower(filepath.Base(p.SourceFile))] ||
-			currentFiles[strings.ToLower(filepath.ToSlash(p.SourceFile))]
-		if p.Current {
-			currentCount++
-		}
-	}
-	// An index can be ambiguous when both directories contain the same basename.
-	if scan.migration && currentCount > 1 {
+	if !scan.migration {
 		for i := range bundle.Profiles {
-			bundle.Profiles[i].Current = false
+			p := &bundle.Profiles[i]
+			p.Current = currentFiles[strings.ToLower(filepath.Base(p.SourceFile))] || currentFiles[strings.ToLower(filepath.ToSlash(p.SourceFile))]
 		}
 	}
 	sort.Slice(bundle.Profiles, func(i, j int) bool {
@@ -737,46 +781,123 @@ func detectScriptKeys(node *yaml.Node, prefix string) []string {
 	return hits
 }
 
-func (scan *sourceScan) inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
+type profilesIndex struct {
+	Current string      `yaml:"current"`
+	Items   []indexItem `yaml:"items"`
+}
+
+type indexItem struct {
+	UID    string    `yaml:"uid"`
+	Name   string    `yaml:"name"`
+	File   string    `yaml:"file"`
+	Type   string    `yaml:"type"`
+	URL    yaml.Node `yaml:"url"`
+	Option yaml.Node `yaml:"option"`
+}
+
+type migrationEntry struct {
+	name     string
+	current  bool
+	url      string
+	interval *int
+}
+
+// The index can only refer to files in the two directories we already scan.
+// Never match an arbitrary path by basename or treat a provider URL as a subscription.
+func (idx profilesIndex) migrationEntries(hasSub bool, entries []os.DirEntry) map[string]migrationEntry {
+	rootFiles := map[string]bool{}
+	for _, e := range entries {
+		rootFiles[strings.ToLower(e.Name())] = true
+	}
+	ids := map[string]int{}
+	for _, it := range idx.Items {
+		ids[strings.TrimSpace(it.UID)]++
+	}
+	out := map[string]migrationEntry{}
+	seen := map[string]bool{}
+	for _, it := range idx.Items {
+		file := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(it.File), `\`, "/"))
+		base := strings.TrimPrefix(file, "profiles/")
+		if strings.ContainsAny(base, "/:\x00") || !isYAMLExt(filepath.Ext(base)) {
+			continue
+		}
+		ambiguous := false
+		if hasSub && file == base {
+			ambiguous = rootFiles[base]
+			file = "profiles/" + base
+		}
+		typ := strings.ToLower(strings.TrimSpace(it.Type))
+		eligible := typ == "local" || typ == "remote"
+		if seen[file] {
+			if _, listed := out[file]; listed || eligible {
+				out[file] = migrationEntry{}
+			}
+			continue
+		}
+		seen[file] = true
+		if !eligible {
+			continue
+		}
+		uid := strings.TrimSpace(it.UID)
+		if ambiguous || (uid != "" && ids[uid] > 1) {
+			out[file] = migrationEntry{}
+			continue
+		}
+		m := migrationEntry{name: strings.TrimSpace(it.Name), current: uid != "" && uid == strings.TrimSpace(idx.Current)}
+		if typ == "remote" && it.URL.ShortTag() == "!!str" {
+			raw := strings.TrimSpace(it.URL.Value)
+			if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil {
+				m.url = raw
+				m.interval = it.updateInterval()
+			}
+		}
+		out[file] = m
+	}
+	return out
+}
+
+func (it indexItem) updateInterval() *int {
+	var opt struct {
+		Enabled         *bool `yaml:"update_enabled"`
+		AllowAutoUpdate *bool `yaml:"allow_auto_update"`
+		Interval        *int  `yaml:"update_interval"`
+	}
+	if it.Option.Kind != yaml.MappingNode {
+		return nil
+	}
+	err := it.Option.Decode(&opt)
+	if (opt.Enabled != nil && !*opt.Enabled) || (opt.AllowAutoUpdate != nil && !*opt.AllowAutoUpdate) {
+		return new(int)
+	}
+	if err != nil || (opt.Interval != nil && (*opt.Interval < 0 || *opt.Interval > 7*24*60)) {
+		return nil
+	}
+	return opt.Interval
+}
+
+func (scan *sourceScan) inspectProfilesIndex(indexPath, baseDir string) (profilesIndex, []string, error) {
 	data, err := scan.readFile(indexPath, 1<<20)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return profilesIndex{}, nil, err
 	}
-	var idx struct {
-		Current string `yaml:"current"`
-		Items   []struct {
-			UID  string `yaml:"uid"`
-			Name string `yaml:"name"`
-			File string `yaml:"file"`
-			Type string `yaml:"type"`
-		} `yaml:"items"`
-	}
+	var idx profilesIndex
 	if err := yamlguard.UnmarshalSafe(data, &idx, yamlguard.Options{MaxBytes: 1 << 20}); err != nil {
-		return nil, "", nil, nil, err
+		return profilesIndex{}, nil, err
 	}
 	if scan.migration && len(idx.Items) > maxSourceEntries {
-		return nil, "", nil, nil, errSourceLimit
+		return profilesIndex{}, nil, errSourceLimit
 	}
-	currentUID := strings.TrimSpace(idx.Current)
-	nameByFile = make(map[string]string, len(idx.Items))
+	var scriptRefs []string
 	for _, it := range idx.Items {
 		file := strings.TrimSpace(it.File)
 		typ := strings.ToLower(strings.TrimSpace(it.Type))
 		name := strings.TrimSpace(it.Name)
-		uid := strings.TrimSpace(it.UID)
-		if currentUID != "" && uid == currentUID && file != "" {
-			activeFile = file
-		}
-		if file != "" && name != "" {
-			nameByFile[strings.ToLower(filepath.Base(file))] = name
-			nameByFile[strings.ToLower(filepath.ToSlash(file))] = name
-		}
 		if typ == "script" || isScriptExt(filepath.Ext(file)) {
 			if file != "" {
 				if resolved, ok := resolveScriptFile(baseDir, file); ok {
 					scriptData, rErr := scan.readFile(resolved, maxScriptReadBytes)
 					if errors.Is(rErr, errSourceLimit) {
-						return nil, "", nil, nil, rErr
+						return profilesIndex{}, nil, rErr
 					}
 					if rErr == nil && isNoopJSTemplate(scriptData) {
 						continue
@@ -795,5 +916,5 @@ func (scan *sourceScan) inspectProfilesIndex(indexPath, baseDir string) (nameByF
 			scriptRefs = append(scriptRefs, label)
 		}
 	}
-	return nameByFile, activeFile, scriptRefs, warnings, nil
+	return idx, scriptRefs, nil
 }

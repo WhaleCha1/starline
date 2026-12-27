@@ -97,3 +97,123 @@ func TestProfileMigration(t *testing.T) {
 		t.Fatal("unexpected mutation count")
 	}
 }
+
+func TestSubscriptionMigration(t *testing.T) {
+	t.Setenv("STARLINE_AUTH_TOKEN", "fake")
+	path := filepath.Join(t.TempDir(), "profiles")
+	key, local := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	var writes atomic.Int32
+	var portable atomic.Bool
+	var duplicate atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path, Selection string
+			Subscription    *bool
+			LinkProfileID   string `json:"link_profile_id"`
+			Activate        bool
+		}
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Path != path {
+			t.Error("unexpected migration request")
+			return
+		}
+		switch r.URL.Path {
+		case migrationRoot + "preview":
+			if req.Subscription != nil || req.Selection != "" || req.LinkProfileID != "" {
+				t.Error("preview received import parameters")
+			}
+			existing := ""
+			if duplicate.Load() {
+				existing = "sub"
+			}
+			fmt.Fprintf(w, `{"portable":%t,"profiles":[{"name":"https://example.org/private-value","selection":%q,"subscription":true,"matching_profile_id":"snapshot","existing_subscription_id":%q,"update_interval_min":0,"url":"private-value"},{"name":"Local","selection":%q}]}`, portable.Load(), key, existing, local)
+		case migrationRoot + "import":
+			n := writes.Add(1)
+			if req.Selection != key {
+				t.Error("wrong selection")
+			}
+			if n == 1 {
+				if req.Subscription != nil {
+					t.Error("snapshot should omit subscription")
+				}
+				fmt.Fprint(w, `{"profile":{"id":"snapshot","kind":"local"}}`)
+				return
+			}
+			if req.Subscription == nil || !*req.Subscription {
+				t.Error("missing subscription opt-in")
+			}
+			if n == 2 {
+				fmt.Fprint(w, `{"profile":{"id":"sub","kind":"remote","has_url":true,"update_interval_min":0,"url":"private-value"}}`)
+				return
+			}
+			if n == 3 {
+				if req.LinkProfileID != "snapshot" || req.Activate {
+					t.Error("unexpected in-place link request")
+				}
+				fmt.Fprint(w, `{"profile":{"id":"snapshot","kind":"remote","has_url":true,"update_interval_min":120}}`)
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"code":"duplicate_subscription","error":"private-value"}`)
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	defer srv.Close()
+	run := func(want int, args ...string) string {
+		t.Helper()
+		base := []string{"--addr", srv.URL, "--json", "--compact", "profile", "migration"}
+		out, stderr, code := execCtl(t, append(base, args...)...)
+		if code != want || strings.Contains(out+stderr, "private-value") || strings.Contains(out+stderr, "https://") {
+			t.Fatalf("unexpected result: exit=%d stdout=%s stderr=%s", code, out, stderr)
+		}
+		return out + stderr
+	}
+	for _, out := range []string{
+		run(0, "preview", path),
+		run(0, "import", path, "--selection", key, "--subscription", "--dry-run"),
+	} {
+		if !strings.Contains(out, `"subscription":true`) || !strings.Contains(out, `"update_interval_min":0`) {
+			t.Fatal(out)
+		}
+	}
+	run(apiclient.ExitValidationFail, "import", path, "--selection", local, "--subscription", "--dry-run")
+	portable.Store(true)
+	run(apiclient.ExitBadArgs, "import", path, "--selection", key, "--subscription", "--dry-run")
+	if out := run(0, "import", path, "--selection", key, "--dry-run"); !strings.Contains(out, `"subscription":true`) {
+		t.Fatal(out)
+	}
+	portable.Store(false)
+	run(apiclient.ExitBadArgs, "import", path, "--selection", key, "--link-profile", "snapshot", "--yes")
+	run(apiclient.ExitBadArgs, "import", path, "--selection", key, "--subscription", "--link-profile", "snapshot", "--activate", "--yes")
+	run(apiclient.ExitValidationFail, "import", path, "--selection", key, "--subscription", "--link-profile", "wrong", "--dry-run")
+	if out := run(0, "import", path, "--selection", key, "--subscription", "--link-profile", "snapshot", "--dry-run"); !strings.Contains(out, `"link_profile_id":"snapshot"`) {
+		t.Fatal(out)
+	}
+	duplicate.Store(true)
+	if out := run(0, "preview", path); !strings.Contains(out, `"existing_subscription_id":"sub"`) || !strings.Contains(out, `"matching_profile_id":"snapshot"`) {
+		t.Fatal(out)
+	}
+	if out := run(apiclient.ExitValidationFail, "import", path, "--selection", key, "--subscription", "--dry-run"); !strings.Contains(out, "duplicate_subscription") {
+		t.Fatal(out)
+	}
+	if out := run(0, "import", path, "--selection", key, "--dry-run"); !strings.Contains(out, `"subscription":false`) {
+		t.Fatal(out)
+	}
+	duplicate.Store(false)
+	if writes.Load() != 0 {
+		t.Fatal("dry-run mutated profiles")
+	}
+	run(0, "import", path, "--selection", key, "--yes")
+	if out := run(0, "import", path, "--selection", key, "--subscription", "--yes"); !strings.Contains(out, `"has_url":true`) || !strings.Contains(out, `"update_interval_min":0`) {
+		t.Fatal(out)
+	}
+	if out := run(0, "import", path, "--selection", key, "--subscription", "--link-profile", "snapshot", "--yes"); !strings.Contains(out, `"link_profile_id":"snapshot"`) {
+		t.Fatal(out)
+	}
+	if out := run(apiclient.ExitValidationFail, "import", path, "--selection", key, "--subscription", "--yes"); !strings.Contains(out, "duplicate_subscription") {
+		t.Fatal(out)
+	}
+	if writes.Load() != 4 {
+		t.Fatal("unexpected mutation count")
+	}
+}

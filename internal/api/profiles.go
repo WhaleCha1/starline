@@ -874,6 +874,9 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to encrypt subscription URL: "+err.Error())
 			return
 		}
+		// Attaching a URL to a snapshot must also make manual refresh eligible.
+		// Keep it manual unless a schedule was explicitly supplied.
+		rec.Kind = store.ProfileKindRemote
 		rec.URLEnc = encURL
 		rec.ETag = ""
 	}
@@ -986,7 +989,11 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	fres, ferr := s.fetcher.Fetch(ctx, string(rawURLBytes), rec.ETag, rec.UserAgent)
+	validator := rec.ETag
+	if len(rec.ContentYAMLEnc) == 0 {
+		validator = ""
+	}
+	fres, ferr := s.fetcher.Fetch(ctx, string(rawURLBytes), validator, rec.UserAgent)
 	// Download without holding the coordinator. Revalidate the source before
 	// recording any result, including errors and 304 metadata.
 	s.apply.Lock()
@@ -1030,12 +1037,13 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		fetchedAt = time.Now().UTC()
 	}
 
+	unchanged := fres.Unchanged(latest.ContentYAMLEnc, s.decryptBytes)
 	resp := ProfileRefreshResponse{
-		NotModified: fres.NotModified,
+		NotModified: unchanged,
 		Warnings:    []string{},
 	}
-	if fres.NotModified {
-		if fres.ETag != "" {
+	if unchanged {
+		if !fres.NotModified || fres.ETag != "" {
 			latest.ETag = fres.ETag
 		}
 		latest.LastUpdatedAt = fetchedAt
@@ -1229,15 +1237,15 @@ func (s *Server) saveImportedProfile(w http.ResponseWriter, r *http.Request, sta
 	}
 	ctx := r.Context()
 	s.apply.Lock()
+	defer s.apply.Unlock()
 	if err := s.store.UpsertProfile(ctx, rec); err != nil {
-		s.apply.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.finishProfileImport(w, r, started, req, rec, action, warnings, hasScripts)
 }
 
-// Called with apply locked after a successful insert. Activation is optional.
+// Called with apply locked after saving a profile. Activation is optional.
 func (s *Server) finishProfileImport(w http.ResponseWriter, r *http.Request, started time.Time, req ImportClashRequest, rec store.ProfileRecord, action string, warnings []string, hasScripts bool) {
 	ctx := r.Context()
 	s.invalidateProfileMeta(rec.ID)
@@ -1262,7 +1270,6 @@ func (s *Server) finishProfileImport(w http.ResponseWriter, r *http.Request, sta
 	} else {
 		s.publishEvent(events.TypeProfileChanged, map[string]any{"profile_id": rec.ID, "name": rec.Name, "action": "import"})
 	}
-	s.apply.Unlock()
 	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
 	s.writeAudit(ctx, r, action, rec.ID, nil, map[string]any{
 		"name":                    rec.Name,

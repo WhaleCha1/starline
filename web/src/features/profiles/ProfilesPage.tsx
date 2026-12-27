@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState } from 'react';
+import { usePageQuery } from '../../lib/pageQuery';
 import { Plus, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, ApiError, extractPortInUse } from '../../api';
@@ -35,7 +36,7 @@ export function ProfilesPage({
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
   const [addOpen, setAddOpen] = useState(false);
-  const [busy, setBusy] = useState<{ id: string; action: 'activate' | 'refresh' | 'template' } | null>(null);
+  const [busy, setBusy] = useState<{ id: string; action: 'activate' | 'refresh' | 'template' | 'schedule' } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProfileItem | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -65,6 +66,26 @@ export function ProfilesPage({
       setBusy(null);
     }
   };
+
+  const automation = usePageQuery({
+    queryKey: ['automation'],
+    read: api.automationSettings,
+    enabled: profiles.some(profile => profile.kind === 'remote'),
+    interval: false,
+  });
+
+  async function changeInterval(profile: ProfileItem, minutes: number) {
+    setBusy({ id: profile.id, action: 'schedule' });
+    try {
+      await api.updateProfile(profile.id, { update_interval_min: minutes });
+      toast.success(tr('已保存更新频率', 'Update schedule saved'));
+      onRefresh();
+    } catch {
+      toast.error(tr('保存失败，更新频率未更改。', 'Could not save the update schedule.'));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const handleRefreshProfile = async (p: ProfileItem) => {
     setBusy({ id: p.id, action: 'refresh' });
@@ -229,6 +250,8 @@ export function ProfilesPage({
               profile={p}
               busy={Boolean(busy)}
               busyAction={busy?.id === p.id ? busy.action : null}
+              autoUpdates={automation.data?.auto_update_profiles}
+              onChangeInterval={changeInterval}
               onActivate={(item) => void handleActivate(item)}
               onRefresh={(item) => void handleRefreshProfile(item)}
               onEditOverrides={setOverrideTarget}

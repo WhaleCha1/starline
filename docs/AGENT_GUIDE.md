@@ -105,12 +105,12 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `profile list` | — | 只读 | 列出全部订阅（脱敏，无明文 URL/token/YAML） |
 | `profile get <id>` | — | 只读 | 查看单个订阅脱敏详情 |
 | `doctor` | — | 只读 | 初始化进度、配置问题、内核连接、系统代理归属及下一步建议 |
-| `profile migration sources / preview <path> / import <path>` | 导入时传 `--selection`，可选 `--activate` | 实际导入需 `--yes` | 仅使用授权的本地路径。便携版先退出，同一 Windows 账户下指定含 `portable.flag` 的目录。`portable: true` 保留订阅、覆写和专属分流。其他来源仅复制快照 |
+| `profile migration sources / preview <path> / import <path>` | 导入时传 `--selection`，可选 `--subscription`、`--link-profile <id>`、`--activate` | 实际导入需 `--yes` | 仅使用授权的本地路径。便携版先退出，同一 Windows 账户下指定含 `portable.flag` 的目录。`portable: true` 自动保留订阅、覆写和专属分流。其他来源默认复制本地快照 |
 | `profile add` | `--name`, `--kind` (`remote\|local`), `--url-stdin` 或 `--url`, `--file`, `--user-agent`, `--interval-min`, `--fetch` (`true`) | 支持 `--dry-run` | 新增远端或本地订阅（省略 `--interval-min` 时继承自动更新默认间隔；显式 `0` 为仅手动） |
 | `profile activate <id>` | — | 支持 `--dry-run` | 编译、预检并原子激活订阅 |
 | `profile refresh <id>` | — | 支持 `--dry-run` | 刷新远端订阅（编译/重载失败返回非零退出码） |
 | `profile delete <id>` | — | **需 `--yes`** | 删除指定订阅 |
-| `profile import-clash <path>` | `--name`, `--activate` | 支持 `--dry-run` | 从用户显式路径导入 Clash 配置（跳过并告警 `.js` 脚本，绝不后台盲扫） |
+| `profile import-clash <path>` | `--name`, `--activate` | 支持 `--dry-run` | 旧版快照导入，跳过并告警 `.js` 脚本。需要保留订阅时用 `profile migration` |
 | `profile compile-preview <id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径) | 只读 | 纯内存编译预览（不落盘、不重载、返回脱敏规则与不变量摘要） |
 | `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置（含 `etag`） |
 | `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--if-match` (ETag), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（支持 `If-Match` 乐观并发；`412` 映射退出码 `8`） |
@@ -141,6 +141,17 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `rollback` | — | 支持 `--dry-run` | 恢复 `last_good.yaml` 并重载内核。持久化的覆写和定向分流仍会在重编译时生效 |
 | `export-diag` | `-o/--output` | 覆盖已有文件需 `--yes` | 导出白名单脱敏诊断包（`.zip`） |
 | `assets status\|sync` | — | `sync` 支持 `--dry-run` | 查看或同步 Geo 规则资产 |
+
+**迁移其他应用的远程订阅**　指定包含配置索引的目录。先预览，再将所选条目的 `selection` 作为 `$selection`。仅当条目显示 `subscription: true` 且用户希望保留来源时才加 `--subscription`。`update_interval_min` 的单位是分钟，零表示仅手动刷新。配置内的节点提供者可以独立更新，不能据此推断整份配置有订阅来源。
+
+```powershell
+starlinectl profile migration preview "$directory" --json --compact
+starlinectl profile migration import "$directory" --selection $selection --subscription --dry-run --json --compact
+```
+
+若预览已有 `existing_subscription_id` 或导入返回 `duplicate_subscription`，用 `profile list` 核对已有订阅，避免重复添加或误切换。若预览提供 `matching_profile_id` 且用户希望将这份本地快照关联到订阅，在第二条命令中加 `--link-profile $matching_profile_id`，保留 `--subscription`，不能同时传 `--activate`。关联会保留原配置 ID、覆写与分流，不立即刷新或重载。定时更新从关联时刻起计算。
+
+确认后把 `--dry-run` 换成 `--yes`，保留其余参数。默认不切换生效配置。
 
 ### 2.4 特权服务与 TUN 增强模式
 

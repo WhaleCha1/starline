@@ -6,15 +6,17 @@ import type { MigrationPreview, MigrationSelection, MigrationSource } from '../.
 import { Button } from '../../components/ui';
 
 interface Props {
+  allowLink: boolean;
   value: MigrationSelection | null;
   onChange: (value: MigrationSelection | null) => void;
 }
 
-export function MigrationPicker({ value, onChange }: Props) {
+export function MigrationPicker({ value, onChange, allowLink }: Props) {
   const { locale } = useI18n();
   const l = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const [sources, setSources] = useState<MigrationSource[]>();
   const [path, setPath] = useState('');
+  const [selectedKey, setSelectedKey] = useState('');
   const [source, setSource] = useState<MigrationSource>();
   const [preview, setPreview] = useState<MigrationPreview>();
   const [error, setError] = useState('');
@@ -41,10 +43,27 @@ export function MigrationPicker({ value, onChange }: Props) {
   function reset() {
     request.current?.abort();
     setPreview(undefined);
+    setSelectedKey('');
     setSource(undefined);
     setError('');
     onChange(null);
   }
+
+  const selected = preview?.profiles.find(item => item.selection === selectedKey);
+  const schedule = selected?.update_interval_min;
+  const choose = (path: string, result: MigrationPreview, item: MigrationPreview['profiles'][number], keep = true) => {
+    setSelectedKey(item.selection);
+    const subscription = !result.portable && item.subscription && keep;
+    if (subscription && item.existing_subscription_id) {
+      onChange(null);
+      return;
+    }
+    onChange({
+      path, selection: item.selection,
+      subscription: subscription || undefined,
+      link_profile_id: subscription && allowLink ? item.matching_profile_id : undefined,
+    });
+  };
 
   async function inspect(candidate: MigrationSource) {
     reset();
@@ -56,7 +75,7 @@ export function MigrationPicker({ value, onChange }: Props) {
       if (ctrl.signal.aborted) return;
       setPreview(result);
       if (result.profiles.length === 1) {
-        onChange({ path: candidate.path, selection: result.profiles[0].selection });
+        choose(candidate.path, result, result.profiles[0]);
       }
     } catch (err) {
       if (ctrl.signal.aborted) return;
@@ -74,8 +93,8 @@ export function MigrationPicker({ value, onChange }: Props) {
           ? l('保留订阅、配置覆写和专属分流。全局规则、系统代理和 TUN 设置保持不变。',
             'Keeps subscriptions, overrides and profile routes. Global rules, system proxy and TUN settings stay unchanged.')
           : source
-            ? l('只复制一份本地配置。需要自动更新时，请使用订阅链接。',
-              'Copies a local snapshot. Use a subscription URL for automatic updates.')
+            ? l('选择要迁移的配置。星轨会检查能否保留订阅，不会修改原应用。',
+              'Choose a profile. Starline checks for a subscription without changing the original app.')
             : l('从星轨便携版或其他应用复制一份配置，原文件保持不变。请先退出便携版。',
               'Copy a profile from Starline Portable or another app. Exit Portable first. Original files stay unchanged.')}
       </p>
@@ -91,15 +110,22 @@ export function MigrationPicker({ value, onChange }: Props) {
               <p role="status">{l('未找到兼容的配置，可改用订阅链接或本地文件。', 'No compatible profiles. Try a subscription URL or local file.')}</p>
             ) : (
               <fieldset className="min-w-0 space-y-2">
-                <legend className="text-xs text-text-2">{l('选择要复制的配置', 'Choose a profile to copy')}</legend>
-                <div className="max-h-44 divide-y divide-line overflow-auto rounded-lg border border-line bg-sunken">
+                <legend className="text-xs text-text-2">{l('来源配置', 'Source profile')}</legend>
+                <div className="max-h-56 divide-y divide-line overflow-auto rounded-lg border border-line bg-sunken">
                   {preview.profiles.map((item) => (
                     <label key={item.selection} className="flex cursor-pointer items-center gap-3 px-3 py-3 hover:bg-hover focus-within:bg-selected">
                       <input type="radio" name="migration-selection" className="accent-accent"
-                        checked={value?.selection === item.selection}
-                        onChange={() => onChange({ path: source.path, selection: item.selection })} />
+                        checked={selectedKey === item.selection}
+                        onChange={() => choose(source.path, preview, item)} />
                       <span className="min-w-0 flex-1 break-words">
                         {item.name}
+                        {!preview.portable && (
+                          <span className="mt-0.5 block text-xs text-text-3">
+                            {item.existing_subscription_id ? l('订阅已存在', 'Already subscribed')
+                              : item.matching_profile_id && allowLink ? l('匹配已有配置', 'Matches a saved profile')
+                              : item.subscription ? l('远程订阅', 'Subscription') : l('本地快照', 'Local snapshot')}
+                          </span>
+                        )}
                         {preview.portable && (
                           <span className="mt-1 block text-xs text-text-3">
                             {[
@@ -114,6 +140,33 @@ export function MigrationPicker({ value, onChange }: Props) {
                     </label>
                   ))}
                 </div>
+                {!preview.portable && selected && (
+                  selected.subscription ? (
+                    <div className="space-y-1.5 pt-1">
+                      <label className="flex cursor-pointer items-center gap-2 font-medium">
+                        <input type="checkbox" className="accent-accent" checked={value === null || !!value.subscription}
+                          onChange={event => choose(source.path, preview, selected, event.target.checked)} />
+                        {l('保留订阅链接', 'Keep subscription URL')}
+                      </label>
+                      <p className="text-xs leading-relaxed text-text-2">
+                        {value === null
+                          ? l('星轨已有此订阅，可直接更新原配置。取消勾选可另存本地快照。', 'This subscription is already saved. Refresh it or uncheck to save a snapshot.')
+                          : !value.subscription
+                            ? l('只保存当前内容，整份配置不会自动更新。', 'Save only the current content without subscription updates.')
+                            : value.link_profile_id
+                              ? l('内容与已有配置完全一致。只关联更新来源，保留现有分流，不切换或重载。', 'Exact match. Link the source to the existing profile without switching, reloading or changing routes.')
+                              : l('先使用本地内容，订阅链接在本机加密保存。', 'Start with cached content. The subscription URL is encrypted locally.')}
+                        {value?.subscription && (schedule
+                          ? schedule % 60 === 0
+                            ? l(` 每 ${schedule / 60} 小时检查更新，受全局开关控制。`, ` Checks every ${schedule / 60}h, subject to global settings.`)
+                            : l(` 每 ${schedule} 分钟检查更新，受全局开关控制。`, ` Checks every ${schedule} min, subject to global settings.`)
+                          : l(' 仅手动更新。', ' Manual updates only.'))}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-text-3">{l('未找到可靠的订阅链接，只保存本地快照。', 'No verified subscription source. Only a snapshot will be saved.')}</p>
+                  )
+                )}
                 {preview.has_unsupported_scripts && (
                   <p className="text-xs text-warn">{l('检测到脚本，迁移时将跳过，不会执行。', 'Scripts were found and will be skipped, never executed.')}</p>
                 )}

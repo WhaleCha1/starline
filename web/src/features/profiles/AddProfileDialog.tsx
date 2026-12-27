@@ -47,9 +47,10 @@ export function AddProfileDialog({
             pending={pending}
             setPending={setPending}
             onCancel={() => onOpenChange(false)}
-            onImported={(profile, warnings, conflict) => {
+            onImported={(profile, warnings, conflict, _portable, linked) => {
+              if (linked) toast.success(locale === 'en-US' ? `Linked “${profile.name}” to its subscription` : `已为「${profile.name}」关联订阅`);
               if (warnings.length) toast.warning(warnings.join('\n'), { duration: 8000 });
-              else toast.success(locale === 'en-US' ? `Imported “${profile.name}”` : `已导入「${profile.name}」`);
+              else if (!linked) toast.success(locale === 'en-US' ? `Imported “${profile.name}”` : `已导入「${profile.name}」`);
               onOpenChange(false);
               onCreated();
               if (conflict) onPortConflict?.(conflict);

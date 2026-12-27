@@ -15,7 +15,7 @@ interface Props {
   pending: boolean;
   setPending: (pending: boolean) => void;
   onCancel: () => void;
-  onImported: (profile: ProfileItem, warnings: string[], conflict?: number, portable?: boolean) => void;
+  onImported: (profile: ProfileItem, warnings: string[], conflict?: number, portable?: boolean, linked?: boolean) => void;
 }
 
 export function ProfileImportForm({ wizard, activate, pending, setPending, onCancel, onImported }: Props) {
@@ -44,9 +44,9 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
     try {
       if (source === 'migration') {
         if (!selection) return;
-        const result = await api.importMigration({ ...selection, name: name.trim() || undefined, activate });
+        const result = await api.importMigration({ ...selection, name: selection.link_profile_id ? undefined : name.trim() || undefined, activate: !selection.link_profile_id && activate });
         const warnings = result.warnings ?? [];
-        onImported(result.profile, result.reload_error ? [...warnings, result.reload_error] : warnings, undefined, result.portable);
+        onImported(result.profile, result.reload_error ? [...warnings, result.reload_error] : warnings, undefined, result.portable, Boolean(selection.link_profile_id));
         return;
       }
 
@@ -75,6 +75,10 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
         update_interval_min: remote && interval ? Number(interval) : undefined,
       });
       const warnings = [...(created.warnings ?? [])];
+      if (remote && created.has_content === false) {
+        onImported(created, [l('已保存订阅链接，但未能获取配置。请在订阅页检查链接并重试更新。', 'Link saved, but the download failed. Check the link and retry the update on the Profiles page.')]);
+        return;
+      }
       let conflict: number | undefined;
       if (activate) {
         try {
@@ -93,7 +97,9 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
       if (source === 'migration' && err instanceof ApiError && err.status === 409) {
         setSelection(null);
         setPreviewRevision(revision => revision + 1);
-        setError(l('来源已变化，请重新查看并选择配置。', 'The source changed. Preview it again and choose a profile.'));
+        setError(err.code === 'duplicate_subscription'
+          ? l('此订阅已存在，请在订阅页更新原配置。', 'This subscription is already saved. Refresh it on the Profiles page.')
+          : l('来源已变化，请重新查看并选择配置。', 'The source changed. Preview it again and choose a profile.'));
       } else if (source === 'migration' && err instanceof ApiError && err.status === 423) {
         setError(l('请完全退出星轨便携版后再试。', 'Exit Starline Portable and try again.'));
       } else if (source === 'migration' && err instanceof ApiError && err.status === 422) {
@@ -178,8 +184,8 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
             </div>
           </div>
         )}
-        {source === 'migration' && <MigrationPicker key={previewRevision} value={selection} onChange={choice => { setSelection(choice); setError(''); }} />}
-        {(source !== 'migration' || selection) && (
+        {source === 'migration' && <MigrationPicker key={previewRevision} allowLink={!activate} value={selection} onChange={choice => { setSelection(choice); setError(''); }} />}
+        {(source !== 'migration' || (selection && !selection.link_profile_id)) && (
           <label className="block space-y-2">
             <span className="text-sm font-medium text-text-2">
               {l('配置名称', 'Profile name')}
@@ -195,7 +201,7 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
           <Button variant="ghost" onClick={onCancel}>{wizard ? t('wizard.skip') : t('common.cancel')}</Button>
           <Button variant="solid" type="submit" size="md" className="h-10 rounded-lg px-5 text-sm" loading={pending}
             disabled={source === 'migration' && !selection}>
-            {wizard ? t('wizard.next') : activate ? l('导入并启用', 'Import & activate') : l('导入配置', 'Import profile')}
+            {selection?.link_profile_id ? l('关联已有配置', 'Link existing profile') : wizard ? t('wizard.next') : activate ? l('导入并启用', 'Import & activate') : l('导入配置', 'Import profile')}
             {wizard && <ArrowRight className="h-4 w-4" />}
           </Button>
         </div>

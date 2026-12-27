@@ -7,7 +7,9 @@ import { Badge, Button, Panel } from '../../components/ui';
 export interface ProfileCardProps {
   profile: ProfileItem;
   busy: boolean;
-  busyAction?: 'activate' | 'refresh' | 'template' | null;
+  busyAction?: 'activate' | 'refresh' | 'template' | 'schedule' | null;
+  autoUpdates?: boolean;
+  onChangeInterval: (profile: ProfileItem, minutes: number) => void;
   onActivate: (profile: ProfileItem) => void;
   onRefresh: (profile: ProfileItem) => void;
   onEditOverrides: (profile: ProfileItem) => void;
@@ -27,6 +29,8 @@ export function ProfileCard({
   busy,
   busyAction = null,
   onActivate,
+  autoUpdates,
+  onChangeInterval,
   onRefresh,
   onEditOverrides,
   onEnableManagedRules,
@@ -41,7 +45,10 @@ export function ProfileCard({
   const Icon = remote ? Rss : profile.kind === 'local' ? FileText : FolderInput;
   const updated = profileDate(profile.last_updated_at, locale, true);
   const expiry = profileDate(profile.expire_at, locale);
-  const interval = profile.update_interval_min;
+  const interval = profile.update_interval_min ?? 0;
+  const frequency = (minutes: number) => minutes % 60 === 0
+    ? tr(`每 ${minutes / 60} 小时`, `Every ${minutes / 60}h`)
+    : tr(`每 ${minutes} 分钟`, `Every ${minutes} min`);
   const isManagedRules = profile.rule_template === 'starline_standard';
   const suggestManagedRules = Boolean(
     shape?.suggest_managed_rules && !isManagedRules && onEnableManagedRules,
@@ -75,7 +82,12 @@ export function ProfileCard({
               {active && <Badge tone="ok" size="xs" dot>{t('profiles.active')}</Badge>}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 tabular-nums">
-              <span>{t(`profiles.kind.${profile.kind}`)}</span>
+              <span>{remote ? t('profiles.kind.remote') : tr('本地快照', 'Local snapshot')}</span>
+              {remote && profile.has_url !== false && (
+                <span>{!interval ? tr('手动更新', 'Manual updates')
+                  : autoUpdates === false ? tr('自动更新已暂停', 'Auto-update paused')
+                  : frequency(interval)}</span>
+              )}
               {shape && (
                 <span>{t('profiles.shape.summary', { proxies: shape.proxy_count, regions: regionCount })}</span>
               )}
@@ -202,10 +214,19 @@ export function ProfileCard({
             {shape && shape.info_node_count > 0 && (
               <span>{t('profiles.shape.infoNodes', { count: shape.info_node_count })}</span>
             )}
-            {remote && interval != null && (
-              <span>{interval > 0
-                ? tr(`更新间隔 ${interval} 分钟`, `Update interval: ${interval} min`)
-                : tr('手动更新', 'Manual updates')}</span>
+            {remote && profile.has_url !== false ? (
+              <label className="flex items-center gap-2">
+                {tr('更新频率', 'Update schedule')}
+                <select value={interval} disabled={busy}
+                  onChange={event => onChangeInterval(profile, Number(event.target.value))}
+                  className="h-8 rounded-md border border-line bg-sunken px-2 text-xs">
+                  <option value={0}>{tr('手动更新', 'Manual updates')}</option>
+                  {[...new Set([360, 720, 1440, interval])].filter(n => n > 0).sort((a, b) => a - b)
+                    .map(n => <option key={n} value={n}>{frequency(n)}</option>)}
+                </select>
+              </label>
+            ) : !remote && (
+              <span>{tr('整份配置不会自动更新。可在「迁移配置」中关联内容相同的原订阅。', 'This snapshot is static. Link a matching subscription under Migrate profiles.')}</span>
             )}
           </div>
           <Button variant="ghost" size="sm" disabled={busy}

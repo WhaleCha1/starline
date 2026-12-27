@@ -212,6 +212,27 @@ ORDER BY active DESC, updated_at DESC, name ASC, id ASC`)
 	return out, rows.Err()
 }
 
+// VisitMigrationSources streams one encrypted field per profile. Remote YAML
+// is never needed to find subscriptions or match local snapshots.
+func (s *Store) VisitMigrationSources(ctx context.Context, visit func(id, kind string, encrypted []byte)) error {
+	rows, err := s.reader().QueryContext(ctx, `SELECT id,kind,CASE WHEN kind='remote' THEN url_enc ELSE content_yaml_enc END FROM profiles ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, kind string
+		var data []byte
+		if err := rows.Scan(&id, &kind, &data); err != nil {
+			return err
+		}
+		if len(data) > 0 {
+			visit(id, kind, data)
+		}
+	}
+	return rows.Err()
+}
+
 // ListProfileSummaries returns all stored profiles ordered identically to ListProfiles
 // without fetching the url_enc or content_yaml_enc BLOB columns.
 func (s *Store) ListProfileSummaries(ctx context.Context) ([]ProfileSummary, error) {

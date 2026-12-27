@@ -79,6 +79,7 @@ export interface ProfileItem {
   update_interval_min?: number;
   etag?: string;
   last_updated_at?: string;
+  has_content?: boolean;
   last_error?: string;
   upload_bytes?: number;
   download_bytes?: number;
@@ -129,6 +130,9 @@ export interface MigrationPreview {
     current: boolean;
     has_scripts: boolean;
     subscription?: boolean;
+    update_interval_min?: number;
+    matching_profile_id?: string;
+    existing_subscription_id?: string;
     has_override?: boolean;
     route_count?: number;
   }[];
@@ -138,6 +142,8 @@ export interface MigrationPreview {
 export interface MigrationSelection {
   path: string;
   selection: string;
+  subscription?: boolean;
+  link_profile_id?: string;
 }
 
 export interface MigrationResult {

@@ -39,6 +39,8 @@ func TestParseUserinfo(t *testing.T) {
 	}
 }
 
+const validSubscriptionYAML = "proxies: [{name: local, type: direct}]\n"
+
 func TestFetcherETagLimitAndRedactedErrors(t *testing.T) {
 	var sawETag string
 	var sawUA string
@@ -55,7 +57,7 @@ func TestFetcherETagLimitAndRedactedErrors(t *testing.T) {
 			w.Header().Set("ETag", `"v1"`)
 			w.Header().Set("Subscription-Userinfo", "upload=10; download=20; total=100; expire=1800000000")
 			w.Header().Set("Content-Type", "text/yaml")
-			_, _ = w.Write([]byte("mixed-port: 7890\n"))
+			_, _ = w.Write([]byte(validSubscriptionYAML))
 		case "/big":
 			_, _ = w.Write([]byte(strings.Repeat("x", 2048)))
 		default:
@@ -77,7 +79,7 @@ func TestFetcherETagLimitAndRedactedErrors(t *testing.T) {
 	if sawUA != "custom-agent/2.0" {
 		t.Fatalf("got UA=%q, want custom-agent/2.0", sawUA)
 	}
-	if res.NotModified || res.ETag != `"v1"` || res.Userinfo.TotalBytes != 100 || string(res.Body) != "mixed-port: 7890\n" {
+	if res.NotModified || res.ETag != `"v1"` || res.Userinfo.TotalBytes != 100 || string(res.Body) != validSubscriptionYAML {
 		t.Fatalf("unexpected fetch result: %+v", res)
 	}
 
@@ -344,11 +346,11 @@ func TestFetcherIfModifiedSinceAndClearStaleValidatorsOn200(t *testing.T) {
 		case 1: // 200 with both validators
 			w.Header().Set("ETag", `"v1"`)
 			w.Header().Set("Last-Modified", lm1)
-			_, _ = w.Write([]byte("body-1"))
+			_, _ = w.Write([]byte(validSubscriptionYAML))
 		case 2: // 304 omitting both headers -> retain old validators
 			w.WriteHeader(http.StatusNotModified)
 		case 3: // 200 omitting both headers -> MUST clear stale validators!
-			_, _ = w.Write([]byte("body-2"))
+			_, _ = w.Write([]byte(validSubscriptionYAML + "# v2"))
 		}
 	}))
 	defer srv.Close()
@@ -397,7 +399,7 @@ func TestFetcherRetriesTransientErrorsNot4xxOrSSRF(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			_, _ = w.Write([]byte("recovered"))
+			_, _ = w.Write([]byte(validSubscriptionYAML))
 		case "/always404":
 			attempts.Add(1)
 			w.WriteHeader(http.StatusNotFound)
@@ -412,7 +414,7 @@ func TestFetcherRetriesTransientErrorsNot4xxOrSSRF(t *testing.T) {
 	f.retryBaseDelay = 2 * time.Millisecond
 
 	res, err := f.Fetch(context.Background(), srv.URL+"/flaky503", "", "")
-	if err != nil || string(res.Body) != "recovered" {
+	if err != nil || string(res.Body) != validSubscriptionYAML {
 		t.Fatalf("expected retry recovery on 503, got body=%q err=%v", string(res.Body), err)
 	}
 	if got := attempts.Load(); got != 3 {
@@ -492,7 +494,7 @@ func TestFetcherFallbackProxyLoopbackOnly(t *testing.T) {
 	var proxyHits atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxyHits.Add(1)
-		_, _ = w.Write([]byte("via-fallback"))
+		_, _ = w.Write([]byte(validSubscriptionYAML))
 	}))
 	defer proxySrv.Close()
 
@@ -511,7 +513,7 @@ func TestFetcherFallbackProxyLoopbackOnly(t *testing.T) {
 	}
 
 	res, err := fbFetcher.Fetch(context.Background(), "http://sub.example/config.yaml", "", "")
-	if err != nil || string(res.Body) != "via-fallback" {
+	if err != nil || string(res.Body) != validSubscriptionYAML {
 		t.Fatalf("expected fallback proxy success, got body=%q err=%v", string(res.Body), err)
 	}
 	if proxyHits.Load() != 1 {
@@ -530,7 +532,7 @@ func TestFetcherFallbackProxyLoopbackOnly(t *testing.T) {
 
 func TestFetcherDefaultUserAgentConcurrent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(r.Header.Get("User-Agent")))
+		_, _ = w.Write([]byte(validSubscriptionYAML + "# " + r.Header.Get("User-Agent")))
 	}))
 	defer srv.Close()
 
@@ -558,7 +560,7 @@ func TestFetcherHTTP429AndRetryAfter(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_, _ = w.Write([]byte("after-429"))
+		_, _ = w.Write([]byte(validSubscriptionYAML))
 	}))
 	defer srv.Close()
 
@@ -582,7 +584,7 @@ func TestFetcherHTTP429AndRetryAfter(t *testing.T) {
 
 	start := time.Now()
 	res, err := f.Fetch(context.Background(), srv.URL, "", "")
-	if err != nil || string(res.Body) != "after-429" {
+	if err != nil || string(res.Body) != validSubscriptionYAML {
 		t.Fatalf("expected 429 retry success, got body=%q err=%v", string(res.Body), err)
 	}
 	if attempts.Load() != 2 {

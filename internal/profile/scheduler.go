@@ -469,7 +469,7 @@ func (s *Scheduler) recordRefreshFailure(ctx context.Context, snapshot store.Pro
 	if err != nil {
 		return err
 	}
-	if !exists || !latest.SameSubscriptionSource(snapshot) {
+	if !exists || !latest.SameSubscriptionSource(snapshot) || latest.UpdateIntervalMin <= 0 || !s.Enabled() {
 		return nil
 	}
 	snapshot = latest
@@ -485,11 +485,17 @@ func (s *Scheduler) fetchSubscription(ctx context.Context, rec store.ProfileReco
 	if err != nil {
 		return FetchResult{}, redact.Text("decrypt subscription URL: " + err.Error())
 	}
+	// A record can retain metadata after a failed first download. Without
+	// cached content a 304 would leave the profile empty for another interval.
+	var etag, lastModified string
+	if len(rec.ContentYAMLEnc) != 0 {
+		etag, lastModified = rec.ETag, s.getLastModified(rec)
+	}
 	var fres FetchResult
 	if cf, ok := s.opts.Fetcher.(ConditionalFetcher); ok {
-		fres, err = cf.FetchConditional(ctx, string(rawURL), rec.ETag, s.getLastModified(rec), rec.UserAgent)
+		fres, err = cf.FetchConditional(ctx, string(rawURL), etag, lastModified, rec.UserAgent)
 	} else {
-		fres, err = s.opts.Fetcher.Fetch(ctx, string(rawURL), rec.ETag, rec.UserAgent)
+		fres, err = s.opts.Fetcher.Fetch(ctx, string(rawURL), etag, rec.UserAgent)
 	}
 	if err != nil {
 		return FetchResult{}, sanitizeFetchErr(string(rawURL), err)
@@ -502,6 +508,9 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 	if s.opts.ApplyLocker != nil {
 		s.opts.ApplyLocker.Lock()
 		defer s.opts.ApplyLocker.Unlock()
+	}
+	if !s.Enabled() {
+		return nil
 	}
 	if msg != "" {
 		return s.recordRefreshFailure(ctx, rec, now, msg)
@@ -526,25 +535,29 @@ func (s *Scheduler) refreshOne(ctx context.Context, rec store.ProfileRecord, now
 		s.logf("info", "profile %s source changed during refresh; discarding stale result", rec.ID)
 		return nil
 	}
+	if latest.UpdateIntervalMin <= 0 {
+		// The profile was switched to manual updates while the request ran.
+		return nil
+	}
 	prev := latest
 	rec = latest
 
 	applyUserinfo(&rec, fres.Userinfo)
 
-	if fres.NotModified {
-		if fres.ETag != "" {
+	if fres.Unchanged(rec.ContentYAMLEnc, s.opts.DecryptFn) {
+		if !fres.NotModified || fres.ETag != "" {
 			rec.ETag = fres.ETag
 		}
 		rec.LastUpdatedAt = fetchedAt
 		rec.LastError = ""
-		if err := s.upsertProfileLogged(ctx, rec, "304 metadata"); err != nil {
+		if err := s.upsertProfileLogged(ctx, rec, "unchanged metadata"); err != nil {
 			return err
 		}
-		if fres.LastModified != "" {
+		if !fres.NotModified || fres.LastModified != "" {
 			s.setLastModified(rec, fres.LastModified)
 		}
 		s.clearBackoff(rec.ID)
-		s.logf("info", "profile %s not modified (304); skipped reload", rec.ID)
+		s.logf("info", "profile %s unchanged; skipped reload", rec.ID)
 		return nil
 	}
 

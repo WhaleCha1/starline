@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	"starline/internal/netguard"
 	"starline/internal/redact"
+	"starline/internal/yamlguard"
 )
 
 const (
@@ -42,6 +44,20 @@ type FetchResult struct {
 	Userinfo     Userinfo  `json:"userinfo"`
 	ContentType  string    `json:"content_type,omitempty"`
 	FetchedAt    time.Time `json:"fetched_at"`
+}
+
+// Unchanged lets providers without conditional GET support update quota and
+// timestamps without reloading a byte-identical profile. If the previous copy
+// cannot be decrypted, the new download must still be saved.
+func (r FetchResult) Unchanged(cached []byte, decrypt func([]byte) ([]byte, error)) bool {
+	if r.NotModified {
+		return true
+	}
+	if len(cached) == 0 || len(r.Body) == 0 || decrypt == nil {
+		return false
+	}
+	previous, err := decrypt(cached)
+	return err == nil && bytes.Equal(r.Body, previous)
 }
 
 // Fetcher downloads remote subscriptions via netguard's SSRF-safe HTTP client.
@@ -470,6 +486,9 @@ func (f *Fetcher) handleResponse(resp *http.Response, parsed *url.URL, rawURL, r
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode == http.StatusNotModified {
+		if reqETag == "" && reqLastModified == "" {
+			return FetchResult{StatusCode: resp.StatusCode}, errors.New("unexpected HTTP 304 for an unconditional subscription request")
+		}
 		if respETag == "" {
 			respETag = reqETag
 		}
@@ -487,7 +506,8 @@ func (f *Fetcher) handleResponse(resp *http.Response, parsed *url.URL, rawURL, r
 		}, nil
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	// A partial response can still parse as YAML while dropping the rest of a profile.
+	if resp.StatusCode != http.StatusOK {
 		return FetchResult{
 			StatusCode:   resp.StatusCode,
 			ETag:         respETag,
@@ -505,6 +525,10 @@ func (f *Fetcher) handleResponse(resp *http.Response, parsed *url.URL, rawURL, r
 			FetchedAt:  now,
 		}, fmt.Errorf("read subscription body from %s: %s", parsed.Host, sanitizeFetchErr(rawURL, err))
 	}
+	if !validSubscription(body) {
+		// Never include a YAML error, provider response or subscription URL in logs.
+		return FetchResult{StatusCode: resp.StatusCode}, errors.New("expected a Mihomo YAML subscription with proxies or proxy-providers")
+	}
 
 	return FetchResult{
 		Body:         body,
@@ -516,4 +540,59 @@ func (f *Fetcher) handleResponse(resp *http.Response, parsed *url.URL, rawURL, r
 		ContentType:  contentType,
 		FetchedAt:    now,
 	}, nil
+}
+
+// Both the initial import and subsequent refreshes must reject error pages
+// before saving their content or validators. Decode only the source fields.
+// The compiler and kernel validate the full configuration on activation.
+func validSubscription(body []byte) bool {
+	type proxy struct {
+		Name string `yaml:"name"`
+		Type string `yaml:"type"`
+	}
+	var doc struct {
+		Proxies   []proxy `yaml:"proxies"`
+		Providers map[string]struct {
+			Type    string  `yaml:"type"`
+			URL     string  `yaml:"url"`
+			Path    string  `yaml:"path"`
+			Payload []proxy `yaml:"payload"`
+		} `yaml:"proxy-providers"`
+	}
+	if err := yamlguard.UnmarshalSafe(body, &doc, yamlguard.Options{}); err != nil {
+		return false
+	}
+	validProxies := func(proxies []proxy) bool {
+		for _, p := range proxies {
+			if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.Type) == "" {
+				return false
+			}
+		}
+		return len(proxies) > 0
+	}
+	if len(doc.Proxies) > 0 && !validProxies(doc.Proxies) {
+		return false
+	}
+	for name, p := range doc.Providers {
+		if strings.TrimSpace(name) == "" {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(p.Type)) {
+		case "http":
+			if strings.TrimSpace(p.URL) == "" {
+				return false
+			}
+		case "file":
+			if strings.TrimSpace(p.Path) == "" {
+				return false
+			}
+		case "inline":
+			if !validProxies(p.Payload) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(doc.Proxies) > 0 || len(doc.Providers) > 0
 }
