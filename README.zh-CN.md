@@ -70,6 +70,9 @@ flowchart LR
 # 查看守护进程、内核与系统代理状态（JSON）
 .\starlinectl.exe status --json
 
+# 只读检查 Claude 的实际线路和过去 24 小时跨配置的断连统计
+.\starlinectl.exe diagnose service claude --json --compact
+
 # 定位最近 24 小时的异常悬崖断连
 .\starlinectl.exe drops --cliff-only --window 24h --json
 

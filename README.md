@@ -70,6 +70,9 @@ flowchart LR
 # Check daemon, kernel, and system proxy status as JSON
 .\starlinectl.exe status --json
 
+# Inspect observed routes and 24h disconnect counts across profiles for Claude
+.\starlinectl.exe diagnose service claude --json --compact
+
 # Locate abnormal drops in the last 24 hours
 .\starlinectl.exe drops --cliff-only --window 24h --json
 

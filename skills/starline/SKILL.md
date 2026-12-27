@@ -24,7 +24,9 @@ description: >-
 
 Starline separates control into four objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (global pinned rules → profile prepend overrides → exact website and service hosts → process names → template or base rules), and **`connections`** (live sessions, drops, timeline). Custom YAML prepends can take precedence. Review the compiled preview.
 
-Run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
+For ChatGPT, Claude or Gemini, start with `starlinectl.exe diagnose service claude --json --compact` (substitute `chatgpt` or `gemini`). This reads local evidence without contacting the service. Compare `group` with observed `routes` (outer group to exit). Keep node names private. Check `live_available` before interpreting an empty list. `unassigned` means no dedicated service rule. For `pending` or `partial`, retry after new traffic to the missing exact hosts. A verified route alone cannot establish quality. The fixed 24h `history` covers all profiles. Treat null as unavailable and distinguish abnormal drops from idle recycling. Use `next_step` as guidance only, never as permission to change settings.
+
+For broader issues, run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
 
 1. **Daemon, Kernel & Coexistence Snapshot**
    ```powershell
