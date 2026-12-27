@@ -733,11 +733,11 @@ export const zhCN = {
      Onboarding Wizard
      ------------------------------------------------------------------------ */
   'wizard.title': '欢迎使用 Starline',
-  'wizard.subtitle': '只需两步，完成订阅导入并启动独立托管内核',
+  'wizard.subtitle': '下一步选择连接方式，并决定是否开启系统代理。',
   'wizard.step1': '1. 导入配置',
   'wizard.step2': '2. 启动与确认',
-  'wizard.mode.remote': '远程订阅链接',
-  'wizard.mode.clash': '从 Clash 导入',
+  'wizard.mode.remote': '订阅链接',
+  'wizard.mode.clash': 'Clash 或本地文件',
   'wizard.mode.local': '粘贴本地 YAML',
   'wizard.next': '导入并继续',
   'wizard.start': '启动内核并进入工作台',

@@ -4,7 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  CheckCircle2,
+  LockKeyhole,
   FolderInput,
   Globe,
   Link2,
@@ -58,6 +58,7 @@ export function OnboardingWizard({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [clashPath, setClashPath] = useState('');
+  const [localFile, setLocalFile] = useState<File | null>(null);
   const [detectingClash, setDetectingClash] = useState(false);
   const [clashCandidates, setClashCandidates] = useState<ClashCandidate[]>([]);
   const [importing, setImporting] = useState(false);
@@ -83,6 +84,7 @@ export function OnboardingWizard({
     setName('');
     setUrl('');
     setClashPath('');
+    setLocalFile(null);
     setClashCandidates([]);
     setImportError(null);
     setCreatedProfile(null);
@@ -114,6 +116,8 @@ export function OnboardingWizard({
 
   useEffect(() => {
     if (!open || step !== 2) return;
+    contentRef.current?.focus();
+    contentRef.current?.scrollTo(0, 0);
     let cancelled = false;
     const ctrl = new AbortController();
     setCoexistenceLoading(true);
@@ -165,8 +169,7 @@ export function OnboardingWizard({
     }
   }, [open, step, importMode]);
 
-  const handlePickLocalConfig = async (file: File | null) => {
-    if (!file) return;
+  const importLocalConfig = async (file: File) => {
     setImportError(null);
     setImportWarnings([]);
     setImporting(true);
@@ -211,7 +214,6 @@ export function OnboardingWizard({
       setImportError(err instanceof Error ? err.message : String(err));
     } finally {
       setImporting(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -262,7 +264,7 @@ export function OnboardingWizard({
             ]);
           }
         }
-        toast.success(l('订阅已导入并设为当前配置', 'Subscription imported and activated'));
+        toast.success(l('订阅已导入', 'Subscription imported'));
         setStep(2);
       } catch (err) {
         setImportError(err instanceof Error ? err.message : String(err));
@@ -271,6 +273,8 @@ export function OnboardingWizard({
       }
       return;
     }
+
+    if (localFile) return importLocalConfig(localFile);
 
     const trimmedPath = clashPath.trim();
     if (!trimmedPath) {
@@ -472,9 +476,9 @@ export function OnboardingWizard({
   const parallelPort = coexistence?.suggested_parallel_port ?? 0;
   const step2Busy = parallelStarting || enablingProxy || skippingStart;
 
-  const steps = [
-    { num: 1, label: l('导入配置', 'Import Profile') },
-    { num: 2, label: l('优化预设与启动', 'Preset & Launch') },
+  const sources = [
+    { mode: 'remote', icon: Link2, label: t('wizard.mode.remote') },
+    { mode: 'clash', icon: FolderInput, label: t('wizard.mode.clash') },
   ] as const;
 
   return (
@@ -484,7 +488,6 @@ export function OnboardingWizard({
         <Dialog.Content
           ref={contentRef}
           tabIndex={-1}
-          aria-describedby={undefined}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
             if (step === 1 && importMode === 'remote' && urlInputRef.current) {
@@ -495,136 +498,90 @@ export function OnboardingWizard({
               contentRef.current?.focus();
             }
           }}
-          className="starline-glass-overlay fixed left-1/2 top-1/2 z-modal w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-line-strong shadow-overlay focus:outline-none"
+          className="fixed left-1/2 top-1/2 z-modal flex max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-y-auto rounded-2xl border border-line-strong bg-raised text-text shadow-overlay focus:outline-none"
         >
-          {/* Header with subtle orbital wash */}
-          <div className="starline-hero-card border-b border-line-subtle px-5 py-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-accent-soft text-accent shrink-0">
-                  <StarlineMark className="h-6 w-6" />
-                </span>
-                <div className="min-w-0">
-                  <Dialog.Title className="text-base font-semibold text-text cjk-label">
-                    {t('wizard.title')}
-                  </Dialog.Title>
-                  <p className="text-xs text-text-3">
-                    {t('wizard.subtitle')}
-                  </p>
-                </div>
-              </div>
-              <Dialog.Close asChild>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  aria-label={l('关闭向导', 'Close wizard')}
-                  className="h-7 w-7 px-0"
-                >
-                  <X className="h-4 w-4" />
-                </Button>
-              </Dialog.Close>
+          <header className="relative isolate shrink-0 overflow-hidden px-6 pt-6 sm:px-8 sm:pt-8">
+            <svg
+              aria-hidden="true"
+              className="pointer-events-none absolute right-0 top-0 -z-10 hidden h-full w-auto text-accent sm:block"
+              viewBox="0 0 250 126"
+              fill="none"
+            >
+              <defs>
+                <radialGradient id="wizard-aura">
+                  <stop stopColor="currentColor" stopOpacity=".14" />
+                  <stop offset="1" stopColor="currentColor" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <ellipse cx="156" cy="44" rx="120" ry="80" fill="url(#wizard-aura)" />
+              <g transform="rotate(-24 160 48)" stroke="currentColor" strokeWidth=".8">
+                <ellipse cx="160" cy="48" rx="115" ry="29" opacity=".32" />
+                <ellipse cx="160" cy="48" rx="140" ry="46" opacity=".16" strokeDasharray="2 5" />
+                <circle cx="91" cy="71.2" r="2.6" fill="currentColor" />
+                <circle cx="91" cy="71.2" r="6" opacity=".28" />
+              </g>
+              <path d="M160 30 Q162 46 178 48 Q162 50 160 66 Q158 50 142 48 Q158 46 160 30Z" fill="currentColor" />
+              <path d="M100 22v8m-4-4h8m104 55v6m-3-3h6" stroke="currentColor" opacity=".64" />
+            </svg>
+            <Dialog.Close asChild>
+              <Button variant="ghost" aria-label={l('关闭向导', 'Close wizard')} className="absolute right-3 top-3 h-8 w-8 px-0">
+                <X className="h-4 w-4" />
+              </Button>
+            </Dialog.Close>
+            <div className="flex items-center gap-2 text-sm text-text-2">
+              <StarlineMark className="h-5 w-5 text-accent" />
+              <span className="font-semibold">Starline</span>
+              <span aria-hidden="true" className="mx-1 h-3 w-px bg-line-strong" />
+              <span className="text-xs tabular-nums">{l(`第 ${step} 步，共 2 步`, `Step ${step} of 2`)}</span>
             </div>
+            <Dialog.Title className="mt-4 text-hero font-semibold leading-tight">
+              {step === 1 ? l('导入你的配置', 'Import a profile') : l('选择连接方式', 'Set up your connection')}
+            </Dialog.Title>
+            <Dialog.Description className="mt-2 text-sm leading-relaxed text-text-2">
+              {step === 1
+                ? t('wizard.subtitle')
+                : hasConflict
+                  ? l('检测到端口冲突。你可以换一个端口试用，或稍后启动。', 'A port is in use. Try another port or start later.')
+                  : l('配置已导入。你可以现在启用系统代理，也可以稍后启动。', 'Profile imported. Enable the system proxy now or start later.')}
+            </Dialog.Description>
+          </header>
 
-            {/* 2-Step Stepper */}
-            <div className="mt-4 flex items-center gap-3">
-              {steps.map((s, idx) => {
-                const done = step > s.num;
-                const active = step === s.num;
-                return (
-                  <div key={s.num} className="flex items-center gap-2 flex-1 min-w-0">
-                    <div
-                      className={cn(
-                        'inline-flex h-6 w-6 items-center justify-center rounded-full border text-xs font-mono font-semibold shrink-0 transition-colors',
-                        done && 'border-ok-border bg-ok-soft text-ok',
-                        active && 'border-accent-border bg-accent-soft text-accent',
-                        !done && !active && 'border-line bg-sunken text-text-faint',
-                      )}
-                    >
-                      {done ? <CheckCircle2 className="h-3.5 w-3.5" /> : s.num}
-                    </div>
-                    <span
-                      className={cn(
-                        'text-xs whitespace-nowrap',
-                        active ? 'font-medium text-text' : 'text-text-3',
-                      )}
-                    >
-                      {s.label}
-                    </span>
-                    {idx < steps.length - 1 && (
-                      <div className="h-px flex-1 bg-line-subtle min-w-3" aria-hidden="true" />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Body */}
-          <div className="px-5 py-5 space-y-4">
+          <div className="shrink-0 space-y-4 px-6 py-6 sm:px-8">
             {step === 1 && (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImportMode('remote');
-                      setImportError(null);
-                    }}
-                    className={cn(
-                      'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
-                      importMode === 'remote'
-                        ? 'border-accent-border bg-selected text-text'
-                        : 'border-line bg-sunken text-text-2 hover:border-line-strong',
-                    )}
-                  >
-                    <Link2 className="h-4 w-4 text-accent shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium">{t('wizard.mode.remote')}</div>
-                      <div className="text-xs text-text-3">{l('自动加密保存', 'Encrypted locally')}</div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImportMode('clash');
-                      setImportError(null);
-                    }}
-                    className={cn(
-                      'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
-                      importMode === 'clash'
-                        ? 'border-accent-border bg-selected text-text'
-                        : 'border-line bg-sunken text-text-2 hover:border-line-strong',
-                    )}
-                  >
-                    <FolderInput className="h-4 w-4 text-accent shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium">{t('wizard.mode.clash')}</div>
-                      <div className="text-xs text-text-3">{l('或选本地配置文件', 'Or pick a local YAML')}</div>
-                    </div>
-                  </button>
+              <form
+                id="wizard-import"
+                noValidate
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!importing) void handleImport();
+                }}
+                className="space-y-5"
+              >
+                <div className="flex gap-5 border-b border-line" role="group" aria-label={l('导入方式', 'Import source')}>
+                  {sources.map(({ mode, icon: Icon, label }) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={mode === importMode}
+                      disabled={importing}
+                      onClick={() => {
+                        setImportMode(mode);
+                        setImportError(null);
+                      }}
+                      className={cn(
+                        '-mb-px flex min-h-10 cursor-pointer items-center gap-2 border-b-2 pb-2 text-sm font-medium',
+                        mode === importMode ? 'border-accent text-accent' : 'border-transparent text-text-2 hover:text-text',
+                      )}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      {label}
+                    </button>
+                  ))}
                 </div>
-
-                <div className="space-y-3">
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-text-2">
-                      {l('配置名称（可选）', 'Profile Name (optional)')}
-                    </span>
-                    <input
-                      type="text"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder={
-                        importMode === 'remote'
-                          ? t('profiles.addDialog.namePlaceholder')
-                          : l('留空则沿用原名', 'Leave blank to keep original name')
-                      }
-                      className="h-9 w-full rounded-lg border border-line bg-sunken px-3 text-xs text-text placeholder:text-text-faint hover:border-line-strong"
-                    />
-                  </label>
-
+                <div className="space-y-4">
                   {importMode === 'remote' ? (
                     <label className="block space-y-1">
-                      <span className="text-xs font-medium text-text-2">
+                      <span className="sr-only">
                         {t('profiles.addDialog.url')}
                       </span>
                       <input
@@ -635,9 +592,16 @@ export function OnboardingWizard({
                           setUrl(e.target.value);
                           if (importError) setImportError(null);
                         }}
-                        placeholder="https://example.com/subscribe?..."
-                        className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={importing}
+                        placeholder={l('在此粘贴订阅链接', 'Paste your subscription URL')}
+                        className="h-11 w-full rounded-lg border border-line-strong bg-sunken px-3.5 text-base text-text placeholder:text-text-3 hover:border-accent-border"
                       />
+                      <span className="flex items-center gap-1.5 pt-2 text-xs text-text-3">
+                        <LockKeyhole className="h-3.5 w-3.5" />
+                        {l('链接在本机加密保存', 'Stored encrypted on this device')}
+                      </span>
                     </label>
                   ) : (
                     <div className="space-y-2.5">
@@ -645,11 +609,11 @@ export function OnboardingWizard({
                         <Button
                           type="button"
                           variant="secondary"
-                          size="xs"
+                          size="sm"
                           loading={detectingClash}
-                          disabled={importing}
+                          disabled={importing || !!localFile}
                           onClick={() => void handleDetectClash(false)}
-                          className="h-7 px-2.5 text-xs"
+                          className="h-9 px-3 text-sm"
                         >
                           <Search className="h-3.5 w-3.5" />
                           {l('重新检测 Clash Verge 目录', 'Re-detect Clash Verge')}
@@ -660,7 +624,7 @@ export function OnboardingWizard({
                           size="xs"
                           disabled={importing}
                           onClick={() => fileInputRef.current?.click()}
-                          className="h-7 px-2.5 text-xs"
+                          className="h-9 px-3 text-sm"
                         >
                           <Upload className="h-3.5 w-3.5" />
                           {l('选择本地配置文件', 'Choose Local YAML')}
@@ -670,68 +634,105 @@ export function OnboardingWizard({
                           type="file"
                           accept=".yaml,.yml"
                           className="hidden"
-                          onChange={(e) => void handlePickLocalConfig(e.target.files?.[0] ?? null)}
+                          onChange={(event) => {
+                            const file = event.currentTarget.files?.[0];
+                            if (file) {
+                              setLocalFile(file);
+                              setImportError(null);
+                            }
+                            event.currentTarget.value = '';
+                          }}
                         />
                       </div>
 
-                      {clashCandidates.length > 1 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {clashCandidates.map((c) => (
-                            <button
-                              key={c.path}
-                              type="button"
-                              onClick={() => setClashPath(c.path)}
-                              className={cn(
-                                'rounded-md px-2.5 py-1 text-xs transition-colors cursor-pointer',
-                                clashPath === c.path
-                                  ? 'bg-selected text-accent'
-                                  : 'bg-sunken text-text-3 hover:bg-hover hover:text-text',
-                              )}
-                            >
-                              {c.label}
-                            </button>
-                          ))}
+                      {localFile ? (
+                        <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken px-3 py-2">
+                          <span className="min-w-0 flex-1 truncate text-sm" title={localFile.name}>{localFile.name}</span>
+                          <Button
+                            variant="ghost"
+                            disabled={importing}
+                            onClick={() => {
+                              setLocalFile(null);
+                              setImportError(null);
+                            }}
+                          >
+                            {l('移除', 'Remove')}
+                          </Button>
                         </div>
-                      )}
+                      ) : (
+                        <>
+                          {clashCandidates.length > 1 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {clashCandidates.map((c) => (
+                                <button
+                                  key={c.path}
+                                  type="button"
+                                  onClick={() => setClashPath(c.path)}
+                                  className={cn(
+                                    'rounded-md px-2.5 py-1 text-xs transition-colors cursor-pointer',
+                                    clashPath === c.path
+                                      ? 'bg-selected text-accent'
+                                      : 'bg-sunken text-text-3 hover:bg-hover hover:text-text',
+                                  )}
+                                >
+                                  {c.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
 
-                      <label className="block space-y-1">
-                        <span className="text-xs font-medium text-text-2">
-                          {l(
-                            'Clash Verge 配置目录或本地配置文件路径',
-                            'Clash Verge Directory or YAML File Path',
-                          )}
-                        </span>
-                        <input
-                          ref={clashPathInputRef}
-                          type="text"
-                          value={clashPath}
-                          onChange={(e) => {
-                            setClashPath(e.target.value);
-                            if (importError) setImportError(null);
-                          }}
-                          placeholder={l(
-                            '点击上方按钮自动填入，或粘贴目录 / 文件路径',
-                            'Click detect above, or paste a directory / file path',
-                          )}
-                          className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
-                        />
-                        <span className="block text-xs text-text-faint leading-relaxed">
-                          {l(
-                            '将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。',
-                            'Active config is detected automatically. Unsupported scripts are skipped safely while preserving nodes and rules.',
-                          )}
-                        </span>
-                      </label>
+                          <label className="block space-y-2">
+                            <span className="text-sm font-medium text-text-2">
+                              {l(
+                                'Clash Verge 配置目录或本地配置文件路径',
+                                'Clash Verge Directory or YAML File Path',
+                              )}
+                            </span>
+                            <input
+                              ref={clashPathInputRef}
+                              disabled={importing}
+                              type="text"
+                              value={clashPath}
+                              onChange={(e) => {
+                                setClashPath(e.target.value);
+                                if (importError) setImportError(null);
+                              }}
+                              placeholder={l('粘贴目录或文件路径', 'Paste a folder or file path')}
+                              className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
+                            />
+                            <span className="block text-xs text-text-faint leading-relaxed">
+                              {l(
+                                '将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。',
+                                'Active config is detected automatically. Unsupported scripts are skipped safely while preserving nodes and rules.',
+                              )}
+                            </span>
+                          </label>
+                        </>
+                      )}
                     </div>
                   )}
+                  <label className="block space-y-2">
+                    <span className="text-sm font-medium text-text-2">
+                      {l('配置名称', 'Profile name')}
+                      <span className="ml-2 text-xs font-normal text-text-3">{l('可选', 'Optional')}</span>
+                    </span>
+                    <input
+                      type="text"
+                      value={name}
+                      disabled={importing}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder={importMode === 'remote' ? t('profiles.addDialog.namePlaceholder') : l('留空则沿用原名', 'Keep original name')}
+                      className="h-10 w-full rounded-lg border border-line bg-sunken px-3.5 text-base text-text placeholder:text-text-3 hover:border-line-strong"
+                    />
+                  </label>
                 </div>
 
                 {importError && (
-                  <div className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
+                  <div role="alert" className="break-words rounded-lg bg-err-soft px-3 py-2 text-sm text-err">
                     {importError}
                   </div>
                 )}
-              </div>
+              </form>
             )}
 
             {step === 2 && (
@@ -742,8 +743,8 @@ export function OnboardingWizard({
                     <div className="space-y-1 min-w-0">
                       <div className="font-medium">
                         {l(
-                          '导入时已跳过部分不兼容项（自动化脚本已跳过）',
-                          'Skipped unsupported items during import (scripts disabled safely)',
+                          '导入提示',
+                          'Import notes',
                         )}
                       </div>
                       <ul className="list-disc pl-4 space-y-0.5 text-xs">
@@ -933,7 +934,7 @@ export function OnboardingWizard({
           </div>
 
           {/* Footer */}
-          <div className="flex items-center justify-between gap-2 border-t border-line-subtle bg-sunken/70 px-5 py-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 pb-6 sm:px-8 sm:pb-7">
             <div>
               {step === 1 ? (
                 <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
@@ -952,13 +953,15 @@ export function OnboardingWizard({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {step === 1 && (
                 <Button
                   variant="solid"
-                  size="sm"
+                  size="md"
+                  type="submit"
+                  form="wizard-import"
+                  className="h-10 rounded-lg px-5 text-sm"
                   loading={importing}
-                  onClick={() => void handleImport()}
                 >
                   {t('wizard.next')}
                   <ArrowRight className="h-3.5 w-3.5" />

@@ -735,11 +735,11 @@ export const enUS = {
      Onboarding Wizard
      ------------------------------------------------------------------------ */
   'wizard.title': 'Welcome to Starline',
-  'wizard.subtitle': 'Import a profile and launch the managed kernel in two steps',
+  'wizard.subtitle': 'Next, choose how to connect and whether to enable the system proxy.',
   'wizard.step1': '1. Import profile',
   'wizard.step2': '2. Start & verify',
-  'wizard.mode.remote': 'Remote URL',
-  'wizard.mode.clash': 'Import Clash',
+  'wizard.mode.remote': 'Subscription URL',
+  'wizard.mode.clash': 'Clash or local file',
   'wizard.mode.local': 'Paste YAML',
   'wizard.next': 'Import & continue',
   'wizard.start': 'Start kernel & enter',
