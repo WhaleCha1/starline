@@ -11,7 +11,7 @@
 
 ### 找到配套 CLI
 
-优先使用正在运行的 Starline 所在目录中的 `starlinectl.exe`。安装版默认位于 `%ProgramFiles%\Starline`。便携版应使用与 `portable.flag` 同目录的 CLI，它会按可执行文件的位置查找数据。可用 `Get-Command starlinectl.exe -All` 查看 PATH 中的副本。存在多个版本时，使用已核对的完整路径，先跑 `--version`、`website --help` 和 `status --json`，确认支持目标操作并连到预期实例。下文的相对路径假定在该目录运行。
+优先使用正在运行的 Starline 所在目录中的 `starlinectl.exe`。安装版默认位于 `%ProgramFiles%\Starline`。便携版应使用与 `portable.flag` 同目录的 CLI，它会按可执行文件的位置查找数据。可用 `Get-Command starlinectl.exe -All` 查看 PATH 中的副本。存在多个版本时，使用已核对的完整路径，先跑 `--version`、`assignment --help` 和 `status --json`，确认支持目标操作并连到预期实例。下文的相对路径假定在该目录运行。
 
 ### 鉴权解析优先级
 1. 环境变量 `STARLINE_AUTH_TOKEN`（最高优先级，直接覆盖令牌文件）。
@@ -29,7 +29,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `--json` | `false` | — | 输出结构化 JSON |
 | `--compact` | `false` | — | 仅 `starlinectl`：配合 `--json` 输出单行紧凑 JSON |
 | `--window` | `24h` | — | 观测时间窗口（如 `1h`, `6h`, `24h`, `7d`） |
-| `--dry-run` | `false` | — | 不提交变更。网站分流会请求编译预览，其他命令可能只回显参数 |
+| `--dry-run` | `false` | — | 不提交变更。`assignment` 与 `website` 会请求编译预览，其他命令可能只回显参数 |
 | `--yes` | `false` | — | 确认高风险/破坏性变更操作 |
 | `--timeout` | `15s`（`starline`）/ `30s`（`starlinectl`） | — | 单次 HTTP 请求超时 |
 
@@ -53,7 +53,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 ## 2. `starlinectl` 子命令全量参考（核查自 `cmd/starlinectl/`）
 
-> 控制面包括订阅源与覆写、策略组与测速、规则、连接与断连记录。规则优先级从高到低依次为全局置顶、单订阅置顶、精确网站分流、托管模板或底稿规则。
+> 控制面包括订阅源与覆写、策略组与测速、规则、连接与断连记录。规则优先级从高到低依次为全局置顶、单订阅置顶、网站与服务的精确域名、应用进程名、托管模板或底稿规则。自定义 YAML 的前置规则可能优先命中，应以编译预览和新连接核验为准。
 
 ### 2.1 只读观测与诊断
 
@@ -96,6 +96,11 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `profile compile-preview <id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径) | 只读 | 纯内存编译预览（不落盘、不重载、返回脱敏规则与不变量摘要） |
 | `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置（含 `etag`） |
 | `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--if-match` (ETag), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（支持 `If-Match` 乐观并发；`412` 映射退出码 `8`） |
+| `assignment list` | — | 只读 | 当前配置、策略组、服务目录、可见进程、已保存的分流规则及新连接验证状态 |
+| `assignment preview <kind> <target>` | `--group` | 只读 | 预览服务、网站或应用的实际匹配范围，返回警告和版本 |
+| `assignment apply <kind> <target>` | `--group`, `--revision` | 需匹配预览版本 | `--dry-run` 只编译预览 |
+| `assignment undo <kind> <target>` | `--change-id`, `--revision` | 默认只预览 | 按撤销预览的版本恢复最近变更前的范围和策略组 |
+| `assignment remove <kind> <target>` | `--revision` | 默认只预览 | 按移除预览的版本删除分流及其撤销信息 |
 | `website list` | — | 只读 | 当前配置、可用策略组、网站规则、最近变更标识与新连接验证状态 |
 | `website preview <host>` | `--group` | 只读 | 编译预览，返回作用范围、目标组、警告和 `revision` |
 | `website apply <host>` | `--group`, `--revision` | 提交需匹配预览版本 | `--dry-run` 仅请求编译预览 |
@@ -115,7 +120,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `sysproxy status` | — | 只读 | 查看系统代理状态与崩溃残留 `dirty` 标记 |
 | `sysproxy enable` | `--bypass`, `--server` | 支持 `--dry-run` | 开启系统代理 |
 | `sysproxy disable\|recover` | — | 支持 `--dry-run` | 关闭系统代理或恢复崩溃残留 |
-| `rollback` | — | 支持 `--dry-run` | 恢复 `last_good.yaml` 并重载内核。持久化的覆写和网站规则仍会在重编译时生效 |
+| `rollback` | — | 支持 `--dry-run` | 恢复 `last_good.yaml` 并重载内核。持久化的覆写和定向分流仍会在重编译时生效 |
 | `export-diag` | `-o/--output` | 覆盖已有文件需 `--yes` | 导出白名单脱敏诊断包（`.zip`） |
 | `assets status\|sync` | — | `sync` 支持 `--dry-run` | 查看或同步 Geo 规则资产 |
 
@@ -188,7 +193,33 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 撤销时用 `website undo api.example.com --change-id $changeId --json` 预览，确认这是要撤销的最近一次变更，再附加 `--revision $undoRevision` 执行。彻底删除规则使用 `website remove api.example.com --json`，核对后附加该次移除预览的 `--revision`。两者加 `--dry-run` 都只编译预览。
 
-### 4.2 编辑其他覆写
+### 4.2 按 AI 服务、网站或应用分流
+
+先运行 `assignment list --json`，确认当前配置、可选策略组和已有规则。输出可能含用户访问的网站和进程名，只向用户报告与任务有关的部分。按请求选定一种目标，下面三个预览示例互相独立。
+
+```powershell
+.\starlinectl.exe assignment list --json
+.\starlinectl.exe assignment preview service claude --group "Work" --json
+.\starlinectl.exe assignment preview website api.example.com --group "Work" --json
+.\starlinectl.exe assignment preview process editor.exe --group "Work" --json
+```
+
+- `service` 使用 `services` 里的 ID，例如 `chatgpt`、`claude` 或 `gemini`。比较预览的 `previous_hosts` 和 `hosts`。保存后按确认过的精确域名列表分流，服务目录更新不会自动扩大已有范围。预设未必覆盖登录、API 或静态资源的每个端点。
+- `website` 只接收单个 ASCII 域名。需要精细控制某个站点时使用它。第 4.1 节的 `website` 命令仍然可用。
+- `process` 使用 Windows 可执行文件名，可参考 `processes` 或手动输入。所有同名进程都可能受影响，即使它们位于不同目录。不要擅自把完整路径截成文件名。若 `shared_process` 为真，先说明范围可能包含无关的浏览器标签或脚本。单站点需求优先选域名。缺少进程信息时不能确认命中，也不要自动开启 TUN 或更改进程探测设置。
+
+同一个域名只能归属一条网站或服务规则。预览提示冲突时，先说明已有规则的影响，不要自动删除。确认范围、警告和授权后，以下命令使用首个服务预览对应的版本。每次操作的版本独立，不得在目标之间复用。
+
+```powershell
+.\starlinectl.exe assignment apply service claude --group "Work" --revision $revision --json
+.\starlinectl.exe assignment list --json
+```
+
+记录 `change_id`。新流量出现后，对比已保存的 `hosts` 与 `matched_hosts`。`partial` 表示仅观察到部分域名命中，`pending` 表示证据不足，`mismatch` 表示观测到不一致，`verified` 表示已观察到目标规则和策略组命中。连接稳定性需要独立评估。
+
+用 `assignment undo service claude --change-id $changeId --json` 预览恢复范围，或用 `assignment remove service claude --json` 预览移除。核对后，重复同一命令并附加该次预览返回的 `--revision` 才会提交。遇到版本冲突时，重新读取、预览并核对，不要自动重试。
+
+### 4.3 编辑其他覆写
 
 `override set --patch` 会**整体替换**已有 patch，且默认 `--apply=true`。只改预设时省略 `--patch`。需要修改 patch 时，先读 `override get`，保留无关字段，合并后用 `profile compile-preview` 编译候选内容。检查警告和不变量，再用原 `etag` 执行 `override set --if-match`。该版本只保护覆写本身，无法排除订阅或全局规则的变化。`override set --dry-run` 仅回显参数。
 

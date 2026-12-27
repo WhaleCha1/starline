@@ -4,10 +4,10 @@ description: >-
   Use starlinectl.exe (--json) to operate and diagnose Starline on Windows.
   Trigger when the user mentions Starline or asks to check proxy/daemon status,
   diagnose long-connection drops/cliff disconnects, simulate routing, switch or
-  delay-test proxy groups, preview or undo website routing, manage quick rules or declarative overrides, export a
+  delay-test proxy groups, configure AI services, exact websites or Windows app routes, manage quick rules or declarative overrides, export a
   redacted diagnostic bundle, or operate managed kernel, system proxy, and TUN.
   当用户提到 Starline，或要求检查代理状态、排查长连接断连、路由模拟、策略组切换/测速、
-  一键规则或覆写配置、导出脱敏诊断包、以及运维内核/系统代理/TUN 时触发。
+  配置 AI 服务、网站或应用分流、一键规则或覆写配置、导出脱敏诊断包、以及运维内核/系统代理/TUN 时触发。
 ---
 
 # Starline CLI & Diagnosis (`starlinectl.exe`)
@@ -17,12 +17,12 @@ description: >-
 - **Prefer the console client `starlinectl.exe` next to the intended `starline.exe`.** Use the running application's verified folder or the user's portable folder. The default installer location is `%ProgramFiles%\Starline`. Check `Get-Command starlinectl.exe -All` for other copies and avoid silently selecting a different instance. Use the verified full path for every command below. The console client talks HTTP without opening SQLite or taking the GUI lock.
 - **Always pass `--json`** (and `--compact` for single-line token-efficient output) for deterministic stdout/stderr parsing. On failure, error JSON is `{"ok": false, "exit_code": <code>, "error": "<msg>"}`.
 - Useful global flags: `--addr` (default `http://127.0.0.1:9099`, env `STARLINE_ADDR`), `--token-file` (env `STARLINE_TOKEN_FILE`, overridden by `STARLINE_AUTH_TOKEN`), `--compact`, `--window` (default `24h`), `--dry-run`, `--yes`, `--timeout` (default `30s`).
-- Leave auth resolution to `starlinectl.exe`. A sibling `portable.flag` selects `.\data\run\control.token` relative to that executable. Installed copies default to `%LOCALAPPDATA%\starline\run\control.token`. Environment overrides may select another instance. **Do not** inspect or pass the raw token in commands or replies. Check `--version`, `website --help` and `status --json` before changes.
+- Leave auth resolution to `starlinectl.exe`. A sibling `portable.flag` selects `.\data\run\control.token` relative to that executable. Installed copies default to `%LOCALAPPDATA%\starline\run\control.token`. Environment overrides may select another instance. **Do not** inspect or pass the raw token in commands or replies. Check `--version`, `assignment --help` and `status --json` before changes.
 - Use `starline.exe` only for daemon-unique verbs not present in `starlinectl`: `validate [--live]`, `config check`, or `config publish`.
 
 ## 2. Core 4-Object Model & Read-Only 4-Step Diagnosis SOP
 
-Starline separates control into four objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (global pinned rules → profile prepend overrides → exact website routes → template or base rules), and **`connections`** (live sessions, drops, timeline).
+Starline separates control into four objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (global pinned rules → profile prepend overrides → exact website and service hosts → process names → template or base rules), and **`connections`** (live sessions, drops, timeline). Custom YAML prepends can take precedence. Review the compiled preview.
 
 Run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
 
@@ -60,7 +60,21 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
    Produces an allowlisted redacted `.zip`. Overwriting an existing file requires `--yes` after user confirmation.
    *Done when*: bundle path and byte count are verified (or skipped if not needed).
 
-## 3. Exact website routing for the active profile
+## 3. Scoped routing for the active profile
+
+Read `assignment list --json` first. Confirm the profile, existing groups, saved rules and observed processes. Treat application names and visited hosts as private. Do not paste the full list into chat. Choose the narrowest scope that fits the request.
+
+- **Service**. Use an ID from `services` such as `chatgpt`, `claude` or `gemini`. Preview with `assignment preview service claude --group "Work" --json`. Compare `previous_hosts` with `hosts`. The confirmed exact hosts are pinned to this assignment. Check the saved rule’s `hosts` for actual coverage, since the catalog may change. A preset cannot guarantee every login, API or CDN endpoint is covered.
+- **Website**. Use `assignment preview website api.example.com --group "Work" --json` for one exact DNS name. The original `website` command below remains available.
+- **Process**. Use `assignment preview process editor.exe --group "Work" --json` only for application-wide requests. The name covers all matching executables, including other paths or tabs, subject to higher-priority rules. Never silently strip a path. When `shared_process` is true, explain the wider impact and prefer exact hosts for individual sites. Missing process telemetry cannot prove a match. Do not enable TUN or change process detection implicitly.
+
+Each exact host belongs to at most one website or service assignment. If a preview reports an overlap, explain the conflict and preserve the existing assignment unless the user authorized its replacement.
+
+Review warnings and scope before using `assignment apply service claude --group "Work" --revision <revision> --json` with the exact reviewed arguments and authorization. Record `change_id`. For undo, run `assignment undo service claude --change-id <id> --json` and inspect the restored scope. For removal, run `assignment remove service claude --json`. Both only preview until repeated with their own `--revision`. A conflict requires a fresh review, never an automatic retry.
+
+Recheck `assignment list --json` after new traffic. Compare `matched_hosts` to the saved `hosts`. Report `partial` as evidence for only some hosts, `pending` as insufficient evidence and `mismatch` as conflicting evidence. Even `verified` describes observed routing only. Assess connection quality separately.
+
+### Exact website command
 
 Use this path when the user wants one host to use an existing group. Keep full URLs, credentials, paths, queries and fragments out of shell history, JSON and logs. Pass only the bare ASCII DNS name, such as `api.example.com`. Do not infer a suffix, all browser traffic or all services from one host.
 
@@ -72,9 +86,9 @@ Use this path when the user wants one host to use an existing group. Keep full U
 
 ## 4. Controlled Mutations & Confirmation Gates
 
-Preview state changes first. For website changes, `--dry-run --json` always requests a fresh server-side compile preview, even with a revision. For other commands, `--dry-run` may only describe parameters.
+Preview state changes first. For `assignment` and `website` changes, `--dry-run --json` always requests a fresh server-side compile preview, even with a revision. For other commands, `--dry-run` may only describe parameters.
 
-`override set --patch` replaces the **entire** stored patch and defaults to `--apply=true`. Omit `--patch` for preset-only changes. For patch edits, read `override get`, merge with existing settings, run `profile compile-preview` on the candidate, inspect warnings, then use `--if-match` with the original ETag. The ETag covers the override only. `rollback` restores the kernel's last good YAML and leaves saved overrides and website settings in place.
+`override set --patch` replaces the **entire** stored patch and defaults to `--apply=true`. Omit `--patch` for preset-only changes. For patch edits, read `override get`, merge with existing settings, run `profile compile-preview` on the candidate, inspect warnings, then use `--if-match` with the original ETag. The ETag covers the override only. `rollback` restores the kernel's last good YAML and leaves saved overrides and assignments in place.
 
 | Command | Confirmation Gate | Notes |
 | --- | --- | --- |
