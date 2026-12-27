@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"starline/internal/apply"
+	"starline/internal/assignment"
 	"starline/internal/cfgcheck"
 	"starline/internal/collector"
 	"starline/internal/compiler"
@@ -620,12 +621,13 @@ func validateAndApplyActiveProfileLocked(
 		patch.MixedPort = km.MixedPort()
 	}
 
-	websites, err := st.WebsiteRules(ctx, rec.ID)
+	hosts, processes, err := assignment.LoadTargets(ctx, st, rec.ID)
 	if err != nil {
-		return fmt.Errorf("load website rules: %w", err)
+		return fmt.Errorf("load routing assignments: %w", err)
 	}
 	compiled, err := compiler.Compile(yamlBody, compiler.Options{
-		Websites:           store.WebsiteTargets(websites),
+		Websites:           hosts,
+		Processes:          processes,
 		Preset:             preset,
 		Patch:              patch,
 		GlobalPrependRules: globalRules,

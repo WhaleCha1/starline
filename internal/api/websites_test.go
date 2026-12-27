@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"starline/internal/assignment"
 	"starline/internal/mihomo"
 	"starline/internal/store"
 )
@@ -51,10 +52,10 @@ func TestWebsiteLifecycle(t *testing.T) {
 	if len(call("", nil, 200)["groups"].([]any)) != 2 {
 		t.Fatal("missing groups")
 	}
-	req := websiteChange{Host: "lab.example", Group: "Work"}
-	call("/preview", websiteChange{Host: "https://lab.example/?p=private-value", Group: "Work"}, 400)
+	req := assignmentChange{Host: "lab.example", Group: "Work"}
+	call("/preview", assignmentChange{Host: "https://lab.example/?p=private-value", Group: "Work"}, 400)
 	call("/apply", req, 400)
-	preview := func(r websiteChange) websiteChange {
+	preview := func(r assignmentChange) assignmentChange {
 		t.Helper()
 		r.Revision = call("/preview", r, 200)["revision"].(string)
 		return r
@@ -96,9 +97,9 @@ func TestWebsiteLifecycle(t *testing.T) {
 	}
 	req.Group = "Other"
 	second := call("/apply", preview(req), 200)
-	call("/preview", websiteChange{Host: req.Host, UndoChangeID: first["change_id"].(string)}, 409)
-	call("/apply", preview(websiteChange{Host: "sibling.example", Group: "Other"}), 200)
-	undo := websiteChange{Host: req.Host, UndoChangeID: second["change_id"].(string)}
+	call("/preview", assignmentChange{Host: req.Host, UndoChangeID: first["change_id"].(string)}, 409)
+	call("/apply", preview(assignmentChange{Host: "sibling.example", Group: "Other"}), 200)
+	undo := assignmentChange{Host: req.Host, UndoChangeID: second["change_id"].(string)}
 	call("/apply", preview(undo), 200)
 	rows, err := s.store.WebsiteRules(ctx, rec.ID)
 	must(err)
@@ -115,7 +116,7 @@ func TestWebsiteLifecycle(t *testing.T) {
 	if !strings.Contains(string(compiled.YAML), "DOMAIN,lab.example,Work") {
 		t.Fatal("lost website rule on recompile")
 	}
-	check := preview(websiteChange{Host: req.Host, Remove: true})
+	check := preview(assignmentChange{Host: req.Host, Remove: true})
 	b := seedLocalProfile(t, s, s.store, "site-b", "Two", websiteFixture)
 	must(s.store.SetActiveProfile(ctx, b.ID))
 	call("/apply", check, 409)
@@ -123,7 +124,7 @@ func TestWebsiteLifecycle(t *testing.T) {
 		t.Fatal("profile leakage")
 	}
 	must(s.store.SetActiveProfile(ctx, rec.ID))
-	call("/apply", preview(websiteChange{Host: req.Host, Remove: true}), 200)
+	call("/apply", preview(assignmentChange{Host: req.Host, Remove: true}), 200)
 	if len(call("", nil, 200)["rules"].([]any)) != 1 {
 		t.Fatal("removal affected sibling")
 	}
@@ -154,15 +155,16 @@ func TestWebsiteLiveEvidence(t *testing.T) {
 		alter func(*mihomo.Connection)
 		want  string
 	}{
-		{func(x *mihomo.Connection) { x.Metadata.Host = "sub.lab.example" }, ""},
-		{func(x *mihomo.Connection) { x.Start = now.Format(time.RFC3339Nano) }, ""},
-		{func(x *mihomo.Connection) { x.Payload = "" }, ""},
+		{func(x *mihomo.Connection) { x.Metadata.Host = "sub.lab.example" }, "pending"},
+		{func(x *mihomo.Connection) { x.Start = now.Format(time.RFC3339Nano) }, "pending"},
+		{func(x *mihomo.Connection) { x.Payload = "" }, "pending"},
 		{func(x *mihomo.Connection) { x.Rule = "DomainSuffix" }, "mismatch"},
 		{func(x *mihomo.Connection) { x.Chains = []string{"Work", "Other"} }, "mismatch"},
 	} {
 		x := c
 		test.alter(&x)
-		if got := websiteEvidence(map[string]store.WebsiteRule{rule.Host: rule}, []mihomo.Connection{x}, time.Time{})[rule.Host]; got != test.want {
+		views, _ := assignmentEvidence([]store.Assignment{assignment.Website(rule)}, []mihomo.Connection{x}, time.Time{})
+		if got := views[0].Status; got != test.want {
 			t.Fatalf("got %q want %q", got, test.want)
 		}
 	}

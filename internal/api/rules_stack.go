@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"starline/internal/apply"
+	"starline/internal/assignment"
 	"starline/internal/compiler"
 	"starline/internal/events"
 	"starline/internal/kernel"
@@ -158,12 +159,15 @@ func (s *Server) loadRuleLayerSets(ctx context.Context) (globalSet map[ruleSig]s
 				}
 			}
 		}
-		if sites, err := s.store.WebsiteRules(ctx, activeID); err == nil && len(sites) > 0 {
+		if sites, processes, err := assignment.LoadTargets(ctx, s.store, activeID); err == nil && len(sites)+len(processes) > 0 {
 			if profileOverrideSet == nil {
 				profileOverrideSet = make(map[ruleSig]struct{}, len(sites))
 			}
-			for host, rule := range sites {
-				profileOverrideSet[ruleSig{ruleType: "DOMAIN", payload: normalizeRulePayloadKey(host), proxy: rule.Group}] = struct{}{}
+			for process, group := range processes {
+				profileOverrideSet[ruleSig{ruleType: "PROCESSNAME", payload: process, proxy: group}] = struct{}{}
+			}
+			for host, group := range sites {
+				profileOverrideSet[ruleSig{ruleType: "DOMAIN", payload: normalizeRulePayloadKey(host), proxy: group}] = struct{}{}
 			}
 		}
 	}
