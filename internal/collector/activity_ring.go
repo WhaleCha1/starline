@@ -412,9 +412,9 @@ func (a *activityStore) getOrCreateGroup(name string) *groupRing {
 
 // Mark disappearing connections before admission so a replacement need not
 // wait for the next poll. Their drop ticks still contribute to group totals.
-func (a *activityStore) markMissing(seen map[string]struct{}, now time.Time) {
+func (a *activityStore) markMissing(active map[string]*trackedConn, now time.Time) {
 	for id, r := range a.conns {
-		if _, live := seen[id]; !live && !r.closed {
+		if tc := active[id]; !r.closed && (tc == nil || !tc.seen) {
 			r.closed, r.lastTS = true, now
 			a.weakest = nil
 		}

@@ -10,6 +10,23 @@ import (
 	"starline/internal/store"
 )
 
+func TestSnapshotMembershipIsIndependentOfTime(t *testing.T) {
+	tr := NewConnTracker(nil, nil, time.Second)
+	now := time.Unix(1800000000, 0)
+	a := mihomo.Connection{ID: "a", Upload: 4}
+	b := mihomo.Connection{ID: "b", Upload: 8}
+	tr.IngestSnapshot([]mihomo.Connection{a, b}, now)
+	b.Upload = 1 // Counter reset replaces the tracked object, retaining membership.
+	closed := tr.IngestSnapshot([]mihomo.Connection{b, b, {}}, now)
+	if len(closed) != 1 || closed[0].ConnID != "a" || len(tr.active) != 1 || tr.ring.conns["b"].closed {
+		t.Fatalf("invalid survivor state: closed=%+v active=%v", closed, tr.active)
+	}
+	closed = tr.IngestSnapshot(nil, now)
+	if len(closed) != 1 || closed[0].ConnID != "b" || closed[0].UpBytes != 1 || len(tr.active) != 0 {
+		t.Fatalf("stale membership after empty snapshot: %+v", closed)
+	}
+}
+
 func TestStableRingAdmissionAndGroupTotals(t *testing.T) {
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	const n = MaxTrackedConnRings + 8

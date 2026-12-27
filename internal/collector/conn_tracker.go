@@ -47,10 +47,10 @@ type trackedConn struct {
 	chain        []string
 	openTS       time.Time
 	lastActiveTS time.Time
-	lastSeenTS   time.Time
 	upBytes      int64
 	downBytes    int64
 	isAIHost     bool
+	seen         bool // Scoped to one snapshot under ConnTracker.mu.
 }
 
 const (
@@ -382,11 +382,6 @@ func (t *ConnTracker) IngestSnapshotWithTotals(conns []mihomo.Connection, upload
 }
 
 func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTotal, downloadTotal int64, now time.Time, trackTotals bool, expectedEpoch uint64, checkEpoch bool) []store.ConnSession {
-	seen := make(map[string]struct{}, len(conns))
-	for i := range conns {
-		seen[conns[i].ID] = struct{}{}
-	}
-
 	var warnMsg string
 	isGap := false
 	gapThreshold := 10 * t.interval
@@ -462,8 +457,15 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 		t.lastTotalsAt = now
 	}
 
+	// Mark survivors before admitting new rings. Reuse the active index instead
+	// of allocating a second ID map on every poll. Timestamps can repeat.
+	for i := range conns {
+		if tc := t.active[conns[i].ID]; tc != nil {
+			tc.seen = true
+		}
+	}
 	if t.ring != nil {
-		t.ring.markMissing(seen, now)
+		t.ring.markMissing(t.active, now)
 	}
 	aiMatcher := store.SnapshotLongConnMatcher()
 	preExistingThreshold := 2 * t.interval
@@ -490,7 +492,6 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 			}
 			prev.upBytes = c.Upload
 			prev.downBytes = c.Download
-			prev.lastSeenTS = now
 			if prev.host == "" && host != "" {
 				prev.host = host
 				if !redact.ShouldRedactDstIP(host, c.Chains) {
@@ -546,7 +547,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				chain:        chain,
 				openTS:       openTS,
 				lastActiveTS: lastActive,
-				lastSeenTS:   now,
+				seen:         true,
 				upBytes:      c.Upload,
 				downBytes:    c.Download,
 				isAIHost:     isAI,
@@ -564,7 +565,8 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 
 	closed := make([]store.ConnSession, 0)
 	for id, tc := range t.active {
-		if _, alive := seen[id]; alive {
+		if tc.seen {
+			tc.seen = false
 			continue
 		}
 		delete(t.active, id)
