@@ -1,101 +1,92 @@
-<p align="center">
-  <img src="assets/starline-icon-512.png" width="88" alt="Starline" />
-</p>
+<p align="center"><img src="assets/starline-icon-512.png" width="72" alt="" /></p>
 
-<h1 align="center">Starline</h1>
+<h1 align="center">Starline · 星轨</h1>
 
-<p align="center">
-  <strong>An independent, glass-crafted, AI-friendly Mihomo/Clash desktop client & long-connection telemetry workbench for Windows</strong>
-</p>
+<p align="center"><strong>A Windows proxy client for Mihomo (Clash Meta) with per-app routing, TUN and a CLI for AI agents.</strong></p>
 
 <p align="center">
-  English | <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://github.com/WhaleCha1/starline/releases/latest"><strong>Download for Windows x64</strong></a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="docs/AGENT_SETUP.md">Agent setup</a> ·
+  <a href="docs/AGENT_GUIDE.md">CLI reference</a>
 </p>
 
-<p align="center">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" />
-  <img alt="Go 1.25+" src="https://img.shields.io/badge/Go-1.25%2B-00ADD8.svg" />
-  <img alt="React 19" src="https://img.shields.io/badge/React-19-61DAFB.svg" />
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D6.svg" />
-</p>
+Route Claude through Singapore, send Codex through Tokyo and let GitHub use your automatic group. Starline lets you preview each rule, then check which route a new connection actually used. You can do this in the desktop app or from a terminal with `starlinectl`.
 
----
+![Starline targeted routing on Windows with Claude, ChatGPT, codex.exe and github.com assigned to different proxy groups](docs/images/routing-en.png)
 
-Starline is built for developers and power users who rely on stable long-lived connections—AI coding agents, streaming LLM chats, SSH/WebSocket sessions, and Colab notebooks. It pairs an independently managed `mihomo` runtime with deep disconnect telemetry, optical glass craft, and a deterministic JSON CLI designed from day one for both humans and AI agents.
+*Example profile with simulated traffic. Both Claude hosts matched. Only one of the two ChatGPT hosts has been observed so far.*
 
-## Start with an agent
+## Install on Windows
 
-Give your agent this repository URL and ask it to follow the [setup walkthrough](docs/AGENT_SETUP.md) and [bundled Skill](skills/starline/SKILL.md). It can reuse an existing Windows instance or install a verified portable package, preview a local import, accept a subscription over stdin, activate a profile and check real traffic. You supply access to a configuration. Run `starlinectl doctor --json --compact` for a read-only setup and maintenance report.
+Bring a Mihomo-compatible YAML file or a subscription URL. Starline provides the client. You supply the proxy servers and the external [Mihomo core](https://github.com/MetaCubeX/mihomo/releases/latest).
 
-## Why Starline?
+| [Release download](https://github.com/WhaleCha1/starline/releases/latest) | Choose it for | Data directory |
+| --- | --- | --- |
+| `*-setup.exe` | System proxy or TUN mode. Installs a Windows helper service with administrator approval. | `%LOCALAPPDATA%\starline` |
+| `*-portable.zip` | System proxy without a service or admin prompt. No TUN. | `.\data` next to the app |
 
-- **Long-Connection Drop Telemetry & Silent Cliff Detection**: Tracks active connections every second with hot ring buffers and minute-level history buckets. Pinpoints abnormal disconnects vs. normal idle recycles (`59s / 89s / 119s / 179s` cliff windows), correlates drops with retries and group switches, and runs silent HTTPS keep-alive probes (`probe`) through the local proxy.
-- **Managed Mihomo Kernel, One-Click TUN & Smart Coexistence**: Runs `mihomo.exe` as an isolated child process (`KILL_ON_JOB_CLOSE`) with automatic health checks, atomic config reload, and `last_good.yaml` rollback. Includes an optional privileged Windows helper service (`starline-svc.exe`) for UAC-free TUN toggling after one-click install, WinINET system-proxy crash recovery, and smart `mixed-port` conflict avoidance so Starline can coexist side-by-side with other local proxy clients.
-- **Optical Glass Craft & Bilingual UI**: Three-layer optical glass surface system (ambient mesh, frosted focal glass/overlays, and solid 60fps virtual data tables), 3 theme presets (`obsidian`, `arctic`, `graphite`), 4 WCAG AA-safe accent colors (`starlight`, `teal`, `violet`, `amber`), dark/light/system themes, sandboxed custom CSS & local background assets, and full type-checked `zh-CN` / `en-US` internationalization.
-- **Effortless Daily Workflows**: One-click quick routing rules directly from the Connections view (`DIRECT`, proxy group, or `REJECT` written to declarative `prepend_rules`), pinned favorite nodes promoted to the top of Home & Proxies, subscription quota/expiry parsing, profile migration with a preview and script warnings, and zero-JS declarative overrides (`balanced` / `long_conn` presets).
-- **AI-Native Operations**: Ships a standalone console binary (`starlinectl.exe`) with structured `--json` output, deterministic exit codes (`0–8`), `--dry-run` / `--yes` safety gates, zero-side-effect route simulation, and allowlist-redacted diagnostic `.zip` bundles—ready to wire into any AI coding agent. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
+1. Download the package and `SHA256SUMS.txt`. In PowerShell, replace `your-download.exe` in `Get-FileHash -LiteralPath .\your-download.exe -Algorithm SHA256` with your actual filename and compare the result with the matching entry. Windows may flag the unsigned installer.
+2. Install or extract Starline. On a fresh setup, verify the Windows x64 Mihomo binary against its upstream checksum, extract it and place it at `core\mihomo.exe` beside `starline.exe`. If you added the core after installing the helper service, rerun the installer to stage the core for TUN.
+3. Open Starline and import your profile. Choose a proxy group and enable the system proxy. For apps that ignore the system proxy, use the installed edition and enable TUN under **Settings → Service & TUN**. Exit any conflicting TUN client first.
 
-## Architecture & GPL-3.0 Process Boundary
-
-```mermaid
-flowchart LR
-    UI["starline.exe (GUI + Daemon + Tray)"] -->|"Loopback HTTP (Cookie + CSRF)"| CORE["User-space Compiler & Store"]
-    CLI["starlinectl.exe (Console, --json)"] -->|"Loopback HTTP (Bearer)"| CORE
-    CORE -->|"CurrentUser DPAPI BLOB"| DB["SQLite (user_version)"]
-    CORE -->|"Compiled YAML Bytes"| SVC["starline-svc.exe (Optional Service)"]
-    SVC -->|"SDDL Pipe + Sanitize + mihomo -t"| MIHOMO["mihomo.exe (External, GPL-3.0)"]
-    UI -.->|"Pure Proxy Mode (KILL_ON_JOB_CLOSE)"| MIHOMO
-```
-
-> **License Boundary**: Starline's source code is licensed under the **[MIT License](LICENSE)**. The `mihomo` kernel is licensed under **GPL-3.0** and runs strictly as an **independent external child process**. Starline does **not** import, embed, or statically link any `mihomo` Go source code, and default release packages do **not** bundle `mihomo.exe` (place an official binary in `core\mihomo.exe` after verifying its SHA-256 checksum).
-
-## Quick Start
-
-### Option 1: Installer (Recommended for TUN)
-
-1. Download `starline-v<version>-windows-amd64-setup.exe` and `SHA256SUMS.txt` from Releases.
-2. Verify checksum: `Get-FileHash .\starline-v<version>-windows-amd64-setup.exe -Algorithm SHA256`.
-3. Install and place an official `mihomo.exe` into `core\mihomo.exe` (or configure it in **Settings → Kernel & Ports**).
-4. Launch **Starline**, paste a subscription URL or import a Mihomo-compatible YAML file, and toggle the system proxy or install the helper service for TUN mode.
-
-**Migrate profiles** is available during setup and under **Subscriptions → Add profile**. To move from Starline Portable, exit it and use the installed edition under the same Windows account. Choose the detected folder or enter the folder containing `portable.flag`. Select one profile to copy its subscription and update interval, overrides, website rules, and service and app routes. Global rules and system settings stay separate. Repeat for additional profiles.
-
-For other apps, choose a detected Clash Verge or Clash Verge Rev folder. If its index identifies a remote subscription, keep the link to retain its update schedule or clear the checkbox for a local snapshot. A unique, identical snapshot can be linked in place without reloading. Standalone YAML files remain snapshots. Migration skips scripts.
-
-Linked profiles start with the cached configuration. Manual schedules stay manual. Missing intervals use Starline’s default. Scheduled refreshes also update inactive subscriptions. Only changes to the active profile trigger a reload. Failed downloads leave the previous configuration in place.
-
-**Rules → Custom routes** assigns ChatGPT, Claude, Gemini, individual websites or Windows executables to a group in the active profile. Review the exact hosts or process name before applying. Saved service scopes stay pinned when the catalog changes. Exact hosts take priority over process names, which match all executables of that name. Start a new request and refresh to verify live matches. Agents can use the same workflow through the [assignment CLI](docs/AGENT_GUIDE.md).
-
-### Option 2: Portable Edition (Zero UAC)
-
-Portable mode supports the system proxy and does not connect to the Windows helper service, even if already installed. For TUN, use the installer. The editions use separate data directories by default. Import your profile and check your custom rules before switching traffic.
-
-1. Extract `starline-v<version>-windows-amd64-portable.zip` (includes `portable.flag`, omits `starline-svc.exe`).
-2. All data, SQLite history, and logs remain strictly under `.\data\` and `.\logs\` (when launching with `--portable` directly instead of `portable.flag`, pass `--log-dir` to enable disk JSONL logs).
-3. Place `mihomo.exe` into `core\mihomo.exe` and run `starline.exe`.
-
-### CLI Snapshot (`starlinectl.exe`)
+Prefer a scripted portable setup? The [portable installer script](scripts/Install-StarlinePortable.ps1) downloads and verifies both packages in a new directory. Review the script before running it from the repository root.
 
 ```powershell
-# Check daemon, kernel, and system proxy status as JSON
-.\starlinectl.exe status --json
-
-# Inspect observed routes and 24h disconnect counts across profiles for Claude
-.\starlinectl.exe diagnose service claude --json --compact
-
-# Locate abnormal drops in the last 24 hours
-.\starlinectl.exe drops --cliff-only --window 24h --json
-
-# Simulate live rule matching for a domain (zero side effects)
-.\starlinectl.exe route api.example.com:443 --json
-
-# Export a redacted diagnostic bundle (.zip)
-.\starlinectl.exe export-diag -o .\diag.zip
+.\scripts\Install-StarlinePortable.ps1 -Destination "$env:LOCALAPPDATA\StarlinePortable"
 ```
 
-## Build from Source
+## Route an AI service, website or app
 
-**Prerequisites**: Go 1.25+ (`CGO_ENABLED=0`, pure Go SQLite via `modernc.org/sqlite`), Node.js 22+, `pnpm`, and optionally NSIS (`makensis`) for installer builds.
+In **Rules → Targeted routing**, choose a target and a group from the active profile. Preview the change, apply it, then make a fresh request and refresh the status while the connection is active.
+
+| Target | Example | Scope |
+| --- | --- | --- |
+| AI service | ChatGPT, Claude or Gemini | The exact web and API hosts listed in the preview. Sign-in and CDN domains may use other routes. |
+| Website | `github.com` | One exact host. Add `api.github.com` separately if needed. |
+| Windows app | `codex.exe` | All processes with that executable name. Exact website and service rules take priority within these assignments. |
+
+A match shows which route a connection used. It cannot establish whether the service accepted the request or how fast it was.
+
+## Diagnose connections with an AI agent
+
+Copy this prompt into an agent that can run local commands on Windows.
+
+> Open https://github.com/WhaleCha1/starline and read docs/AGENT_SETUP.md. Reuse my Starline installation if available. Check which route Claude used and summarize connection problems over the last 24 hours. Keep my routes, system proxy and TUN settings unchanged. If setup is missing, tell me what you need.
+
+For initial setup, the [bundled Skill](skills/starline/SKILL.md) covers installation, profile import, activation and verification. Enter subscription URLs locally via stdin. Keep them out of chat and shell history.
+
+### Check traffic and disconnects from PowerShell
+
+Run these read-only examples in the folder containing `starlinectl.exe` while Starline is running.
+
+```powershell
+.\starlinectl.exe doctor --json --compact
+.\starlinectl.exe diagnose service claude --json --compact
+.\starlinectl.exe usage --by app --window 24h --json --compact
+.\starlinectl.exe diagnose network --window 24h --json --compact
+.\starlinectl.exe diagnose anomalies --window 1h --json --compact
+```
+
+- **Which apps used the most data?** Change `--by app` to `--by service` or `--by group` for another view. Usage counts lifetime bytes of sessions that closed in the window, across profiles. An AI client name identifies an app. Only an exact host match identifies a catalog service.
+- **Did a long connection drop?** A timing match alone is a suspected timeout. Starline counts an abnormal close when it also finds a nearby client error for the same host. Check the available history and log coverage before drawing conclusions. See the [diagnosis guide](docs/AGENT_GUIDE.md) for limits and examples.
+
+## Will my subscription keep updating after import?
+
+Choose **Profiles → Add profile → Migrate profiles**. Starline previews the source before importing it and skips scripts.
+
+- **Clash Verge or Clash Verge Rev folder** — Keep the subscription link when the source index identifies it. Your update schedule carries over. A unique, byte-identical Starline snapshot can be linked in place without switching or reloading.
+- **Standalone YAML** — Saves a local snapshot. A provider URL inside the file only updates that provider.
+- **Starline Portable** — Exit Portable first. Under the same Windows account, choose its folder to copy a profile, its schedule, overrides and custom routes. Global rules and system settings stay separate.
+
+Manual subscriptions stay manual. Missing intervals use Starline’s default. Scheduled refreshes also update inactive caches. Failed downloads preserve the last usable copy. Unchanged content skips the reload.
+
+## Development and privacy
+
+<details>
+<summary>Build from source and package for Windows</summary>
+
+Use Go 1.25+ (`CGO_ENABLED=0`, pure Go SQLite via `modernc.org/sqlite`), Node.js 24, `pnpm`, and optionally NSIS (`makensis`) for installer builds.
 
 ```powershell
 # 1. Verify and build frontend (token/contrast gates + unit tests + TypeScript + Vite)
@@ -109,7 +100,7 @@ $env:CGO_ENABLED = "0"
 go vet ./...
 go test -shuffle=on -count=1 ./...
 
-# 3. Build standalone binaries
+# 3. Build the three binaries
 go build -ldflags "-s -w -H windowsgui" -o starline.exe ./cmd/starline
 go build -ldflags "-s -w" -o starlinectl.exe ./cmd/starlinectl
 go build -ldflags "-s -w" -o starline-svc.exe ./cmd/starline-svc
@@ -125,23 +116,43 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # Full release build including NSIS installer (add -RequireNSIS in CI to fail if makensis is absent)
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.2 -OutDir dist/release -RequireNSIS
+pwsh -NoProfile -File .\scripts\build-release.ps1 -OutDir dist/release -RequireNSIS
 ```
 
-## External Endpoints & Defaults
+</details>
 
-Starline is local-first with no built-in telemetry. Optional features contact public third-party endpoints only when invoked:
+<details>
+<summary>Components and process boundaries</summary>
+
+```mermaid
+flowchart LR
+    UI["starline.exe (GUI + Daemon + Tray)"] -->|"Loopback HTTP (Cookie + CSRF)"| CORE["User-space Compiler & Store"]
+    CLI["starlinectl.exe (Console, --json)"] -->|"Loopback HTTP (Bearer)"| CORE
+    CORE -->|"CurrentUser DPAPI BLOB"| DB["SQLite (user_version)"]
+    CORE -->|"Compiled YAML Bytes"| SVC["starline-svc.exe (Optional Service)"]
+    SVC -->|"SDDL Pipe + Sanitize + mihomo -t"| MIHOMO["mihomo.exe (External, GPL-3.0)"]
+    UI -.->|"Pure Proxy Mode (KILL_ON_JOB_CLOSE)"| MIHOMO
+```
+
+</details>
+
+<details>
+<summary>External endpoints and defaults</summary>
+
+Connection history stays on your device. Scheduled updates contact your subscription provider. The following features can also contact external services.
 
 - **Geo databases & rule sets**: Downloaded on demand from MetaCubeX [`meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) (Geo DB mirrors: GitHub Releases, `testingcf.jsdelivr.net`, and `cdn.jsdelivr.net`; managed `.mrs` rule-set mirrors: `cdn.jsdelivr.net` and `raw.githubusercontent.com`; `@latest`/`@release`/`@meta` assets are not pinned to a static SHA-256). `GeoLite2-ASN.mmdb` is subject to the MaxMind GeoLite2 EULA.
 - **Connectivity probes**: Quick/delay latency probes are strictly restricted to allowlists (`delay`: `www.gstatic.com`, `cp.cloudflare.com`; `quick`: plus `github.com/robots.txt`). Silent HTTPS keep-alive idle probes (`POST /api/probe/idle` / `probe`) accept any valid public DNS hostname (blocking IP literals, `localhost`, `.localhost`, `.local`, `.internal`, `.home.arpa`) and never follow HTTP redirects.
 - **Default DNS fallbacks**: When a profile/TUN request omits DNS settings, compiled templates fall back to public DNS (`223.5.5.5`, `119.29.29.29`, plus DoH `https://223.5.5.5/dns-query` and `https://1.12.12.12/dns-query`).
 - **External web console**: Optional link defaults to the community-hosted Zashboard instance (`https://board.zash.run.place/`). It can be overridden via `ui.zashboard_url` in `starline.profile.yaml` (override-only: an empty string falls back to the default).
 
+</details>
+
 ## Documentation
 
 | Document | Description |
 | --- | --- |
-| [README.zh-CN.md](README.zh-CN.md) | 简体中文主页 |
+| [README.zh-CN.md](README.zh-CN.md) | 中文指南 · Windows 代理客户端、应用分流与断连诊断 |
 | [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) | Complete CLI reference (`starline` & `starlinectl`), exit codes, AI troubleshooting workflow & reusable Agent Skill template |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture blueprint, privilege separation, SSRF guard & override compilation pipeline |
 | [docs/PACKAGING.md](docs/PACKAGING.md) | Windows installer, portable mode, SmartScreen notes & Ed25519 manifest signing |
@@ -151,4 +162,4 @@ Starline is local-first with no built-in telemetry. Optional features contact pu
 
 ## License
 
-[MIT License](LICENSE). External `mihomo` binary is governed by GPL-3.0 (<https://github.com/MetaCubeX/mihomo>).
+[MIT License](LICENSE). The external `mihomo` core runs as a separate process under GPL-3.0 (<https://github.com/MetaCubeX/mihomo>).
