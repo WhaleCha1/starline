@@ -70,8 +70,13 @@ func TestAgentSetupCLI(t *testing.T) {
 		}
 	}
 	check("choose_source", 0)
+	srv.logs.Warn("kernel", "private-value")
+	summary := run("", "logs", "--level", "warn", "--source", "kernel", "--window", "1h", "--bucket", "5m")
+	if summary["total"] != float64(1) {
+		t.Fatal(summary)
+	}
 	path := filepath.Join(t.TempDir(), "source file.yaml")
-	if err := os.WriteFile(path, []byte(websiteFixture+"\n# private-value\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Replace(websiteFixture, "name: Work", "name: AI", 1)+"\n# private-value\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	preview := run("", "profile", "migration", "preview", path)
@@ -96,6 +101,12 @@ func TestAgentSetupCLI(t *testing.T) {
 		d := run("", "doctor")
 		if d["mixed_port"] != float64(49633) || run("", "diagnose", "service", "claude")["live_available"] != true {
 			t.Fatal(d)
+		}
+		srv.proxies.SetClient(srv.kernel.Client())
+		srv.proxies.PollOnce(t.Context())
+		candidates := run("", "scenarios", "ai")["groups"].([]any)
+		if len(candidates) != 1 || candidates[0].(map[string]any)["scenario_ready"] != false {
+			t.Fatalf("DIRECT must not be marked ready: %+v", candidates)
 		}
 		run("", "kernel", "stop")
 		check("start_kernel", 2)

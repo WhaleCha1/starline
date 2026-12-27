@@ -656,7 +656,7 @@ func NewLogsCmd(env *Env) *cobra.Command {
 	cmd.Flags().StringVarP(&queryText, "query", "q", "", "keyword filter")
 	cmd.Flags().StringVar(&connID, "conn", "", "filter by connection ID")
 	cmd.Flags().StringVar(&group, "group", "", "filter by proxy group")
-	cmd.Flags().StringVar(&bucket, "bucket", "", "summarize buffered logs by UTC interval (5m|1h|1d), source and level within --window (1h|6h|24h|7d)")
+	cmd.Flags().StringVar(&bucket, "bucket", "", "summarize logs by UTC interval (5m|1h|1d), source and level within --window (1h|6h|24h|7d)")
 	cmd.Flags().IntVar(&tail, "tail", 100, "number of recent log entries")
 	cmd.Flags().Int64Var(&beforeID, "before-id", 0, "fetch log entries strictly older than this log ID")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream logs live via SSE")
@@ -682,6 +682,7 @@ func runLogSummary(cmd *cobra.Command, env *Env, q url.Values, bucket string) er
 	}
 	var summary struct {
 		Window, Bucket, Since, Until, Earliest string
+		RetainedCount                          int `json:"retained_count"`
 		Total                                  int
 		Truncated                              bool
 		DroppedCount                           uint64 `json:"dropped_count"`
@@ -699,8 +700,8 @@ func runLogSummary(cmd *cobra.Command, env *Env, q url.Values, bucket string) er
 		if summary.Earliest == "" {
 			summary.Earliest = "none"
 		}
-		fmt.Fprintf(out, "buffered logs: window=%s bucket=%s total=%d truncated=%t\n", summary.Window, summary.Bucket, summary.Total, summary.Truncated)
-		fmt.Fprintf(out, "since=%s until=%s earliest_buffered=%s lifetime_dropped=%d\n", summary.Since, summary.Until, summary.Earliest, summary.DroppedCount)
+		fmt.Fprintf(out, "logs: window=%s bucket=%s total=%d truncated=%t\n", summary.Window, summary.Bucket, summary.Total, summary.Truncated)
+		fmt.Fprintf(out, "since=%s until=%s earliest=%s retained_count=%d lifetime_dropped=%d\n", summary.Since, summary.Until, summary.Earliest, summary.RetainedCount, summary.DroppedCount)
 		for _, row := range summary.Buckets {
 			fmt.Fprintf(out, "%s [%-5s] %-9s %d\n", row.Start, strings.ToUpper(row.Level), row.Source, row.Count)
 		}

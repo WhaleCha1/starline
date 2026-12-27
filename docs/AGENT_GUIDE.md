@@ -72,6 +72,12 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `logs` | `--source`, `--level` (`debug\|info\|warn\|error`), `-q/--query`, `--conn`, `--group`, `--tail` (`100`), `--before-id`, `-f/--follow` | 查询（支持 `--before-id` 游标翻页，不可与 `-f` 同用）或通过 SSE 实时尾随脱敏日志 |
 | `events` | `--types`, `--since-id`, `--limit` (`0`=持续) | 实时订阅控制面领域事件流（`GET /api/events` SSE；`--types` 使用蛇形名如 `routing_mode,kernel_state`，另有 `sysproxy_state,service_state,profile_changed,config_reloaded,proxy_switched,recovery,probe_finished,health,snapshot`） |
 
+**按需聚合日志**　用 `starlinectl logs --level warn --window 24h --bucket 1h --json --compact` 查看每小时的警告与错误。窗口支持 1h、6h、24h、7d，粒度支持 5m、1h、1d。支持来源、级别、关键词、连接和策略组筛选，不能与分页、条数或跟随模式混用。
+
+只返回非空 UTC 时段的来源、级别与计数。普通日志来自最近 2,000 条缓存。指定 warn 或 error 时还会补入早于缓存的本机持久化警告和错误，最多保留七天、五万条。`retained_count` 为补入条数，`earliest` 是可见历史起点，`truncated` 表示无法确认覆盖整个窗口，`dropped_count` 是本次运行中队列等累计丢弃数。不要把缺失记录当作没有问题。需要近期详情时，去掉 --bucket，用 --tail 限量查询。
+
+**按用途选线路**　`starlinectl scenarios [ai|video|daily] --json --compact` 只列出匹配的可见策略组，复用现有快照。优先识别星轨托管分组，也识别用途明确的订阅组名。日常自动只包含未固定的通用自动测速或故障转移组。`scenario_ready` 只表示快照中的链路能解析到存活的代理出口。AI 关注出口一致性，视频关注地区和实际播放，日常使用优先减少手工切换。查询不会触发测速或切换。
+
 **按服务检查线路**　运行 `starlinectl diagnose service claude --json --compact`，也可选 `chatgpt` 或 `gemini`。该命令只读，不主动连接服务。已分流的服务沿用保存时确认的域名。运行中的连接按域名和链路聚合，`chain` 从外层策略组排到出口，可能包含改规则前建立的连接。仅 `status=verified` 表示全部目标域名都有新连接验证，不能据此断言服务可用或线路稳定。
 
 `history` 固定统计本机近 24 小时各配置的已结束连接，`null` 表示查询不可用。异常断连与空闲回收分开统计。根据 `next_step` 检查内核、重新访问目标、核对规则或查看断连分析。未经授权不要改规则或断开现有连接。对外分享前隐藏策略组和出口名称。

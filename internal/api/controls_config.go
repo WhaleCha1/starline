@@ -84,7 +84,7 @@ func (s *Server) handleLogSummary(w http.ResponseWriter, r *http.Request) {
 		Window string `json:"window"`
 		Bucket string `json:"bucket"`
 		logging.Summary
-	}{window, bucket, s.logs.Summarize(filter, now.Add(-span), now, step)}
+	}{window, bucket, s.logs.Summarize(r.Context(), filter, now.Add(-span), now, step)}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
 }

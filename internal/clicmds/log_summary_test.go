@@ -41,7 +41,7 @@ func TestLogSummary(t *testing.T) {
 			}
 			continue
 		}
-		for _, value := range []string{"window=6h bucket=5m total=101 truncated=true", "earliest_buffered=2026-12-26T12:04:00Z", "lifetime_dropped=9", "2026-12-26T13:05:00Z", "WARN", "kernel"} {
+		for _, value := range []string{"window=6h bucket=5m total=101 truncated=true", "earliest=2026-12-26T12:04:00Z", "lifetime_dropped=9", "2026-12-26T13:05:00Z", "WARN", "kernel"} {
 			if !strings.Contains(out.String(), value) {
 				t.Errorf("missing %q in %s", value, out.String())
 			}
