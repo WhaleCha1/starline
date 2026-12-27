@@ -72,6 +72,7 @@ type ReliabilityAgg struct {
 	CliffDrops          int64
 	AnomalyDrops        int64
 	IdleRecycles        int64
+	SuspectedTimeouts   int64
 	AvgDelayMS          float64
 	P95DelayMS          float64
 	UpBytes             int64

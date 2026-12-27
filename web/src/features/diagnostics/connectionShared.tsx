@@ -1,6 +1,6 @@
 import { useI18n } from '../../i18n';
 import type { ProxyGroup, RuleSourceLayer } from '../../types';
-import { cn, detectOuterTunnel } from '../../lib/format';
+import { cn, connectionTransport } from '../../lib/format';
 import {
   isTerminalProxy,
   SOURCE_LAYER_LABEL_KEYS,
@@ -153,8 +153,24 @@ export function QuickRuleButtons({
   );
 }
 
+export function TransportBadge({ conn }: { conn: Parameters<typeof connectionTransport>[0] }) {
+  const { t } = useI18n();
+  const kind = connectionTransport(conn);
+  if (!kind) return null;
+  const transport = kind === 'transport';
+  return (
+    <Badge tone="neutral" size="xs" className="shrink-0 gap-1">
+      {transport ? t('connections.transport') : 'COMPATIBLE'}
+      <HelpTip
+        text={transport ? t('connections.transportHint') : GLOSSARY.compatible.summary}
+        label={transport ? t('connections.transport') : 'COMPATIBLE'}
+      />
+    </Badge>
+  );
+}
+
 export interface ConnectionHostCellProps {
-  conn: Parameters<typeof detectOuterTunnel>[0] & {
+  conn: Parameters<typeof connectionTransport>[0] & {
     host?: string;
     dst_ip?: string;
     dst_port?: string | number;
@@ -171,32 +187,14 @@ export function ConnectionHostCell({
   maxWidthClass,
   pick,
 }: ConnectionHostCellProps) {
-  const host = conn.host || `${conn.dst_ip}:${conn.dst_port}`;
-  const tunnel = detectOuterTunnel(conn);
+  const host = conn.host || (conn.dst_ip ? `${conn.dst_ip}:${conn.dst_port}` : pick('目标未知', 'Unknown destination'));
   return (
     <div className={cn(minWidthClass, maxWidthClass)}>
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="font-mono text-text cjk-truncate" title={host}>
           {host}
         </span>
-        {tunnel.isOuterTunnel && (
-          <Badge
-            tone={tunnel.hasCompatible ? 'warn' : 'neutral'}
-            size="xs"
-            title={tunnel.reason}
-            className="px-1 h-auto py-0"
-          >
-            {tunnel.hasCompatible
-              ? pick('旧连接残留', 'Stale conn')
-              : pick('外层隧道', 'Outer tunnel')}
-            {tunnel.hasCompatible && (
-              <HelpTip
-                text={GLOSSARY.compatible.summary}
-                label={pick('旧连接残留（建议关闭重连）', 'Stale connection (close to reconnect)')}
-              />
-            )}
-          </Badge>
-        )}
+        <TransportBadge conn={conn} />
       </div>
       {conn.process && <div className="text-micro text-text-3 cjk-truncate">{conn.process}</div>}
     </div>

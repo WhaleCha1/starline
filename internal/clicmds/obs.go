@@ -103,11 +103,12 @@ func NewStatusCmd(env *Env) *cobra.Command {
 					}
 					if overview != nil {
 						longMs, _ := apiclient.AsFloat(overview, "longest_ai_duration_ms")
-						fmt.Fprintf(out, "window %s: active=%d closed=%d anomaly_drops=%d longest_ai=%s\n",
+						fmt.Fprintf(out, "window %s: active=%d closed=%d anomaly_drops=%d suspected_timeout=%d longest_ai=%s\n",
 							apiclient.AsString(overview, "window"),
 							apiclient.AsInt(overview, "active_count"),
 							apiclient.AsInt(overview, "closed_count"),
 							apiclient.AsInt(overview, "anomaly_drop_count"),
+							apiclient.AsInt(overview, "suspected_timeout_count"),
 							apiclient.FormatDurationMs(longMs),
 						)
 					}
@@ -119,12 +120,13 @@ func NewStatusCmd(env *Env) *cobra.Command {
 				}
 				if overview != nil {
 					longMs, _ := apiclient.AsFloat(overview, "longest_ai_duration_ms")
-					fmt.Fprintf(out, "window %s: active=%d closed=%d cliff_drops=%d agy_retries=%d longest_ai=%s\n",
+					fmt.Fprintf(out, "window %s: active=%d closed=%d cliff_drops=%d agy_retries=%d suspected_timeout=%d longest_ai=%s\n",
 						apiclient.AsString(overview, "window"),
 						apiclient.AsInt(overview, "active_count"),
 						apiclient.AsInt(overview, "closed_count"),
 						apiclient.AsInt(overview, "cliff_drop_count"),
 						apiclient.AsInt(overview, "agy_retry_count"),
+						apiclient.AsInt(overview, "suspected_timeout_count"),
 						apiclient.FormatDurationMs(longMs),
 					)
 					for _, item := range apiclient.AsSlice(overview, "current_chains") {
@@ -362,8 +364,8 @@ func NewDropsCmd(env *Env) *cobra.Command {
 				out := env.out()
 				sessions := apiclient.AsSlice(res, "sessions")
 				if env.Compact {
-					fmt.Fprintf(out, "sessions: %d (window=%s, anomaly=%d, idle_recycle=%d)\n",
-						len(sessions), window, apiclient.AsInt(res, "anomaly_drop_count"), apiclient.AsInt(res, "idle_recycle_count"))
+					fmt.Fprintf(out, "sessions: %d (window=%s, anomaly=%d, idle_recycle=%d, suspected_timeout=%d)\n",
+						len(sessions), window, apiclient.AsInt(res, "anomaly_drop_count"), apiclient.AsInt(res, "idle_recycle_count"), apiclient.AsInt(res, "suspected_timeout_count"))
 				} else {
 					fmt.Fprintf(out, "sessions: %d (window=%s, cliff_only=%v)\n", len(sessions), window, cliffOnly)
 				}

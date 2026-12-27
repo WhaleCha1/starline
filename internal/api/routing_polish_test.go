@@ -289,6 +289,9 @@ func TestRoutingPolishFieldsAndHonestSemantics(t *testing.T) {
 		t.Fatalf("InsertConnSessions: %v", err)
 	}
 
+	if _, err := env.st.InsertAgyEvents(ctx, []store.AgyEvent{{TS: now.Add(-2 * time.Minute), Host: "api.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
 	// Verify /api/proxies emits structural tier without hiding unknown custom groups.
 	resp, err := env.get("/api/proxies")
 	if err != nil {
@@ -471,6 +474,9 @@ func TestQ2WindowAccountingScopeAndCleanup(t *testing.T) {
 		t.Fatalf("InsertConnSessions: %v", err)
 	}
 
+	if _, err := env.st.InsertAgyEvents(ctx, []store.AgyEvent{{TS: now.Add(-4 * time.Minute), Host: "api.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
 	// 1. Verify /api/routing window accounting (1h cold path: 215 closed, 3 true cliffs).
 	resp, err := env.get("/api/routing?group=AI-Primary&window=1h")
 	if err != nil {
@@ -779,8 +785,14 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 		t.Fatalf("expected fastest_business_group=Biz-Fast(75ms), got %+v", ov.FastestBusinessGroup)
 	}
 
-	// Insert 5 short 2s sessions today and 1 old true cliff from 2 days ago (24h window excludes it, 7d includes it, today excludes it).
+	// One uncorroborated timeout today must not impair health. The older correlated drop only affects the 7d window.
 	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.InsertConnSessions(ctx, []store.ConnSession{{
+		ConnID: "suspect", Host: "idle.example.com", Chain: []string{"Exit-Slow", "Biz-Slow"},
+		OpenTS: now.Add(-60 * time.Second), CloseTS: now, DurationMS: 60000, IdleBeforeCloseMS: 59995, CliffBucket: "59s",
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 5; i++ {
 		_ = st.InsertConnSessions(ctx, []store.ConnSession{{
 			ConnID: "s-" + string(rune('a'+i)), Host: "short.example.com",
@@ -795,6 +807,9 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 		OpenTS: now.Add(-49 * time.Hour), CloseTS: now.Add(-48 * time.Hour), LastActiveTS: now.Add(-48*time.Hour - 55*time.Second),
 		DurationMS: 59000, IdleBeforeCloseMS: 55000, CliffBucket: "59s", IsAIHost: true,
 	}})
+	if _, err := st.InsertAgyEvents(ctx, []store.AgyEvent{{TS: now.Add(-48 * time.Hour), Host: "old.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
 	ovResp2, _ := testBearerGet(t, srv.AuthToken(), ts.URL+"/api/overview?window=7d")
 	var ov2 OverviewResponse
 	_ = json.NewDecoder(ovResp2.Body).Decode(&ov2)
@@ -802,8 +817,8 @@ func TestRound1OverviewRuntimeAndQuickProbe(t *testing.T) {
 	if !ov2.Onboarding.HasSessions || ov2.TodayUpBytes != 350 || ov2.TodayDownBytes != 800 {
 		t.Fatalf("expected has_sessions=true and traffic 350/800, got %+v", ov2)
 	}
-	if ov2.TodayClosedCount != 5 || ov2.TodayCliffDropCount != 0 || ov2.ClosedCount != 6 || ov2.CliffDropCount != 1 {
-		t.Fatalf("expected today=5/0 vs 7d=6/1, got today=%d/%d win=%d/%d", ov2.TodayClosedCount, ov2.TodayCliffDropCount, ov2.ClosedCount, ov2.CliffDropCount)
+	if ov2.TodayClosedCount != 6 || ov2.TodayCliffDropCount != 0 || ov2.TodaySuspectedTimeoutCount != 1 || ov2.ClosedCount != 7 || ov2.CliffDropCount != 1 || ov2.SuspectedTimeoutCount != 1 {
+		t.Fatalf("expected today=6/0 vs 7d=7/1, got today=%d/%d win=%d/%d", ov2.TodayClosedCount, ov2.TodayCliffDropCount, ov2.ClosedCount, ov2.CliffDropCount)
 	}
 	if ov2.QuickHealth != "ok" {
 		t.Fatalf("expected quick_health=ok (no cliff today), got %q", ov2.QuickHealth)

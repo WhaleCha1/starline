@@ -33,6 +33,7 @@ type ActiveConnection struct {
 	UpBytes     int64
 	DownBytes   int64
 	IsAIHost    bool
+	IsTransport bool
 }
 
 type trackedConn struct {
@@ -50,6 +51,7 @@ type trackedConn struct {
 	upBytes      int64
 	downBytes    int64
 	isAIHost     bool
+	isTransport  bool
 	seen         bool // Scoped to one snapshot under ConnTracker.mu.
 }
 
@@ -83,6 +85,7 @@ type ConnTracker struct {
 	lastFlushAt       time.Time
 	connected         bool
 	hasTotals         bool
+	counters          KernelCounters
 	lastUploadTotal   int64
 	lastDownloadTotal int64
 	lastTotalsAt      time.Time
@@ -119,6 +122,7 @@ func (t *ConnTracker) SetClient(c *mihomo.Client) {
 func (t *ConnTracker) resetLocked() {
 	t.connected = false
 	t.hasTotals = false
+	t.counters = KernelCounters{}
 	t.lastUploadTotal = 0
 	t.lastDownloadTotal = 0
 	t.lastTotalsAt = time.Time{}
@@ -354,19 +358,26 @@ func (t *ConnTracker) tick(ctx context.Context) {
 		}
 	}
 
-	closed := t.ingestSnapshotForEpoch(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt, true, epoch, true)
+	closed := t.ingestSnapshotForEpoch(snap.Connections, snap.UploadTotal, snap.DownloadTotal, sampleAt, snap.HasTotals, epoch, true)
 	if len(closed) > 0 {
 		t.persistClosedSessions(ctx, closed)
 		for _, cs := range closed {
 			if cs.CliffBucket != "" && cs.IsAIHost {
-				t.emitLog("warn",
-					fmt.Sprintf("cliff drop detected (%s) on %s dur=%dms idle=%dms", cs.CliffBucket, cs.Host, cs.DurationMS, cs.IdleBeforeCloseMS),
+				t.emitLog("info",
+					fmt.Sprintf("idle close near timing window (%s) dur=%dms idle=%dms", cs.CliffBucket, cs.DurationMS, cs.IdleBeforeCloseMS),
 					logging.WithConnID(cs.ConnID),
 					logging.WithGroup(cs.ChainHead),
 				)
 			}
 		}
 	}
+}
+
+// Mihomo marks internal dialer connections as Inner with no rule. Their
+// per-connection counters include wrapped traffic, but the kernel does not
+// add these bytes to its global totals. A chain name or bare IP is ambiguous.
+func internalTransport(c *mihomo.Connection) bool {
+	return strings.EqualFold(c.Metadata.Type, "Inner") && c.Rule == "" && c.Payload == ""
 }
 
 // IngestSnapshot updates tracked active connections and returns sessions that disappeared
@@ -394,6 +405,18 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 	t.connected = true
 	t.lastPollAt = now
 	t.lastError = ""
+
+	// Keep the raw sample independent from the rate baseline, which can lag
+	// fast polls. Never carry a stale counter epoch across missing evidence.
+	if trackTotals {
+		if t.counters.ObservedAt.IsZero() || uploadTotal < t.counters.UpBytes || downloadTotal < t.counters.DownBytes {
+			t.counters.EpochObservedAt = now
+		}
+		t.counters.ObservedAt = now
+		t.counters.UpBytes, t.counters.DownBytes = uploadTotal, downloadTotal
+	} else {
+		t.counters = KernelCounters{}
+	}
 
 	if uploadTotal > 0 || downloadTotal > 0 {
 		if t.hasTotals && (uploadTotal < t.lastUploadTotal || downloadTotal < t.lastDownloadTotal) {
@@ -509,13 +532,16 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				prev.rule = c.Rule
 				prev.rulePayload = c.Payload
 			}
+			if c.Metadata.Type != "" || c.Rule != "" || c.Payload != "" {
+				prev.isTransport = internalTransport(&c) && prev.rule == "" && prev.rulePayload == ""
+			}
 			prev.isAIHost = prev.isAIHost || aiMatcher.Match(prev.host, prev.chain)
 			idleMS := now.Sub(prev.lastActiveTS).Milliseconds()
 			if idleMS < 0 {
 				idleMS = 0
 			}
 			if t.ring != nil {
-				t.ring.recordConnTick(prev.id, prev.isAIHost, prev.openTS, now, upDelta, downDelta, idleMS, false, "", prev.chain)
+				t.ring.recordConnTick(prev.id, prev.isAIHost, prev.isTransport, prev.openTS, now, upDelta, downDelta, idleMS, false, "", prev.chain)
 			}
 		} else {
 			if reused && t.ring != nil {
@@ -535,6 +561,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				openTS = now
 			}
 			isAI := aiMatcher.Match(host, chain)
+			isTransport := internalTransport(&c)
 			t.active[c.ID] = &trackedConn{
 				id:           c.ID,
 				host:         host,
@@ -551,6 +578,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				upBytes:      c.Upload,
 				downBytes:    c.Download,
 				isAIHost:     isAI,
+				isTransport:  isTransport,
 			}
 			upDelta, downDelta := c.Upload, c.Download
 			if !reused && now.Sub(openTS) > preExistingThreshold {
@@ -558,7 +586,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				upDelta, downDelta = 0, 0
 			}
 			if t.ring != nil {
-				t.ring.recordConnTick(c.ID, isAI, openTS, now, upDelta, downDelta, 0, false, "", chain)
+				t.ring.recordConnTick(c.ID, isAI, isTransport, openTS, now, upDelta, downDelta, 0, false, "", chain)
 			}
 		}
 	}
@@ -590,7 +618,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 			cliffBucket = store.ClassifyTrueCliffBucket(durationMS, idleMS, chainHead, tc.chain)
 		}
 		if t.ring != nil {
-			t.ring.recordConnTick(tc.id, tc.isAIHost, tc.openTS, now, 0, 0, idleMS, true, cliffBucket, tc.chain)
+			t.ring.recordConnTick(tc.id, tc.isAIHost, tc.isTransport, tc.openTS, now, 0, 0, idleMS, true, cliffBucket, tc.chain)
 		}
 		closed = append(closed, store.ConnSession{
 			ConnID:            tc.id,
@@ -612,6 +640,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 			DownBytes:         tc.downBytes,
 			CliffBucket:       cliffBucket,
 			IsAIHost:          tc.isAIHost,
+			IsTransport:       tc.isTransport,
 		})
 	}
 	t.mu.Unlock()
@@ -621,11 +650,21 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 	return closed
 }
 
+// KernelCounters are cumulative since the kernel last reset its counters.
+// EpochObservedAt is the first sample we observed in this epoch, not the
+// kernel start time. A zero ObservedAt means no fresh sample is available.
+type KernelCounters struct {
+	UpBytes, DownBytes          int64
+	ObservedAt, EpochObservedAt time.Time
+}
+
 // ActiveSummary contains the connection totals needed by the overview page.
 type ActiveSummary struct {
-	Count               int
-	UpBytes, DownBytes  int64
-	LongestAIDurationMS int64
+	Kernel                               KernelCounters
+	Count                                int
+	UpBytes, DownBytes                   int64
+	TransportUpBytes, TransportDownBytes int64
+	LongestAIDurationMS                  int64
 }
 
 // ActiveSummary avoids copying chains and sorting rows for aggregate-only callers.
@@ -633,7 +672,15 @@ func (t *ConnTracker) ActiveSummary(now time.Time) ActiveSummary {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	result := ActiveSummary{Count: len(t.active)}
+	if t.connected && !t.counters.ObservedAt.IsZero() && now.Sub(t.counters.ObservedAt) <= 5*time.Second {
+		result.Kernel = t.counters
+	}
 	for _, c := range t.active {
+		if c.isTransport {
+			result.TransportUpBytes += c.upBytes
+			result.TransportDownBytes += c.downBytes
+			continue
+		}
 		result.UpBytes += c.upBytes
 		result.DownBytes += c.downBytes
 		if c.isAIHost {
@@ -676,6 +723,7 @@ func (t *ConnTracker) Active(now time.Time) []ActiveConnection {
 			UpBytes:     tc.upBytes,
 			DownBytes:   tc.downBytes,
 			IsAIHost:    tc.isAIHost,
+			IsTransport: tc.isTransport,
 		})
 	}
 	t.mu.RUnlock()

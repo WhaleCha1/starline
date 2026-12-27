@@ -54,6 +54,7 @@ func TestGroupChangeFollowUp(t *testing.T) {
 		t.Fatal("wrong observation window")
 	}
 	var rows []store.ConnSession
+	var retries []store.AgyEvent
 	for i := 0; i < 20; i++ {
 		for _, after := range []bool{false, true} {
 			start, group, duration := pivot.Add(-time.Hour), "Other", 60*time.Second
@@ -61,10 +62,16 @@ func TestGroupChangeFollowUp(t *testing.T) {
 				start, group, duration = pivot.Add(time.Hour), "Work", 90*time.Second
 			}
 			start = start.Add(time.Duration(i) * time.Minute)
+			if !after {
+				retries = append(retries, store.AgyEvent{Host: "claude.ai", TS: start.Add(duration), LineNo: i + 1})
+			}
 			rows = append(rows, store.ConnSession{Host: "claude.ai", Rule: "Domain", RulePayload: "claude.ai", Chain: []string{"private-value", group}, OpenTS: start, CloseTS: start.Add(duration), DurationMS: duration.Milliseconds(), IdleBeforeCloseMS: 50000})
 		}
 	}
 	if err := s.store.InsertConnSessions(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.InsertAgyEvents(ctx, retries); err != nil {
 		t.Fatal(err)
 	}
 	var doc doctorReport

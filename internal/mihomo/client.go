@@ -83,6 +83,7 @@ type VersionResponse struct {
 }
 
 type ConnectionsSnapshot struct {
+	HasTotals     bool         `json:"-"`
 	DownloadTotal int64        `json:"downloadTotal"`
 	UploadTotal   int64        `json:"uploadTotal"`
 	Connections   []Connection `json:"connections"`
@@ -329,8 +330,13 @@ func (c *Client) Version(ctx context.Context) (VersionResponse, error) {
 }
 
 func (c *Client) Connections(ctx context.Context) (ConnectionsSnapshot, error) {
-	var snap ConnectionsSnapshot
+	// Missing/null counters are not an explicit kernel reset to zero.
+	snap := ConnectionsSnapshot{UploadTotal: -1, DownloadTotal: -1}
 	err := c.getJSON(ctx, "/connections", &snap)
+	snap.HasTotals = err == nil && snap.UploadTotal >= 0 && snap.DownloadTotal >= 0
+	if !snap.HasTotals {
+		snap.UploadTotal, snap.DownloadTotal = 0, 0
+	}
 	if snap.Connections == nil {
 		snap.Connections = []Connection{}
 	}

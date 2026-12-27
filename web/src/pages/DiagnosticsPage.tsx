@@ -248,7 +248,7 @@ function DiagnosticsViews({
   });
   const timelineParams = {
     window: windowRange,
-    host: timelineFilter !== 'all' && timelineFilter !== 'anomaly_only' ? timelineFilter : undefined,
+    host: timelineFilter !== 'all' && timelineFilter !== 'anomaly_only' && timelineFilter !== 'suspected_only' ? timelineFilter : undefined,
     scope,
     limit: 200,
     process: selectedProcess || undefined,
@@ -425,6 +425,14 @@ function DiagnosticsViews({
         },
       },
       {
+        accessorKey: 'suspected_timeouts',
+        header: t('diag.kpi.suspectedCount'),
+        meta: { align: 'right' },
+        cell: ({ row }) => (
+          <span className="font-mono text-text-3 tabular-nums">{row.original.suspected_timeouts ?? '—'}</span>
+        ),
+      },
+      {
         id: 'idle_recycles',
         accessorFn: (n) => n.idle_recycles ?? 0,
         header: t('diag.kpi.recycleCount'),
@@ -483,6 +491,7 @@ function DiagnosticsViews({
   const showCalmBanner =
     hasSamples &&
     counts.anomalies === 0 &&
+    !counts.suspected &&
     !reliabilityLoading &&
     !reliabilityError &&
     !histogramLoading &&

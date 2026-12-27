@@ -23,6 +23,7 @@ import type { AssignmentRule, AssignmentService } from './assignments';
 interface ServiceHistory {
   total: number;
   anomaly: number;
+  suspected?: number;
   idle: number;
 }
 

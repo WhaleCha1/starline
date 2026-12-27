@@ -32,6 +32,16 @@ type Summary struct {
 // coverage back to its start. DroppedCount describes sink pressure, not gaps
 // in the ring. Grouping and keyword searches happen outside the writer lock.
 func (m *Manager) Summarize(ctx context.Context, f LogFilter, since, until time.Time, bucket time.Duration) Summary {
+	return m.summarize(ctx, f, since, until, bucket, nil)
+}
+
+// VisitWarnings walks the same disjoint live and retained slices as Summarize.
+// Callbacks run outside the ring lock but may hold a database read transaction.
+func (m *Manager) VisitWarnings(ctx context.Context, since, until time.Time, visit func(time.Time, Entry)) Summary {
+	return m.summarize(ctx, LogFilter{Level: "warn"}, since, until, 24*time.Hour, visit)
+}
+
+func (m *Manager) summarize(ctx context.Context, f LogFilter, since, until time.Time, bucket time.Duration, visit func(time.Time, Entry)) Summary {
 	out := Summary{Since: since.UTC(), Until: until.UTC(), Truncated: true, Buckets: []LogBucket{}}
 	if m == nil {
 		return out
@@ -47,6 +57,9 @@ func (m *Manager) Summarize(ctx context.Context, f LogFilter, since, until time.
 	add := func(ts time.Time, e Entry) {
 		if ts.Before(since) || ts.After(until) || !matchesFilter(e, f) {
 			return
+		}
+		if visit != nil {
+			visit(ts, e)
 		}
 		counts[key{ts.UTC().Truncate(bucket), e.Source, e.Level}]++
 		out.Total++
@@ -72,7 +85,7 @@ func (m *Manager) Summarize(ctx context.Context, f LogFilter, since, until time.
 			cutoff = until.Add(time.Millisecond)
 		}
 		liveCount := out.Total
-		first, err := st.VisitWarnings(ctx, since, cutoff, f.Query != "", func(e store.SystemLogRecord) {
+		first, err := st.VisitWarnings(ctx, since, cutoff, visit != nil || f.Query != "", func(e store.SystemLogRecord) {
 			add(e.TS, Entry{Source: e.Source, Level: e.Level, Group: e.GroupName, ConnID: e.ConnID, Message: e.Message, TraceID: e.TraceID})
 		})
 		out.RetainedCount = out.Total - liveCount

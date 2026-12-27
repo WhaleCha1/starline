@@ -71,6 +71,16 @@ func TestAgentSetupCLI(t *testing.T) {
 	}
 	check("choose_source", 0)
 	srv.logs.Warn("kernel", "private-value")
+	for _, by := range []string{"app", "service", "group"} {
+		if usage := run("", "usage", "--by", by, "--window", "1h"); usage["by"] != by || usage["scope"] != "closed_sessions" {
+			t.Fatal(usage)
+		}
+	}
+	for _, mode := range []string{"network", "anomalies"} {
+		if report := run("", "diagnose", mode, "--window", "1h"); report["window"] != "1h" || report["warning_count"] != float64(1) {
+			t.Fatal(report)
+		}
+	}
 	summary := run("", "logs", "--level", "warn", "--source", "kernel", "--window", "1h", "--bucket", "5m")
 	if summary["total"] != float64(1) {
 		t.Fatal(summary)

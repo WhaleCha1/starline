@@ -9,9 +9,10 @@ import (
 )
 
 type ServiceHistory struct {
-	Total   int64 `json:"total"`
-	Anomaly int64 `json:"anomaly"`
-	Idle    int64 `json:"idle"`
+	Suspected int64 `json:"suspected"`
+	Total     int64 `json:"total"`
+	Anomaly   int64 `json:"anomaly"`
+	Idle      int64 `json:"idle"`
 }
 
 func (h *ServiceHistory) addClose(cls CloseClassification) {
@@ -19,6 +20,8 @@ func (h *ServiceHistory) addClose(cls CloseClassification) {
 	switch cls.CloseReason {
 	case CloseReasonAnomalyDrop:
 		h.Anomaly++
+	case CloseReasonSuspectedTimeout:
+		h.Suspected++
 	case CloseReasonIdleRecycle:
 		h.Idle++
 	}
@@ -55,7 +58,7 @@ func (s *Store) ServiceHistory(ctx context.Context, hosts []string, since time.T
 	// Stream just the fields used by the classifier in one pass, without a
 	// page limit or decoding stored chains and process details.
 	cfg = config.NormalizeDetection(cfg)
-	query := `SELECT chain_head, close_ts, duration_ms, idle_before_close_ms
+	query := `SELECT host, chain_head, close_ts, duration_ms, idle_before_close_ms
 FROM conn_sessions WHERE ` + filter
 	err := s.withReadTx(ctx, func(q sqlQuerier) error {
 		errTS, err := s.paddedErrTimestampsQ(ctx, q, since, end, cfg.CorrelationWindowS)
@@ -70,7 +73,7 @@ FROM conn_sessions WHERE ` + filter
 		for rows.Next() {
 			var cs ConnSession
 			var closeTS string
-			if err := rows.Scan(&cs.ChainHead, &closeTS, &cs.DurationMS, &cs.IdleBeforeCloseMS); err != nil {
+			if err := rows.Scan(&cs.Host, &cs.ChainHead, &closeTS, &cs.DurationMS, &cs.IdleBeforeCloseMS); err != nil {
 				return err
 			}
 			cs.CloseTS, err = ParseTime(closeTS)

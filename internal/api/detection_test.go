@@ -61,7 +61,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// Seed closed proxy connections:
-	// 1. 90s Go idle pool with NO nearby error -> idle_recycle under standard, anomaly_drop under long_conn
+	// 1. 90s Go idle pool with NO nearby error -> idle_recycle under standard, suspected_timeout under long_conn
 	// 2. 90s connection WITH agy_events error at +3s -> anomaly_drop even under standard
 	// 3. 120s connection WITH agy_events error at +8s -> idle_recycle under standard (corr=5s), anomaly_drop under long_conn (corr=10s)
 	// 4. 180s connection with NO error -> idle_recycle under both standard and long_conn
@@ -225,7 +225,7 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 		}
 	}
 
-	// 5. Switch to long_conn preset -> 90s & 120s promote to anomaly_drop (3), 180s stays idle_recycle (1).
+	// 5. Switch to long_conn preset -> the quiet 90s close is suspected; only two closes have correlated errors.
 	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
 	var dsLC DetectionSettingsResponse
 	if err := json.NewDecoder(putRes.Body).Decode(&dsLC); err != nil {
@@ -241,8 +241,8 @@ func TestDetectionClassificationAndSettingsLifecycle(t *testing.T) {
 	var ov2 OverviewResponse
 	_ = json.NewDecoder(ovRes2.Body).Decode(&ov2)
 	ovRes2.Body.Close()
-	if ov2.AnomalyDropCount != 3 || ov2.IdleRecycleCount != 1 || ov2.CliffDropCount != 3 {
-		t.Fatalf("long_conn overview mismatch: anomaly=%d recycle=%d cliff=%d (want 3/1/3)", ov2.AnomalyDropCount, ov2.IdleRecycleCount, ov2.CliffDropCount)
+	if ov2.AnomalyDropCount != 2 || ov2.IdleRecycleCount != 1 || ov2.CliffDropCount != 2 || ov2.SuspectedTimeoutCount != 1 {
+		t.Fatalf("long_conn overview mismatch: %+v", ov2)
 	}
 
 	// Verify delay_ok_ms=250 from long_conn updates classifyDelayHealth on /api/routing (mock AI-Primary is 274ms -> warn instead of ok!).

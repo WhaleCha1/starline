@@ -331,6 +331,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/config/publish", s.handleConfigPublish)
 	s.mux.HandleFunc("PUT /api/mode", s.handleSetMode)
 	s.mux.HandleFunc("GET /api/rules", s.handleRules)
+	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /api/diagnostics/network", s.handleNetworkDiagnosis)
+	s.mux.HandleFunc("GET /api/diagnostics/anomalies", s.handleNetworkDiagnosis)
 	s.mux.HandleFunc("GET /api/diagnostics/service", s.handleServiceDiagnosis)
 	s.mux.HandleFunc("GET /api/assignments", s.handleAssignments)
 	s.mux.HandleFunc("POST /api/assignments/preview", s.handleAssignmentChange(false))
@@ -502,6 +505,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		active = s.tracker.ActiveSummary(now)
 		upBps, downBps = s.tracker.CurrentRate(now)
 	}
+	var kernelUp, kernelDown *int64
+	var kernelObservedAt, epochObservedAt *string
+	if k := active.Kernel; !k.ObservedAt.IsZero() {
+		sampled, epoch := store.FormatTime(k.ObservedAt), store.FormatTime(k.EpochObservedAt)
+		kernelUp, kernelDown = &k.UpBytes, &k.DownBytes
+		kernelObservedAt, epochObservedAt = &sampled, &epoch
+	}
 	longestAI := max(stats.LongestAIDurationMS, active.LongestAIDurationMS)
 
 	// Soft-sort: profile priority groups first, then business -> infra -> pool, then alphabetically.
@@ -558,23 +568,31 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		ActiveCount:           active.Count,
-		ClosedCount:           stats.ClosedCount,
-		CliffDropCount:        stats.AnomalyDropCount,
-		AnomalyDropCount:      stats.AnomalyDropCount,
-		IdleRecycleCount:      stats.IdleRecycleCount,
-		AgyRetryCount:         stats.AgyRetryCount,
-		LongestAIDurationMS:   longestAI,
-		CurrentChains:         chains,
-		Window:                winLabel,
-		TodayUpBytes:          overview.TodayUpBytes + active.UpBytes,
-		TodayDownBytes:        overview.TodayDownBytes + active.DownBytes,
-		TodayClosedCount:      todayStats.ClosedCount,
-		TodayCliffDropCount:   todayStats.AnomalyDropCount,
-		TodayAnomalyDropCount: todayStats.AnomalyDropCount,
-		TodayIdleRecycleCount: todayStats.IdleRecycleCount,
-		CurrentUpBps:          upBps,
-		CurrentDownBps:        downBps,
+		ActiveCount:                active.Count,
+		ClosedCount:                stats.ClosedCount,
+		CliffDropCount:             stats.AnomalyDropCount,
+		AnomalyDropCount:           stats.AnomalyDropCount,
+		IdleRecycleCount:           stats.IdleRecycleCount,
+		SuspectedTimeoutCount:      stats.SuspectedTimeoutCount,
+		AgyRetryCount:              stats.AgyRetryCount,
+		LongestAIDurationMS:        longestAI,
+		CurrentChains:              chains,
+		Window:                     winLabel,
+		TodayUpBytes:               overview.TodayUpBytes + active.UpBytes,
+		TodayDownBytes:             overview.TodayDownBytes + active.DownBytes,
+		TodayTransportUpBytes:      overview.TodayTransportUpBytes + active.TransportUpBytes,
+		TodayTransportDownBytes:    overview.TodayTransportDownBytes + active.TransportDownBytes,
+		KernelUpBytes:              kernelUp,
+		KernelDownBytes:            kernelDown,
+		KernelCountersObservedAt:   kernelObservedAt,
+		KernelEpochObservedAt:      epochObservedAt,
+		TodayClosedCount:           todayStats.ClosedCount,
+		TodayCliffDropCount:        todayStats.AnomalyDropCount,
+		TodayAnomalyDropCount:      todayStats.AnomalyDropCount,
+		TodayIdleRecycleCount:      todayStats.IdleRecycleCount,
+		TodaySuspectedTimeoutCount: todayStats.SuspectedTimeoutCount,
+		CurrentUpBps:               upBps,
+		CurrentDownBps:             downBps,
 		Onboarding: OnboardingStatus{
 			MihomoConnected: mihomoConnected,
 			ProfileLoaded:   s.profileLoaded,
@@ -611,6 +629,7 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
 			IdleMS:      c.IdleMS,
 			UpBytes:     c.UpBytes,
 			DownBytes:   c.DownBytes,
+			IsTransport: c.IsTransport,
 		})
 	}
 	writeJSON(w, http.StatusOK, ActiveResponse{Connections: out})
@@ -668,6 +687,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			IdleBeforeCloseMS: cs.IdleBeforeCloseMS,
 			UpBytes:           cs.UpBytes,
 			DownBytes:         cs.DownBytes,
+			IsTransport:       cs.IsTransport,
 			CliffBucket:       cs.CliffBucket,
 			CloseReason:       cls.CloseReason,
 			CorrelatedError:   cls.CorrelatedError,
@@ -675,10 +695,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, SessionsResponse{
-		Sessions:         out,
-		TotalCount:       res.TotalCount,
-		AnomalyDropCount: res.AnomalyDropCount,
-		IdleRecycleCount: res.IdleRecycleCount,
+		Sessions:              out,
+		TotalCount:            res.TotalCount,
+		AnomalyDropCount:      res.AnomalyDropCount,
+		IdleRecycleCount:      res.IdleRecycleCount,
+		SuspectedTimeoutCount: res.SuspectedTimeoutCount,
 	})
 }
 
@@ -699,14 +720,15 @@ func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 	out := make([]HistogramBucket, 0, len(bins))
 	for _, b := range bins {
 		out = append(out, HistogramBucket{
-			Label:        b.Label,
-			MinS:         b.MinS,
-			MaxS:         b.MaxS,
-			Count:        b.Count,
-			CliffDanger:  b.CliffDanger,
-			BandKind:     b.BandKind,
-			AnomalyCount: b.AnomalyCount,
-			RecycleCount: b.RecycleCount,
+			Label:                 b.Label,
+			MinS:                  b.MinS,
+			MaxS:                  b.MaxS,
+			Count:                 b.Count,
+			CliffDanger:           b.CliffDanger,
+			BandKind:              b.BandKind,
+			AnomalyCount:          b.AnomalyCount,
+			RecycleCount:          b.RecycleCount,
+			SuspectedTimeoutCount: b.SuspectedTimeoutCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, HistogramResponse{Buckets: out})
@@ -778,11 +800,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		switch cls.CloseReason {
 		case store.CloseReasonAnomalyDrop:
 			sev = "error"
-			if cls.CorrelatedError {
-				title = fmt.Sprintf("异常中断 %ds（关联报错 · %.1fs）", cls.MatchedWindowS, durS)
-			} else {
-				title = fmt.Sprintf("异常中断 %ds (%.1fs)", cls.MatchedWindowS, durS)
-			}
+			title = fmt.Sprintf("异常中断 %ds（关联报错 · %.1fs）", cls.MatchedWindowS, durS)
+		case store.CloseReasonSuspectedTimeout:
+			title = fmt.Sprintf("疑似超时 %ds（未关联报错 · %.1fs）", cls.MatchedWindowS, durS)
 		case store.CloseReasonIdleRecycle:
 			sev = "info"
 			title = fmt.Sprintf("空闲回收 %ds (%.1fs)", cls.MatchedWindowS, durS)
@@ -928,6 +948,7 @@ func (s *Server) handleReliability(w http.ResponseWriter, r *http.Request) {
 			CliffDrops:          a.CliffDrops,
 			AnomalyDrops:        a.AnomalyDrops,
 			IdleRecycles:        a.IdleRecycles,
+			SuspectedTimeouts:   a.SuspectedTimeouts,
 			AvgDelayMS:          avgDelay,
 			P95DelayMS:          p95Delay,
 			UpBytes:             a.UpBytes,

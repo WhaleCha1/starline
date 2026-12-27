@@ -132,6 +132,7 @@ export interface RoutingKpis {
   closed_count?: number;
   cliff_drop_count?: number;
   anomaly_drop_count?: number;
+  suspected_timeout_count?: number;
   idle_recycle_count?: number;
 }
 

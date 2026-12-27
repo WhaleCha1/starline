@@ -73,13 +73,13 @@ func TestCompareServiceGroups(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx, `UPDATE conn_sessions SET chain_json='invalid' WHERE conn_id='corrupt'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.InsertAgyEvents(ctx, []AgyEvent{{TS: at.Add(time.Hour + time.Second)}}); err != nil {
+	if _, err := st.InsertAgyEvents(ctx, []AgyEvent{{Host: "app.example", TS: at.Add(time.Hour + time.Second)}}); err != nil {
 		t.Fatal(err)
 	}
-	drop := ServiceHistory{Total: 1, Anomaly: 1}
+	suspect := ServiceHistory{Total: 1, Suspected: 1}
 	want := []HostComparison{
-		{Host: "api.example", Before: drop, After: ServiceHistory{Total: 2, Anomaly: 1, Idle: 1}},
-		{Host: "app.example", Before: drop, After: drop},
+		{Host: "api.example", Before: suspect, After: ServiceHistory{Total: 2, Suspected: 1, Idle: 1}},
+		{Host: "app.example", Before: suspect, After: ServiceHistory{Total: 1, Anomaly: 1}},
 		{Host: "quiet.example"},
 	}
 	check := func(cfg config.DetectionConfig, expected []HostComparison) {
@@ -91,7 +91,7 @@ func TestCompareServiceGroups(t *testing.T) {
 	}
 	check(config.DefaultDetection(), want)
 	long, _ := config.DetectionPreset(config.DetectionPresetLongConn)
-	want[0].After = ServiceHistory{Total: 2, Anomaly: 2}
+	want[0].After = ServiceHistory{Total: 2, Suspected: 2}
 	check(long, want)
 	change.PreviousHosts = []string{"gone.example"}
 	check(long, nil)

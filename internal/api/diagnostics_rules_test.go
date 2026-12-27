@@ -107,7 +107,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	if b := byLabel["30-55s"]; b.BandKind != "normal" || b.CliffDanger || b.AnomalyCount != 0 || b.RecycleCount != 0 {
 		t.Fatalf("standard 30-55s mismatch: %+v", b)
 	}
-	if b := byLabel["55-65s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 1 || b.RecycleCount != 0 {
+	if b := byLabel["55-65s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 0 || b.SuspectedTimeoutCount != 1 || b.RecycleCount != 0 {
 		t.Fatalf("standard 55-65s mismatch: %+v", b)
 	}
 	if b := byLabel["85-95s"]; b.BandKind != "recycle" || b.CliffDanger || b.AnomalyCount != 0 || b.RecycleCount != 4 {
@@ -132,7 +132,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	for _, n := range relStd.Nodes {
 		relByName[n.Name] = n
 	}
-	if n := relByName["Exit-Primary"]; n.CliffDrops != 1 || n.AnomalyDrops != 1 || n.IdleRecycles != 5 {
+	if n := relByName["Exit-Primary"]; n.CliffDrops != 0 || n.AnomalyDrops != 0 || n.SuspectedTimeouts != 1 || n.IdleRecycles != 5 {
 		t.Fatalf("standard reliability Exit-Primary mismatch: %+v", n)
 	}
 	if n := relByName["Exit-Backup"]; n.CliffDrops != 0 || n.AnomalyDrops != 0 || n.IdleRecycles != 1 {
@@ -203,7 +203,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 		}
 	}
 
-	// 8. Switch to long_conn -> 85-95s and 115-125s flip to anomaly on histogram + reliability.
+	// 8. Switch to long_conn -> 85-95s and 115-125s become suspected without same-host retries.
 	putRes := putDetectionJSON(t, env.ts.URL+"/api/settings/detection", env.srv.csrfToken, env.csrfToken, `{"preset":"long_conn"}`)
 	putRes.Body.Close()
 	if putRes.StatusCode != http.StatusOK {
@@ -218,10 +218,10 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	for _, b := range hLC.Buckets {
 		lcByLabel[b.Label] = b
 	}
-	if b := lcByLabel["85-95s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 4 || b.RecycleCount != 0 {
+	if b := lcByLabel["85-95s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 0 || b.SuspectedTimeoutCount != 4 || b.RecycleCount != 0 {
 		t.Fatalf("long_conn 85-95s mismatch: %+v", b)
 	}
-	if b := lcByLabel["115-125s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 1 || b.RecycleCount != 0 {
+	if b := lcByLabel["115-125s"]; b.BandKind != "anomaly" || !b.CliffDanger || b.AnomalyCount != 0 || b.SuspectedTimeoutCount != 1 || b.RecycleCount != 0 {
 		t.Fatalf("long_conn 115-125s mismatch: %+v", b)
 	}
 	if b := lcByLabel["125-185s"]; b.BandKind != "recycle" || b.CliffDanger || b.AnomalyCount != 0 || b.RecycleCount != 1 {
@@ -236,7 +236,7 @@ func TestDiagnosticsHistogramReliabilityAndTimelineFilters(t *testing.T) {
 	for _, n := range relLC.Nodes {
 		relLCByName[n.Name] = n
 	}
-	if n := relLCByName["Exit-Primary"]; n.CliffDrops != 5 || n.AnomalyDrops != 5 || n.IdleRecycles != 1 {
+	if n := relLCByName["Exit-Primary"]; n.CliffDrops != 0 || n.AnomalyDrops != 0 || n.SuspectedTimeouts != 5 || n.IdleRecycles != 1 {
 		t.Fatalf("long_conn reliability Exit-Primary mismatch: %+v", n)
 	}
 
@@ -406,6 +406,9 @@ func TestLongConnSurvivalExcludesOver60sAnomalyDrops(t *testing.T) {
 		t.Fatalf("InsertConnSessions: %v", err)
 	}
 
+	if _, err := env.st.InsertAgyEvents(ctx, []store.AgyEvent{{TS: dropTS, Host: "api.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
 	// Verify GET /api/reliability.
 	var rel ReliabilityResponse
 	res, err := env.get("/api/reliability?window=1h")

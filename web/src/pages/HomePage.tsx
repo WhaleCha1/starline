@@ -267,6 +267,8 @@ export function HomePage({
   const todayUp = overview?.today_up_bytes;
   const todayDown = overview?.today_down_bytes;
   const hasTraffic = todayUp != null && todayDown != null;
+  const transportBytes = (overview?.today_transport_up_bytes ?? 0) + (overview?.today_transport_down_bytes ?? 0);
+  const suspected = overview?.suspected_timeout_count ?? 0;
   const drops = overview?.anomaly_drop_count ?? overview?.cliff_drop_count;
   const hasSamples = (overview?.closed_count ?? 0) > 0;
   const showMetrics = daemonHealthy && (mihomoConnected || hasSamples || (hasTraffic && todayUp + todayDown > 0));
@@ -948,7 +950,18 @@ export function HomePage({
               onClick: mihomoConnected ? () => navigate('/diagnostics?tab=connections') : undefined,
             },
             {
-              label: l('今日流量', "Today's traffic"),
+              label: (
+                <span className="inline-flex items-center gap-1">
+                  {l('今日流量', "Today's traffic")}
+                  {transportBytes > 0 && (
+                    <HelpTip
+                      text={l(`已单独统计内部传输 ${formatBytes(transportBytes)}，不计入此处的流量。`,
+                        `${formatBytes(transportBytes)} of internal transport is counted separately and excluded here.`)}
+                      label={t('connections.transport')}
+                    />
+                  )}
+                </span>
+              ),
               value: hasTraffic ? formatBytes(todayUp + todayDown) : '—',
               hint: hasTraffic
                 ? `↑ ${formatBytes(todayUp)} · ↓ ${formatBytes(todayDown)}`
@@ -960,7 +973,7 @@ export function HomePage({
                   <span>{t('home.kpi.drops')}</span>
                   <HelpTip
                     text={GLOSSARY.cliff_drop.summary}
-                    label={l('异常中断与空闲回收的区别', 'Difference between abnormal drops and idle recycles')}
+                    label={t('routing.kpi.anomalyHelpLabel')}
                   />
                 </span>
               ),
@@ -969,7 +982,8 @@ export function HomePage({
               tone: hasSamples && drops ? 'warn' : 'default',
               hint: !hasSamples || drops == null
                 ? l('等待连接结束', 'Awaiting closed connections')
-                : drops > 0 ? l('查看中断详情', 'Inspect drops') : t('home.diag.allCalm'),
+                : suspected > 0 ? t('diag.suspectedTotal', { count: suspected })
+                  : drops > 0 ? l('查看中断详情', 'Inspect drops') : t('home.diag.allCalm'),
               onClick: onOpenDrops,
             },
           ]}

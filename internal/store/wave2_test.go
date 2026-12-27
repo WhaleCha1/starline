@@ -177,6 +177,9 @@ func TestQueryGroupStatsSinglePassHostFilterAndCandidates(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := st.InsertAgyEvents(ctx, []AgyEvent{{TS: base, Host: "a.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.DefaultDetection()
 	rep, err := st.QueryGroupStatsWithDetection(ctx, "AI-Primary", base.Add(-time.Hour), base.Add(time.Hour), "a.example.com", cfg)
 	if err != nil {

@@ -70,6 +70,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 	root.AddCommand(
 		// Core observability
 		clicmds.NewStatusCmd(env),
+		newUsageCmd(opts),
 		newDoctorCmd(opts),
 		newScenariosCmd(opts),
 		newHealthCmd(opts),

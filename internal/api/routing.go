@@ -368,12 +368,13 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Exact SQL window stats & domain aggregation over [winStart, winEnd] (zero 200-cap!).
-	var dropCount, cliffCount, idleRecycleCount int64
+	var dropCount, cliffCount, idleRecycleCount, suspectedTimeoutCount int64
 	scrubberMarks := make([]ScrubberMark, 0)
 	if hasGroupRep {
 		dropCount = groupRep.ClosedCount
 		cliffCount = groupRep.AnomalyDropCount
 		idleRecycleCount = groupRep.IdleRecycleCount
+		suspectedTimeoutCount = groupRep.SuspectedTimeoutCount
 		for _, ds := range groupRep.Domains {
 			dom := getDomain(ds.Host)
 			dom.closedCount += ds.ClosedCount
@@ -446,7 +447,9 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 							segByTS[tsKey] = seg
 						}
 						seg.DropCount = md.DropCount
-						seg.CliffCount = md.CliffCount
+						if hasGroupRep {
+							seg.CliffCount = md.CliffCount
+						}
 						if md.DropCount > 0 {
 							seg.State = "drop"
 						}
@@ -472,6 +475,17 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			activity = s.tracker.GroupActivity(groupName, minDuration(dur, 15*time.Minute), now)
 		}
 	}
+	// The live ring knows only the timing window, before client errors
+	// can arrive. Never render it as a confirmed anomaly on its own.
+	if !activity.Bucketed {
+		for i := range activity.Segments {
+			seg := &activity.Segments[i]
+			seg.CliffCount, seg.CliffBucket = 0, ""
+			if connID == "" && seg.DropCount > 0 {
+				seg.CliffCount = groupRep.AnomaliesBySecond[seg.TS]
+			}
+		}
+	}
 	if maxIdleActive > activity.MaxIdleMS {
 		activity.MaxIdleMS = maxIdleActive
 	}
@@ -491,6 +505,8 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			case store.CloseReasonAnomalyDrop:
 				sev = "error"
 				label = fmt.Sprintf("%s 异常中断 %ds", redact.Text(d.Host), cls.MatchedWindowS)
+			case store.CloseReasonSuspectedTimeout:
+				label = fmt.Sprintf("%s 疑似超时 %ds", redact.Text(d.Host), cls.MatchedWindowS)
 			case store.CloseReasonIdleRecycle:
 				sev = "info"
 				label = fmt.Sprintf("%s 空闲回收 %ds", redact.Text(d.Host), cls.MatchedWindowS)
@@ -589,20 +605,21 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		Group:           groupInfo,
 		Candidates:      candidates,
 		Kpis: RoutingKpis{
-			CurrentDelayMS:    currentDelay,
-			DelayHealth:       delayHealth,
-			MedianDelayMS:     medianDelayMS,
-			DelaySampleCount:  delaySampleCount,
-			MedianDelayDiffMS: medianDelayDiffMS,
-			AvgDelayDiffMS:    avgDelayDiff,
-			ActiveCount:       activeForScope,
-			MaxIdleMS:         activity.MaxIdleMS,
-			DropCount:         dropCount,
-			CliffCount:        cliffCount,
-			ClosedCount:       dropCount,
-			CliffDropCount:    cliffCount,
-			AnomalyDropCount:  cliffCount,
-			IdleRecycleCount:  idleRecycleCount,
+			CurrentDelayMS:        currentDelay,
+			DelayHealth:           delayHealth,
+			MedianDelayMS:         medianDelayMS,
+			DelaySampleCount:      delaySampleCount,
+			MedianDelayDiffMS:     medianDelayDiffMS,
+			AvgDelayDiffMS:        avgDelayDiff,
+			ActiveCount:           activeForScope,
+			MaxIdleMS:             activity.MaxIdleMS,
+			DropCount:             dropCount,
+			CliffCount:            cliffCount,
+			ClosedCount:           dropCount,
+			CliffDropCount:        cliffCount,
+			AnomalyDropCount:      cliffCount,
+			IdleRecycleCount:      idleRecycleCount,
+			SuspectedTimeoutCount: suspectedTimeoutCount,
 		},
 		Activity:      activity,
 		ScrubberMarks: scrubberMarks,

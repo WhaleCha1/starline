@@ -457,3 +457,21 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func TestConnectionsTotalsPresence(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"connections":[]}`, false},
+		{`{"uploadTotal":7,"downloadTotal":null}`, false},
+		{`{"uploadTotal":0,"downloadTotal":0}`, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, tc.body) }))
+		s, err := NewClient(srv.URL, "").Connections(t.Context())
+		srv.Close()
+		if err != nil || s.HasTotals != tc.want {
+			t.Fatalf("body %s: got counters=%v, err=%v", tc.body, s.HasTotals, err)
+		}
+	}
+}

@@ -39,7 +39,7 @@ func TestServiceHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A retry just outside the range still correlates with the first close.
-	if _, err := st.InsertAgyEvents(ctx, []AgyEvent{{TS: since.Add(-time.Second)}}); err != nil {
+	if _, err := st.InsertAgyEvents(ctx, []AgyEvent{{Host: "app.example", TS: since.Add(-time.Second)}}); err != nil {
 		t.Fatal(err)
 	}
 	hosts := []string{"app.example", "API.EXAMPLE.", "app.example", ""}
@@ -51,7 +51,7 @@ func TestServiceHistory(t *testing.T) {
 		}
 	}
 	check(nil, config.DefaultDetection(), ServiceHistory{})
-	check(hosts, config.DefaultDetection(), ServiceHistory{Total: 5, Anomaly: 2, Idle: 1})
+	check(hosts, config.DefaultDetection(), ServiceHistory{Total: 5, Anomaly: 1, Suspected: 1, Idle: 1})
 	long, _ := config.DetectionPreset(config.DetectionPresetLongConn)
-	check(hosts, long, ServiceHistory{Total: 5, Anomaly: 3})
+	check(hosts, long, ServiceHistory{Total: 5, Anomaly: 1, Suspected: 2})
 }

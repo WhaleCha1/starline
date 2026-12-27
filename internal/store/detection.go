@@ -17,9 +17,10 @@ import (
 const (
 	AppSettingDetectionKey = "detection"
 
-	CloseReasonNormal      = "normal"
-	CloseReasonIdleRecycle = "idle_recycle"
-	CloseReasonAnomalyDrop = "anomaly_drop"
+	CloseReasonNormal           = "normal"
+	CloseReasonSuspectedTimeout = "suspected_timeout"
+	CloseReasonIdleRecycle      = "idle_recycle"
+	CloseReasonAnomalyDrop      = "anomaly_drop"
 )
 
 // CloseClassification captures the dynamic Layer-1 outcome for a closed proxy connection.
@@ -37,19 +38,22 @@ type ClassifiedSession struct {
 
 // DetectionCounts holds honest split counts for closed proxy sessions.
 type DetectionCounts struct {
-	AnomalyDropCount int64
-	IdleRecycleCount int64
+	AnomalyDropCount      int64
+	IdleRecycleCount      int64
+	SuspectedTimeoutCount int64
 }
 
 // GroupDetectionReport bundles exact window, domain, minute, and per-hop counts
 // aligned to a single DetectionConfig + agy_events correlation pass.
 type GroupDetectionReport struct {
-	ClosedCount      int64
-	AnomalyDropCount int64
-	IdleRecycleCount int64
-	Domains          []GroupDomainStat
-	MinuteDrops      []GroupMinuteDrops
-	CandidateStats   map[string]ReliabilityAgg
+	ClosedCount           int64
+	AnomalyDropCount      int64
+	IdleRecycleCount      int64
+	SuspectedTimeoutCount int64
+	Domains               []GroupDomainStat
+	MinuteDrops           []GroupMinuteDrops
+	AnomaliesBySecond     map[string]int64
+	CandidateStats        map[string]ReliabilityAgg
 }
 
 func (s *Store) GetAppSetting(ctx context.Context, key string) (valueJSON string, updatedAt time.Time, found bool, err error) {
@@ -131,38 +135,43 @@ func matchWindowMS(durationMS, idleMS int64, windows []int, tolMS, minIdleMS int
 }
 
 // ClassifySessionClose classifies a closed connection dynamically against cfg and
-// sorted client error/retry timestamps (agy_events).
+// sorted client error/retry timestamps already scoped to the same host.
 func ClassifySessionClose(cs ConnSession, cfg config.DetectionConfig, sortedErrTS []time.Time) CloseClassification {
-	return classifyNormalizedClose(cs, config.NormalizeDetection(cfg), sortedErrTS)
+	return classifyCloseWithEvidence(cs, config.NormalizeDetection(cfg), sortedErrTS)
 }
 
-func classifyNormalizedClose(cs ConnSession, cfg config.DetectionConfig, sortedErrTS []time.Time) CloseClassification {
+// A retry on an unrelated host is not evidence for this connection. In
+// particular, never join two unidentified hosts on their empty strings.
+type hostErrors map[string][]time.Time
+
+func classifyNormalizedClose(cs ConnSession, cfg config.DetectionConfig, events hostErrors) CloseClassification {
+	var times []time.Time
+	if len(events) != 0 {
+		times = events[serviceHostKey(cs.Host)]
+	}
+	return classifyCloseWithEvidence(cs, cfg, times)
+}
+
+func classifyCloseWithEvidence(cs ConnSession, cfg config.DetectionConfig, sortedErrTS []time.Time) CloseClassification {
 	if IsDirectOrRejectChain(cs.ChainHead, cs.Chain) {
 		return CloseClassification{CloseReason: CloseReasonNormal}
 	}
 	tolMS := int64(cfg.WindowToleranceS) * 1000
 	hasErr := HasCorrelatedTimestamp(cs.CloseTS, sortedErrTS, cfg.CorrelationWindowS)
 
-	if w := matchWindowMS(cs.DurationMS, cs.IdleBeforeCloseMS, cfg.AnomalyWindowsS, tolMS, cfg.MinIdleMS); w > 0 {
-		return CloseClassification{
-			CloseReason:     CloseReasonAnomalyDrop,
-			MatchedWindowS:  w,
-			CorrelatedError: hasErr,
-		}
+	// A timing window alone cannot establish an interruption. Keep the
+	// suspected signal for investigation, without penalizing connection health.
+	reason := CloseReasonSuspectedTimeout
+	w := matchWindowMS(cs.DurationMS, cs.IdleBeforeCloseMS, cfg.AnomalyWindowsS, tolMS, cfg.MinIdleMS)
+	if w == 0 {
+		reason = CloseReasonIdleRecycle
+		w = matchWindowMS(cs.DurationMS, cs.IdleBeforeCloseMS, cfg.RecycleWindowsS, tolMS, cfg.MinIdleLongMS)
 	}
-	if w := matchWindowMS(cs.DurationMS, cs.IdleBeforeCloseMS, cfg.RecycleWindowsS, tolMS, cfg.MinIdleLongMS); w > 0 {
+	if w > 0 {
 		if hasErr {
-			return CloseClassification{
-				CloseReason:     CloseReasonAnomalyDrop,
-				MatchedWindowS:  w,
-				CorrelatedError: true,
-			}
+			reason = CloseReasonAnomalyDrop
 		}
-		return CloseClassification{
-			CloseReason:     CloseReasonIdleRecycle,
-			MatchedWindowS:  w,
-			CorrelatedError: false,
-		}
+		return CloseClassification{CloseReason: reason, MatchedWindowS: w, CorrelatedError: hasErr}
 	}
 	return CloseClassification{
 		CloseReason:     CloseReasonNormal,
@@ -217,53 +226,39 @@ func sqlAnyDetectionWindowCond(alias string, cfg config.DetectionConfig) string 
 	}
 }
 
-// QueryAgyEventTimestamps returns sorted UTC timestamps for all agy_events in [start, end].
-func (s *Store) QueryAgyEventTimestamps(ctx context.Context, start, end time.Time) ([]time.Time, error) {
-	return s.queryAgyEventTimestampsQ(ctx, s.reader(), start, end)
-}
-
-func (s *Store) queryAgyEventTimestampsQ(ctx context.Context, q sqlQuerier, start, end time.Time) ([]time.Time, error) {
-	clauses := []string{"ts >= ?"}
-	args := []any{FormatTime(start)}
-	if !end.IsZero() {
-		clauses = append(clauses, "ts <= ?")
-		args = append(args, FormatTime(end))
-	}
-	query := fmt.Sprintf(`SELECT ts FROM agy_events WHERE %s ORDER BY ts ASC`, strings.Join(clauses, " AND "))
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]time.Time, 0)
-	for rows.Next() {
-		var tsStr string
-		if err := rows.Scan(&tsStr); err != nil {
-			return nil, err
-		}
-		if t, err := ParseTime(tsStr); err == nil {
-			out = append(out, t)
-		}
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) paddedErrTimestamps(ctx context.Context, start, end time.Time, corrWindowS int) ([]time.Time, error) {
-	return s.paddedErrTimestampsQ(ctx, s.reader(), start, end, corrWindowS)
-}
-
-func (s *Store) paddedErrTimestampsQ(ctx context.Context, q sqlQuerier, start, end time.Time, corrWindowS int) ([]time.Time, error) {
+// Load the bounded time range once per read snapshot. ORDER BY ts also
+// keeps every host's individual slice sorted for the binary search.
+func (s *Store) paddedErrTimestampsQ(ctx context.Context, q sqlQuerier, start, end time.Time, corrWindowS int) (hostErrors, error) {
 	if corrWindowS <= 0 {
 		return nil, nil
 	}
 	pad := time.Duration(corrWindowS) * time.Second
-	errStart := start.Add(-pad)
-	var errEnd time.Time
+	query := "SELECT host, ts FROM agy_events WHERE ts >= ? AND host <> ''"
+	args := []any{FormatTime(start.Add(-pad))}
 	if !end.IsZero() {
-		errEnd = end.Add(pad)
+		query += " AND ts <= ?"
+		args = append(args, FormatTime(end.Add(pad)))
 	}
-	return s.queryAgyEventTimestampsQ(ctx, q, errStart, errEnd)
+	rows, err := q.QueryContext(ctx, query+" ORDER BY ts", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out hostErrors
+	for rows.Next() {
+		var host, raw string
+		if err := rows.Scan(&host, &raw); err != nil {
+			return nil, err
+		}
+		key := serviceHostKey(host)
+		if ts, err := ParseTime(raw); err == nil && key != "" {
+			if out == nil {
+				out = make(hostErrors)
+			}
+			out[key] = append(out[key], ts)
+		}
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) queryDetectionCandidateMeta(ctx context.Context, extraClauses []string, extraArgs []any, cfg config.DetectionConfig, needChain bool) ([]ConnSession, error) {
@@ -320,7 +315,7 @@ func (s *Store) queryDetectionCandidatesQ(ctx context.Context, q sqlQuerier, ext
 	query := fmt.Sprintf(`
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC`, strings.Join(clauses, " AND "))
@@ -335,8 +330,9 @@ func (s *Store) QueryOverviewWithDetection(ctx context.Context, since time.Time,
 
 // DashboardOverview combines two overlapping windows in one SQLite snapshot.
 type DashboardOverview struct {
-	Window, Today                OverviewStats
-	TodayUpBytes, TodayDownBytes int64
+	Window, Today                                  OverviewStats
+	TodayUpBytes, TodayDownBytes                   int64
+	TodayTransportUpBytes, TodayTransportDownBytes int64
 }
 
 func (s *Store) QueryDashboardOverview(ctx context.Context, since, midnight time.Time, cfg config.DetectionConfig) (DashboardOverview, error) {
@@ -355,11 +351,13 @@ SELECT COUNT(*) FILTER (WHERE close_ts >= ?1),
        COALESCE(MAX(duration_ms) FILTER (WHERE close_ts >= ?1 AND is_ai_host = 1), 0),
        COUNT(*) FILTER (WHERE close_ts >= ?2),
        COALESCE(MAX(duration_ms) FILTER (WHERE close_ts >= ?2 AND is_ai_host = 1), 0),
-       COALESCE(SUM(up_bytes) FILTER (WHERE close_ts >= ?2), 0),
-       COALESCE(SUM(down_bytes) FILTER (WHERE close_ts >= ?2), 0)
+       COALESCE(SUM(up_bytes) FILTER (WHERE close_ts >= ?2 AND is_transport = 0), 0),
+       COALESCE(SUM(down_bytes) FILTER (WHERE close_ts >= ?2 AND is_transport = 0), 0),
+       COALESCE(SUM(up_bytes) FILTER (WHERE close_ts >= ?2 AND is_transport = 1), 0),
+       COALESCE(SUM(down_bytes) FILTER (WHERE close_ts >= ?2 AND is_transport = 1), 0)
 FROM conn_sessions WHERE close_ts >= ?3`, FormatTime(since), FormatTime(midnight), FormatTime(first)).Scan(
 			&window.ClosedCount, &window.LongestAIDurationMS, &today.ClosedCount, &today.LongestAIDurationMS,
-			&result.TodayUpBytes, &result.TodayDownBytes); err != nil {
+			&result.TodayUpBytes, &result.TodayDownBytes, &result.TodayTransportUpBytes, &result.TodayTransportDownBytes); err != nil {
 			return err
 		}
 		if err := q.QueryRowContext(ctx, `
@@ -398,6 +396,8 @@ func (st *OverviewStats) addClose(cls CloseClassification) {
 	case CloseReasonAnomalyDrop:
 		st.AnomalyDropCount++
 		st.CliffDropCount++
+	case CloseReasonSuspectedTimeout:
+		st.SuspectedTimeoutCount++
 	case CloseReasonIdleRecycle:
 		st.IdleRecycleCount++
 	}
@@ -405,10 +405,11 @@ func (st *OverviewStats) addClose(cls CloseClassification) {
 
 // SessionsDetectionResult wraps dynamically classified session query results.
 type SessionsDetectionResult struct {
-	Items            []ClassifiedSession
-	TotalCount       int64
-	AnomalyDropCount int64
-	IdleRecycleCount int64
+	Items                 []ClassifiedSession
+	TotalCount            int64
+	AnomalyDropCount      int64
+	IdleRecycleCount      int64
+	SuspectedTimeoutCount int64
 }
 
 // QuerySessionsWithDetection returns classified sessions and honest split counts
@@ -446,7 +447,7 @@ func (s *Store) QuerySessionsWithDetection(ctx context.Context, f SessionFilter,
 		}
 		anomalyItems := make([]ClassifiedSession, 0)
 		for _, cs := range cands {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			cs.CliffBucket = alignCliffBucket(cls)
 			switch cls.CloseReason {
 			case CloseReasonAnomalyDrop:
@@ -454,6 +455,8 @@ func (s *Store) QuerySessionsWithDetection(ctx context.Context, f SessionFilter,
 				if f.CliffOnly && len(anomalyItems) < limit {
 					anomalyItems = append(anomalyItems, ClassifiedSession{Session: cs, Class: cls})
 				}
+			case CloseReasonSuspectedTimeout:
+				res.SuspectedTimeoutCount++
 			case CloseReasonIdleRecycle:
 				res.IdleRecycleCount++
 			}
@@ -477,7 +480,7 @@ func (s *Store) QuerySessionsWithDetection(ctx context.Context, f SessionFilter,
 		}
 		res.Items = make([]ClassifiedSession, 0, len(rows))
 		for _, cs := range rows {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			cs.CliffBucket = alignCliffBucket(cls)
 			res.Items = append(res.Items, ClassifiedSession{Session: cs, Class: cls})
 		}
@@ -606,11 +609,13 @@ func (s *Store) QueryHistogramWithDetection(ctx context.Context, since time.Time
 			return err
 		}
 		for _, cs := range cands {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			idx := histogramBinIndex(cs.DurationMS)
 			switch cls.CloseReason {
 			case CloseReasonAnomalyDrop:
 				bins[idx].AnomalyCount++
+			case CloseReasonSuspectedTimeout:
+				bins[idx].SuspectedTimeoutCount++
 			case CloseReasonIdleRecycle:
 				bins[idx].RecycleCount++
 			}
@@ -624,7 +629,7 @@ func (s *Store) QueryHistogramWithDetection(ctx context.Context, since time.Time
 }
 
 // QueryTimelineDropsWithDetection returns dynamically classified conn_drop rows
-// for GET /api/timeline (including both anomaly_drop and idle_recycle rows).
+// for GET /api/timeline (including suspected timeouts and idle recycles).
 func (s *Store) QueryTimelineDropsWithDetection(ctx context.Context, since time.Time, host, scope string, limit int, cfg config.DetectionConfig) ([]ClassifiedSession, error) {
 	items, _, err := s.QueryTimelineDropsFiltered(ctx, TimelineDropFilter{
 		Since: since,
@@ -686,7 +691,7 @@ func (s *Store) QueryTimelineDropsFiltered(ctx context.Context, f TimelineDropFi
 	query := fmt.Sprintf(`
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC
@@ -746,7 +751,7 @@ LIMIT ?`, strings.Join(rowClauses, " AND "))
 		}
 		out = make([]ClassifiedSession, 0, len(rows))
 		for _, cs := range rows {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			cs.CliffBucket = alignCliffBucket(cls)
 			out = append(out, ClassifiedSession{Session: cs, Class: cls})
 		}
@@ -768,7 +773,7 @@ func chainContainsExact(chain []string, target string) bool {
 }
 
 // QueryGroupStatsWithDetection returns exact SQL window/domain/minute/candidate stats
-// with dynamic anomaly_drop / idle_recycle classification in a single snapshot scan.
+// with dynamic close classification in a single snapshot scan.
 func (s *Store) QueryGroupStatsWithDetection(ctx context.Context, groupName string, start, end time.Time, hostExact string, cfg config.DetectionConfig) (GroupDetectionReport, error) {
 	cfg = config.NormalizeDetection(cfg)
 	rep := GroupDetectionReport{
@@ -836,7 +841,7 @@ WHERE %s`, strings.Join(clauses, " AND "))
 			hostMatches := hostExact == "" || cs.Host == hostExact
 			var cls CloseClassification
 			if hostMatches {
-				cls = ClassifySessionClose(cs, cfg, errTS)
+				cls = classifyNormalizedClose(cs, cfg, errTS)
 				rep.ClosedCount++
 				d := domByHost[cs.Host]
 				if d == nil {
@@ -872,6 +877,16 @@ WHERE %s`, strings.Join(clauses, " AND "))
 					rep.AnomalyDropCount++
 					d.CliffDrops++
 					m.CliffCount++
+					// Only the live strip uses second-resolution data. Keep its
+					// evidence independent of the capped, recent scrubber marks.
+					if !end.IsZero() && end.Sub(start) <= 15*time.Minute {
+						if rep.AnomaliesBySecond == nil {
+							rep.AnomaliesBySecond = make(map[string]int64)
+						}
+						rep.AnomaliesBySecond[FormatTime(cs.CloseTS.Truncate(time.Second))]++
+					}
+				case CloseReasonSuspectedTimeout:
+					rep.SuspectedTimeoutCount++
 				case CloseReasonIdleRecycle:
 					rep.IdleRecycleCount++
 				}
@@ -923,6 +938,9 @@ WHERE %s`, strings.Join(clauses, " AND "))
 					agg.DownBytes += cs.DownBytes
 					if cs.DurationMS >= longMinMS {
 						over60ByHop[hop]++
+					}
+					if hostMatches && cls.CloseReason == CloseReasonSuspectedTimeout {
+						agg.SuspectedTimeouts++
 					}
 					if hostMatches && cls.CloseReason == CloseReasonAnomalyDrop {
 						agg.CliffDrops++
@@ -992,7 +1010,7 @@ func (s *Store) QueryGroupClosedSessionsWithDetection(ctx context.Context, group
 		}
 		out = make([]ClassifiedSession, 0, len(rows))
 		for _, cs := range rows {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			cs.CliffBucket = alignCliffBucket(cls)
 			out = append(out, ClassifiedSession{Session: cs, Class: cls})
 		}
@@ -1108,7 +1126,7 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 		extraLongByNode := make(map[string]int64)
 		anomalyOver60ByNode := make(map[string]int64)
 		for _, cs := range winCands {
-			cls := ClassifySessionClose(cs, cfg, errTS)
+			cls := classifyNormalizedClose(cs, cfg, errTS)
 			switch cls.CloseReason {
 			case CloseReasonAnomalyDrop:
 				if agg, ok := byNode[cs.ChainHead]; ok {
@@ -1119,6 +1137,10 @@ GROUP BY chain_head`, longMinMS, strings.Join(clauses, " AND "))
 					} else {
 						anomalyOver60ByNode[cs.ChainHead]++
 					}
+				}
+			case CloseReasonSuspectedTimeout:
+				if agg, ok := byNode[cs.ChainHead]; ok {
+					agg.SuspectedTimeouts++
 				}
 			case CloseReasonIdleRecycle:
 				if agg, ok := byNode[cs.ChainHead]; ok {

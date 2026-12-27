@@ -18,7 +18,6 @@ import { useI18n } from '../../i18n';
 import type { ActiveConnection, ConnSession, RuleSourceLayer } from '../../types';
 import {
   cn,
-  detectOuterTunnel,
   formatBytes,
   formatCloseReasonSubtitle,
   formatDateTimeShort,
@@ -27,9 +26,9 @@ import {
   resolveCloseReason,
 } from '../../lib/format';
 import { SOURCE_LAYER_LABEL_KEYS, SOURCE_LAYER_TONE } from '../../lib/rules';
-import { Badge, Button, GLOSSARY, HelpTip } from '../../components/ui';
+import { Badge, Button } from '../../components/ui';
 import { formatRuleDisplay } from './useRuleStackMatcher';
-import { extractQuickRuleDomain, QuickRuleButtons } from './connectionShared';
+import { extractQuickRuleDomain, QuickRuleButtons, TransportBadge } from './connectionShared';
 import { copyTextToClipboard } from './connectionExport';
 
 export type ConnectionDetailSelection =
@@ -140,11 +139,10 @@ export function ConnectionDetailDrawer({
         ? selection.session
         : null;
 
-  const hostDisplay = conn ? conn.host || `${conn.dst_ip}:${conn.dst_port}` : '';
+  const hostDisplay = conn ? conn.host || (conn.dst_ip ? `${conn.dst_ip}:${conn.dst_port}` : pick('目标未知', 'Unknown destination')) : '';
   const chain = conn?.chain ?? [];
   const chainCopyText = chain.join(' › ');
   const isDirect = isDirectChain(chain);
-  const tunnel = conn ? detectOuterTunnel(conn) : null;
 
   const routingConnId =
     selection?.kind === 'active'
@@ -182,7 +180,7 @@ export function ConnectionDetailDrawer({
   const closeReason = selection?.kind === 'session' ? resolveCloseReason(selection.session) : null;
   const closeSubtitle =
     selection?.kind === 'session' && closeReason
-      ? formatCloseReasonSubtitle(closeReason, selection.session)
+      ? formatCloseReasonSubtitle(closeReason, selection.session, locale)
       : '';
 
   return (
@@ -235,6 +233,10 @@ export function ConnectionDetailDrawer({
                       <span className="fail-cross scale-75 text-err" aria-hidden="true" />
                       {pick('异常中断', 'Anomaly drop')}
                     </Badge>
+                  ) : closeReason === 'suspected_timeout' ? (
+                    <Badge tone="neutral" size="xs" title={closeSubtitle}>
+                      {t('diag.kpi.suspectedCount')}
+                    </Badge>
                   ) : closeReason === 'idle_recycle' ? (
                     <Badge tone="neutral" size="xs" title={closeSubtitle}>
                       {pick('空闲回收', 'Idle recycle')}
@@ -245,23 +247,7 @@ export function ConnectionDetailDrawer({
                     </Badge>
                   )}
 
-                  {tunnel?.isOuterTunnel && (
-                    <Badge
-                      tone={tunnel.hasCompatible ? 'warn' : 'neutral'}
-                      size="xs"
-                      title={tunnel.reason}
-                    >
-                      {tunnel.hasCompatible
-                        ? pick('旧连接残留', 'Stale conn')
-                        : pick('外层隧道', 'Outer tunnel')}
-                      {tunnel.hasCompatible && (
-                        <HelpTip
-                          text={GLOSSARY.compatible.summary}
-                          label={pick('旧连接残留（建议关闭重连）', 'Stale connection')}
-                        />
-                      )}
-                    </Badge>
-                  )}
+                  <TransportBadge conn={conn} />
                 </div>
               )}
             </div>

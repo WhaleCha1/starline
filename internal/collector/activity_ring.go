@@ -529,7 +529,7 @@ func (a *activityStore) recordBucket(minuteTS int64, groupName string, upDelta, 
 	agg.gen++
 }
 
-func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now time.Time, upDelta, downDelta, idleMS int64, dropped bool, cliff string, chain []string) {
+func (a *activityStore) recordConnTick(id string, isAIHost, isTransport bool, openTS, now time.Time, upDelta, downDelta, idleMS int64, dropped bool, cliff string, chain []string) {
 	tsSec := uint32(now.Unix())
 	minuteTS := now.UTC().Truncate(time.Minute).Unix()
 	cliffCode := encodeCliff(cliff)
@@ -545,6 +545,11 @@ func (a *activityStore) recordConnTick(id string, isAIHost bool, openTS, now tim
 		})
 	}
 
+	// Preserve the individual transport trace above for debugging, but
+	// exclude it from application/group traffic rollups below.
+	if isTransport {
+		return
+	}
 	tailNode := ""
 	if len(chain) > 0 {
 		tailNode = chain[0]

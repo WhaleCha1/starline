@@ -72,6 +72,12 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `logs` | `--source`, `--level` (`debug\|info\|warn\|error`), `-q/--query`, `--conn`, `--group`, `--tail` (`100`), `--before-id`, `-f/--follow` | 查询（支持 `--before-id` 游标翻页，不可与 `-f` 同用）或通过 SSE 实时尾随脱敏日志 |
 | `events` | `--types`, `--since-id`, `--limit` (`0`=持续) | 实时订阅控制面领域事件流（`GET /api/events` SSE；`--types` 使用蛇形名如 `routing_mode,kernel_state`，另有 `sysproxy_state,service_state,profile_changed,config_reloaded,proxy_switched,recovery,probe_finished,health,snapshot`） |
 
+**按需查看使用情况**　先运行 `starlinectl diagnose network --window 24h --json --compact`。网络报告包含当前接管状态和活跃链路的策略组、出口与共享出口数量。共享按出口标签判断，不能推断公网 IP 或拥塞。只看历史可用 `diagnose anomalies`。两者均按来源和错误类别汇总警告与错误，只有连接 ID 能唯一匹配时才附上进程名。检查 `logs_truncated`、`log_earliest`、`log_dropped_count` 和 `patterns_truncated`，同类日志条数不等于故障次数。
+
+用 `starlinectl usage --by app --window 24h --json --compact` 按应用统计，也可选 `service`、`group`。跨配置统计窗口内结束的连接，整条连接的流量归入结束时间，不含仍在使用的连接。看 `earliest` 确认第一条样本。默认显示前 20 项，`--limit` 接受 1 到 100，`truncated` 仅表示省略了部分分组，合计覆盖全部分组。服务优先匹配目录中的精确域名，`ai_client` 仅表示识别到客户端，不能归为某个服务请求。分享报告前隐藏应用和策略组名称。
+
+流量统计单列内核明确标记的内部传输。历史记录缺少标记时原样保留。比较 `status` 中两次同一计数周期的 `overview.kernel_up_bytes`、`kernel_down_bytes` 差值时，核对 `kernel_epoch_observed_at` 和采样时间，避免直接与今日累计值相减。仅命中短时断开窗口的连接标为 `suspected_timeout`，空闲回收标为 `idle_recycle`。匹配到同一主机附近的客户端错误时才计入 `anomaly_drop`。相关性不足以证明线路故障，缺少客户端错误来源也可能低估异常。
+
 **按需聚合日志**　用 `starlinectl logs --level warn --window 24h --bucket 1h --json --compact` 查看每小时的警告与错误。窗口支持 1h、6h、24h、7d，粒度支持 5m、1h、1d。支持来源、级别、关键词、连接和策略组筛选，不能与分页、条数或跟随模式混用。
 
 只返回非空 UTC 时段的来源、级别与计数。普通日志来自最近 2,000 条缓存。指定 warn 或 error 时还会补入早于缓存的本机持久化警告和错误，最多保留七天、五万条。`retained_count` 为补入条数，`earliest` 是可见历史起点，`truncated` 表示无法确认覆盖整个窗口，`dropped_count` 是本次运行中队列等累计丢弃数。不要把缺失记录当作没有问题。需要近期详情时，去掉 --bucket，用 --tail 限量查询。

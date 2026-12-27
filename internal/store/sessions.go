@@ -31,17 +31,19 @@ type ConnSession struct {
 	DownBytes         int64
 	CliffBucket       string
 	IsAIHost          bool
+	IsTransport       bool
 }
 
 type HistogramBin struct {
-	Label        string
-	MinS         int
-	MaxS         *int
-	Count        int64
-	CliffDanger  bool
-	BandKind     string
-	AnomalyCount int64
-	RecycleCount int64
+	Label                 string
+	MinS                  int
+	MaxS                  *int
+	Count                 int64
+	CliffDanger           bool
+	BandKind              string
+	AnomalyCount          int64
+	RecycleCount          int64
+	SuspectedTimeoutCount int64
 }
 
 func (s *Store) InsertConnSessions(ctx context.Context, sessions []ConnSession) error {
@@ -58,8 +60,8 @@ func (s *Store) InsertConnSessions(ctx context.Context, sessions []ConnSession) 
 INSERT INTO conn_sessions (
 	conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
 	chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-	idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -72,7 +74,7 @@ INSERT INTO conn_sessions (
 			chainHead = cs.Chain[0]
 		}
 		aiFlag := 0
-		if cs.IsAIHost || IsAIHost(cs.Host, cs.Chain) {
+		if !cs.IsTransport && (cs.IsAIHost || IsAIHost(cs.Host, cs.Chain)) {
 			aiFlag = 1
 		}
 		if _, err := stmt.ExecContext(
@@ -81,7 +83,7 @@ INSERT INTO conn_sessions (
 			string(chainBytes), chainHead,
 			FormatTime(cs.OpenTS), FormatTime(cs.CloseTS), cs.DurationMS,
 			FormatTime(cs.LastActiveTS), cs.IdleBeforeCloseMS,
-			cs.UpBytes, cs.DownBytes, cs.CliffBucket, aiFlag,
+			cs.UpBytes, cs.DownBytes, cs.CliffBucket, aiFlag, cs.IsTransport,
 		); err != nil {
 			return err
 		}
@@ -90,12 +92,13 @@ INSERT INTO conn_sessions (
 }
 
 type OverviewStats struct {
-	ClosedCount         int64
-	CliffDropCount      int64
-	AnomalyDropCount    int64
-	IdleRecycleCount    int64
-	AgyRetryCount       int64
-	LongestAIDurationMS int64
+	ClosedCount           int64
+	CliffDropCount        int64
+	AnomalyDropCount      int64
+	IdleRecycleCount      int64
+	SuspectedTimeoutCount int64
+	AgyRetryCount         int64
+	LongestAIDurationMS   int64
 }
 
 func (s *Store) QueryOverview(ctx context.Context, since time.Time) (OverviewStats, error) {
@@ -118,12 +121,12 @@ SELECT COUNT(*) FROM agy_events WHERE ts >= ?`, sinceStr).Scan(&st.AgyRetryCount
 	return st, err
 }
 
-// QueryTrafficSince returns cumulative upload and download bytes for sessions closed at or after since.
+// QueryTrafficSince returns cumulative non-transport upload and download bytes for sessions closed at or after since.
 func (s *Store) QueryTrafficSince(ctx context.Context, since time.Time) (upBytes, downBytes int64, err error) {
 	err = s.reader().QueryRowContext(ctx, `
 SELECT COALESCE(SUM(up_bytes), 0), COALESCE(SUM(down_bytes), 0)
 FROM conn_sessions
-WHERE close_ts >= ?`, FormatTime(since)).Scan(&upBytes, &downBytes)
+WHERE close_ts >= ? AND is_transport = 0`, FormatTime(since)).Scan(&upBytes, &downBytes)
 	return upBytes, downBytes, err
 }
 
@@ -195,7 +198,7 @@ func (s *Store) querySessionsQ(ctx context.Context, q sqlQuerier, f SessionFilte
 	query := fmt.Sprintf(`
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC
@@ -224,7 +227,7 @@ func (s *Store) scanConnSessionsQ(ctx context.Context, q sqlQuerier, query strin
 			&cs.ID, &cs.ConnID, &cs.Host, &cs.DstIP, &cs.DstPort, &cs.Network,
 			&cs.Process, &cs.Rule, &cs.RulePayload, &chainJSON, &cs.ChainHead,
 			&openStr, &closeStr, &cs.DurationMS, &lastActiveStr,
-			&cs.IdleBeforeCloseMS, &cs.UpBytes, &cs.DownBytes, &cs.CliffBucket, &aiInt,
+			&cs.IdleBeforeCloseMS, &cs.UpBytes, &cs.DownBytes, &cs.CliffBucket, &aiInt, &cs.IsTransport,
 		); err != nil {
 			return nil, err
 		}
@@ -323,7 +326,7 @@ func (s *Store) QueryTimelineDropsWithScope(ctx context.Context, since time.Time
 	query := fmt.Sprintf(`
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC
@@ -528,7 +531,7 @@ func (s *Store) queryGroupClosedSessionsQ(ctx context.Context, q sqlQuerier, gro
 	query := fmt.Sprintf(`
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE %s
 ORDER BY close_ts DESC, id DESC
@@ -545,7 +548,7 @@ func (s *Store) FindSessionByConnID(ctx context.Context, connID string) (*ConnSe
 	sessions, err := s.scanConnSessions(ctx, `
 SELECT id, conn_id, host, dst_ip, dst_port, network, process, rule, rule_payload,
        chain_json, chain_head, open_ts, close_ts, duration_ms, last_active_ts,
-       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host
+       idle_before_close_ms, up_bytes, down_bytes, cliff_bucket, is_ai_host, is_transport
 FROM conn_sessions
 WHERE conn_id = ?
 ORDER BY close_ts DESC, id DESC

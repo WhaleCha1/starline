@@ -329,43 +329,14 @@ export function isIpLiteral(host: string | undefined | null): boolean {
   return IPV4_LITERAL_RE.test(h) || (h.includes(':') && IPV6_LITERAL_RE.test(h));
 }
 
-export interface OuterTunnelInfo {
-  isOuterTunnel: boolean;
-  hasCompatible: boolean;
-  reason: string;
-}
-
-/**
- * Detect bare :443 outer tunnel rows (including reload-race COMPATIBLE hops).
- */
-export function detectOuterTunnel(conn: {
-  host?: string | null;
-  dst_ip?: string | null;
-  dst_port?: string | number | null;
+// Only the collector can identify internal transport. The same chain or
+// destination can also be used by applications, including ordinary HTTPS.
+export function connectionTransport(conn: {
+  is_transport?: boolean;
   chain?: string[] | null;
-  rule?: string | null;
-}): OuterTunnelInfo {
-  const port = Number(conn.dst_port ?? 0);
-  const host = (conn.host ?? '').trim();
-  const bareTarget = !host || isIpLiteral(host);
-  const chain = conn.chain ?? [];
-  const hasCompatible = chain.some((h) => h.trim().toUpperCase() === 'COMPATIBLE');
-
-  if (hasCompatible) {
-    return {
-      isOuterTunnel: true,
-      hasCompatible: true,
-      reason: '旧连接残留（建议关闭重连）：常见于配置重载竞态下遗留的临时占位出口，关闭后重连即可恢复正常分流。',
-    };
-  }
-  if (bareTarget && port === 443 && !isDirectChain(chain)) {
-    return {
-      isOuterTunnel: true,
-      hasCompatible: false,
-      reason: '无域名的纯 IP:443 外层隧道连接（可能为上游加密通道或客户端直连 IP）',
-    };
-  }
-  return { isOuterTunnel: false, hasCompatible: false, reason: '' };
+}): 'transport' | 'compatible' | null {
+  if (conn.is_transport) return 'transport';
+  return conn.chain?.some(h => h.trim().toUpperCase() === 'COMPATIBLE') ? 'compatible' : null;
 }
 
 const NON_PROXY_TARGETS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS']);
@@ -412,12 +383,11 @@ export interface CloseReasonInput {
   idle_before_close_ms?: number | null;
 }
 
-/**
- * Resolve honest close reason preferring backend classification (`anomaly_drop` | `idle_recycle` | `normal`).
- */
+// Backend classification also respects custom detection windows.
 export function resolveCloseReason(item: CloseReasonInput): CloseReason {
   if (
     item.close_reason === 'anomaly_drop' ||
+    item.close_reason === 'suspected_timeout' ||
     item.close_reason === 'idle_recycle' ||
     item.close_reason === 'normal'
   ) {
@@ -440,35 +410,26 @@ export function resolveCloseReason(item: CloseReasonInput): CloseReason {
       (durS >= 85 && durS <= 95) ||
       (durS >= 115 && durS <= 125) ||
       (durS >= 175 && durS <= 185);
-    return isRecycleBucket && !item.correlated_error ? 'idle_recycle' : 'anomaly_drop';
+    if (item.correlated_error) return 'anomaly_drop';
+    return isRecycleBucket ? 'idle_recycle' : 'suspected_timeout';
   }
   return 'normal';
 }
 
-export function formatCloseReasonLabel(reason: CloseReason): string {
-  switch (reason) {
-    case 'anomaly_drop':
-      return '异常中断';
-    case 'idle_recycle':
-      return '空闲回收';
-    case 'normal':
-    default:
-      return '正常关闭';
-  }
-}
-
-export function formatCloseReasonSubtitle(reason: CloseReason, item: CloseReasonInput): string {
+export function formatCloseReasonSubtitle(reason: CloseReason, item: CloseReasonInput, locale: string): string {
+  const en = locale === 'en-US';
   const win = item.matched_window_s && item.matched_window_s > 0 ? Math.round(item.matched_window_s) : 0;
+  const suffix = win ? ` · ${win}s` : '';
+  if (reason === 'suspected_timeout') {
+    return (en ? 'Idle timeout suspected. No matching client error.' : '疑似空闲超时，未找到关联的客户端错误。') + suffix;
+  }
   if (reason === 'anomaly_drop') {
-    if (item.correlated_error) {
-      return win > 0 ? `关联客户端报错 · ${win}s` : '关联客户端报错';
-    }
-    return win > 0 ? `疑似 ${win}s 超时` : '疑似异常超时';
+    return (item.correlated_error
+      ? (en ? 'Correlated client error' : '关联客户端报错')
+      : (en ? 'Abnormal drop' : '异常中断')) + suffix;
   }
-  if (reason === 'idle_recycle') {
-    return win > 0 ? `空闲回收 ${win}s` : '连接池空闲回收';
-  }
-  return '正常关闭';
+  if (reason === 'idle_recycle') return (en ? 'Idle recycle' : '空闲回收') + suffix;
+  return en ? 'Normal close' : '正常关闭';
 }
 
 /**

@@ -39,7 +39,7 @@ func ParseTime(s string) (time.Time, error) {
 }
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version managed by this binary.
-const CurrentSchemaVersion = 6
+const CurrentSchemaVersion = 7
 
 // Retention policy constants (days).
 const (
@@ -539,7 +539,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateV5(ctx, tx); err != nil {
 			return err
 		}
-		return s.migrateV6(ctx, tx)
+		if err := s.migrateV6(ctx, tx); err != nil {
+			return err
+		}
+		// v7: older sessions lack inbound metadata. Preserve them as counted
+		// traffic rather than inferring transport from an exit name or bare IP.
+		return s.ensureColumn(ctx, tx, "conn_sessions", "is_transport", "INTEGER NOT NULL DEFAULT 0")
 	})
 }
 

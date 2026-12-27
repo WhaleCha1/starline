@@ -408,7 +408,7 @@ func TestActivityRingRecordConnTickDedupAndOverflow(t *testing.T) {
 
 	// Overflow chain (>8 unique groups) must attribute to every unique group without panicking.
 	chain := []string{"Node-0", "G1", "G2", "G1", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "  "}
-	ring.recordConnTick("conn-ovf", true, t0, t0, 10, 20, 0, false, "", chain)
+	ring.recordConnTick("conn-ovf", true, false, t0, t0, 10, 20, 0, false, "", chain)
 	for i := 1; i <= 10; i++ {
 		g := fmt.Sprintf("G%d", i)
 		if ring.groups[g] == nil {
@@ -417,16 +417,16 @@ func TestActivityRingRecordConnTickDedupAndOverflow(t *testing.T) {
 	}
 
 	// Single-hop chain attributes to __all__ and the single hop.
-	ring.recordConnTick("conn-1hop", false, t0, t0, 5, 5, 0, false, "", []string{"DIRECT"})
+	ring.recordConnTick("conn-1hop", false, false, t0, t0, 5, 5, 0, false, "", []string{"DIRECT"})
 	if ring.groups["DIRECT"] == nil {
 		t.Fatalf("expected single-hop DIRECT recorded")
 	}
 
 	// Steady-state 4-hop chain should not allocate in recordConnTick.
 	typical := []string{"Exit-A", "AI-Auto", "AI-Primary", "AI-Auto"}
-	ring.recordConnTick("conn-fast", true, t0, t0, 1, 1, 0, false, "", typical)
+	ring.recordConnTick("conn-fast", true, false, t0, t0, 1, 1, 0, false, "", typical)
 	allocs := testing.AllocsPerRun(100, func() {
-		ring.recordConnTick("conn-fast", true, t0, t0, 10, 20, 0, false, "", typical)
+		ring.recordConnTick("conn-fast", true, false, t0, t0, 10, 20, 0, false, "", typical)
 	})
 	if allocs > 0 {
 		t.Fatalf("expected 0 allocs in steady-state recordConnTick for typical chain, got %.2f", allocs)

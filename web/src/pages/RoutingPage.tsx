@@ -449,11 +449,11 @@ export function RoutingPage({
                     ? 'drift'
                     : 'default',
                 hint: kpis
-                  ? `${t('routing.kpi.dropHint', { total: kpis.closed_count ?? kpis.drop_count })}${
-                      (kpis.idle_recycle_count ?? 0) > 0
-                        ? t('routing.kpi.dropIdleSuffix', { count: kpis.idle_recycle_count })
-                        : ''
-                    }`
+                  ? [
+                      t('routing.kpi.dropHint', { total: kpis.closed_count ?? kpis.drop_count }),
+                      kpis.suspected_timeout_count ? t('diag.suspectedTotal', { count: kpis.suspected_timeout_count }) : '',
+                      kpis.idle_recycle_count ? t('hist.legend.recycle', { count: kpis.idle_recycle_count }) : '',
+                    ].filter(Boolean).join(' · ')
                   : t('routing.kpi.statsWindow'),
               },
             ]}

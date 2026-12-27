@@ -23,7 +23,7 @@ import {
 import { Badge, Button, Panel, PanelHeader, Select } from './ui';
 import type { SelectedBucket } from './DurationHistogram';
 
-export type TimelineFilter = 'all' | 'anomaly_only' | (string & {});
+export type TimelineFilter = 'all' | 'anomaly_only' | 'suspected_only' | (string & {});
 
 interface CorrelationTimelineProps {
   events: TimelineEvent[];
@@ -136,21 +136,23 @@ export function CorrelationTimeline({
   selectedBucket,
   onClearBucket,
 }: CorrelationTimelineProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [hideIdleRecycle, setHideIdleRecycle] = useState(false);
   const [seenHosts, setSeenHosts] = useState<string[]>([]);
 
   const counts = useMemo(() => {
     let anomaly = 0;
+    let suspected = 0;
     let idleRecycle = 0;
     for (const ev of events) {
       if (ev.kind !== 'conn_drop') continue;
       const reason = resolveCloseReason(ev);
       if (reason === 'anomaly_drop') anomaly += 1;
+      else if (reason === 'suspected_timeout') suspected += 1;
       else if (reason === 'idle_recycle') idleRecycle += 1;
     }
-    return { anomaly, idleRecycle };
+    return { anomaly, suspected, idleRecycle };
   }, [events]);
 
   const processOptions = useMemo(() => {
@@ -200,6 +202,7 @@ export function CorrelationTimeline({
     if (
       filter !== 'all' &&
       filter !== 'anomaly_only' &&
+      filter !== 'suspected_only' &&
       !hostList.includes(filter)
     ) {
       hostList = [filter, ...hostList];
@@ -209,8 +212,11 @@ export function CorrelationTimeline({
       ...hostList.map((h) => ({ id: h, label: h, mono: true })),
       { id: 'anomaly_only', label: t('timeline.anomalyOnly'), count: counts.anomaly },
     ];
+    if (counts.suspected || filter === 'suspected_only') {
+      chips.push({ id: 'suspected_only', label: t('diag.kpi.suspectedCount'), count: counts.suspected });
+    }
     return chips;
-  }, [hostFilterChips, derivedHosts, seenHosts, filter, counts.anomaly, t]);
+  }, [hostFilterChips, derivedHosts, seenHosts, filter, counts.anomaly, counts.suspected, t]);
 
   useEffect(() => {
     if (
@@ -226,6 +232,7 @@ export function CorrelationTimeline({
 
   const visibleEvents = useMemo(() => {
     if (filter === 'anomaly_only') return events.filter(isAnomalyEvent);
+    if (filter === 'suspected_only') return events.filter(ev => ev.kind === 'conn_drop' && resolveCloseReason(ev) === 'suspected_timeout');
     if (hideIdleRecycle) return events.filter((ev) => !isIdleRecycleEvent(ev));
     return events;
   }, [events, filter, hideIdleRecycle]);
@@ -302,7 +309,7 @@ export function CorrelationTimeline({
           );
         })}
 
-        {filter !== 'anomaly_only' && counts.idleRecycle > 0 && (
+        {filter !== 'anomaly_only' && filter !== 'suspected_only' && counts.idleRecycle > 0 && (
           <button
             type="button"
             aria-pressed={!hideIdleRecycle}
@@ -380,7 +387,7 @@ export function CorrelationTimeline({
             const canOpenConn = isConnDrop && Boolean(ev.conn_id) && Boolean(onSelectConn);
             const processLabel = (ev.process ?? '').trim();
             const reasonSubtitle = isConnDrop
-              ? formatCloseReasonSubtitle(closeReason, ev)
+              ? formatCloseReasonSubtitle(closeReason, ev, locale)
               : '';
 
             return (
@@ -413,6 +420,10 @@ export function CorrelationTimeline({
                       <Badge tone="err" size="xs" className="shrink-0 mt-0.5">
                         <span className="fail-cross scale-75 text-err" aria-hidden="true" />
                         {t('timeline.kind.anomaly')}
+                      </Badge>
+                    ) : closeReason === 'suspected_timeout' ? (
+                      <Badge tone="neutral" size="xs" className="shrink-0 mt-0.5" title={reasonSubtitle}>
+                        {t('diag.kpi.suspectedCount')}
                       </Badge>
                     ) : isIdleRecycle ? (
                       <Badge tone="neutral" size="xs" className="shrink-0 mt-0.5">

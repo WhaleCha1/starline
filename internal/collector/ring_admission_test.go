@@ -86,7 +86,7 @@ func TestRingAdmissionPrefersActiveThenAI(t *testing.T) {
 	a := newActivityStore()
 	now := time.Unix(1800000000, 0)
 	tick := func(id string, ai bool, opened time.Time, drop bool) {
-		a.recordConnTick(id, ai, opened, now, 1, 0, 0, drop, "", nil)
+		a.recordConnTick(id, ai, false, opened, now, 1, 0, 0, drop, "", nil)
 	}
 	for i := 0; i < MaxTrackedConnRings; i++ {
 		tick(fmt.Sprint(i), false, now.Add(-time.Duration(i)*time.Second), false)

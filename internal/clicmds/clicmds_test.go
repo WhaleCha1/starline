@@ -62,7 +62,7 @@ func TestStatusModes(t *testing.T) {
 		case "/api/overview":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"window": "24h", "active_count": 2, "closed_count": 5,
-				"cliff_drop_count": 1, "agy_retry_count": 3, "anomaly_drop_count": 4,
+				"cliff_drop_count": 1, "agy_retry_count": 3, "anomaly_drop_count": 4, "suspected_timeout_count": 2,
 				"longest_ai_duration_ms": 61000,
 				"current_chains":         []map[string]any{{"group": "AI", "chain": []string{"G", "N"}}},
 			})
@@ -83,7 +83,7 @@ func TestStatusModes(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("full status: %v", err)
 	}
-	if !strings.Contains(fullOut.String(), "cliff_drops=1 agy_retries=3") || !strings.Contains(fullOut.String(), "G › N") {
+	if !strings.Contains(fullOut.String(), "cliff_drops=1 agy_retries=3 suspected_timeout=2") || !strings.Contains(fullOut.String(), "G › N") {
 		t.Fatalf("unexpected full output: %s", fullOut.String())
 	}
 	for _, p := range paths {
@@ -118,7 +118,7 @@ func TestRouteDropsAndProbeFollowFlag(t *testing.T) {
 			})
 		case "/api/sessions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"anomaly_drop_count": 2, "idle_recycle_count": 1,
+				"anomaly_drop_count": 2, "idle_recycle_count": 1, "suspected_timeout_count": 3,
 				"sessions": []map[string]any{
 					{"close_ts": "2026-01-01T00:00:00Z", "cliff_bucket": "59s", "close_reason": "reset", "duration_ms": 59000, "idle_before_close_ms": 58000, "host": "h.example", "chain": []string{"G", "N"}},
 				},
@@ -164,7 +164,7 @@ func TestRouteDropsAndProbeFollowFlag(t *testing.T) {
 	if err := NewDropsCmd(cmpEnv).Execute(); err != nil {
 		t.Fatalf("compact drops: %v", err)
 	}
-	if !strings.Contains(cmpOut.String(), "anomaly=2, idle_recycle=1") || !strings.Contains(cmpOut.String(), "reset") {
+	if !strings.Contains(cmpOut.String(), "anomaly=2, idle_recycle=1, suspected_timeout=3") || !strings.Contains(cmpOut.String(), "reset") {
 		t.Fatalf("unexpected compact drops: %s", cmpOut.String())
 	}
 

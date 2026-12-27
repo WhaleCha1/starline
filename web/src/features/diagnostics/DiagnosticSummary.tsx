@@ -8,7 +8,7 @@ import type { DiagScope, HistogramBucket, TimeWindow } from '../../types';
 import { copyTextToClipboard } from './connectionExport';
 
 export function histogramCounts(buckets: HistogramBucket[]) {
-  function sum(key: 'count' | 'anomaly_count' | 'recycle_count') {
+  function sum(key: 'count' | 'anomaly_count' | 'suspected_timeout_count' | 'recycle_count') {
     let total = 0;
     for (const bucket of buckets) {
       const value = bucket[key];
@@ -18,7 +18,7 @@ export function histogramCounts(buckets: HistogramBucket[]) {
     }
     return Number.isSafeInteger(total) ? total : null;
   }
-  return { total: sum('count'), anomalies: sum('anomaly_count'), recycled: sum('recycle_count') };
+  return { total: sum('count'), anomalies: sum('anomaly_count'), suspected: sum('suspected_timeout_count'), recycled: sum('recycle_count') };
 }
 
 interface DiagnosticSummaryProps {
@@ -45,6 +45,7 @@ export function DiagnosticSummary({ counts, range, scope, disabled }: Diagnostic
       `${windowLabel} · ${traffic}`,
       `${en ? 'Closed connections' : '已结束连接'} · ${counts.total ?? '—'}`,
       `${en ? 'Abnormal drops' : '异常断连'} · ${counts.anomalies ?? '—'}`,
+      `${t('diag.kpi.suspectedCount')} · ${counts.suspected ?? '—'}`,
       `${en ? 'Idle reclaims' : '空闲回收'} · ${counts.recycled ?? '—'}`,
     ].join('\n'));
   }

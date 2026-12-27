@@ -172,19 +172,10 @@ export function DurationHistogram({
     return chosen;
   }, [maxCount]);
 
-  const hasPerBucketCounts = displayBuckets.some(
-    (b) => typeof b.anomaly_count === 'number' || typeof b.recycle_count === 'number',
-  );
-
-  const anomalyTotal = hasPerBucketCounts
-    ? displayBuckets.reduce((acc, b) => acc + (b.anomaly_count ?? 0), 0)
-    : displayBuckets
-        .filter((b) => resolveBandKind(b, detectionConfig) === 'anomaly')
-        .reduce((acc, b) => acc + b.count, 0);
-
-  const recycleTotal = hasPerBucketCounts
-    ? displayBuckets.reduce((acc, b) => acc + (b.recycle_count ?? 0), 0)
-    : 0;
+  // Durations identify observation windows, not evidence of client errors.
+  const anomalyTotal = displayBuckets.reduce((acc, b) => acc + (b.anomaly_count ?? 0), 0);
+  const suspectedTotal = displayBuckets.reduce((acc, b) => acc + (b.suspected_timeout_count ?? 0), 0);
+  const recycleTotal = displayBuckets.reduce((acc, b) => acc + (b.recycle_count ?? 0), 0);
 
   const anomalyRatio = totalCount > 0 ? (anomalyTotal / totalCount) * 100 : 0;
 
@@ -229,7 +220,7 @@ export function DurationHistogram({
                 {anomalyLabelList && (
                   <>
                     {t('hist.descAnomaly')}
-                    <span className="font-mono text-err">{anomalyLabelList}</span>
+                    <span className="font-mono text-text-2">{anomalyLabelList}</span>
                     {typeof tolS === 'number' && tolS > 0 ? ` ±${tolS}s` : ''}
                     {t('flow.closeParen')}
                   </>
@@ -261,6 +252,9 @@ export function DurationHistogram({
               {totalCount > 0 && anomalyTotal > 0 ? ` (${anomalyRatio.toFixed(1)}%)` : ''}
             </span>
           </div>
+          {suspectedTotal > 0 && (
+            <span className="text-text-2">{t('diag.suspectedTotal', { count: suspectedTotal })}</span>
+          )}
           <div className="flex items-center gap-1.5 text-info">
             <span className="inline-block h-2.5 w-2.5 rounded-sm bg-info/45 border border-info-border" />
             <span>{t('hist.legend.recycle', { count: recycleTotal })}</span>
@@ -387,7 +381,7 @@ export function DurationHistogram({
                     const isSelected = selectedBucket?.label === label;
                     const textFill = isSelected
                       ? 'var(--text-primary)'
-                      : kind === 'anomaly'
+                      : (bucket?.anomaly_count ?? 0) > 0
                         ? 'var(--status-err-fg)'
                         : kind === 'recycle'
                           ? 'var(--status-info-fg)'
@@ -405,7 +399,7 @@ export function DurationHistogram({
                         >
                           {label}
                         </text>
-                        {kind === 'anomaly' && (
+                        {(bucket?.anomaly_count ?? 0) > 0 && (
                           <circle
                             cx={0}
                             cy={21}
@@ -459,16 +453,17 @@ export function DurationHistogram({
                     const share = totalCount > 0 ? (bucket.count / totalCount) * 100 : 0;
                     const aCnt = bucket.anomaly_count ?? 0;
                     const rCnt = bucket.recycle_count ?? 0;
-                    const normalCnt = Math.max(0, bucket.count - aCnt - rCnt);
+                    const sCnt = bucket.suspected_timeout_count ?? 0;
+                    const normalCnt = Math.max(0, bucket.count - aCnt - rCnt - sCnt);
                     const activeCategories =
-                      (aCnt > 0 ? 1 : 0) + (rCnt > 0 ? 1 : 0) + (normalCnt > 0 ? 1 : 0);
-                    const hasMixedReasons = activeCategories >= 2 && (aCnt > 0 || rCnt > 0);
+                      (aCnt > 0 ? 1 : 0) + (sCnt > 0 ? 1 : 0) + (rCnt > 0 ? 1 : 0) + (normalCnt > 0 ? 1 : 0);
+                    const hasMixedReasons = activeCategories >= 2 && (aCnt > 0 || sCnt > 0 || rCnt > 0);
                     return (
                       <div className="rounded-md border border-line-strong bg-overlay px-2.5 py-2 text-micro shadow-float tabular-nums space-y-1">
                         <div className="flex items-center gap-1.5 font-mono text-text">
                           <span className="font-semibold">{bucket.label}</span>
                           {kind === 'anomaly' ? (
-                            <Badge tone="err" size="xs">
+                            <Badge tone={aCnt ? 'err' : 'neutral'} size="xs">
                               {t('hist.band.anomaly')}
                             </Badge>
                           ) : kind === 'recycle' ? (
@@ -487,12 +482,13 @@ export function DurationHistogram({
                         <div className="text-text-2 font-mono">
                           {t('hist.tooltip.count', { count: bucket.count, share: share.toFixed(1) })}
                         </div>
-                        {(aCnt > 0 || rCnt > 0) && (
+                        {(aCnt > 0 || sCnt > 0 || rCnt > 0) && (
                           <div className="border-t border-line-subtle pt-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-2 font-mono">
                               <span className={aCnt > 0 ? 'text-err' : 'text-text-faint'}>
                                 {t('hist.tooltip.anomaly', { count: aCnt })}
                               </span>
+                              {sCnt > 0 && <span>{t('diag.suspectedTotal', { count: sCnt })}</span>}
                               <span className={rCnt > 0 ? 'text-info' : 'text-text-faint'}>
                                 {t('hist.tooltip.recycle', { count: rCnt })}
                               </span>
@@ -533,7 +529,7 @@ export function DurationHistogram({
                     const isSelected = selectedBucket?.label === entry.label;
                     const dimmed = Boolean(selectedBucket && !isSelected);
                     const fill =
-                      kind === 'anomaly'
+                      (entry.anomaly_count ?? 0) > 0
                         ? 'var(--status-err-fg)'
                         : kind === 'recycle'
                           ? 'var(--status-info-fg)'
@@ -585,7 +581,7 @@ export function DurationHistogram({
                     : scaleMode === 'log'
                       ? t('hist.footer.logHint')
                       : t('hist.footer.clickHint')
-                  : anomalyTotal > 0
+                  : anomalyTotal > 0 || suspectedTotal > 0
                     ? t('hist.footer.anomalyHint')
                     : t('hist.footer.calmHint')}
             </span>

@@ -137,7 +137,7 @@ function DiagnosisResult({ data }: { data: ServiceDiagnosis }) {
             : l('历史记录暂不可用', 'History unavailable')}</span>
         ) : (
           <dl className="flex flex-wrap gap-x-5 gap-y-1.5">
-            {[[l('已结束', 'Closed'), history.total], [t('diag.kpi.anomalyCount'), history.anomaly], [t('diag.kpi.recycleCount'), history.idle]].map(([label, value]) => (
+            {[[l('已结束', 'Closed'), history.total], [t('diag.kpi.anomalyCount'), history.anomaly], [t('diag.kpi.suspectedCount'), history.suspected ?? '—'], [t('diag.kpi.recycleCount'), history.idle]].map(([label, value]) => (
               <div key={label} className="flex items-baseline gap-2">
                 <dt className="text-xs text-text-2">{label}</dt>
                 <dd className={cn('font-mono text-sm font-semibold', label === t('diag.kpi.anomalyCount') && !!value && 'text-warn')}>{value}</dd>

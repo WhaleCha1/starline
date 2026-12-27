@@ -169,7 +169,7 @@ export function SessionsTab({
         cell: ({ row }) => {
           const s = row.original;
           const reason = resolveCloseReason(s);
-          const subtitle = formatCloseReasonSubtitle(reason, s);
+          const subtitle = formatCloseReasonSubtitle(reason, s, locale);
           if (reason === 'anomaly_drop') {
             return (
               <Badge
@@ -183,7 +183,7 @@ export function SessionsTab({
               </Badge>
             );
           }
-          if (reason === 'idle_recycle') {
+          if (reason === 'idle_recycle' || reason === 'suspected_timeout') {
             return (
               <Badge
                 tone="neutral"
@@ -191,7 +191,7 @@ export function SessionsTab({
                 className="rounded-full px-2"
                 title={subtitle}
               >
-                {pick('空闲回收', 'Idle recycle')}
+                {reason === 'suspected_timeout' ? t('diag.kpi.suspectedCount') : t('diag.kpi.recycleCount')}
               </Badge>
             );
           }
@@ -298,7 +298,7 @@ export function SessionsTab({
         },
       },
     ],
-    [onAddQuickRule, pick, proxyTarget, quickRulePendingRow, resolveLayer, t],
+    [locale, onAddQuickRule, pick, proxyTarget, quickRulePendingRow, resolveLayer, t],
   );
 
   const isTruncated = typeof totalCount === 'number' && totalCount > sessions.length;

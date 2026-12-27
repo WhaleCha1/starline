@@ -21,6 +21,10 @@ func (c dropCounts) String() string {
 
 func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "diagnose", Short: "只读诊断网络连接"}
+	cmd.AddCommand(
+		newDiagnosticReportCmd(opts, "network", "查看当前网络状态、历史连接质量和重复告警"),
+		newDiagnosticReportCmd(opts, "anomalies", "区分异常中断、疑似超时和空闲回收，汇总重复告警"),
+	)
 	cmd.AddCommand(&cobra.Command{
 		Use:     "service <id>",
 		Short:   "检查 AI 服务的实际线路、分流命中和过去 24 小时的断连记录",
@@ -58,7 +62,7 @@ func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 						Before, After dropCounts
 					}
 				}
-				History  *struct{ Total, Anomaly, Idle int64 }
+				History  *struct{ Total, Anomaly, Idle, Suspected int64 }
 				NextStep string `json:"next_step"`
 			}
 			query := url.Values{"service": {id}}
@@ -78,7 +82,7 @@ func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "%s (%d) -> %q\n", route.Host, route.Count, strings.Join(route.Chain, " -> "))
 				}
 				if h := res.History; h != nil {
-					fmt.Fprintf(opts.out, "24h (all profiles): closed=%d anomaly=%d idle=%d\n", h.Total, h.Anomaly, h.Idle)
+					fmt.Fprintf(opts.out, "24h (all profiles): closed=%d anomaly=%d idle=%d suspected_timeout=%d\n", h.Total, h.Anomaly, h.Idle, h.Suspected)
 				} else {
 					fmt.Fprintln(opts.out, "24h (all profiles): unavailable")
 				}

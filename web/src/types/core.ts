@@ -39,7 +39,7 @@ export interface ProxyMemberMeta {
 export type DelayHealth = 'ok' | 'warn' | 'err' | 'unknown';
 export type DelayPreset = 'gstatic_204' | 'cloudflare_204';
 export type CloseConnectionsScope = 'all' | 'host' | 'group' | 'process';
-export type CloseReason = 'anomaly_drop' | 'idle_recycle' | 'normal';
+export type CloseReason = 'anomaly_drop' | 'suspected_timeout' | 'idle_recycle' | 'normal';
 export type DetectionPreset = 'standard' | 'long_conn' | 'custom';
 
 export interface SessionResponse {
@@ -86,11 +86,14 @@ export interface OverviewResponse {
   closed_count: number;
   cliff_drop_count: number;
   anomaly_drop_count?: number;
+  suspected_timeout_count?: number;
   idle_recycle_count?: number;
   agy_retry_count: number;
   longest_ai_duration_ms: number;
   current_chains: ChainSummary[];
   window: TimeWindow;
+  today_transport_up_bytes?: number;
+  today_transport_down_bytes?: number;
   today_up_bytes?: number;
   today_down_bytes?: number;
   current_up_bps?: number;
@@ -98,6 +101,7 @@ export interface OverviewResponse {
   today_closed_count?: number;
   today_cliff_drop_count?: number;
   today_anomaly_drop_count?: number;
+  today_suspected_timeout_count?: number;
   today_idle_recycle_count?: number;
   onboarding?: OnboardingState;
   quick_health?: QuickHealthStatus;
@@ -124,6 +128,7 @@ export interface QuickProbeResponse {
 }
 
 export interface ActiveConnection {
+  is_transport?: boolean;
   id: string;
   host: string;
   dst_ip: string;
@@ -145,6 +150,7 @@ export interface ActiveResponse {
 }
 
 export interface ConnSession {
+  is_transport?: boolean;
   id: string;
   conn_id?: string;
   host: string;
@@ -172,6 +178,7 @@ export interface SessionsResponse {
   sessions: ConnSession[];
   total_count?: number;
   anomaly_drop_count?: number;
+  suspected_timeout_count?: number;
   idle_recycle_count?: number;
 }
 
@@ -184,6 +191,7 @@ export interface HistogramBucket {
   cliff_danger: boolean;
   band_kind?: 'anomaly' | 'recycle' | 'normal';
   anomaly_count?: number;
+  suspected_timeout_count?: number;
   recycle_count?: number;
 }
 
@@ -231,6 +239,7 @@ export interface NodeReliability {
   short_conn_count?: number;
   cliff_drops: number;
   anomaly_drops?: number;
+  suspected_timeouts?: number;
   idle_recycles?: number;
   avg_delay_ms: number;
   p95_delay_ms: number;

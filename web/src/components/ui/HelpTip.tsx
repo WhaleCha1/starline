@@ -16,8 +16,8 @@ export const GLOSSARY: Record<
 > = {
   cliff_drop: {
     id: 'cliff_drop',
-    term: '异常中断 vs 空闲回收（90s/120s）',
-    summary: '异常中断指在 60s 等敏感窗口内静默断连或伴随客户端报错，需要重点排查；空闲回收指连接池在 90s / 120s / 180s 无报错地自动释放空闲连接，属正常行为。',
+    term: '连接关闭原因',
+    summary: '空闲连接在检测窗口内关闭时，有关联客户端错误才记为异常中断。无报错时按窗口分别标为疑似超时或空闲回收，两者都不计入异常。',
     detail: '可在「设置 → 检测与阈值偏好」切换「标准（推荐）」或「长连接敏感」预设，或自定义断连窗口与报错关联时长。',
   },
   fixed_lock: {
@@ -34,9 +34,9 @@ export const GLOSSARY: Record<
   },
   compatible: {
     id: 'compatible',
-    term: '旧连接残留（COMPATIBLE）',
-    summary: '旧连接残留（建议关闭重连）：策略组初始化或配置重载瞬间产生的临时占位出口。',
-    detail: '常见于刚启动或热重载时遗留的纯 IP:443 连接，关闭该连接并重连后即可恢复正常分流规则。',
+    term: '兼容链路（COMPATIBLE）',
+    summary: 'COMPATIBLE 是内核的兼容链路标记。仅凭此标记无法判断连接是否失效或流量是否重复。',
+    detail: '只有内核明确标记的内部传输才单独统计。',
   },
   over_60s_survival: {
     id: 'over_60s_survival',

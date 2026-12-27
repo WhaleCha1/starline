@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   cjkVisualLength,
-  detectOuterTunnel,
+  connectionTransport,
+  formatCloseReasonSubtitle,
   formatBytes,
   formatDelay,
   formatDuration,
@@ -114,7 +115,7 @@ describe('lib/format.ts', () => {
 
     assert.equal(
       resolveCloseReason({ chain: ['Proxy', 'HK-01'], cliff_bucket: '59s', idle_ms: 45_000 }),
-      'anomaly_drop',
+      'suspected_timeout',
     );
     assert.equal(
       resolveCloseReason({ chain: ['Proxy', 'HK-01'], cliff_bucket: '89s', idle_ms: 50_000 }),
@@ -140,27 +141,23 @@ describe('lib/format.ts', () => {
     );
   });
 
-  it('detects outer tunnels and IP literals', () => {
+  it('keeps uncertain idle timeouts separate from client errors', () => {
+    const evidence = { chain: ['Proxy'], cliff_bucket: '59s', idle_before_close_ms: 60_000 };
+    assert.equal(resolveCloseReason(evidence), 'suspected_timeout');
+    assert.equal(resolveCloseReason({ ...evidence, correlated_error: true }), 'anomaly_drop');
+    assert.equal(resolveCloseReason({ close_reason: 'suspected_timeout' }), 'suspected_timeout');
+    assert.match(formatCloseReasonSubtitle('suspected_timeout', {}, 'en-US'), /No matching client error/);
+    assert.match(formatCloseReasonSubtitle('suspected_timeout', {}, 'zh-CN'), /未找到关联/);
+  });
+
+  it('only treats collector-confirmed transport as separate traffic', () => {
     assert.equal(isIpLiteral('1.1.1.1'), true);
     assert.equal(isIpLiteral('[2606:4700:4700::1111]'), true);
     assert.equal(isIpLiteral('api.example.com'), false);
-
-    assert.equal(
-      detectOuterTunnel({ host: 'api.example.com', dst_port: 443, chain: ['COMPATIBLE'] }).hasCompatible,
-      true,
-    );
-    assert.equal(
-      detectOuterTunnel({ host: '1.2.3.4', dst_port: 443, chain: ['Proxy', 'HK-01'] }).isOuterTunnel,
-      true,
-    );
-    assert.equal(
-      detectOuterTunnel({ host: '1.2.3.4', dst_port: 443, chain: ['DIRECT'] }).isOuterTunnel,
-      false,
-    );
-    assert.equal(
-      detectOuterTunnel({ host: 'example.com', dst_port: 443, chain: ['Proxy', 'HK-01'] }).isOuterTunnel,
-      false,
-    );
+    assert.equal(connectionTransport({ chain: ['COMPATIBLE'] }), 'compatible');
+    assert.equal(connectionTransport({ chain: ['Proxy', 'HK-01'] }), null);
+    assert.equal(connectionTransport({ is_transport: true, chain: ['COMPATIBLE'] }), 'transport');
+    assert.equal(connectionTransport({ is_transport: true }), 'transport');
   });
 
   it('guards safeHttpUrl, redacts hints, and measures/truncates CJK width', () => {

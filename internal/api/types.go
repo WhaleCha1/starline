@@ -51,26 +51,34 @@ type FastestBusinessGroup struct {
 }
 
 type OverviewResponse struct {
-	ActiveCount           int                   `json:"active_count"`
-	ClosedCount           int64                 `json:"closed_count"`
-	CliffDropCount        int64                 `json:"cliff_drop_count"`
-	AnomalyDropCount      int64                 `json:"anomaly_drop_count"`
-	IdleRecycleCount      int64                 `json:"idle_recycle_count"`
-	AgyRetryCount         int64                 `json:"agy_retry_count"`
-	LongestAIDurationMS   int64                 `json:"longest_ai_duration_ms"`
-	CurrentChains         []ChainSummary        `json:"current_chains"`
-	Window                string                `json:"window"`
-	TodayUpBytes          int64                 `json:"today_up_bytes"`
-	TodayDownBytes        int64                 `json:"today_down_bytes"`
-	TodayClosedCount      int64                 `json:"today_closed_count"`
-	TodayCliffDropCount   int64                 `json:"today_cliff_drop_count"`
-	TodayAnomalyDropCount int64                 `json:"today_anomaly_drop_count"`
-	TodayIdleRecycleCount int64                 `json:"today_idle_recycle_count"`
-	CurrentUpBps          int64                 `json:"current_up_bps"`
-	CurrentDownBps        int64                 `json:"current_down_bps"`
-	Onboarding            OnboardingStatus      `json:"onboarding"`
-	QuickHealth           string                `json:"quick_health"`
-	FastestBusinessGroup  *FastestBusinessGroup `json:"fastest_business_group,omitempty"`
+	ActiveCount                int                   `json:"active_count"`
+	ClosedCount                int64                 `json:"closed_count"`
+	CliffDropCount             int64                 `json:"cliff_drop_count"`
+	AnomalyDropCount           int64                 `json:"anomaly_drop_count"`
+	IdleRecycleCount           int64                 `json:"idle_recycle_count"`
+	SuspectedTimeoutCount      int64                 `json:"suspected_timeout_count"`
+	AgyRetryCount              int64                 `json:"agy_retry_count"`
+	LongestAIDurationMS        int64                 `json:"longest_ai_duration_ms"`
+	CurrentChains              []ChainSummary        `json:"current_chains"`
+	Window                     string                `json:"window"`
+	TodayUpBytes               int64                 `json:"today_up_bytes"`
+	TodayDownBytes             int64                 `json:"today_down_bytes"`
+	TodayTransportUpBytes      int64                 `json:"today_transport_up_bytes"`
+	TodayTransportDownBytes    int64                 `json:"today_transport_down_bytes"`
+	KernelUpBytes              *int64                `json:"kernel_up_bytes"`
+	KernelDownBytes            *int64                `json:"kernel_down_bytes"`
+	KernelCountersObservedAt   *string               `json:"kernel_counters_observed_at"`
+	KernelEpochObservedAt      *string               `json:"kernel_epoch_observed_at"`
+	TodayClosedCount           int64                 `json:"today_closed_count"`
+	TodayCliffDropCount        int64                 `json:"today_cliff_drop_count"`
+	TodayAnomalyDropCount      int64                 `json:"today_anomaly_drop_count"`
+	TodayIdleRecycleCount      int64                 `json:"today_idle_recycle_count"`
+	TodaySuspectedTimeoutCount int64                 `json:"today_suspected_timeout_count"`
+	CurrentUpBps               int64                 `json:"current_up_bps"`
+	CurrentDownBps             int64                 `json:"current_down_bps"`
+	Onboarding                 OnboardingStatus      `json:"onboarding"`
+	QuickHealth                string                `json:"quick_health"`
+	FastestBusinessGroup       *FastestBusinessGroup `json:"fastest_business_group,omitempty"`
 }
 
 type ProfileDiscoverResponse struct {
@@ -98,6 +106,7 @@ type ActiveConnectionDTO struct {
 	IdleMS      int64    `json:"idle_ms"`
 	UpBytes     int64    `json:"up_bytes"`
 	DownBytes   int64    `json:"down_bytes"`
+	IsTransport bool     `json:"is_transport"`
 }
 
 type ActiveResponse struct {
@@ -122,6 +131,7 @@ type SessionDTO struct {
 	IdleBeforeCloseMS int64    `json:"idle_before_close_ms"`
 	UpBytes           int64    `json:"up_bytes"`
 	DownBytes         int64    `json:"down_bytes"`
+	IsTransport       bool     `json:"is_transport"`
 	CliffBucket       string   `json:"cliff_bucket"`
 	CloseReason       string   `json:"close_reason"`
 	CorrelatedError   bool     `json:"correlated_error"`
@@ -129,21 +139,23 @@ type SessionDTO struct {
 }
 
 type SessionsResponse struct {
-	Sessions         []SessionDTO `json:"sessions"`
-	TotalCount       int64        `json:"total_count"`
-	AnomalyDropCount int64        `json:"anomaly_drop_count"`
-	IdleRecycleCount int64        `json:"idle_recycle_count"`
+	Sessions              []SessionDTO `json:"sessions"`
+	TotalCount            int64        `json:"total_count"`
+	AnomalyDropCount      int64        `json:"anomaly_drop_count"`
+	IdleRecycleCount      int64        `json:"idle_recycle_count"`
+	SuspectedTimeoutCount int64        `json:"suspected_timeout_count"`
 }
 
 type HistogramBucket struct {
-	Label        string `json:"label"`
-	MinS         int    `json:"min_s"`
-	MaxS         *int   `json:"max_s"`
-	Count        int64  `json:"count"`
-	CliffDanger  bool   `json:"cliff_danger"`
-	BandKind     string `json:"band_kind"`
-	AnomalyCount int64  `json:"anomaly_count"`
-	RecycleCount int64  `json:"recycle_count"`
+	Label                 string `json:"label"`
+	MinS                  int    `json:"min_s"`
+	MaxS                  *int   `json:"max_s"`
+	Count                 int64  `json:"count"`
+	CliffDanger           bool   `json:"cliff_danger"`
+	BandKind              string `json:"band_kind"`
+	AnomalyCount          int64  `json:"anomaly_count"`
+	RecycleCount          int64  `json:"recycle_count"`
+	SuspectedTimeoutCount int64  `json:"suspected_timeout_count"`
 }
 
 type HistogramResponse struct {
@@ -187,6 +199,7 @@ type ReliabilityNode struct {
 	CliffDrops          int64   `json:"cliff_drops"`
 	AnomalyDrops        int64   `json:"anomaly_drops"`
 	IdleRecycles        int64   `json:"idle_recycles"`
+	SuspectedTimeouts   int64   `json:"suspected_timeouts"`
 	AvgDelayMS          float64 `json:"avg_delay_ms"`
 	P95DelayMS          float64 `json:"p95_delay_ms"`
 	UpBytes             int64   `json:"up_bytes"`
@@ -369,20 +382,21 @@ type RoutingCandidate struct {
 }
 
 type RoutingKpis struct {
-	CurrentDelayMS    int      `json:"current_delay_ms"`
-	DelayHealth       string   `json:"delay_health"`
-	MedianDelayMS     *float64 `json:"median_delay_ms"`
-	DelaySampleCount  int      `json:"delay_sample_count"`
-	MedianDelayDiffMS *float64 `json:"median_delay_diff_ms"`
-	AvgDelayDiffMS    *float64 `json:"avg_delay_diff_ms,omitempty"`
-	ActiveCount       int      `json:"active_count"`
-	MaxIdleMS         int64    `json:"max_idle_ms"`
-	DropCount         int64    `json:"drop_count"`
-	CliffCount        int64    `json:"cliff_count"`
-	ClosedCount       int64    `json:"closed_count"`
-	CliffDropCount    int64    `json:"cliff_drop_count"`
-	AnomalyDropCount  int64    `json:"anomaly_drop_count"`
-	IdleRecycleCount  int64    `json:"idle_recycle_count"`
+	CurrentDelayMS        int      `json:"current_delay_ms"`
+	DelayHealth           string   `json:"delay_health"`
+	MedianDelayMS         *float64 `json:"median_delay_ms"`
+	DelaySampleCount      int      `json:"delay_sample_count"`
+	MedianDelayDiffMS     *float64 `json:"median_delay_diff_ms"`
+	AvgDelayDiffMS        *float64 `json:"avg_delay_diff_ms,omitempty"`
+	ActiveCount           int      `json:"active_count"`
+	MaxIdleMS             int64    `json:"max_idle_ms"`
+	DropCount             int64    `json:"drop_count"`
+	CliffCount            int64    `json:"cliff_count"`
+	ClosedCount           int64    `json:"closed_count"`
+	CliffDropCount        int64    `json:"cliff_drop_count"`
+	AnomalyDropCount      int64    `json:"anomaly_drop_count"`
+	IdleRecycleCount      int64    `json:"idle_recycle_count"`
+	SuspectedTimeoutCount int64    `json:"suspected_timeout_count"`
 }
 
 type ScrubberMark struct {
