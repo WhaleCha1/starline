@@ -52,6 +52,11 @@ func TestTUNPreflightSharedByStartupAndManual(t *testing.T) {
 			}
 		})
 	}
+	snapshot = coexist.Status{ChecksIncomplete: true, ExternalSysProxy: true}
+	forced := doP2BReq(t, srv, http.MethodPost, "/api/tun", tok, map[string]bool{"enabled": true, "force": true})
+	if forced.Code != 409 || !strings.Contains(forced.Body.String(), codeTUNPreflightFailed) || sk.setTUNCalls != 0 {
+		t.Fatalf("force bypassed incomplete inspection: %d %s", forced.Code, forced.Body.String())
+	}
 	// A previously blocked request must not poison a later clean transition.
 	snapshot = coexist.Status{}
 	srv.ApplyStartupTakeover(t.Context(), AutomationConfig{AutoEnableTUN: true})
@@ -105,7 +110,8 @@ func TestTUNPreflightServiceReadinessAndEmergencyDisable(t *testing.T) {
 
 func TestStartupPreservesPACAndSkipsCancelledTakeover(t *testing.T) {
 	backend := &autoFakeSysProxyBackend{cur: sysproxy.ProxySettings{AutoConfigURL: "https://example.org/proxy.pac"}}
-	srv := &Server{kernel: &fakeServiceKernel{state: kernel.StateRunning}, sysProxy: sysproxy.NewManager(t.TempDir(), backend)}
+	port, _ := loopbackListener(t)
+	srv := &Server{kernel: &fakeManagedKernel{state: kernel.StateRunning, mixedPort: port}, sysProxy: sysproxy.NewManager(t.TempDir(), backend)}
 	cfg := AutomationConfig{AutoEnableSysProxy: true}
 	srv.ApplyStartupTakeover(t.Context(), cfg)
 	if backend.writes != 0 {

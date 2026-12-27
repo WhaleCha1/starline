@@ -137,6 +137,16 @@ func (m *Manager) Status() (Status, error) {
 // dirty=true atomically to sysproxy-state.json, applies the new proxy settings,
 // and notifies the OS to refresh connections.
 func (m *Manager) Enable(server, bypass string) error {
+	return m.enable(server, bypass, false, false)
+}
+
+// EnableIfAvailable rechecks ownership at the snapshot boundary. A port sync
+// must never reacquire the system proxy after a concurrent release.
+func (m *Manager) EnableIfAvailable(server, bypass string, requireOwned bool) error {
+	return m.enable(server, bypass, true, requireOwned)
+}
+
+func (m *Manager) enable(server, bypass string, guarded, requireOwned bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -162,9 +172,15 @@ func (m *Manager) Enable(server, bypass string) error {
 	// (e.g., switching mixed-port), but refuse to overwrite external OS/PAC changes.
 	original := snap.Original
 	if !exists || !snap.Dirty {
+		if requireOwned {
+			return ErrExternallyModified
+		}
 		original, err = m.backend.Read()
 		if err != nil {
 			return fmt.Errorf("snapshot original system proxy: %w", err)
+		}
+		if guarded && (original.Enabled || strings.TrimSpace(original.AutoConfigURL) != "") {
+			return ErrExternallyModified
 		}
 	} else if hasAppliedSignature(snap.Applied) {
 		cur, err := m.backend.Read()
@@ -174,6 +190,8 @@ func (m *Manager) Enable(server, bypass string) error {
 		if !settingsMatchApplied(cur, snap.Applied) {
 			return ErrExternallyModified
 		}
+	} else if guarded {
+		return ErrExternallyModified
 	}
 
 	applied := ProxySettings{

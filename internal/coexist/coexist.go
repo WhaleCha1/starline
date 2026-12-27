@@ -523,3 +523,6 @@ func normalizeServer(raw string) string {
 	}
 	return net.JoinHostPort(host, port)
 }
+
+// ManagedListener checks whether a supervised kernel owns the loopback listener.
+func ManagedListener(port, pid int) bool { return managedListener(port, pid) }

@@ -68,7 +68,6 @@ func (s *Server) coexistenceOptions() coexist.DetectOptions {
 			opts.DefaultPort = port
 		}
 	}
-	ownsSysProxy := false
 	if s.sysProxy != nil {
 		st, err := s.sysProxy.Status()
 		var enabled bool
@@ -78,7 +77,9 @@ func (s *Server) coexistenceOptions() coexist.DetectOptions {
 			enabled = st.Enabled
 			server = st.Server
 			autoConfigURL = st.AutoConfigURL
-			ownsSysProxy = st.Owned
+			if st.Owned {
+				opts.ExpectedProxyServer = st.Server
+			}
 		}
 		opts.SysProxyReader = func() (bool, string, error) {
 			return enabled, server, err
@@ -86,11 +87,6 @@ func (s *Server) coexistenceOptions() coexist.DetectOptions {
 		opts.AutoConfigURLReader = func() (string, error) {
 			return autoConfigURL, err
 		}
-	}
-	// Only treat the configured port as Starline's own proxy when Starline
-	// actually supervises a running kernel or owns the system proxy snapshot.
-	if managedPID > 0 || ownsSysProxy {
-		opts.ExpectedProxyServer = s.expectedProxyServer()
 	}
 	if s.kernel != nil && s.kernel.Mode() == "service" && s.kernelTUNEnabled() {
 		opts.OwnAdapterNames = []string{"Meta", "Mihomo", "Starline"}

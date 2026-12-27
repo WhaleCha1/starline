@@ -226,12 +226,18 @@ func (s *Server) checkTUNTransition(ctx context.Context, enabled, force bool) (b
 	if prev && st.LastError != "" {
 		return prev, &tunConflictResponse{TUNEnabled: true, Code: codeTUNPreflightFailed, Error: "TUN may already be active; release it before retrying"}
 	}
-	if prev || force {
+	if prev {
 		return prev, nil
 	}
 	opts := s.coexistenceOptions()
 	opts.TUNPreflight = true
 	co := currentCoexistDetector()(opts)
+	if co.ChecksIncomplete {
+		return prev, &tunConflictResponse{Code: codeTUNPreflightFailed, Error: "could not verify local proxy, process or adapter state; retry before enabling TUN"}
+	}
+	if force {
+		return prev, nil
+	}
 	if len(co.ExternalKernels) > 0 || co.HasWintunAdapter || co.ExternalSysProxy {
 		return prev, &tunConflictResponse{
 			Code:             codeTUNConflict,
@@ -240,9 +246,6 @@ func (s *Server) checkTUNTransition(ctx context.Context, enabled, force bool) (b
 			ExternalSysProxy: co.ExternalSysProxy,
 			HasWintunAdapter: co.HasWintunAdapter,
 		}
-	}
-	if co.ChecksIncomplete {
-		return prev, &tunConflictResponse{Code: codeTUNPreflightFailed, Error: "could not verify local proxy, process or adapter state; retry before enabling TUN"}
 	}
 	return prev, nil
 }

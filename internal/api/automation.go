@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,7 +19,6 @@ import (
 	"starline/internal/store"
 	"starline/internal/svcmgr"
 	"starline/internal/svcproto"
-	"starline/internal/sysproxy"
 )
 
 const (
@@ -265,24 +263,6 @@ func (s *Server) handlePutAutomationSettings(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func isLoopbackProxyServer(server string) bool {
-	s := strings.TrimSpace(server)
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "http://"), "https://")
-	host, portStr, err := net.SplitHostPort(s)
-	if err != nil {
-		return false
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p < 1 || p > 65535 {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func (s *Server) syncOwnedSysProxy(port int) bool {
 	if s.sysProxy == nil || port < 1 || port > 65535 {
 		return false
@@ -291,14 +271,19 @@ func (s *Server) syncOwnedSysProxy(port int) bool {
 	if err != nil || !st.Owned || !st.Dirty || !st.Enabled || strings.TrimSpace(st.AutoConfigURL) != "" {
 		return false
 	}
-	if !isLoopbackProxyServer(st.Server) {
+	if addr, _ := loopbackEndpoint(st.Server); addr == "" {
 		return false
 	}
 	newServer := fmt.Sprintf("127.0.0.1:%d", port)
 	if st.Server == newServer {
 		return false
 	}
-	if err := s.sysProxy.Enable(newServer, st.Bypass); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := s.proxyEndpoint(ctx, newServer); err != nil {
+		return false
+	}
+	if err := s.sysProxy.EnableIfAvailable(newServer, st.Bypass, true); err != nil {
 		return false
 	}
 	return true
@@ -616,7 +601,7 @@ func (s *Server) ApplyStartupTakeover(ctx context.Context, cfg AutomationConfig)
 		return
 	}
 	if cfg.AutoEnableSysProxy && ctx.Err() == nil {
-		s.applyStartupSysProxy()
+		s.applyStartupSysProxy(ctx)
 	}
 }
 
@@ -645,38 +630,12 @@ func (s *Server) applyStartupTUN(ctx context.Context) bool {
 	return true
 }
 
-func (s *Server) applyStartupSysProxy() {
-	if s.sysProxy == nil {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because sysproxy manager is unavailable")
+func (s *Server) applyStartupSysProxy(ctx context.Context) {
+	if err := s.enableSysProxy(ctx, "", ""); err != nil {
+		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy: "+redact.Text(err.Error()))
 		return
 	}
-	st, err := s.sysProxy.Status()
-	if err != nil {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy (status error): "+redact.Text(err.Error()))
-		return
-	}
-	if !st.Supported {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because platform is unsupported")
-		return
-	}
-	if !st.Owned && (st.Enabled || st.Dirty || strings.TrimSpace(st.AutoConfigURL) != "") {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because external proxy or PAC settings were detected")
-		return
-	}
-	server := s.expectedProxyServer()
-	if server == "" || !isValidLoopbackServer(server) {
-		s.logStartupTakeover("warn", "startup takeover: skipped enabling system proxy because no valid loopback proxy server is available")
-		return
-	}
-	bypass := strings.TrimSpace(st.Bypass)
-	if !st.Dirty || bypass == "" {
-		bypass = sysproxy.DefaultBypass
-	}
-	if err := s.sysProxy.Enable(server, bypass); err != nil {
-		s.logStartupTakeover("warn", "startup takeover: failed to enable system proxy: "+redact.Text(err.Error()))
-		return
-	}
-	s.logStartupTakeover("info", fmt.Sprintf("startup takeover: enabled system proxy (%s)", server))
+	s.logStartupTakeover("info", "startup takeover: enabled system proxy")
 }
 
 // ReloadActiveProfile recompiles and atomically reloads the currently active profile.
@@ -771,7 +730,7 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 				s.logs.Warn("service", "push active config after service install failed: "+redact.Text(pushErr.Error()))
 			}
 		} else {
-			message = "增强服务已安装并连接，可直接开启 TUN 增强模式"
+			message = "增强服务已连接，请检查内核和配置状态后再开启 TUN"
 		}
 	}
 

@@ -375,14 +375,22 @@ func TestTraySysProxyOwnedOnlyAndResumeTriggersRecovery(t *testing.T) {
 	cfg := buildTrayConfig(context.Background(), trayWiring{
 		kernelMgr:   km,
 		sysProxyMgr: spMgr,
-		logMgr:      logMgr,
-		coord:       coord,
+		enableSysProxy: func(context.Context) error {
+			return spMgr.EnableIfAvailable("127.0.0.1:7890", "", false)
+		},
+		logMgr: logMgr,
+		coord:  coord,
 	}, func(tip string) { tooltip = tip })
 
 	if cfg.SysProxyEnabled() {
 		t.Fatal("SysProxyEnabled() = true for external unowned proxy, want false")
 	}
 
+	cfg.OnToggleSysProxy()
+	if cfg.SysProxyEnabled() || backend.settings.Server != "127.0.0.1:7897" {
+		t.Fatal("tray overwrote a foreign system proxy")
+	}
+	backend.settings = sysproxy.ProxySettings{}
 	// Enabling through tray sets dirty=true -> SysProxyEnabled becomes true and emits event.
 	cfg.OnToggleSysProxy()
 	if !cfg.SysProxyEnabled() {

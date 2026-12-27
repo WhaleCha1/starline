@@ -637,7 +637,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 			dashboardURL:        dashboardURL,
 			dataDir:             dataDir,
 			logDir:              cfg.LogDir,
-			fallbackProxyURL:    cfg.ProxyURL,
+			enableSysProxy:      srv.EnableSysProxy,
 			kernelMgr:           kernelMgr,
 			sysProxyMgr:         sysProxyMgr,
 			st:                  st,

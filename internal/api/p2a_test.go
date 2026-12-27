@@ -29,10 +29,10 @@ type fakeSysProxyBackend struct {
 	settings sysproxy.ProxySettings
 }
 
-func (f *fakeSysProxyBackend) Supported() bool                        { return true }
-func (f *fakeSysProxyBackend) Read() (sysproxy.ProxySettings, error)  { return f.settings, nil }
-func (f *fakeSysProxyBackend) Write(s sysproxy.ProxySettings) error   { f.settings = s; return nil }
-func (f *fakeSysProxyBackend) Notify() error                          { return nil }
+func (f *fakeSysProxyBackend) Supported() bool                       { return true }
+func (f *fakeSysProxyBackend) Read() (sysproxy.ProxySettings, error) { return f.settings, nil }
+func (f *fakeSysProxyBackend) Write(s sysproxy.ProxySettings) error  { f.settings = s; return nil }
+func (f *fakeSysProxyBackend) Notify() error                         { return nil }
 
 type fakeManagedKernel struct {
 	state            string
@@ -381,6 +381,10 @@ func TestP2AKernelPortConflictSwitchPortSysProxyRollback(t *testing.T) {
 
 	// Clear error and start -> running.
 	fk.startErr = nil
+	first, addr1 := loopbackListener(t)
+	second, addr2 := loopbackListener(t)
+	fk.mixedPort = first
+	cleanTakeoverChecks(t)
 	resp, raw = doAuthJSON(t, ts, tok, http.MethodPost, "/api/kernel/start", map[string]any{})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("kernel start = %d: %s", resp.StatusCode, raw)
@@ -391,23 +395,23 @@ func TestP2AKernelPortConflictSwitchPortSysProxyRollback(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("sysproxy enable = %d: %s", resp.StatusCode, raw)
 	}
-	if !fb.settings.Enabled || fb.settings.Server != "127.0.0.1:7897" {
+	if !fb.settings.Enabled || fb.settings.Server != addr1 {
 		t.Fatalf("unexpected sysproxy backend settings: %+v", fb.settings)
 	}
 
 	// switch-port without confirm=true -> 400.
-	resp, _ = doAuthJSON(t, ts, tok, http.MethodPost, "/api/kernel/switch-port", map[string]any{"port": 7899})
+	resp, _ = doAuthJSON(t, ts, tok, http.MethodPost, "/api/kernel/switch-port", map[string]any{"port": second})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("switch-port without confirm = %d, want 400", resp.StatusCode)
 	}
 
 	// switch-port with confirm=true -> switches kernel port AND updates active sysproxy server.
-	resp, raw = doAuthJSON(t, ts, tok, http.MethodPost, "/api/kernel/switch-port", map[string]any{"port": 7899, "confirm": true})
+	resp, raw = doAuthJSON(t, ts, tok, http.MethodPost, "/api/kernel/switch-port", map[string]any{"port": second, "confirm": true})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("switch-port = %d: %s", resp.StatusCode, raw)
 	}
-	if fk.mixedPort != 7899 || fb.settings.Server != "127.0.0.1:7899" {
-		t.Fatalf("expected kernel & sysproxy updated to 7899, got kernel=%d sysproxy=%s", fk.mixedPort, fb.settings.Server)
+	if fk.mixedPort != second || fb.settings.Server != addr2 {
+		t.Fatalf("expected kernel & sysproxy updated to second, got kernel=%d sysproxy=%s", fk.mixedPort, fb.settings.Server)
 	}
 
 	// Disable sysproxy -> restores original disabled state.

@@ -699,14 +699,16 @@ func TestRestorePreferredPortAndAutoStartForeignSysProxySafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	fk.mixedPort = 7898
+	preferred, addr := loopbackListener(t)
+	fk.preferredPort = preferred
 	fk.portAutoShifted = true
 	w = doAutoReq(t, srv, http.MethodPost, "/api/kernel/restore-preferred-port", tok, map[string]any{})
 	if w.Code != http.StatusOK {
 		t.Fatalf("restore owned = %d: %s", w.Code, w.Body.String())
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &rp)
-	if !rp.OK || rp.Port != 7897 || !rp.SysProxyUpdated || spBackend.cur.Server != "127.0.0.1:7897" {
-		t.Fatalf("expected owned sysproxy updated to 7897: resp=%+v cur=%+v", rp, spBackend.cur)
+	if !rp.OK || rp.Port != preferred || !rp.SysProxyUpdated || spBackend.cur.Server != addr {
+		t.Fatalf("expected owned sysproxy updated: resp=%+v cur=%+v", rp, spBackend.cur)
 	}
 }
 
@@ -814,23 +816,26 @@ func TestApplyStartupTakeoverConflictImmunityAndRates(t *testing.T) {
 
 	// No conflict + service available + disabled sysproxy -> enables both safely.
 	srv.setServiceAvailable(true)
+	first, addr1 := loopbackListener(t)
+	fk.mixedPort = first
 	spBackend.cur = sysproxy.ProxySettings{Enabled: false}
 	srv.ApplyStartupTakeover(context.Background(), cfgBoth)
 	if fk.setTUNCalls != 1 || !fk.tunEnabled {
 		t.Fatalf("expected TUN enabled once, calls=%d enabled=%v", fk.setTUNCalls, fk.tunEnabled)
 	}
-	if spBackend.writes != 1 || !spBackend.cur.Enabled || spBackend.cur.Server != "127.0.0.1:7897" {
-		t.Fatalf("expected sysproxy enabled on 127.0.0.1:7897, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
+	if spBackend.writes != 1 || !spBackend.cur.Enabled || spBackend.cur.Server != addr1 {
+		t.Fatalf("expected sysproxy enabled on the first listener, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
 	}
 
 	// Re-running when TUN is already enabled does not invoke SetTUN again;
 	// owned (Dirty=true) sysproxy stays safe to sync.
-	fk.mixedPort = 7898
+	second, addr2 := loopbackListener(t)
+	fk.mixedPort = second
 	srv.ApplyStartupTakeover(context.Background(), cfgBoth)
 	if fk.setTUNCalls != 1 {
 		t.Fatalf("expected no duplicate SetTUN when already enabled, got %d", fk.setTUNCalls)
 	}
-	if spBackend.writes != 2 || spBackend.cur.Server != "127.0.0.1:7898" {
-		t.Fatalf("expected owned dirty sysproxy updated to 7898, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
+	if spBackend.writes != 2 || spBackend.cur.Server != addr2 {
+		t.Fatalf("expected owned dirty sysproxy updated to the second listener, writes=%d cur=%+v", spBackend.writes, spBackend.cur)
 	}
 }

@@ -798,3 +798,37 @@ func TestRenameWithRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestGuardedEnableRechecksBeforeSnapshot(t *testing.T) {
+	backend := newMockBackend(ProxySettings{})
+	mgr := NewManager(t.TempDir(), backend)
+	for _, changed := range []ProxySettings{
+		{Enabled: true, Server: "127.0.0.1:7890"},
+		{AutoConfigURL: "https://example.org/proxy.pac"},
+	} {
+		backend.current = ProxySettings{}
+		if _, err := mgr.Status(); err != nil {
+			t.Fatal(err)
+		}
+		backend.current = changed
+		if err := mgr.EnableIfAvailable("127.0.0.1:7890", "", false); !errors.Is(err, ErrExternallyModified) {
+			t.Fatalf("expected conflict, got %v", err)
+		}
+		if backend.current != changed || backend.writeCalls != 0 {
+			t.Fatal("overwrote newly arrived external settings")
+		}
+		if _, err := os.Stat(mgr.StatePath()); !os.IsNotExist(err) {
+			t.Fatalf("created recovery state on conflict: %v", err)
+		}
+	}
+	backend.current = ProxySettings{}
+	if err := mgr.EnableIfAvailable("127.0.0.1:7890", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Disable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnableIfAvailable("127.0.0.1:7891", "", true); !errors.Is(err, ErrExternallyModified) || backend.current.Enabled {
+		t.Fatalf("stale port sync undid a release: %v", err)
+	}
+}

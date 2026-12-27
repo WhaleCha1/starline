@@ -23,7 +23,7 @@ type trayWiring struct {
 	dashboardURL        string
 	dataDir             string
 	logDir              string
-	fallbackProxyURL    string
+	enableSysProxy      func(context.Context) error
 	kernelMgr           kernel.Manager
 	sysProxyMgr         *sysproxy.Manager
 	st                  *store.Store
@@ -190,16 +190,15 @@ func buildTrayConfig(ctx context.Context, w trayWiring, updateTooltip func(strin
 				}
 				return
 			}
-			mp := w.kernelMgr.MixedPort()
-			if mp <= 0 {
-				mp = parsePortFromURL(w.fallbackProxyURL, kernel.DefaultMixedPort)
+			if w.enableSysProxy == nil {
+				w.logMgr.Warn("system", "tray sysproxy toggle ignored: readiness checks unavailable")
+				return
 			}
-			server := fmt.Sprintf("127.0.0.1:%d", mp)
-			if err := w.sysProxyMgr.Enable(server, sysproxy.DefaultBypass); err != nil {
+			if err := w.enableSysProxy(ctx); err != nil {
 				w.logMgr.Warn("system", fmt.Sprintf("tray sysproxy enable failed: %v", err))
 				return
 			}
-			w.logMgr.Info("system", fmt.Sprintf("tray enabled system proxy (%s)", server))
+			w.logMgr.Info("system", "tray enabled system proxy")
 			if nextSt, stErr := w.sysProxyMgr.Status(); stErr == nil && w.coord != nil {
 				w.coord.PublishSysProxyState(nextSt)
 			} else {

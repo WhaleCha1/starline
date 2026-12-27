@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"starline/internal/assets"
+	"starline/internal/coexist"
 	"starline/internal/config"
 	"starline/internal/diagbundle"
 	"starline/internal/events"
@@ -18,10 +21,14 @@ import (
 )
 
 func (s *Server) expectedProxyServer() string {
-	if s.kernel != nil && s.kernel.MixedPort() > 0 {
-		return fmt.Sprintf("127.0.0.1:%d", s.kernel.MixedPort())
-	}
 	pu := s.currentProxyURL()
+	if s.kernel != nil {
+		if s.kernel.Mode() == "external" {
+			pu = s.kernel.ProxyURL()
+		} else if port := s.kernel.MixedPort(); port > 0 {
+			return fmt.Sprintf("127.0.0.1:%d", port)
+		}
+	}
 	if pu == "" {
 		return ""
 	}
@@ -33,23 +40,114 @@ func (s *Server) expectedProxyServer() string {
 	return pu
 }
 
-func isValidLoopbackServer(raw string) bool {
+// Normalize localhost without a resolver. The probe and WinINET must use
+// exactly the same local address, even when several listeners share a port.
+func loopbackEndpoint(raw string) (string, int) {
 	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "http://")
-	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "http://"), "https://")
 	host, portStr, err := net.SplitHostPort(s)
 	if err != nil {
-		return false
+		return "", 0
 	}
 	p, err := strconv.Atoi(portStr)
 	if err != nil || p < 1 || p > 65535 {
-		return false
+		return "", 0
 	}
 	if strings.EqualFold(host, "localhost") {
-		return true
+		host = "127.0.0.1"
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || !ip.IsLoopback() {
+		return "", 0
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(p)), p
+}
+
+type proxyBlock struct{ code, message string }
+
+func (b *proxyBlock) Error() string { return b.message }
+
+// EnableSysProxy runs the same takeover checks for the native tray as the API.
+func (s *Server) EnableSysProxy(ctx context.Context) error {
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
+	return s.enableSysProxy(ctx, "", "")
+}
+
+func (s *Server) proxyEndpoint(ctx context.Context, requested string) (string, error) {
+	unavailable := &proxyBlock{"kernel_not_running", "内核尚未就绪，请先启动并连接内核"}
+	if s.kernel == nil {
+		return "", unavailable
+	}
+	st, err := s.kernel.Status(ctx)
+	external := s.kernel.Mode() == "external" && st.State == kernel.StateExternal
+	if err != nil || !st.Connected || (st.State != kernel.StateRunning && !external) {
+		return "", unavailable
+	}
+	target, p := loopbackEndpoint(s.expectedProxyServer())
+	notReady := &proxyBlock{"proxy_not_ready", "本地代理端口尚未就绪，请检查内核和端口设置"}
+	if target == "" || p != s.kernel.MixedPort() || (st.MixedPort > 0 && p != st.MixedPort) {
+		return "", notReady
+	}
+	if strings.TrimSpace(requested) != "" {
+		if selected, _ := loopbackEndpoint(requested); selected != target {
+			return "", notReady
+		}
+	}
+	if r, ok := s.kernel.(kernelPIDReader); !external && ok {
+		if pid := r.PID(); pid <= 0 || !coexist.ManagedListener(p, pid) {
+			return "", notReady
+		}
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", target)
+	if err != nil {
+		return "", notReady
+	}
+	_ = conn.Close()
+	return target, nil
+}
+
+// Caller holds tunMu. Never gate release or crash recovery on these checks.
+func (s *Server) enableSysProxy(ctx context.Context, requested, bypass string) error {
+	if s.sysProxy == nil {
+		return sysproxy.ErrUnsupported
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	target, err := s.proxyEndpoint(ctx, requested)
+	if err != nil {
+		return err
+	}
+	incomplete := &proxyBlock{"sysproxy_preflight_failed", "无法完整检查本地代理、进程或网卡状态，请稍后重试"}
+	conflict := &proxyBlock{"sysproxy_conflict", "检测到其他代理、PAC 或虚拟网卡，请先解除冲突"}
+	st, err := s.sysProxy.Status()
+	if err != nil {
+		return incomplete
+	}
+	if !st.Supported {
+		return sysproxy.ErrUnsupported
+	}
+	if (!st.Owned && (st.Enabled || st.Dirty)) || strings.TrimSpace(st.AutoConfigURL) != "" {
+		return conflict
+	}
+	opts := s.coexistenceOptions()
+	opts.TUNPreflight = true
+	co := currentCoexistDetector()(opts)
+	if co.ChecksIncomplete || ctx.Err() != nil {
+		return incomplete
+	}
+	// An external kernel is itself discoverable as a local proxy process.
+	if co.ExternalSysProxy || co.HasWintunAdapter || (s.kernel.Mode() != "external" && len(co.ExternalKernels) != 0) {
+		return conflict
+	}
+	if strings.TrimSpace(bypass) == "" && st.Owned {
+		bypass = st.Bypass
+	}
+	err = s.sysProxy.EnableIfAvailable(target, bypass, false)
+	if errors.Is(err, sysproxy.ErrExternallyModified) {
+		return conflict
+	}
+	return err
 }
 
 // GET /api/sysproxy
@@ -93,30 +191,11 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 	var opErr error
 	switch action {
 	case "enable":
-		if s.kernel != nil {
-			st, stErr := s.kernel.Status(r.Context())
-			if stErr == nil && (st.State == kernel.StateStopped || st.State == kernel.StateDegraded) {
-				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": "内核尚未启动，请先导入配置并启动内核后再开启系统代理",
-					"code":  "kernel_not_running",
-				})
-				return
-			}
-		}
-		server := strings.TrimSpace(req.Server)
-		if server == "" {
-			server = s.expectedProxyServer()
-		}
-		if server == "" || !isValidLoopbackServer(server) {
+		if server, _ := loopbackEndpoint(req.Server); strings.TrimSpace(req.Server) != "" && server == "" {
 			writeError(w, http.StatusBadRequest, "valid loopback proxy server (host:port) is required")
 			return
 		}
-		server = strings.TrimPrefix(strings.TrimPrefix(server, "http://"), "https://")
-		bypass := strings.TrimSpace(req.Bypass)
-		if bypass == "" {
-			bypass = sysproxy.DefaultBypass
-		}
-		opErr = s.sysProxy.Enable(server, bypass)
+		opErr = s.enableSysProxy(ctx, req.Server, req.Bypass)
 	case "disable":
 		opErr = s.sysProxy.Disable()
 	case "recover":
@@ -130,6 +209,11 @@ func (s *Server) handlePostSysProxy(w http.ResponseWriter, r *http.Request) {
 
 	if opErr != nil {
 		s.writeAudit(ctx, r, "sysproxy."+action, action, nil, nil, "err", started, opErr.Error())
+		var blocked *proxyBlock
+		if errors.As(opErr, &blocked) {
+			writeJSON(w, http.StatusConflict, map[string]string{"code": blocked.code, "error": blocked.message})
+			return
+		}
 		if opErr == sysproxy.ErrUnsupported {
 			writeError(w, http.StatusBadRequest, opErr.Error())
 			return
