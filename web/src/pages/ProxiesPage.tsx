@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowRight,
+  Check,
+  SlidersHorizontal,
+  X,
   ChevronDown,
   ChevronRight,
   EyeOff,
@@ -52,6 +56,7 @@ import { Sparkline } from '../components/Sparkline';
 
 export interface ProxiesPageProps {
   groups: ProxyGroup[];
+  mihomoConnected: boolean;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
@@ -88,7 +93,7 @@ function classifySection(g: ProxyGroup): ProxySectionId {
   return 'business';
 }
 
-export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPageProps) {
+export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected }: ProxiesPageProps) {
   const { locale, t } = useI18n();
   const { pinnedNodes, togglePinnedNode } = usePreferences();
   const isEn = locale === 'en-US';
@@ -97,6 +102,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
   const [searchParams] = useSearchParams();
   const targetGroupParam = searchParams.get('group');
   const [query, setQuery] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
+  const search = query.trim().toLowerCase();
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [viewFilter, setViewFilter] = useState<ProxyViewFilter>('all');
   const [sortMode, setSortMode] = useState<ProxySortMode>('original');
   const [hideUnavailable, setHideUnavailable] = useState(false);
@@ -120,7 +128,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     group: ProxyGroup;
     target: string;
   } | null>(null);
-  const [switchPending, setSwitchPending] = useState(false);
+  const [switching, setSwitching] = useState<{ group: string; target: string } | null>(null);
+  const switchPending = switching !== null;
   const [switchError, setSwitchError] = useState<string | null>(null);
 
   const groupByName = useMemo(
@@ -134,13 +143,13 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     () => [
       {
         id: 'business',
-        title: l('业务入口', 'Business Groups'),
-        desc: l('常用业务分流组', 'Primary routing groups'),
+        title: l('常用策略组', 'Routing groups'),
+        desc: '',
       },
       {
         id: 'infra',
         title: l('基础与容灾组', 'Infrastructure & Failover'),
-        desc: l('容灾与测速基础组', 'Failover & probe groups'),
+        desc: '',
       },
       {
         id: 'reject',
@@ -151,7 +160,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
       {
         id: 'pool',
         title: l('节点池', 'Node Pools'),
-        desc: l('底层候选节点池', 'Underlying node pools'),
+        desc: '',
         collapsible: true,
       },
     ],
@@ -168,6 +177,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     if (!matched) return;
 
     handledGroupParamRef.current = targetGroupParam;
+    setQuery('');
+    setViewFilter('all');
     const sectionId = classifySection(matched);
     setExpandedGroups((prev) => {
       if (prev.has(matched.name)) return prev;
@@ -216,60 +227,44 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     [visibleGroups, groupByName],
   );
 
-  const totalPinnedCount = useMemo(() => {
-    if (visibleGroups.length === 0) {
-      return Object.values(pinnedNodes).reduce((sum, list) => sum + list.length, 0);
+  const pinnedCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const group of visibleGroups) {
+      const pinned = pinnedNodes[group.name];
+      if (!pinned?.length) continue;
+      const members = new Set(group.all);
+      counts.set(group.name, pinned.filter(name => members.has(name)).length);
     }
-    let count = 0;
-    for (const g of visibleGroups) {
-      const pinnedList = pinnedNodes[g.name];
-      if (!pinnedList || pinnedList.length === 0) continue;
-      const memberSet = new Set(g.all ?? []);
-      for (const name of pinnedList) {
-        if (memberSet.has(name)) count += 1;
-      }
-    }
-    return count;
+    return counts;
   }, [visibleGroups, pinnedNodes]);
+  const totalPinnedCount = Array.from(pinnedCounts.values()).reduce((sum, count) => sum + count, 0);
+  const isPinnedView = viewFilter === 'pinned';
 
-  const filteredGroups = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return visibleGroups.filter((g) => {
-      if (viewFilter === 'pinned') {
-        const pinnedList = pinnedNodes[g.name] ?? [];
-        const memberSet = new Set(g.all ?? []);
-        if (!pinnedList.some((m) => memberSet.has(m))) return false;
-      } else if (viewFilter === 'chain') {
-        if (!isGroupChained(g, groupByName)) return false;
-      }
-      if (!q) return true;
-      const nameClean = parseProxyLabel(g.name).cleanName.toLowerCase();
-      const nowClean = g.now ? parseProxyLabel(g.now).cleanName.toLowerCase() : '';
-      if (
-        g.name.toLowerCase().includes(q) ||
-        nameClean.includes(q) ||
-        g.now.toLowerCase().includes(q) ||
-        nowClean.includes(q)
-      ) {
+  // Keep the full group for chain editing and tests. Only narrow the displayed choices.
+  const { filteredGroups, memberMatches } = useMemo(() => {
+    const memberMatches = new Map<string, string[]>();
+    const filteredGroups = visibleGroups.filter((g) => {
+      if (isPinnedView && !pinnedCounts.get(g.name)) return false;
+      if (viewFilter === 'chain' && !isGroupChained(g, groupByName)) return false;
+      if (!search || g.name.toLowerCase().includes(search) ||
+          parseProxyLabel(g.name).cleanName.toLowerCase().includes(search)) return true;
+
+      const pinned = isPinnedView ? new Set(pinnedNodes[g.name]) : null;
+      const matches = (g.all ?? []).filter(name =>
+        (!pinned || pinned.has(name)) && (name.toLowerCase().includes(search) ||
+          parseProxyLabelWithMeta(name, g.member_meta?.[name]).cleanName.toLowerCase().includes(search)),
+      );
+      if (matches.length) {
+        memberMatches.set(g.name, matches);
         return true;
       }
-      if (
-        (g.all ?? []).some(
-          (m) =>
-            m.toLowerCase().includes(q) ||
-            parseProxyLabelWithMeta(m, g.member_meta?.[m]).cleanName.toLowerCase().includes(q),
-        )
-      ) {
-        return true;
-      }
-      const chain = getEffectiveChain(g, groupByName);
-      return chain.some(
-        (h) =>
-          h.name.toLowerCase().includes(q) ||
-          parseProxyLabelWithMeta(h.name, h).cleanName.toLowerCase().includes(q),
+      return !isPinnedView && getEffectiveChain(g, groupByName).some(h =>
+        h.name.toLowerCase().includes(search) ||
+          parseProxyLabelWithMeta(h.name, h).cleanName.toLowerCase().includes(search),
       );
     });
-  }, [visibleGroups, query, viewFilter, pinnedNodes, groupByName]);
+    return { filteredGroups, memberMatches };
+  }, [visibleGroups, search, viewFilter, pinnedNodes, pinnedCounts, isPinnedView, groupByName]);
 
   const sections = useMemo(() => {
     const buckets: Record<ProxySectionId, ProxyGroup[]> = {
@@ -291,12 +286,22 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
 
   const executeSwitch = useCallback(
     async (groupName: string, target: string) => {
-      setSwitchPending(true);
+      setSwitching({ group: groupName, target });
       setSwitchError(null);
       try {
         const res = await api.switchProxy(groupName, { target, close_conns: false });
         const grpClean = parseProxyLabel(res.group).cleanName;
         const nodeClean = parseProxyLabel(res.now).cleanName;
+        if (res.group !== groupName || res.now !== target) {
+          const warning = l(
+            `未确认切换，内核返回的当前线路为 ${nodeClean || '—'}。`,
+            `Switch not confirmed. The kernel reports ${nodeClean || '—'}.`,
+          );
+          setSwitchError(warning);
+          toast.warning(warning);
+          onRefresh();
+          return;
+        }
         toast.success(
           res.fixed
             ? l(
@@ -312,7 +317,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         setSwitchError(msg);
         toast.error(t('proxies.switchFailed', { error: msg }), { duration: 8000 });
       } finally {
-        setSwitchPending(false);
+        setSwitching(null);
       }
     },
     [onRefresh, isEn, t],
@@ -366,6 +371,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           preset,
           timeout_ms: 5000,
         });
+        if (!res.results.length) {
+          toast.warning(l('该组没有可测速的节点。', 'No testable nodes in this group.'));
+          return;
+        }
         setNodeDelays((prev) => {
           const next = { ...prev };
           for (const item of res.results) {
@@ -377,9 +386,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           }
           return next;
         });
-        const okCount = res.results.filter((r) => r.alive).length;
+        const okCount = res.results.filter((r) => r.alive && r.delay_ms > 0).length;
         const grpClean = parseProxyLabel(groupName).cleanName;
-        toast.success(
+        const notify = okCount === 0 ? toast.error : okCount === res.results.length ? toast.success : toast.warning;
+        notify(
           l(
             `${grpClean} 测速完成：${okCount}/${res.results.length} 可用`,
             `${grpClean} tested: ${okCount}/${res.results.length} reachable`,
@@ -406,7 +416,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           preset,
           timeout_ms: 5000,
         });
-        const item = res.results[0];
+        const item = res.results.find(result => result.name === rawNodeName);
         const nodeClean = parseProxyLabel(rawNodeName).cleanName;
         if (item) {
           setNodeDelays((prev) => ({
@@ -420,8 +430,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           if (item.alive && item.delay_ms > 0) {
             toast.success(t('proxies.delayOk', { node: nodeClean, delay: Math.round(item.delay_ms) }));
           } else {
-            toast.warning(`${nodeClean} · ${item.error || t('proxies.timeout')}`);
+            toast.warning(`${nodeClean} · ${item.error || l('测速失败', 'Test failed')}`);
           }
+        } else {
+          toast.warning(l('没有收到该节点的测速结果。', 'No test result for this node.'));
         }
         onRefresh();
       } catch (err) {
@@ -464,7 +476,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
               error: item.error,
             };
           }
-          if (res.results.some((r) => r.alive)) {
+          if (res.results.some((r) => r.alive && r.delay_ms > 0)) {
             okGroups += 1;
           }
         } catch {
@@ -513,107 +525,169 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
     [groupByName],
   );
 
-  const isPinnedView = viewFilter === 'pinned';
+  const testing = Boolean(testingAllProgress || testingNodeKey || testingGroup);
+  const customOptions = hideUnavailable || sortMode !== 'original' || preset !== 'gstatic_204';
+  const filtersActive = Boolean(search) || viewFilter !== 'all';
+
+  function clearFilters() {
+    setViewFilter('all');
+    setQuery('');
+    setHideUnavailable(false);
+    searchInput.current?.focus();
+  }
+
+  useEffect(() => {
+    if (!mihomoConnected) {
+      setPendingSwitch(null);
+      setNodeDelays({});
+    }
+  }, [mihomoConnected]);
+
+  if (!mihomoConnected || !visibleGroups.length) {
+    const pending = loading && mihomoConnected && !error;
+    return (
+      <Panel className="h-auto items-center gap-3 py-12 text-center text-sm" padding="md">
+        {pending ? <Loader2 className="h-5 w-5 animate-spin text-accent" /> : <EmptyStateGlyph variant="proxies" />}
+        <h2 role="status" className="font-semibold text-text">
+          {!mihomoConnected ? l('内核未连接', 'Kernel disconnected')
+            : pending ? t('common.loading')
+              : error ? l('无法加载策略组', 'Could not load proxy groups')
+                : l('当前配置没有可用的策略组', 'No groups in this profile')}
+        </h2>
+        {!pending && (
+          <>
+            <p className="max-w-[52ch] break-words text-xs leading-relaxed text-text-3">
+              {!mihomoConnected ? l('在首页启动内核后，即可选择线路和测速。', 'Start the kernel from Home to select and test routes.')
+                : error || l('检查订阅中的策略组，或刷新线路列表。', 'Check the groups in your profile or refresh the list.')}
+            </p>
+            <div className="flex items-center gap-3">
+              <Link to={mihomoConnected ? '/profiles' : '/'} className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                {mihomoConnected ? t('nav.profiles') : t('nav.home')} <ArrowRight className="h-3 w-3" />
+              </Link>
+              <Button size="sm" onClick={onRefresh}>{t('common.refresh')}</Button>
+            </div>
+          </>
+        )}
+      </Panel>
+    );
+  }
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* Lightweight floating toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 py-0.5">
-        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-          <div className="relative flex-1 min-w-[180px] max-w-[300px]">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-text-faint" />
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5 text-text-3">
+          <span>{l('切换线路会影响经过该策略组的所有新连接。', 'Changing a route affects all new connections through that group.')}</span>
+          <Link to="/rules" className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+            {l('单独为服务、网站或应用分流', 'Route a service, website or app')} <ArrowRight className="h-3 w-3" />
+          </Link>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative min-w-[180px] max-w-[360px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-3" />
             <input
+              ref={searchInput}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing && query) {
+                  e.stopPropagation();
+                  setQuery('');
+                }
+              }}
               aria-label={t('proxies.searchPlaceholder')}
               placeholder={t('proxies.searchPlaceholder')}
-              className="h-8 w-full rounded-md starline-glass-trough pl-8 pr-3 text-xs text-text placeholder:text-text-faint"
+              className="h-8 w-full rounded-lg border border-line bg-sunken pl-9 pr-8 text-xs text-text placeholder:text-text-3"
             />
+            {query && (
+              <button type="button" aria-label={l('清空搜索', 'Clear search')}
+                className="absolute right-0 top-0 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-text-3 hover:text-text"
+                onClick={() => { setQuery(''); searchInput.current?.focus(); }}>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
-
           <SegmentedSwitch<ProxyViewFilter>
             value={viewFilter}
             onChange={setViewFilter}
-            size="sm"
             ariaLabel={t('common.filter')}
             options={[
               { value: 'all', label: t('proxies.filter.all') },
               {
-                value: 'chain',
-                label: t('proxies.filter.chain'),
-                badge: chainedGroupCount > 0 ? chainedGroupCount : undefined,
-                icon: <Link2 className="h-3 w-3" />,
-              },
-              {
                 value: 'pinned',
                 label: t('proxies.filter.pinned'),
-                badge: totalPinnedCount > 0 ? totalPinnedCount : undefined,
-                icon: <Star className={cn('h-3 w-3', viewFilter === 'pinned' && 'fill-current')} />,
+                badge: totalPinnedCount || undefined,
+                icon: <Star className={cn('h-3 w-3', isPinnedView && 'fill-current')} />,
+              },
+              {
+                value: 'chain',
+                label: t('proxies.filter.chain'),
+                badge: chainedGroupCount || undefined,
+                icon: <Link2 className="h-3 w-3" />,
               },
             ]}
           />
-
-          <SegmentedSwitch<ProxySortMode>
-            value={sortMode}
-            onChange={setSortMode}
-            size="sm"
-            ariaLabel={l('节点排序方式', 'Node sort order')}
-            options={[
-              { value: 'original', label: l('原序', 'Default') },
-              { value: 'delay', label: l('延迟', 'Delay') },
-              { value: 'name', label: l('名称', 'Name') },
-            ]}
-          />
-
-          <Button
-            variant={hideUnavailable ? 'primary' : 'secondary'}
-            size="sm"
-            aria-pressed={hideUnavailable}
-            onClick={() => setHideUnavailable((v) => !v)}
-            className="h-8"
-          >
-            <EyeOff className="h-3.5 w-3.5" />
-            {l('隐藏不可用', 'Hide unavailable')}
-          </Button>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button variant={optionsOpen || customOptions ? 'primary' : 'secondary'}
+              aria-expanded={optionsOpen} aria-controls="route-options" onClick={() => setOptionsOpen(!optionsOpen)}>
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              {l('选项', 'Options')}
+              {customOptions && <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-label={l('已调整', 'Customized')} />}
+            </Button>
+            <Button
+              variant="primary"
+              title={l('测试列表中各组的所有可测速节点', 'Test all eligible nodes in the listed groups')}
+              aria-busy={Boolean(testingAllProgress)}
+              disabled={testing || !filteredGroups.some((g) => !shouldSkipGroupBatchDelay(g))}
+              onClick={() => void handleTestAllVisible()}
+            >
+              {testingAllProgress ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Gauge className="h-3.5 w-3.5" />}
+              {testingAllProgress
+                ? t('proxies.testingAll', testingAllProgress)
+                : filtersActive ? l('匹配组测速', 'Test groups') : t('proxies.testAll')}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onRefresh} aria-label={t('common.refresh')}
+              title={t('common.refresh')} className="w-8 px-0">
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <SegmentedSwitch<DelayPreset>
-            value={preset}
-            onChange={setPreset}
-            size="sm"
-            ariaLabel={l('测速预设端点', 'Delay test endpoint preset')}
-            options={[
-              { value: 'gstatic_204', label: 'gstatic' },
-              { value: 'cloudflare_204', label: 'cloudflare' },
-            ]}
-          />
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={Boolean(testingAllProgress)}
-            disabled={!filteredGroups.some((g) => !shouldSkipGroupBatchDelay(g))}
-            onClick={() => void handleTestAllVisible()}
-          >
-            <Gauge className="h-3.5 w-3.5" />
-            {testingAllProgress
-              ? t('proxies.testingAll', {
-                  done: testingAllProgress.done,
-                  total: testingAllProgress.total,
-                })
-              : t('proxies.testAll')}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onRefresh}
-            aria-label={t('common.refresh')}
-            title={t('common.refresh')}
-            className="w-8 px-0"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </Button>
+        <div id="route-options" hidden={!optionsOpen}>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-3 rounded-xl border border-line-subtle bg-raised px-4 py-3 text-xs text-text-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {l('排序', 'Sort')}
+              <SegmentedSwitch<ProxySortMode>
+                value={sortMode}
+                onChange={setSortMode}
+                size="sm"
+                ariaLabel={l('节点排序方式', 'Node sort order')}
+                options={[
+                  { value: 'original', label: l('原序', 'Default') },
+                  { value: 'delay', label: l('延迟', 'Delay') },
+                  { value: 'name', label: l('名称', 'Name') },
+                ]}
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {l('测速目标', 'Test endpoint')}
+              <SegmentedSwitch<DelayPreset>
+                value={preset}
+                onChange={value => { setPreset(value); setNodeDelays({}); }}
+                disabled={testing}
+                size="sm"
+                ariaLabel={l('测速预设端点', 'Delay test endpoint preset')}
+                options={[
+                  { value: 'gstatic_204', label: 'gstatic' },
+                  { value: 'cloudflare_204', label: 'Cloudflare' },
+                ]}
+              />
+            </div>
+            <Button variant={hideUnavailable ? 'primary' : 'secondary'} size="sm"
+              aria-pressed={hideUnavailable} onClick={() => setHideUnavailable(!hideUnavailable)}>
+              <EyeOff className="h-3.5 w-3.5" />
+              {l('隐藏不可用', 'Hide unavailable')}
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -623,47 +697,25 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
         </div>
       )}
 
-      {loading && groups.length === 0 ? (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-          {[0, 1, 2, 3].map((i) => (
-            <Panel key={i} className="h-24 animate-pulse" padding="none" />
-          ))}
-        </div>
-      ) : sections.length === 0 ? (
-        <Panel className="h-auto py-12 items-center justify-center text-center text-xs text-text-3 gap-2.5" padding="md">
+      {sections.length === 0 ? (
+        <Panel className="h-auto items-center gap-3 py-12 text-center text-xs text-text-3" padding="md">
           <EmptyStateGlyph variant="proxies" />
-          <p className="max-w-[46ch] leading-relaxed">
-            {viewFilter === 'pinned' && totalPinnedCount === 0
-              ? t('proxies.pinnedEmpty')
-              : viewFilter === 'chain'
-                ? t('proxies.chainEmpty')
-                : query.trim()
-                  ? t('proxies.empty')
-                  : l('暂无可展示的策略组', 'No proxy groups available')}
+          <p role="status" className="max-w-[46ch] leading-relaxed">
+            {search ? l('没有找到匹配的策略组或节点。', 'No groups or nodes match your search.')
+              : isPinnedView ? l('点击节点旁的星标，即可在这里快速找到它。', 'Use the star next to a node to find it here.')
+                : t('proxies.chainEmpty')}
           </p>
-          {viewFilter !== 'all' && (
-            <Button
-              variant="secondary"
-              size="xs"
-              className="h-7 px-2.5 text-xs"
-              onClick={() => setViewFilter('all')}
-            >
-              {t('proxies.showAllGroups')}
-            </Button>
-          )}
+          <Button variant="secondary" onClick={clearFilters}>{t('proxies.showAllGroups')}</Button>
         </Panel>
       ) : (
         sections.map((section) => {
-          const isCollapsed =
-            Boolean(section.collapsible) &&
-            !expandedSections[section.id] &&
-            !query.trim() &&
-            viewFilter === 'all';
+          const collapsible = section.collapsible && !filtersActive;
+          const isCollapsed = collapsible && !expandedSections[section.id];
           return (
             <section key={section.id} className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  {section.collapsible ? (
+                  {collapsible ? (
                     <button
                       type="button"
                       onClick={() =>
@@ -691,41 +743,36 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                     {section.items.length}
                   </span>
                 </div>
-                <p className="text-xs text-text-faint">{section.desc}</p>
+                {section.desc && <p className="text-xs text-text-faint">{section.desc}</p>}
               </div>
 
               {!isCollapsed && (
-                <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 items-start">
+                <div className="flex flex-wrap items-start gap-3">
                   {section.items.map((g) => {
                     const cardLabel = parseProxyLabel(g.name);
                     const kernelLocked = Boolean(g.fixed && g.fixed.trim() !== '');
                     const rawMembers = g.all ?? [];
-                    const groupPinnedList = pinnedNodes[g.name] ?? [];
-                    let groupPinnedCount = 0;
-                    if (groupPinnedList.length) {
-                      const groupPinnedSet = new Set(groupPinnedList);
-                      for (const member of rawMembers) {
-                        if (groupPinnedSet.has(member)) groupPinnedCount++;
-                      }
-                    }
-
-                    const isExpanded = isPinnedView || expandedGroups.has(g.name);
+                    const groupPinnedCount = pinnedCounts.get(g.name) ?? 0;
+                    const matches = memberMatches.get(g.name);
+                    const showSearchMatch = Boolean(matches && filteredGroups.length === 1);
+                    const isExpanded = isPinnedView || showSearchMatch || expandedGroups.has(g.name);
                     const isAuto = AUTO_GROUP_TYPES.has(g.type);
                     const hasDialerChain = isGroupDialerChained(g, groupByName);
                     const effectiveChain = getEffectiveChain(g, groupByName);
-                    const delayHealth = resolveDelayHealth(g.delay_health, g.alive, g.delay_ms);
-                    const hasValidDelay = Number.isFinite(g.delay_ms) && g.delay_ms > 0;
+                    const currentNodeKey = g.now ? `${g.name}::${g.now}` : '';
+                    const currentTest = nodeDelays[currentNodeKey];
+                    const delay = currentTest?.delay_ms ?? g.delay_ms;
+                    const alive = currentTest?.alive ?? g.alive;
+                    const delayHealth = resolveDelayHealth(currentTest ? undefined : g.delay_health, alive, delay);
+                    const testableCurrent = Boolean(g.now && !isBuiltinDelayTarget(g.now));
+                    const hasValidDelay = testableCurrent && alive && Number.isFinite(delay) && delay > 0;
                     const validHistory = (g.history ?? []).filter((p) => Number.isFinite(p.delay));
                     const hasHistory = validHistory.length > 0;
-                    const hasFailedHistory =
-                      !g.alive &&
-                      !hasValidDelay &&
-                      validHistory.some((p) => p.delay <= 0);
-                    const currentNodeKey = g.now ? `${g.name}::${g.now}` : '';
+                    const hasFailedHistory = testableCurrent && !alive && (Boolean(currentTest) || validHistory.some(p => p.delay <= 0));
                     const isTestingCurrent = Boolean(currentNodeKey && testingNodeKey === currentNodeKey);
 
                     // Resolve which hop group is currently active in the expanded editor
-                    const preferredHopName = activeHopByCard[g.name];
+                    const preferredHopName = matches || isPinnedView ? undefined : activeHopByCard[g.name];
                     const preferredHopValid = Boolean(
                       preferredHopName &&
                         groupByName.has(preferredHopName) &&
@@ -733,7 +780,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                           (h) => h.switchable && h.name === preferredHopName,
                         ),
                     );
-                    const activeHopGroup = preferredHopValid
+                    const activeHopGroup = preferredHopName && preferredHopValid
                       ? groupByName.get(preferredHopName)!
                       : g;
                     const isEditingSubHop = activeHopGroup.name !== g.name;
@@ -742,7 +789,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                     );
                     const activeHopIsAuto = AUTO_GROUP_TYPES.has(activeHopGroup.type);
                     const sortedMembers = isExpanded
-                      ? buildProxyMemberRows(activeHopGroup, {
+                      ? buildProxyMemberRows(matches ? { ...activeHopGroup, all: matches } : activeHopGroup, {
                           pinned: pinnedNodes[activeHopGroup.name] ?? [],
                           pinnedOnly: isPinnedView && !isEditingSubHop,
                           hideUnavailable,
@@ -765,8 +812,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                           }
                         }}
                         className={cn(
-                          'min-w-0 scroll-mt-20',
-                          isExpanded && 'xl:col-span-2',
+                          'min-w-0 scroll-mt-20 grow basis-full',
+                          !isExpanded && 'xl:basis-[calc(50%-0.375rem)]',
                         )}
                       >
                         <Panel
@@ -781,21 +828,19 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                           <div className="flex items-center justify-between gap-2 min-w-0">
                             <button
                               type="button"
-                              aria-expanded={!isPinnedView ? isExpanded : true}
+                              aria-expanded={isExpanded}
+                              disabled={isPinnedView || showSearchMatch}
                               onClick={() => {
                                 if (!isPinnedView) toggleExpandCard(g.name);
                               }}
                               className={cn(
                                 'flex flex-1 flex-col gap-1 min-w-0 text-left rounded-md -m-1 p-1 transition-colors',
-                                !isPinnedView && 'hover:bg-hover/25 cursor-pointer',
+                                !isPinnedView && !showSearchMatch && 'hover:bg-hover/25 cursor-pointer',
                               )}
                             >
                               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                                {g.alive ? (
-                                  <span className="h-1.5 w-1.5 rounded-full bg-ok shrink-0" />
-                                ) : (
-                                  <span className="fail-cross text-err" aria-label={l('异常', 'Error')} />
-                                )}
+                                <span aria-hidden="true" className={cn('h-1.5 w-1.5 shrink-0 rounded-full',
+                                  hasValidDelay ? 'bg-ok' : hasFailedHistory ? 'bg-err' : 'bg-text-faint')} />
                                 <h3
                                   className="text-sm font-semibold text-text cjk-truncate min-w-0"
                                   title={g.name}
@@ -847,7 +892,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                             </button>
 
                             <div className="flex items-center gap-1.5 shrink-0">
-                              {hasHistory && (
+                              {hasHistory && testableCurrent && (
                                 <Sparkline
                                   points={g.history ?? []}
                                   alive={g.alive}
@@ -866,24 +911,24 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                       : 'text-micro text-text-faint',
                                 )}
                               >
-                                {hasValidDelay
-                                  ? formatDelay(g.delay_ms)
+                                {!testableCurrent ? '—' : hasValidDelay
+                                  ? formatDelay(delay)
                                   : hasFailedHistory
-                                    ? t('proxies.timeout')
+                                    ? l('失败', 'Failed')
                                     : t('proxies.untested')}
                               </span>
 
-                              <span
+                              {!isExpanded && <span
                                 className="font-mono text-micro text-text-faint tabular-nums min-w-[18px] text-right"
-                                title={t('proxies.memberCountTitle', { count: rawMembers.length })}
+                                title={t('proxies.memberCountTitle', { count: matches?.length ?? rawMembers.length })}
                               >
-                                {rawMembers.length}
-                              </span>
+                                {matches?.length ?? rawMembers.length}
+                              </span>}
 
-                              {g.now && (
+                              {testableCurrent && (
                                 <button
                                   type="button"
-                                  disabled={isTestingCurrent}
+                                  disabled={testing}
                                   onClick={() => void handleNodeDelayTest(g.name, g.now)}
                                   aria-label={`${t('proxies.testActive')}: ${g.now}`}
                                   title={`${t('proxies.testActive')}: ${g.now}`}
@@ -897,7 +942,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                 </button>
                               )}
 
-                              {!isPinnedView && (
+                              {!isPinnedView && !showSearchMatch && (
                                 <button
                                   type="button"
                                   aria-label={
@@ -934,7 +979,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                           {/* Expanded area: interactive chain hop strip + focused hop toolbar + structured member grid */}
                           {isExpanded && (
                             <div className="space-y-2.5 border-t border-line-subtle pt-2.5">
-                              {effectiveChain.length >= 2 && (
+                              {!matches && !isPinnedView && (switchableHopCount > 1 || hasDialerChain) && (
                                 <div className="rounded-lg starline-glass-trough px-2.5 py-2">
                                   <ChainPathStrip
                                     group={g}
@@ -959,14 +1004,16 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                         {formatGroupTypeLabel(activeHopGroup.type, locale)}
                                       </span>
                                     </>
-                                  ) : switchableHopCount > 1 ? (
+                                  ) : matches ? (
+                                    <span>{l(`匹配 ${sortedMembers.length} 个节点`, `${sortedMembers.length} matching nodes`)}</span>
+                                  ) : !isPinnedView && switchableHopCount > 1 ? (
                                     <span className="text-text-faint">
                                       {t('proxies.chain.switchHopHint')}
                                     </span>
                                   ) : (
                                     <span className="text-text-faint tabular-nums">
                                       {t('proxies.memberCountTitle', {
-                                        count: activeHopGroup.all?.length ?? 0,
+                                        count: sortedMembers.length,
                                       })}
                                     </span>
                                   )}
@@ -988,16 +1035,18 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                     variant="secondary"
                                     size="xs"
                                     loading={testingGroup === activeHopGroup.name}
+                                    disabled={testing || !(activeHopGroup.all ?? []).some(name => !isBuiltinDelayTarget(name))}
                                     onClick={() => void handleDelayTest(activeHopGroup.name)}
                                   >
                                     <Gauge className="h-3 w-3" />
-                                    {t('proxies.testHop')}
+                                    {isEditingSubHop ? t('proxies.testHop') : l('整组测速', 'Test group')}
                                   </Button>
                                   {activeHopLocked && (
                                     <Button
                                       variant="secondary"
                                       size="xs"
                                       loading={unpinningGroup === activeHopGroup.name}
+                                      disabled={switchPending || Boolean(unpinningGroup)}
                                       onClick={() => void handleUnpin(activeHopGroup.name)}
                                       className="border-warn-border bg-warn-soft text-warn hover:border-warn hover:bg-hover hover:text-warn"
                                     >
@@ -1008,12 +1057,24 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                 </div>
                               </div>
 
+                              {sortedMembers.length === 0 && (
+                                <div className="flex flex-wrap items-center gap-2 py-2 text-xs text-text-3">
+                                  {l('没有可显示的节点。', 'No nodes to display.')}
+                                  {hideUnavailable && (
+                                    <Button size="xs" onClick={() => setHideUnavailable(false)}>
+                                      {l('显示不可用节点', 'Show unavailable nodes')}
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
                               {sortedMembers.length > 0 && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                                   {sortedMembers.map((row) => {
                                     const { rawMember, nodeKey, isFav, meta, parsed, displayDelayMs, showTimeout } = row;
                                     const selected = rawMember === activeHopGroup.now;
                                     const isTestingNode = testingNodeKey === nodeKey;
+                                    const isSwitching = switching?.group === activeHopGroup.name && switching.target === rawMember;
+                                    const builtin = isBuiltinDelayTarget(rawMember);
                                     const hasMemberRelay = Boolean(meta?.dialer_proxy?.trim());
 
                                     const titleParts = [rawMember];
@@ -1035,18 +1096,19 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                       <div
                                         key={rawMember}
                                         className={cn(
-                                          'group/chip flex items-center justify-between h-8 w-full min-w-0 rounded-md border transition-colors',
+                                          'group/chip flex items-center justify-between h-10 w-full min-w-0 rounded-lg border transition-colors',
                                           selected
-                                            ? 'border-accent-border/45 bg-selected/75 text-accent shadow-inset-highlight'
+                                            ? 'border-accent-border bg-selected text-accent shadow-inset-highlight'
                                             : isFav
                                               ? 'border-transparent bg-hover/28 text-text hover:bg-hover/48'
-                                              : 'border-transparent bg-hover/18 text-text-2 hover:bg-hover/40 hover:text-text',
+                                              : 'border-line-subtle bg-sunken/50 text-text-2 hover:bg-hover/40 hover:text-text',
                                         )}
                                       >
                                         <button
                                           type="button"
                                           aria-pressed={selected}
-                                          disabled={selected || switchPending}
+                                          aria-busy={isSwitching}
+                                          disabled={selected || switchPending || Boolean(unpinningGroup)}
                                           onClick={() => handleSelectMember(activeHopGroup, rawMember)}
                                           title={titleParts.join(' ')}
                                           className={cn(
@@ -1054,13 +1116,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                             selected ? 'cursor-default' : 'cursor-pointer',
                                           )}
                                         >
-                                          <span
-                                            className={cn(
-                                              'h-1.5 w-1.5 rounded-full shrink-0',
-                                              selected ? 'bg-accent' : 'bg-transparent',
-                                            )}
-                                            aria-hidden="true"
-                                          />
+                                          {isSwitching ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                                            : selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />}
                                           {hasMemberRelay && (
                                             <Link2
                                               className={cn(
@@ -1083,11 +1140,11 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                               {parsed.multiplier}
                                             </span>
                                           )}
-                                          {showTimeout ? (
+                                          {builtin ? null : showTimeout ? (
                                             <span className="font-mono text-micro text-err tabular-nums shrink-0">
-                                              {t('proxies.timeout')}
+                                              {l('失败', 'Failed')}
                                             </span>
-                                          ) : displayDelayMs > 0 ? (
+                                          ) : displayDelayMs > 0 && (nodeDelays[nodeKey]?.alive ?? meta?.alive) ? (
                                             <span
                                               className={cn(
                                                 'font-mono text-micro tabular-nums shrink-0',
@@ -1101,9 +1158,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                           ) : null}
                                         </button>
 
-                                        <button
+                                        {!builtin && <button
                                           type="button"
-                                          disabled={isTestingNode}
+                                          disabled={testing}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             void handleNodeDelayTest(activeHopGroup.name, rawMember);
@@ -1111,7 +1168,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                           aria-label={`${t('proxies.testNode')}: ${rawMember}`}
                                           title={`${t('proxies.testNode')}: ${rawMember}`}
                                           className={cn(
-                                            'inline-flex h-6 w-5 items-center justify-center rounded-sm text-text-faint transition-opacity hover:text-accent cursor-pointer shrink-0',
+                                            'inline-flex h-7 w-6 items-center justify-center rounded-sm text-text-3 transition-opacity hover:text-accent cursor-pointer shrink-0',
                                             isTestingNode
                                               ? 'opacity-100'
                                               : 'opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100',
@@ -1122,7 +1179,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                           ) : (
                                             <Zap className="h-3 w-3" />
                                           )}
-                                        </button>
+                                        </button>}
 
                                         <button
                                           type="button"
@@ -1138,10 +1195,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
                                             togglePinnedNode(activeHopGroup.name, rawMember);
                                           }}
                                           className={cn(
-                                            'inline-flex h-6 w-6 items-center justify-center rounded-r-md transition-opacity cursor-pointer shrink-0',
+                                            'inline-flex h-7 w-7 items-center justify-center rounded-r-md transition-colors cursor-pointer shrink-0',
                                             isFav
                                               ? 'text-warn opacity-100 hover:text-warn'
-                                              : 'text-text-faint opacity-0 group-hover/chip:opacity-100 group-focus-within/chip:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:text-warn',
+                                              : 'text-text-faint hover:text-warn',
                                           )}
                                         >
                                           <Star
@@ -1174,8 +1231,8 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           if (!open) setPendingSwitch(null);
         }}
         title={l(
-          '切换自动策略组将暂停故障转移',
-          'Switching an auto group pauses failover',
+          '手动选择将暂停自动切换',
+          'Manual selection pauses automatic switching',
         )}
         tone="warn"
         pending={switchPending}
@@ -1210,12 +1267,18 @@ export function ProxiesPage({ groups, loading, error, onRefresh }: ProxiesPagePr
           ))
         }
         impact={l(
-          '切换后将设为已手动固定（自动切换暂停）；受 store-selected: true 影响，该选择会保存在内核运行态缓存中。可随时点击「解除锁定」恢复。',
-          'This pins the node manually and pauses auto-failover. With store-selected: true, the selection persists in kernel cache. Click "Unlock" anytime to resume.',
+          '经过该组的新连接将使用所选线路。点击「解除锁定」可恢复自动切换。',
+          'New connections through this group will use the selected route. Choose Unlock to resume automatic switching.',
         )}
         onConfirm={() => {
           if (pendingSwitch) {
-            return executeSwitch(pendingSwitch.group.name, pendingSwitch.target);
+            const current = groupByName.get(pendingSwitch.group.name);
+            if (!current || current.type !== pendingSwitch.group.type || !current.all?.includes(pendingSwitch.target)) {
+              setPendingSwitch(null);
+              toast.warning(l('策略组已变化，请重新选择线路。', 'The group changed. Choose a route again.'));
+              return;
+            }
+            return executeSwitch(current.name, pendingSwitch.target);
           }
         }}
       />

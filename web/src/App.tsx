@@ -796,6 +796,7 @@ function WorkspaceShell() {
                   path="/proxies"
                   element={
                     <ProxiesPage
+                      mihomoConnected={mihomoConnected}
                       groups={proxyGroups}
                       loading={proxiesLoading}
                       error={proxiesError}
