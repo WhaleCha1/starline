@@ -144,7 +144,7 @@ func (s *Server) buildAutomationResponse(ctx context.Context) (AutomationSetting
 		LaunchAtLogin:            cfg.LaunchAtLogin,
 		LaunchAtLoginSupported:   false,
 		AutoEnableSysProxy:       cfg.AutoEnableSysProxy,
-		AutoEnableTUN:            cfg.AutoEnableTUN,
+		AutoEnableTUN:            !s.portable && cfg.AutoEnableTUN,
 	}
 	if s.autostart != nil {
 		if st, stErr := s.autostart.Status(); stErr == nil {
@@ -183,6 +183,10 @@ func (s *Server) handlePutAutomationSettings(w http.ResponseWriter, r *http.Requ
 	ctx := r.Context()
 	cfg, _ := LoadAutomationConfig(ctx, s.store)
 	before := cfg
+	if s.portable && req.AutoEnableTUN != nil && *req.AutoEnableTUN {
+		writePortableServiceError(w)
+		return
+	}
 
 	if req.PortStrategy != nil {
 		strategy, err := parseStrictPortStrategy(*req.PortStrategy)
@@ -602,7 +606,7 @@ func (s *Server) AutoStartActiveProfile(ctx context.Context) error {
 // strictly conflict-immune so external kernels, Wintun adapters, or foreign
 // system proxies are never overwritten.
 func (s *Server) ApplyStartupTakeover(ctx context.Context, cfg AutomationConfig) {
-	if cfg.AutoEnableTUN {
+	if !s.portable && cfg.AutoEnableTUN {
 		s.applyStartupTUN(ctx)
 	}
 	if cfg.AutoEnableSysProxy {

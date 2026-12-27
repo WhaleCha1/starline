@@ -47,7 +47,7 @@ export function ServiceTunCard({
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const [installPending, setInstallPending] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  const [autoEnableTunAfterInstall, setAutoEnableTunAfterInstall] = useState(true);
+  const [autoEnableTunAfterInstall, setAutoEnableTunAfterInstall] = useState(false);
 
   const [uninstallConfirmOpen, setUninstallConfirmOpen] = useState(false);
   const [uninstallPending, setUninstallPending] = useState(false);
@@ -77,6 +77,33 @@ export function ServiceTunCard({
               {t('common.retry')}
             </Button>
           )}
+        </div>
+      </Panel>
+    );
+  }
+
+  if (serviceStatus.state === 'portable') {
+    return (
+      <Panel id="service-tun" padding="md" className="space-y-4 scroll-mt-16">
+        <PanelHeader
+          icon={<ShieldCheck className="h-4 w-4" />}
+          title={t('settings.service.title')}
+          meta={<Badge tone="neutral" size="xs">{tr('便携版', 'Portable')}</Badge>}
+        />
+        <div className="space-y-1.5 border-t border-line-subtle pt-4">
+          <p className="text-sm font-medium text-text">{tr('使用 TUN 需要安装版', 'TUN requires the installed edition')}</p>
+          <p className="max-w-[68ch] text-sm text-text-2">
+            {tr(
+              '便携版可以使用系统代理，但不会连接电脑上已有的增强服务。',
+              'Portable mode supports the system proxy and leaves existing Windows services untouched.',
+            )}
+          </p>
+          <p className="max-w-[68ch] text-xs text-text-3">
+            {tr(
+              '两个版本默认分开保存配置。切换后，请在安装版中导入订阅或配置文件，再检查增强服务的连接状态。',
+              'The editions store settings separately by default. Import your subscription or profile in the installed app, then check the service connection.',
+            )}
+          </p>
         </div>
       </Panel>
     );
@@ -266,8 +293,6 @@ export function ServiceTunCard({
     }
   };
 
-  const modeLabel = serviceAvailable ? tr('服务模式', 'Service') : tr('便携模式', 'Portable');
-
   return (
     <>
       <Panel id="service-tun" padding="md" className="h-auto space-y-4 scroll-mt-16">
@@ -286,10 +311,7 @@ export function ServiceTunCard({
                   ? serviceConnected
                     ? tr('服务已连接', 'Connected')
                     : tr('服务未就绪', 'Disconnected')
-                  : tr('未安装', 'Not installed')}
-              </Badge>
-              <Badge tone="neutral" size="xs">
-                {modeLabel}
+                  : tr('服务不可用', 'Service unavailable')}
               </Badge>
               {serviceStatus?.kernel_version && (
                 <span className="font-mono text-xs text-text-3 tabular-nums">
@@ -315,8 +337,8 @@ export function ServiceTunCard({
                       'Install the privileged service once to toggle TUN without restarting Starline.',
                     )
                   : tr(
-                      '当前为便携模式，请继续使用系统代理；安装服务后可用。',
-                      'Running in portable mode; install the privileged service to unlock TUN.',
+                      '请检查增强服务和内核是否就绪，再尝试连接。',
+                      'Check the service and kernel before reconnecting.',
                     )}
             </p>
           </div>
@@ -331,7 +353,7 @@ export function ServiceTunCard({
             />
             <span className="font-mono text-xs text-text-3 w-12 text-right">
               {!serviceAvailable
-                ? tr('未安装', 'N/A')
+                ? tr('不可用', 'N/A')
                 : tunPending
                   ? tr('切换中', '...')
                   : serviceTunEnabled
@@ -384,7 +406,7 @@ export function ServiceTunCard({
                 disabled={reconnectPending}
                 onClick={() => {
                   setInstallError(null);
-                  setAutoEnableTunAfterInstall(true);
+                  setAutoEnableTunAfterInstall(false);
                   setInstallConfirmOpen(true);
                 }}
               >

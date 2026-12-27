@@ -407,6 +407,38 @@ func TestAutomationSettingsGetPutAndSideEffects(t *testing.T) {
 	}
 }
 
+func TestPortableServiceBoundary(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "portable.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const tok = "portable-test"
+	srv := NewServerWithDeps(Deps{
+		Store: st, Portable: true, Options: ServerOptions{AuthToken: tok},
+		ServiceAvailableFn: func() bool { t.Fatal("portable instance probed service"); return true },
+		ServiceInstaller:   &autoFakeServiceInstaller{binaryInfo: svcmgr.BinaryInfo{CanOneClickInstall: true}},
+	})
+	w := doAutoReq(t, srv, http.MethodGet, "/api/service/status", tok, nil)
+	var status ServiceStatusResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || status.State != "portable" || status.Available || status.CanOneClickInstall || status.InstallHint == "" {
+		t.Fatalf("portable status: %d %s", w.Code, w.Body.String())
+	}
+	for _, path := range []string{"/api/service/install", "/api/service/uninstall", "/api/service/reconnect", "/api/tun", "/api/kernel/upgrade", "/api/uwp/exempt", "/api/settings/automation"} {
+		method, body := http.MethodPost, map[string]any{"confirm": true}
+		if path == "/api/tun" {
+			body = map[string]any{"enabled": true, "force": true}
+		}
+		if path == "/api/settings/automation" {
+			method, body = http.MethodPut, map[string]any{"auto_enable_tun": true}
+		}
+		w := doAutoReq(t, srv, method, path, tok, body)
+		if w.Code != http.StatusConflict || !bytes.Contains(w.Body.Bytes(), []byte("portable_mode")) {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestServiceInstallReconnectUninstallHotSwap(t *testing.T) {
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")

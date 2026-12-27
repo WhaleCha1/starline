@@ -792,7 +792,9 @@ export function HomePage({
                 <div className="inline-flex min-h-7 flex-wrap items-center gap-2 text-xs text-text-3">
                   <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-faint" />
                   <span>
-                    {t('home.tun.title')} ({t('home.tun.needService')})
+                    {serviceStatus.state === 'portable'
+                      ? l('TUN 需使用安装版', 'TUN requires the installed edition')
+                      : `${t('home.tun.title')} (${t('home.tun.needService')})`}
                   </span>
                   <span className="text-text-faint select-none" aria-hidden="true">
                     ·

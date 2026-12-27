@@ -523,6 +523,7 @@ func runServe(cmd *cobra.Command, opts *cliOptions) error {
 		ConfigDir:            configDir,
 		ServiceAvailableFn:   coord.ServiceAvailable,
 		SetServiceAvailable:  coord.SetServiceAvailable,
+		Portable:             cfg.Portable,
 		ServiceInstaller:     svcMgr,
 		ServiceConnectFn:     kernelRT.TryConnectService,
 		ServiceDisconnectFn:  kernelRT.DisconnectToManaged,

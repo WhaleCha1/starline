@@ -64,6 +64,8 @@ flowchart LR
 
 ### Option 2: Portable Edition (Zero UAC)
 
+Portable mode supports the system proxy and does not connect to the Windows helper service, even if already installed. For TUN, use the installer. The editions use separate data directories by default. Import your profile and check your custom rules before switching traffic.
+
 1. Extract `starline-v<version>-windows-amd64-portable.zip` (includes `portable.flag`, omits `starline-svc.exe`).
 2. All data, SQLite history, and logs remain strictly under `.\data\` and `.\logs\` (when launching with `--portable` directly instead of `portable.flag`, pass `--log-dir` to enable disk JSONL logs).
 3. Place `mihomo.exe` into `core\mihomo.exe` and run `starline.exe`.

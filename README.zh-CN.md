@@ -66,6 +66,8 @@ flowchart LR
 
 ### 方式二：便携版（免安装、零 UAC）
 
+便携版支持系统代理，即使电脑已安装增强服务也不会连接它。需要 TUN 请选安装版。两个版本默认使用独立的数据目录，切换流量前请先导入配置并核对自定义规则。
+
 1. 解压 `starline-v<version>-windows-amd64-portable.zip`（自带 `portable.flag`，不含 `starline-svc.exe`）。
 2. 所有配置、SQLite 历史数据与日志均隔离在 `.\data\` 与 `.\logs\` 中，不污染系统目录（若不通过 `portable.flag` 而是显式传 `--portable` 启动，需同时传 `--log-dir` 才会落盘 JSONL 日志）。
 3. 放入 `core\mihomo.exe` 后直接运行 `starline.exe`。

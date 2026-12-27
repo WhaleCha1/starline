@@ -58,7 +58,23 @@ func (s *Server) setServiceAvailable(available bool) {
 	s.serviceAvailMu.Unlock()
 }
 
+const portableServiceHint = "便携版不连接 Windows 增强服务。使用 TUN 请改用星轨安装版。"
+
+func writePortableServiceError(w http.ResponseWriter) {
+	writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "code": "portable_mode", "error": portableServiceHint})
+}
+
+func (s *Server) requireServiceMode(next http.HandlerFunc) http.HandlerFunc {
+	if !s.portable {
+		return next
+	}
+	return func(w http.ResponseWriter, _ *http.Request) { writePortableServiceError(w) }
+}
+
 func (s *Server) isServiceAvailable() bool {
+	if s.portable {
+		return false
+	}
 	if s.serviceAvailableFn != nil {
 		return s.serviceAvailableFn()
 	}
@@ -111,6 +127,10 @@ func (s *Server) buildServiceStatusResponse(ctx context.Context) ServiceStatusRe
 		if m := strings.TrimSpace(s.kernel.Mode()); m != "" {
 			mode = m
 		}
+	}
+
+	if s.portable {
+		return ServiceStatusResponse{State: "portable", Mode: mode, InstallHint: portableServiceHint}
 	}
 
 	var resp ServiceStatusResponse

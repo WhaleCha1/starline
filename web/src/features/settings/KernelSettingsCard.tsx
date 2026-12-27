@@ -23,6 +23,7 @@ import {
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
 
 export interface KernelSettingsCardProps {
+  portable: boolean;
   kernelStatus: KernelStatusResponse | null;
   sysProxy: SysProxyStatusResponse | null;
   proxyUrl: string;
@@ -38,6 +39,7 @@ export interface KernelSettingsCardProps {
 }
 
 export function KernelSettingsCard({
+  portable,
   kernelStatus,
   proxyUrl,
   onPortChanged,
@@ -434,20 +436,22 @@ export function KernelSettingsCard({
                 }
               />
 
-              <SettingRow
-                title={t('settings.kernel.autoTunTitle')}
-                description={t('settings.kernel.autoTunDesc')}
-                control={
-                  <Switch
-                    checked={autoEnableTun}
-                    disabled={!onUpdateAutomation || automationDisabled}
-                    onCheckedChange={(checked) => {
-                      if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
-                    }}
-                    ariaLabel={t('settings.kernel.autoTunTitle')}
-                  />
-                }
-              />
+              {!portable && (
+                <SettingRow
+                  title={t('settings.kernel.autoTunTitle')}
+                  description={t('settings.kernel.autoTunDesc')}
+                  control={
+                    <Switch
+                      checked={autoEnableTun}
+                      disabled={!onUpdateAutomation || automationDisabled}
+                      onCheckedChange={(checked) => {
+                        if (onUpdateAutomation) void onUpdateAutomation({ auto_enable_tun: checked });
+                      }}
+                      ariaLabel={t('settings.kernel.autoTunTitle')}
+                    />
+                  }
+                />
+              )}
 
               <SettingRow
                 title={tr('订阅定时自动更新', 'Scheduled profile updates')}

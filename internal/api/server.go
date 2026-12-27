@@ -75,6 +75,7 @@ type Deps struct {
 	SetServiceAvailable  func(bool)
 	KernelUpgrader       KernelUpgrader
 	UWPExempter          UWPExempter
+	Portable             bool
 	ServiceInstaller     ServiceInstaller
 	ServiceConnectFn     func(ctx context.Context) (bool, error)
 	ServiceDisconnectFn  func(ctx context.Context)
@@ -146,6 +147,7 @@ type Server struct {
 	setServiceAvailableFn  func(bool)
 	kernelUpgrader         KernelUpgrader
 	uwpExempter            UWPExempter
+	portable               bool
 	serviceInstaller       ServiceInstaller
 	serviceConnectFn       func(ctx context.Context) (bool, error)
 	serviceDisconnectFn    func(ctx context.Context)
@@ -238,6 +240,7 @@ func NewServerWithDeps(deps Deps) *Server {
 		configDir:              deps.ConfigDir,
 		kernelUpgrader:         deps.KernelUpgrader,
 		uwpExempter:            deps.UWPExempter,
+		portable:               deps.Portable,
 		serviceInstaller:       deps.ServiceInstaller,
 		serviceConnectFn:       deps.ServiceConnectFn,
 		serviceDisconnectFn:    deps.ServiceDisconnectFn,
@@ -401,12 +404,12 @@ func (s *Server) routes() {
 	// P2-B privileged service, TUN, signed kernel upgrade, and UWP exemption endpoints
 	s.mux.HandleFunc("GET /api/coexistence/status", s.handleCoexistenceStatus)
 	s.mux.HandleFunc("GET /api/service/status", s.handleServiceStatus)
-	s.mux.HandleFunc("POST /api/service/install", s.handleServiceInstall)
-	s.mux.HandleFunc("POST /api/service/uninstall", s.handleServiceUninstall)
-	s.mux.HandleFunc("POST /api/service/reconnect", s.handleServiceReconnect)
-	s.mux.HandleFunc("POST /api/tun", s.handleSetTUN)
-	s.mux.HandleFunc("POST /api/kernel/upgrade", s.handleKernelUpgrade)
-	s.mux.HandleFunc("POST /api/uwp/exempt", s.handleUWPExempt)
+	s.mux.HandleFunc("POST /api/service/install", s.requireServiceMode(s.handleServiceInstall))
+	s.mux.HandleFunc("POST /api/service/uninstall", s.requireServiceMode(s.handleServiceUninstall))
+	s.mux.HandleFunc("POST /api/service/reconnect", s.requireServiceMode(s.handleServiceReconnect))
+	s.mux.HandleFunc("POST /api/tun", s.requireServiceMode(s.handleSetTUN))
+	s.mux.HandleFunc("POST /api/kernel/upgrade", s.requireServiceMode(s.handleKernelUpgrade))
+	s.mux.HandleFunc("POST /api/uwp/exempt", s.requireServiceMode(s.handleUWPExempt))
 
 	// SPA / static assets
 	s.mux.HandleFunc("/", s.handleStatic)

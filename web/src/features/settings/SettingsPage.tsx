@@ -211,6 +211,7 @@ export function SettingsPage({
 
         {activeTab === 'kernel-ports' && (
           <KernelSettingsCard
+            portable={serviceStatus?.state === 'portable'}
             kernelStatus={kernelStatus}
             sysProxy={sysProxy}
             proxyUrl={mixedProxyUrl}
