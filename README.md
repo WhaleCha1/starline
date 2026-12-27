@@ -125,7 +125,7 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # Full release build including NSIS installer (add -RequireNSIS in CI to fail if makensis is absent)
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.1 -OutDir dist/release -RequireNSIS
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.2 -OutDir dist/release -RequireNSIS
 ```
 
 ## External Endpoints & Defaults

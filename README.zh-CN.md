@@ -127,7 +127,7 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # 包含 NSIS 安装包的完整发布构建（CI 中加 -RequireNSIS 确保缺失 makensis 时失败）
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.1 -OutDir dist/release -RequireNSIS
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.2 -OutDir dist/release -RequireNSIS
 ```
 
 ## 默认外部端点与数据源

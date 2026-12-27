@@ -2,17 +2,17 @@
 ; Requires NSIS 3.x (Unicode + MUI2)
 ;
 ; Build example (invoked by scripts/build-release.ps1):
-;   makensis /DVERSION=0.2.1 /DVI_VERSION=0.2.1.0 /DDIST_DIR=..\..\dist\release\_stage_installer /DOUT_FILE=..\..\dist\release\starline-v0.2.1-windows-amd64-setup.exe starline.nsi
+;   makensis /DVERSION=0.2.2 /DVI_VERSION=0.2.2.0 /DDIST_DIR=..\..\dist\release\_stage_installer /DOUT_FILE=..\..\dist\release\starline-v0.2.2-windows-amd64-setup.exe starline.nsi
 
 Unicode true
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "0.2.1"
+  !define VERSION "0.2.2"
 !endif
 
 !ifndef VI_VERSION
-  !define VI_VERSION "0.2.1.0"
+  !define VI_VERSION "0.2.2.0"
 !endif
 
 !ifndef DIST_DIR

@@ -11,7 +11,7 @@ import (
 	"starline/internal/yamlguard"
 )
 
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 // Config holds runtime configuration for starline.
 // Secret is strictly in-memory and must never be logged or serialized.

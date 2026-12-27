@@ -37,7 +37,7 @@ const (
 // Build-time injectable version metadata via:
 // -ldflags "-X main.ServiceVersion=... -X main.ServiceBuildID=..."
 var (
-	ServiceVersion = "0.2.1"
+	ServiceVersion = "0.2.2"
 	ServiceBuildID = ""
 )
 
