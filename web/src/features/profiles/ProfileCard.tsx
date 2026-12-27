@@ -1,13 +1,13 @@
-import { AlertTriangle, CheckCircle2, RefreshCw, Sliders, Sparkles, Trash2 } from 'lucide-react';
-import type { ProfileItem, ProfileKind, ProfileShape } from '../../types';
+import { CheckCircle2, ChevronDown, FileText, FolderInput, RefreshCw, Rss, Sliders, Sparkles, Trash2 } from 'lucide-react';
+import type { ProfileItem } from '../../types';
 import { useI18n } from '../../i18n';
-import { cn, formatBytes, formatTimeShort } from '../../lib/format';
-import { Badge, type BadgeTone, Button, Panel } from '../../components/ui';
+import { cn, formatBytes, sanitizeHint } from '../../lib/format';
+import { Badge, Button, Panel } from '../../components/ui';
 
 export interface ProfileCardProps {
   profile: ProfileItem;
   busy: boolean;
-  busyAction?: 'activate' | 'refresh' | 'delete' | 'template' | null;
+  busyAction?: 'activate' | 'refresh' | 'template' | null;
   onActivate: (profile: ProfileItem) => void;
   onRefresh: (profile: ProfileItem) => void;
   onEditOverrides: (profile: ProfileItem) => void;
@@ -15,10 +15,11 @@ export interface ProfileCardProps {
   onDelete: (profile: ProfileItem) => void;
 }
 
-function formatExpire(expireAt: string, locale: string): string {
-  const d = new Date(expireAt);
-  if (Number.isNaN(d.getTime())) return expireAt;
-  return d.toLocaleDateString(locale, { year: 'numeric', month: '2-digit', day: '2-digit' });
+function profileDate(value: string | undefined, locale: string, withTime = false) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: withTime ? 'short' : undefined });
 }
 
 export function ProfileCard({
@@ -35,24 +36,12 @@ export function ProfileCard({
   const isEn = locale === 'en-US';
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
-  const kindLabel = (kind: ProfileKind): string => {
-    if (kind === 'remote') return t('profiles.kind.remote');
-    if (kind === 'local') return t('profiles.kind.local');
-    if (kind === 'clash_import') return t('profiles.kind.clash_import');
-    return kind;
-  };
-
-  const shapeBadgeMeta = (shape: ProfileShape): { label: string; tone: BadgeTone } => {
-    if (shape.kind === 'raw_nodes') {
-      return { label: t('profiles.shape.raw_nodes'), tone: 'info' };
-    }
-    if (shape.kind === 'minimal') {
-      return { label: t('profiles.shape.minimal'), tone: 'neutral' };
-    }
-    return { label: t('profiles.shape.curated'), tone: 'neutral' };
-  };
-
-  const shape = profile.shape;
+  const { shape, active } = profile;
+  const remote = profile.kind === 'remote';
+  const Icon = remote ? Rss : profile.kind === 'local' ? FileText : FolderInput;
+  const updated = profileDate(profile.last_updated_at, locale, true);
+  const expiry = profileDate(profile.expire_at, locale);
+  const interval = profile.update_interval_min;
   const isManagedRules = profile.rule_template === 'starline_standard';
   const suggestManagedRules = Boolean(
     shape?.suggest_managed_rules && !isManagedRules && onEnableManagedRules,
@@ -65,85 +54,62 @@ export function ProfileCard({
   const hasWarn = Boolean(
     profile.has_unsupported_scripts || (profile.warnings && profile.warnings.length > 0),
   );
-  const hasExpire = Boolean(profile.expire_at && profile.expire_at.trim());
 
   return (
     <Panel
-      padding="md"
-      className={cn(
-        'gap-3.5',
-        profile.active && 'border-accent-border',
-      )}
+      role="region"
+      aria-label={profile.name}
+      className={cn('h-auto gap-3', active && 'border-accent-border')}
     >
-      <div className="flex items-start justify-between gap-3 min-w-0">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <h3 className="text-sm font-semibold text-text cjk-truncate" title={profile.name}>
-              {profile.name}
-            </h3>
-            <Badge tone="neutral" size="xs">
-              {kindLabel(profile.kind)}
-            </Badge>
-            {shape && (() => {
-              const meta = shapeBadgeMeta(shape);
-              return (
-                <Badge tone={meta.tone} size="xs">
-                  {meta.label}
-                </Badge>
-              );
-            })()}
-            {isManagedRules && (
-              <Badge tone="ok" size="xs">
-                <Sparkles className="h-3 w-3" />
-                {t('profiles.shape.managedRules')}
-              </Badge>
-            )}
-            {profile.active && (
-              <Badge tone="ok" size="xs" dot>
-                {t('profiles.active')}
-              </Badge>
-            )}
-            {hasWarn && (
-              <Badge tone="warn" size="xs">
-                <AlertTriangle className="h-3 w-3" />
-                {tr('含已拦截项', 'Blocked items')}
-              </Badge>
-            )}
+      <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+        <div className="flex min-w-0 flex-[1_1_270px] items-start gap-3">
+          <span className={cn('grid h-10 w-10 shrink-0 place-items-center rounded-xl',
+            active ? 'bg-accent-soft text-accent' : 'bg-sunken text-text-3')}>
+            <Icon className="h-4 w-4" />
+          </span>
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <h3 className="min-w-0 truncate text-base font-semibold text-text" title={profile.name}>
+                {profile.name}
+              </h3>
+              {active && <Badge tone="ok" size="xs" dot>{t('profiles.active')}</Badge>}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 tabular-nums">
+              <span>{t(`profiles.kind.${profile.kind}`)}</span>
+              {shape && (
+                <span>{t('profiles.shape.summary', { proxies: shape.proxy_count, regions: regionCount })}</span>
+              )}
+              {updated && <span>{t('profiles.updated', { time: updated })}</span>}
+              {expiry && <span>{t('profiles.expire')} {expiry}</span>}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3 font-mono tabular-nums">
-            {profile.url_host && <span>{profile.url_host}</span>}
-            {shape && (
-              <span>
-                {t('profiles.shape.summary', {
-                  proxies: shape.proxy_count,
-                  regions: regionCount,
-                })}
-                {shape.info_node_count > 0 && (
-                  <span className="text-text-faint">
-                    {' · '}
-                    {t('profiles.shape.infoNodes', { count: shape.info_node_count })}
-                  </span>
-                )}
-              </span>
-            )}
-            <span>
-              {t('profiles.updated', {
-                time: profile.last_updated_at ? formatTimeShort(profile.last_updated_at) : '—',
-              })}
-            </span>
-            {hasExpire && (
-              <span>
-                {t('profiles.expire')}: {formatExpire(profile.expire_at!, locale)}
-              </span>
-            )}
-          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {!active && (
+            <Button variant="primary" loading={busyAction === 'activate'} disabled={busy}
+              onClick={() => onActivate(profile)}>
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {t('profiles.activate')}
+            </Button>
+          )}
+          {remote && profile.has_url !== false && (
+            <Button variant={active ? 'primary' : 'secondary'} loading={busyAction === 'refresh'}
+              disabled={busy} onClick={() => onRefresh(profile)}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t('profiles.refresh')}
+            </Button>
+          )}
+          <Button variant="secondary" disabled={busy} onClick={() => onEditOverrides(profile)}>
+            <Sliders className="h-3.5 w-3.5" />
+            {t('profiles.overrides')}
+          </Button>
         </div>
       </div>
 
       {/* Quota Bar */}
       {total > 0 && (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-text-3 font-mono tabular-nums">
+        <div className="max-w-xl space-y-1.5 sm:ml-[3.25rem]">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 text-xs text-text-3 tabular-nums">
             <span>
               {t('profiles.traffic')} {formatBytes(used)} / {formatBytes(total)}
             </span>
@@ -159,7 +125,7 @@ export function ProfileCard({
           >
             <div
               className={cn(
-                'h-full rounded-full transition-all',
+                'h-full rounded-full transition-[width]',
                 pct >= 90 ? 'bg-err' : pct >= 75 ? 'bg-warn' : 'bg-accent',
               )}
               style={{ width: `${pct}%` }}
@@ -169,10 +135,13 @@ export function ProfileCard({
       )}
 
       {/* Errors & Script Intercept Warnings */}
+      {remote && profile.has_url === false && (
+        <p className="text-xs text-warn">{tr('未保存订阅链接。如需更新，请重新导入链接。', 'No subscription URL is saved. Import the link to enable updates.')}</p>
+      )}
       {profile.last_error && (
-        <div className="rounded-md starline-glass-trough px-3 py-2 text-xs text-err">
+        <div className="break-words rounded-md bg-err-soft px-3 py-2 text-xs text-err">
           {tr('最近错误：', 'Last error: ')}
-          {profile.last_error}
+          {sanitizeHint(profile.last_error)}
         </div>
       )}
 
@@ -189,7 +158,7 @@ export function ProfileCard({
           {profile.warnings && profile.warnings.length > 0 && (
             <ul className="mt-1.5 list-disc pl-4 space-y-0.5 text-text-2">
               {profile.warnings.map((w, i) => (
-                <li key={i}>{w}</li>
+                <li className="break-words" key={i}>{sanitizeHint(w)}</li>
               ))}
             </ul>
           )}
@@ -219,55 +188,34 @@ export function ProfileCard({
         </div>
       )}
 
-      {/* Footer Actions */}
-      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {!profile.active && (
-            <Button
-              variant="primary"
-              size="sm"
-              loading={busy && busyAction === 'activate'}
-              disabled={busy}
-              onClick={() => onActivate(profile)}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              {t('profiles.activate')}
-            </Button>
-          )}
-          {profile.kind === 'remote' && (
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={busy && busyAction === 'refresh'}
-              disabled={busy}
-              onClick={() => onRefresh(profile)}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {t('common.refresh')}
-            </Button>
-          )}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => onEditOverrides(profile)}
-          >
-            <Sliders className="h-3.5 w-3.5" />
-            {t('profiles.overrides')}
+      <details className="group text-xs text-text-3">
+        <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-1 py-1 hover:text-text focus-visible:text-accent">
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180" />
+          <span className="shrink-0">{tr('配置详情', 'Profile details')}</span>
+          {profile.url_host && <span className="ml-2 truncate" title={profile.url_host}>{profile.url_host}</span>}
+          {isManagedRules && <span className="ml-2 shrink-0 text-accent">{t('profiles.shape.managedRules')}</span>}
+        </summary>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5 text-text-2">
+            <span className="break-all">{profile.name}</span>
+            {shape && <span>{t(`profiles.shape.${shape.kind}`)}</span>}
+            {shape && shape.info_node_count > 0 && (
+              <span>{t('profiles.shape.infoNodes', { count: shape.info_node_count })}</span>
+            )}
+            {remote && interval != null && (
+              <span>{interval > 0
+                ? tr(`更新间隔 ${interval} 分钟`, `Update interval: ${interval} min`)
+                : tr('手动更新', 'Manual updates')}</span>
+            )}
+          </div>
+          <Button variant="ghost" size="sm" disabled={busy}
+            aria-label={`${t('profiles.delete')} ${profile.name}`} onClick={() => onDelete(profile)}
+            className="text-text-3 hover:text-err">
+            <Trash2 className="h-3.5 w-3.5" />
+            {t('profiles.delete')}
           </Button>
         </div>
-
-        <Button
-          variant="ghost"
-          size="sm"
-          loading={busy && busyAction === 'delete'}
-          disabled={busy}
-          aria-label={`${t('profiles.delete')} ${profile.name}`}
-          onClick={() => onDelete(profile)}
-          className="text-text-3 hover:text-err"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+      </details>
     </Panel>
   );
 }

@@ -231,6 +231,7 @@ export interface ProfileActivateResult {
 }
 
 export interface ProfileRefreshResult {
+  not_modified?: boolean;
   profile: ProfileItem;
   warnings?: string[];
   reloaded?: boolean;
