@@ -3,6 +3,7 @@ package profile
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +28,7 @@ const customJSWarningFmt = "已跳过自定义 JS 脚本 %s（未执行，可在
 // from a user-supplied local path.
 type ImportedProfile struct {
 	Name        string            `json:"name"`
+	Current     bool              `json:"-"`
 	SourceFile  string            `json:"source_file"`
 	ContentYAML []byte            `json:"-"`
 	Warnings    []string          `json:"warnings,omitempty"`
@@ -200,7 +202,7 @@ func isContainedSymlinkFreeTarget(evalBase, candidate string) (string, bool) {
 		return "", false
 	}
 	info, err := os.Stat(evalCand)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
 	return evalCand, true
@@ -255,14 +257,14 @@ func DetectClashCandidates() []ClashCandidate {
 	var probes []probe
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
 		probes = append(probes,
-			probe{label: "Clash Verge Rev (默认目录)", path: filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev")},
-			probe{label: "Clash Verge (旧版目录)", path: filepath.Join(appData, "clash-verge")},
+			probe{label: "Clash Verge Rev", path: filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev")},
+			probe{label: "Clash Verge", path: filepath.Join(appData, "clash-verge")},
 		)
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		probes = append(probes,
-			probe{label: "Clash Verge Rev (~/.local)", path: filepath.Join(home, ".local", "share", "io.github.clash-verge-rev.clash-verge-rev")},
-			probe{label: "Clash Verge (~/.config)", path: filepath.Join(home, ".config", "clash-verge")},
+			probe{label: "Clash Verge Rev", path: filepath.Join(home, ".local", "share", "io.github.clash-verge-rev.clash-verge-rev")},
+			probe{label: "Clash Verge", path: filepath.Join(home, ".config", "clash-verge")},
 		)
 	}
 	seen := make(map[string]bool)
@@ -278,11 +280,17 @@ func DetectClashCandidates() []ClashCandidate {
 			continue
 		}
 		seen[key] = true
-		_, pErr := os.Stat(filepath.Join(clean, "profiles.yaml"))
+		hasIndex := false
+		for _, index := range []string{"profiles.yaml", "profiles.yml"} {
+			if fi, err := os.Lstat(filepath.Join(clean, index)); err == nil && fi.Mode().IsRegular() {
+				hasIndex = true
+				break
+			}
+		}
 		out = append(out, ClashCandidate{
 			Label:           p.label,
 			Path:            clean,
-			HasProfilesYAML: pErr == nil,
+			HasProfilesYAML: hasIndex,
 		})
 	}
 	return out
@@ -320,6 +328,65 @@ func looksLikeMihomoConfig(root *yaml.Node) bool {
 // well-known OS locations. Any .js files or script:/Script keys are recorded
 // as unsupported warnings without executing or silently dropping them.
 func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
+	return (&sourceScan{}).scan(dirOrFile)
+}
+
+// InspectMigrationSource accepts compatible YAML snapshots only. It never
+// executes scripts, imports URLs, edits the source, or writes to the store.
+func InspectMigrationSource(path string) (ImportedBundle, error) {
+	return (&sourceScan{migration: true}).scan(path)
+}
+
+// Per-file limits alone don't bound a directory with many valid YAML files.
+// Share one budget across the index, script references and candidate profiles.
+const maxSourceEntries = 4096
+const maxSourceBytes = 64 << 20
+
+var errSourceLimit = errors.New("migration source exceeds scan limit")
+
+type sourceScan struct {
+	migration bool
+	bytesRead int64
+	reads     int
+}
+
+func (scan *sourceScan) readFile(path string, limit int64) ([]byte, error) {
+	if !scan.migration {
+		return yamlguard.ReadFileLimited(path, limit)
+	}
+	scan.reads++
+	if scan.reads > maxSourceEntries || scan.bytesRead >= maxSourceBytes {
+		return nil, errSourceLimit
+	}
+	remaining := maxSourceBytes - scan.bytesRead
+	data, err := yamlguard.ReadFileLimited(path, min(remaining, limit))
+	if remaining < limit && errors.Is(err, yamlguard.ErrRejected) {
+		return nil, errSourceLimit
+	}
+	scan.bytesRead += int64(len(data))
+	return data, err
+}
+
+func (scan *sourceScan) readDir(path string) ([]os.DirEntry, error) {
+	if !scan.migration {
+		return os.ReadDir(path)
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	items, err := dir.ReadDir(maxSourceEntries + 1)
+	if len(items) > maxSourceEntries {
+		return nil, errSourceLimit
+	}
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return items, err
+}
+
+func (scan *sourceScan) scan(dirOrFile string) (ImportedBundle, error) {
 	dirOrFile = strings.TrimSpace(dirOrFile)
 	if dirOrFile == "" {
 		return ImportedBundle{}, errors.New("import path is required")
@@ -327,6 +394,15 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	absPath, err := filepath.Abs(dirOrFile)
 	if err != nil {
 		return ImportedBundle{}, fmt.Errorf("resolve import path: %w", err)
+	}
+	if scan.migration {
+		fi, err := os.Lstat(absPath)
+		if err != nil {
+			return ImportedBundle{}, err
+		}
+		if !fi.IsDir() && !fi.Mode().IsRegular() {
+			return ImportedBundle{}, errors.New("expected a regular file or directory")
+		}
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
@@ -343,7 +419,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		base := filepath.Base(absPath)
 		switch {
 		case isScriptExt(ext):
-			data, err := yamlguard.ReadFileLimited(absPath, maxScriptReadBytes)
+			data, err := scan.readFile(absPath, maxScriptReadBytes)
 			if err != nil {
 				return ImportedBundle{}, fmt.Errorf("read script %s: %w", base, err)
 			}
@@ -355,12 +431,15 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			bundle.Warnings = append(bundle.Warnings, formatCustomJSWarning(base))
 			return bundle, nil
 		case isYAMLExt(ext):
-			prof, err := loadImportedYAML(absPath, base, "")
+			prof, compatible, err := scan.loadImportedYAMLChecked(absPath, base, "")
 			if err != nil {
 				if errors.Is(err, errEmptyYAML) {
 					return bundle, nil
 				}
 				return ImportedBundle{}, err
+			}
+			if scan.migration && !compatible {
+				return bundle, nil
 			}
 			bundle.Profiles = append(bundle.Profiles, prof)
 			if prof.HasScripts {
@@ -379,7 +458,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	}
 
 	// Read directory entries strictly within the user-provided directory.
-	entries, err := os.ReadDir(absPath)
+	entries, err := scan.readDir(absPath)
 	if err != nil {
 		return ImportedBundle{}, fmt.Errorf("read import directory: %w", err)
 	}
@@ -401,7 +480,10 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 				continue
 			}
 			hasProfilesIndex = true
-			metaNames, activeFile, scriptRefs, warns, err := inspectProfilesIndex(safeIdx, evalRoot)
+			metaNames, activeFile, scriptRefs, warns, err := scan.inspectProfilesIndex(safeIdx, evalRoot)
+			if errors.Is(err, errSourceLimit) {
+				return ImportedBundle{}, err
+			}
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("failed to parse %s: %v", entry.Name(), err))
 				continue
@@ -451,7 +533,13 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	}
 
 	for _, sd := range scanDirs {
-		dirEntries, err := os.ReadDir(sd.dir)
+		dirEntries := entries
+		if sd.prefix != "" {
+			dirEntries, err = scan.readDir(sd.dir)
+			if errors.Is(err, errSourceLimit) {
+				return ImportedBundle{}, err
+			}
+		}
 		if err != nil {
 			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skip unreadable directory %s: %v", sd.prefix, err))
 			continue
@@ -466,7 +554,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			if sd.prefix == "" && (strings.EqualFold(name, "profiles.yaml") || strings.EqualFold(name, "profiles.yml")) {
 				continue
 			}
-			if sd.prefix == "" && (hasProfilesIndex || hasProfilesSub) && isClashAppMetaFile(name) {
+			if sd.prefix == "" && (hasProfilesIndex || hasProfilesSub) && !scan.migration && isClashAppMetaFile(name) {
 				continue
 			}
 			relName := sd.prefix + name
@@ -479,7 +567,10 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped symlink/escaping script %s", relName))
 					continue
 				}
-				data, rErr := yamlguard.ReadFileLimited(safeScript, maxScriptReadBytes)
+				data, rErr := scan.readFile(safeScript, maxScriptReadBytes)
+				if errors.Is(rErr, errSourceLimit) {
+					return ImportedBundle{}, rErr
+				}
 				if rErr == nil && isNoopJSTemplate(data) {
 					continue
 				}
@@ -509,7 +600,10 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 			if displayName == "" {
 				displayName = nameByFile[strings.ToLower(relName)]
 			}
-			prof, isMihomo, err := loadImportedYAMLChecked(safeYAML, relName, displayName)
+			prof, isMihomo, err := scan.loadImportedYAMLChecked(safeYAML, relName, displayName)
+			if errors.Is(err, errSourceLimit) {
+				return ImportedBundle{}, err
+			}
 			if err != nil {
 				if errors.Is(err, errEmptyYAML) {
 					continue
@@ -517,7 +611,7 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid YAML %s: %v", relName, err))
 				continue
 			}
-			if (hasProfilesIndex || hasProfilesSub) && !isMihomo {
+			if (scan.migration || hasProfilesIndex || hasProfilesSub) && !isMihomo {
 				// Skip non-proxy auxiliary YAML (e.g. Merge.yaml or GUI settings) in directory imports.
 				continue
 			}
@@ -529,12 +623,23 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 		}
 	}
 
-	isCurrent := func(p ImportedProfile) bool {
-		return currentFiles[strings.ToLower(filepath.Base(p.SourceFile))] ||
+	currentCount := 0
+	for i := range bundle.Profiles {
+		p := &bundle.Profiles[i]
+		p.Current = currentFiles[strings.ToLower(filepath.Base(p.SourceFile))] ||
 			currentFiles[strings.ToLower(filepath.ToSlash(p.SourceFile))]
+		if p.Current {
+			currentCount++
+		}
+	}
+	// An index can be ambiguous when both directories contain the same basename.
+	if scan.migration && currentCount > 1 {
+		for i := range bundle.Profiles {
+			bundle.Profiles[i].Current = false
+		}
 	}
 	sort.Slice(bundle.Profiles, func(i, j int) bool {
-		ci, cj := isCurrent(bundle.Profiles[i]), isCurrent(bundle.Profiles[j])
+		ci, cj := bundle.Profiles[i].Current, bundle.Profiles[j].Current
 		if ci != cj {
 			return ci
 		}
@@ -548,13 +653,8 @@ func ImportClashDir(dirOrFile string) (ImportedBundle, error) {
 	return bundle, nil
 }
 
-func loadImportedYAML(fullPath, relName, displayName string) (ImportedProfile, error) {
-	prof, _, err := loadImportedYAMLChecked(fullPath, relName, displayName)
-	return prof, err
-}
-
-func loadImportedYAMLChecked(fullPath, relName, displayName string) (ImportedProfile, bool, error) {
-	data, err := yamlguard.ReadFileLimited(fullPath, yamlguard.DefaultMaxBytes)
+func (scan *sourceScan) loadImportedYAMLChecked(fullPath, relName, displayName string) (ImportedProfile, bool, error) {
+	data, err := scan.readFile(fullPath, yamlguard.DefaultMaxBytes)
 	if err != nil {
 		return ImportedProfile{}, false, fmt.Errorf("read %s: %w", relName, err)
 	}
@@ -637,8 +737,8 @@ func detectScriptKeys(node *yaml.Node, prefix string) []string {
 	return hits
 }
 
-func inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
-	data, err := yamlguard.ReadFileLimited(indexPath, 1<<20)
+func (scan *sourceScan) inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]string, activeFile string, scriptRefs []string, warnings []string, err error) {
+	data, err := scan.readFile(indexPath, 1<<20)
 	if err != nil {
 		return nil, "", nil, nil, err
 	}
@@ -653,6 +753,9 @@ func inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]stri
 	}
 	if err := yamlguard.UnmarshalSafe(data, &idx, yamlguard.Options{MaxBytes: 1 << 20}); err != nil {
 		return nil, "", nil, nil, err
+	}
+	if scan.migration && len(idx.Items) > maxSourceEntries {
+		return nil, "", nil, nil, errSourceLimit
 	}
 	currentUID := strings.TrimSpace(idx.Current)
 	nameByFile = make(map[string]string, len(idx.Items))
@@ -671,7 +774,11 @@ func inspectProfilesIndex(indexPath, baseDir string) (nameByFile map[string]stri
 		if typ == "script" || isScriptExt(filepath.Ext(file)) {
 			if file != "" {
 				if resolved, ok := resolveScriptFile(baseDir, file); ok {
-					if scriptData, rErr := yamlguard.ReadFileLimited(resolved, maxScriptReadBytes); rErr == nil && isNoopJSTemplate(scriptData) {
+					scriptData, rErr := scan.readFile(resolved, maxScriptReadBytes)
+					if errors.Is(rErr, errSourceLimit) {
+						return nil, "", nil, nil, rErr
+					}
+					if rErr == nil && isNoopJSTemplate(scriptData) {
 						continue
 					}
 				}

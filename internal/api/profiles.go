@@ -1133,8 +1133,8 @@ func (s *Server) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// GET /api/profiles/detect-clash
-// Runs strictly when the user explicitly clicks "Detect Clash Verge" in the UI.
+// GET /api/profiles/migration/sources and the legacy detect-clash alias.
+// Only probe known application locations on an explicit discovery request.
 func (s *Server) handleDetectClashPaths(w http.ResponseWriter, r *http.Request) {
 	candidates := profile.DetectClashCandidates()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1183,15 +1183,26 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 		warnings = append(warnings, redact.Text(fmt.Sprintf("imported first profile %q; skipped %d additional profile(s) from directory", first.Name, len(bundle.Profiles)-1)))
 	}
 
+	s.saveImportedProfile(w, r, started, req, first, store.ProfileKindClashImport, warnings, bundle.HasUnsupportedScripts)
+}
+
+// Both flows persist one snapshot and use the same serialized activation path.
+func (s *Server) saveImportedProfile(w http.ResponseWriter, r *http.Request, started time.Time, req ImportClashRequest,
+	selected profile.ImportedProfile, kind string, warnings []string, hasScripts bool,
+) {
+	action := "profile.import_clash"
+	if kind == store.ProfileKindLocal {
+		action = "profile.migrate"
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = strings.TrimSpace(first.Name)
+		name = strings.TrimSpace(selected.Name)
 	}
 	if name == "" {
 		name = "Imported Profile"
 	}
 
-	encBody, err := s.encryptBytes(first.ContentYAML)
+	encBody, err := s.encryptBytes(selected.ContentYAML)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to encrypt imported profile: "+err.Error())
 		return
@@ -1199,7 +1210,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 	rec := store.ProfileRecord{
 		ID:             newProfileID(),
 		Name:           name,
-		Kind:           store.ProfileKindClashImport,
+		Kind:           kind,
 		ContentYAMLEnc: encBody,
 		Warnings:       warnings,
 		LastUpdatedAt:  time.Now().UTC(),
@@ -1215,7 +1226,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 
 	resp := ImportClashResponse{
 		ImportedCount:         1,
-		HasUnsupportedScripts: bundle.HasUnsupportedScripts,
+		HasUnsupportedScripts: hasScripts,
 		Warnings:              warnings,
 	}
 	if req.Activate {
@@ -1234,7 +1245,7 @@ func (s *Server) handleImportClashProfile(w http.ResponseWriter, r *http.Request
 	}
 	s.apply.Unlock()
 	resp.Profile = s.toProfileDTOWithCtx(ctx, rec)
-	s.writeAudit(ctx, r, "profile.import_clash", rec.ID, nil, map[string]any{
+	s.writeAudit(ctx, r, action, rec.ID, nil, map[string]any{
 		"name":                    rec.Name,
 		"imported_count":          resp.ImportedCount,
 		"has_unsupported_scripts": resp.HasUnsupportedScripts,
