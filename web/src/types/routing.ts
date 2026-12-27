@@ -24,6 +24,8 @@ export interface ProxyGroup {
   delay_ms: number;
   delay_health?: DelayHealth;
   tier?: ProxyTier;
+  scenario?: 'ai' | 'video' | 'daily';
+  scenario_ready?: boolean;
   history: ProxyHistoryPoint[];
   dialer_proxy?: string;
   fixed?: string;

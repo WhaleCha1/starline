@@ -65,7 +65,9 @@ export interface ProxiesPageProps {
 const AUTO_GROUP_TYPES = new Set(['Fallback', 'URLTest', 'LoadBalance']);
 
 type ProxySectionId = ProxyTier | 'reject';
-type ProxyViewFilter = 'all' | 'chain' | 'pinned';
+type Scenario = NonNullable<ProxyGroup['scenario']>;
+type ProxyViewFilter = 'all' | 'chain' | 'pinned' | Scenario;
+const SCENARIOS: Scenario[] = ['ai', 'video', 'daily'];
 
 const BUILTIN_SKIP_DELAY = new Set(['REJECT', 'REJECT-DROP', 'DIRECT', 'PASS', 'COMPATIBLE']);
 
@@ -105,7 +107,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
   const searchInput = useRef<HTMLInputElement>(null);
   const search = query.trim().toLowerCase();
   const [optionsOpen, setOptionsOpen] = useState(false);
-  const [viewFilter, setViewFilter] = useState<ProxyViewFilter>('all');
+  const [selectedFilter, setViewFilter] = useState<ProxyViewFilter>('all');
   const [sortMode, setSortMode] = useState<ProxySortMode>('original');
   const [hideUnavailable, setHideUnavailable] = useState(false);
   const [preset, setPreset] = useState<DelayPreset>('gstatic_204');
@@ -205,6 +207,12 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
   }, [targetGroupParam, groups]);
 
   const visibleGroups = useMemo(() => groups.filter((g) => !g.hidden), [groups]);
+  const scenarios = useMemo(
+    () => SCENARIOS.filter((key) => visibleGroups.some((g) => g.scenario === key)),
+    [visibleGroups],
+  );
+  const scenario = scenarios.find((key) => key === selectedFilter);
+  const viewFilter = selectedFilter === 'chain' || selectedFilter === 'pinned' ? selectedFilter : scenario ?? 'all';
 
   const businessGroups = useMemo(
     () => visibleGroups.filter((g) => classifySection(g) === 'business'),
@@ -244,6 +252,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
   const { filteredGroups, memberMatches } = useMemo(() => {
     const memberMatches = new Map<string, string[]>();
     const filteredGroups = visibleGroups.filter((g) => {
+      if (scenario && g.scenario !== scenario) return false;
       if (isPinnedView && !pinnedCounts.get(g.name)) return false;
       if (viewFilter === 'chain' && !isGroupChained(g, groupByName)) return false;
       if (!search || g.name.toLowerCase().includes(search) ||
@@ -264,7 +273,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
       );
     });
     return { filteredGroups, memberMatches };
-  }, [visibleGroups, search, viewFilter, pinnedNodes, pinnedCounts, isPinnedView, groupByName]);
+  }, [visibleGroups, search, viewFilter, scenario, pinnedNodes, pinnedCounts, isPinnedView, groupByName]);
 
   const sections = useMemo(() => {
     const buckets: Record<ProxySectionId, ProxyGroup[]> = {
@@ -574,7 +583,7 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
 
   return (
     <div className="space-y-4 min-w-0">
-      <div className="space-y-3">
+      <div className="@container space-y-3">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5 text-text-3">
           <span>{l('切换线路会影响经过该策略组的所有新连接。', 'Changing a route affects all new connections through that group.')}</span>
           <Link to="/rules" className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
@@ -611,8 +620,10 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
             value={viewFilter}
             onChange={setViewFilter}
             ariaLabel={t('common.filter')}
+            className={cn('max-w-full flex-wrap', scenarios.length > 0 && '@max-[46rem]:order-last')}
             options={[
               { value: 'all', label: t('proxies.filter.all') },
+              ...scenarios.map((value) => ({ value, label: t(`proxies.scenario.${value}`) })),
               {
                 value: 'pinned',
                 label: t('proxies.filter.pinned'),
@@ -652,6 +663,16 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
             </Button>
           </div>
         </div>
+        {scenario && (
+          <p role="status" className="flex flex-wrap items-center gap-x-2 text-xs leading-5 text-text-2">
+            {t(`proxies.scenario.${scenario}.hint`)}
+            {scenario === 'ai' && (
+              <Link to="/diagnostics?tab=service" className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+                {l('核对实际出口', 'Check live routes')} <ArrowRight className="h-3 w-3" />
+              </Link>
+            )}
+          </p>
+        )}
         <div id="route-options" hidden={!optionsOpen}>
           <div className="flex flex-wrap items-center gap-x-5 gap-y-3 rounded-xl border border-line-subtle bg-raised px-4 py-3 text-xs text-text-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -856,6 +877,9 @@ export function ProxiesPage({ groups, loading, error, onRefresh, mihomoConnected
                                   <span className="text-micro text-text-faint shrink-0 whitespace-nowrap">
                                     {formatGroupTypeLabel(g.type, locale)}
                                   </span>
+                                )}
+                                {scenario && !g.scenario_ready && (
+                                  <Badge tone="warn" size="xs">{t('proxies.scenario.check')}</Badge>
                                 )}
                                 {hasDialerChain && (
                                   <Badge tone="accent" size="xs">
