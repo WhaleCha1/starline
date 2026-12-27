@@ -7,8 +7,9 @@ import { ApiError } from '../../api/client';
 import {
   assignmentsApi, type AssignmentChange, type AssignmentKind, type AssignmentPreview, type AssignmentRule,
 } from '../../api/assignments';
-import { Badge, Button, Panel, SegmentedSwitch, Select } from '../../components/ui';
+import { Badge, Button, Panel, Select } from '../../components/ui';
 import { useI18n } from '../../i18n';
+import { cn } from '../../lib/format';
 import { websiteHost } from '../../lib/websiteHost';
 import { processName } from './processName';
 
@@ -18,7 +19,6 @@ interface Review {
 }
 
 const icons = { service: Sparkles, website: Globe2, process: Monitor };
-const field = 'flex min-w-0 flex-col gap-2 text-xs text-text-2';
 const select = 'flex h-10 w-full min-w-0 rounded-lg bg-sunken text-sm [&>span:first-child]:truncate';
 const textInput = 'block h-10 w-full rounded-lg border border-line-strong bg-sunken px-3 text-sm text-text placeholder:text-text-3 hover:border-accent-border';
 
@@ -45,10 +45,14 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
     refetchOnWindowFocus: false,
     gcTime: 0,
   });
-  const { state } = useLocation();
+  const { state, search } = useLocation();
+  const requested = new URLSearchParams(search).get('kind');
   const website = typeof state?.website === 'string' ? websiteHost(state.website) : '';
   const application = typeof state?.application === 'string' ? processName(state.application) : '';
-  const [kind, setKind] = useState<AssignmentKind>(website ? 'website' : application ? 'process' : 'service');
+  const [kind, setKind] = useState<AssignmentKind>(
+    website ? 'website' : application ? 'process'
+      : requested === 'website' || requested === 'process' ? requested : 'service',
+  );
   const [input, setInput] = useState(website || application);
   const [manual, setManual] = useState(!!application);
   const [group, setGroup] = useState('');
@@ -56,14 +60,21 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
   const [pending, setPending] = useState<'preview' | 'apply'>();
   const [message, setMessage] = useState('');
   const request = useRef<AbortController | null>(null);
-  const editor = useRef<HTMLHeadingElement>(null);
+  const editor = useRef<HTMLDivElement>(null);
   const groups = data?.groups ?? [];
   const rules = data?.rules ?? [];
   const services = data?.services ?? [];
   const processes = data?.processes ?? [];
+  const hasMismatch = rules.some(rule => rule.status === 'mismatch');
+  const needsEvidence = rules.some(rule => rule.status === 'pending' || rule.status === 'partial');
   const service = services.find(item => item.id === input) ?? (input ? undefined : services[0]);
   const target = kind === 'service' ? service?.id ?? '' : input.trim();
   const busy = !!pending || isFetching;
+  const kinds = {
+    service: l('AI 服务', 'AI service'),
+    website: l('网站', 'Website'),
+    process: l('应用', 'App'),
+  };
   const fallback = l('按原有规则分流', 'Use existing rules');
   const invalid = l('请输入域名或不含账号密码的 HTTP(S) 网址。', 'Enter a domain or HTTP(S) URL without credentials.');
   const exact = l('仅匹配以下域名', 'Only these exact domains');
@@ -191,12 +202,31 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
 
   return (
     <div className="space-y-5">
-      <Panel className="h-auto gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex scroll-mt-8 items-center gap-2 text-base font-semibold outline-none" ref={editor} tabIndex={-1}>
-            {review ? l('确认分流变更', 'Review routing change') : l('指定线路', 'Choose a route')}
-          </h2>
-          <span className="max-w-full truncate text-xs text-text-2" title={data.profile_name}>
+      <Panel className="@container h-auto gap-4">
+        <div className="flex scroll-mt-8 flex-wrap items-center justify-between gap-x-5 gap-y-2 border-b border-line outline-none"
+          ref={editor} tabIndex={-1} role="group" aria-label={l('指定线路', 'Choose a route')}>
+          {review ? (
+            <h2 className="pb-3 text-base font-semibold">{l('确认分流变更', 'Review routing change')}</h2>
+          ) : (
+            <fieldset className="flex min-w-0 flex-wrap gap-x-5 gap-y-2" disabled={busy}>
+              <legend className="sr-only">{l('分流对象', 'Route type')}</legend>
+              {(['service', 'website', 'process'] as const).map(value => {
+                const Icon = icons[value];
+                return (
+                  <label key={value} className={cn(
+                    'relative -mb-px flex min-h-9 items-center gap-2 border-b-2 pb-3 text-sm font-medium has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus',
+                    busy ? 'cursor-wait' : 'cursor-pointer',
+                    value === kind ? 'border-accent text-accent' : 'border-transparent text-text-2 hover:text-text',
+                  )}>
+                    <input type="radio" name="assignment-kind" value={value} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" checked={kind === value}
+                      onChange={() => { reset(); setKind(value); }} />
+                    <Icon className="h-4 w-4 shrink-0" />{kinds[value]}
+                  </label>
+                );
+              })}
+            </fieldset>
+          )}
+          <span className="min-w-0 max-w-full truncate pb-3 text-xs text-text-2 @max-[30rem]:order-first @max-[30rem]:w-full @max-[30rem]:pb-1" title={data.profile_name}>
             {l('仅当前配置', 'This profile only')} · {data.profile_name}
           </span>
         </div>
@@ -247,31 +277,14 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
             setInput(value);
             void inspect({ kind, target: value, group });
           }}>
-            <SegmentedSwitch<AssignmentKind> ariaLabel={l('分流对象', 'Route type')} value={kind} disabled={busy}
-              className="max-w-full overflow-x-auto"
-              options={[
-                { value: 'service', label: l('AI 服务', 'AI service'), icon: <Sparkles className="h-3.5 w-3.5" /> },
-                { value: 'website', label: l('网站', 'Website'), icon: <Globe2 className="h-3.5 w-3.5" /> },
-                { value: 'process', label: l('应用', 'App'), icon: <Monitor className="h-3.5 w-3.5" /> },
-              ]} onChange={next => { reset(); setKind(next); }} />
-            <div className="flex flex-wrap items-end gap-3">
-              <div className={field + ' flex-[2_1_220px]'}>
+            <div className="grid min-w-0 grid-cols-1 gap-3 @min-[30rem]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_auto]">
+              <div className="min-w-0">
                 {kind === 'service' ? (
-                  <>
-                    <span>{l('服务名称', 'Service')}</span>
-                    <Select ariaLabel={l('AI 服务', 'AI service')} value={target} disabled={busy || !services.length}
-                      onValueChange={value => { setInput(value); setMessage(''); }}
-                      className={select} options={services.map(item => ({ value: item.id, label: item.name }))} />
-                  </>
+                  <Select ariaLabel={kinds.service} value={target} disabled={busy || !services.length}
+                    onValueChange={value => { setInput(value); setMessage(''); }}
+                    className={select} options={services.map(item => ({ value: item.id, label: item.name }))} />
                 ) : kind === 'process' ? (
                   <>
-                    <div className="flex items-center justify-between gap-2">
-                      <span>{manual || !processes.length ? l('进程名', 'Process name') : l('活跃进程', 'Active process')}</span>
-                      {!!processes.length && <button type="button" className="cursor-pointer text-accent hover:underline" disabled={busy}
-                        onClick={() => { setInput(''); setManual(!manual); setMessage(''); }}>
-                        {manual ? l('从连接中选择', 'Choose from connections') : l('手动输入', 'Enter manually')}
-                      </button>}
-                    </div>
                     {manual || !processes.length ? (
                       <input type="text" value={input} autoComplete="off" spellCheck={false} disabled={busy}
                         aria-label={l('进程名', 'Process name')} placeholder={l('例如 Code.exe', 'For example, Code.exe')}
@@ -284,8 +297,6 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
                     )}
                   </>
                 ) : (
-                  <>
-                    <span>{l('网站地址', 'Website address')}</span>
                     <input type="text" value={input} autoComplete="off" spellCheck={false}
                       aria-label={l('网站地址', 'Website address')} disabled={busy} placeholder={l('粘贴网址或输入域名', 'Paste a URL or enter a domain')}
                       className={textInput}
@@ -299,11 +310,9 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
                         setMessage(host ? '' : invalid);
                       }}
                     />
-                  </>
                 )}
               </div>
-              <div className={field + ' flex-[1_1_160px]'}>
-                <span>{l('策略组', 'Proxy group')}</span>
+              <div className="min-w-0">
                 <Select ariaLabel={l('策略组', 'Proxy group')} value={group} disabled={busy}
                   onValueChange={value => { setGroup(value); setMessage(''); }}
                   className={select}
@@ -316,10 +325,16 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
             </div>
             {kind === 'service' && service && <HostScope hosts={service.hosts} label={exact} />}
             {kind === 'process' && (
-              <p className="text-xs leading-relaxed text-text-3">
-                {!processes.length && l('未发现带进程名的活跃连接，可手动输入。', 'No active process names available. Enter one manually. ')}
-                {processNote}
-              </p>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs leading-relaxed">
+                {!!processes.length && <button type="button" className="cursor-pointer text-accent hover:underline" disabled={busy}
+                  onClick={() => { setInput(''); setManual(!manual); setMessage(''); }}>
+                  {manual ? l('从连接中选择', 'Choose from connections') : l('手动输入', 'Enter manually')}
+                </button>}
+                <p className="text-text-3">
+                  {!processes.length && l('未发现带进程名的活跃连接，可手动输入。', 'No active process names available. Enter one manually. ')}
+                  {processNote}
+                </p>
+              </div>
             )}
             {kind === 'website' && <p className="text-xs leading-relaxed text-text-3">
               {l('仅匹配当前域名，不含子域名。网址路径和参数会在本机移除。', 'Matches this exact domain only. Paths and query parameters are removed locally.')}
@@ -334,7 +349,7 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             {l('分流规则', 'Assigned routes')} <Badge mono>{rules.length}</Badge>
           </h3>
-          <Button disabled={busy || !!review} loading={isFetching} onClick={() => { reset(); void refetch(); }}>
+          <Button disabled={busy || !!review} loading={isFetching} onClick={() => void refetch()}>
             <RefreshCw className="h-3.5 w-3.5" />{l('刷新验证', 'Refresh status')}
           </Button>
         </div>
@@ -378,9 +393,18 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
                 );
               })}
             </Panel>
-            <p className="text-xs leading-relaxed text-text-3">
-              {l('请重新访问网站或在应用中发起新请求，再点「刷新验证」。只检查变更后建立、仍在使用的连接。', 'Revisit the site or start a new request in the app, then refresh. Only active connections opened after the change are checked.')}
-            </p>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs leading-relaxed text-text-3" role="status">
+              {hasMismatch ? (
+                <>
+                  <span>{l('有新连接未命中指定规则或策略组，请检查连接详情。', 'Some new connections missed the selected rule or group. Check their details.')}</span>
+                  <Link to="/diagnostics?tab=connections" className="inline-flex items-center gap-1 text-accent hover:underline">
+                    {l('查看连接', 'View connections')} <ArrowRight className="h-3.5 w-3.5" />
+                  </Link>
+                </>
+              ) : needsEvidence
+                ? l('请重新访问网站或在应用中发起请求，趁连接仍活跃时刷新验证。', 'Revisit the site or start a request in the app, then refresh while the connection is active.')
+                : l('已观察到匹配的新连接。验证结果仅反映当前活跃的连接。', 'Matching new connections observed. Verification reflects currently active connections only.')}
+            </div>
           </>
         ) : (
           <p className="rounded-xl border border-dashed border-line-strong p-5 text-center text-sm text-text-3">

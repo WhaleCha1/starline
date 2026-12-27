@@ -46,27 +46,16 @@ export function RulesPage({
   const { locale, t } = useI18n();
   const pick = useCallback((zh: string, en: string) => (locale === 'en-US' ? en : zh), [locale]);
 
-  // Only bind URL ?tab= when rendered directly on /rules so embedded /diagnostics?tab=rules is never clobbered
-  const isStandalone = location.pathname === '/rules';
-  const rawUrlTab = isStandalone ? (searchParams.get('tab') as RulesTab | null) : null;
-  const [localTab, setLocalTab] = useState<RulesTab>('stack');
-  const activeTab: RulesTab = rawUrlTab && RULES_TABS.has(rawUrlTab)
-    ? rawUrlTab : isStandalone ? 'assignments' : localTab;
+  const rawUrlTab = searchParams.get('tab') as RulesTab | null;
+  const activeTab = rawUrlTab && RULES_TABS.has(rawUrlTab) ? rawUrlTab : 'assignments';
   const assignments = activeTab === 'assignments';
 
-  const setActiveTab = useCallback(
-    (next: RulesTab) => {
-      if (isStandalone) {
-        const params = new URLSearchParams(searchParams);
-        if (next === 'assignments') params.delete('tab');
-        else params.set('tab', next);
-        setSearchParams(params, { replace: true });
-      } else {
-        setLocalTab(next);
-      }
-    },
-    [isStandalone, searchParams, setSearchParams],
-  );
+  function setActiveTab(next: RulesTab) {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'assignments') params.delete('tab');
+    else params.set('tab', next);
+    setSearchParams(params, { replace: true });
+  }
 
   // Stack state
   const [stack, setStack] = useState<RuleStackResponse | null>(null);
@@ -184,11 +173,11 @@ export function RulesPage({
           size="md"
           className="max-w-full overflow-x-auto"
           options={[
-            ...(isStandalone ? [{
-              value: 'assignments' as const,
-              label: pick('定向分流', 'Custom routes'),
+            {
+              value: 'assignments',
+              label: pick('定向分流', 'Targeted routing'),
               icon: <Route className="h-3.5 w-3.5" />,
-            }] : []),
+            },
             {
               value: 'stack',
               label: t('rules.tab.stack'),
@@ -232,7 +221,7 @@ export function RulesPage({
         />
       )}
 
-      {assignments && <AssignmentsTab onRefresh={onRefresh} />}
+      {assignments && <AssignmentsTab key={location.key} onRefresh={onRefresh} />}
 
       {activeTab === 'stack' && (
         <RulesStackTab
