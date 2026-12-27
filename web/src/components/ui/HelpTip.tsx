@@ -29,7 +29,7 @@ export const GLOSSARY: Record<
   store_selected: {
     id: 'store_selected',
     term: 'store-selected',
-    summary: 'Clash Verge / Mihomo 将你在界面中手动选过的节点持久化到本地缓存，重启后继续沿用。',
+    summary: 'Mihomo 将你在界面中手动选过的节点持久化到本地缓存，重启后继续沿用。',
     detail: '即使修改了配置文件里的第一顺位节点，重启后也可能沿用旧缓存；当运行态与配置首选不一致时界面会给出提示。',
   },
   compatible: {

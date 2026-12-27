@@ -28,7 +28,7 @@ Starline is built for developers and power users who rely on stable long-lived c
 - **Long-Connection Drop Telemetry & Silent Cliff Detection**: Tracks active connections every second with hot ring buffers and minute-level history buckets. Pinpoints abnormal disconnects vs. normal idle recycles (`59s / 89s / 119s / 179s` cliff windows), correlates drops with retries and group switches, and runs silent HTTPS keep-alive probes (`probe`) through the local proxy.
 - **Managed Mihomo Kernel, One-Click TUN & Smart Coexistence**: Runs `mihomo.exe` as an isolated child process (`KILL_ON_JOB_CLOSE`) with automatic health checks, atomic config reload, and `last_good.yaml` rollback. Includes an optional privileged Windows helper service (`starline-svc.exe`) for UAC-free TUN toggling after one-click install, WinINET system-proxy crash recovery, and smart `mixed-port` conflict avoidance so Starline can coexist side-by-side with other local proxy clients.
 - **Optical Glass Craft & Bilingual UI**: Three-layer optical glass surface system (ambient mesh, frosted focal glass/overlays, and solid 60fps virtual data tables), 3 theme presets (`obsidian`, `arctic`, `graphite`), 4 WCAG AA-safe accent colors (`starlight`, `teal`, `violet`, `amber`), dark/light/system themes, sandboxed custom CSS & local background assets, and full type-checked `zh-CN` / `en-US` internationalization.
-- **Effortless Daily Workflows**: One-click quick routing rules directly from the Connections view (`DIRECT`, proxy group, or `REJECT` written to declarative `prepend_rules`), pinned favorite nodes promoted to the top of Home & Proxies, subscription quota/expiry parsing, explicit Clash Verge import (warns and skips `.js` scripts instead of executing them), and zero-JS declarative overrides (`balanced` / `long_conn` presets).
+- **Effortless Daily Workflows**: One-click quick routing rules directly from the Connections view (`DIRECT`, proxy group, or `REJECT` written to declarative `prepend_rules`), pinned favorite nodes promoted to the top of Home & Proxies, subscription quota/expiry parsing, profile migration with a preview and script warnings, and zero-JS declarative overrides (`balanced` / `long_conn` presets).
 - **AI-Native Operations**: Ships a standalone console binary (`starlinectl.exe`) with structured `--json` output, deterministic exit codes (`0–8`), `--dry-run` / `--yes` safety gates, zero-side-effect route simulation, and allowlist-redacted diagnostic `.zip` bundles—ready to wire into any AI coding agent. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
 
 ## Architecture & GPL-3.0 Process Boundary
@@ -52,7 +52,9 @@ flowchart LR
 1. Download `starline-v<version>-windows-amd64-setup.exe` and `SHA256SUMS.txt` from Releases.
 2. Verify checksum: `Get-FileHash .\starline-v<version>-windows-amd64-setup.exe -Algorithm SHA256`.
 3. Install and place an official `mihomo.exe` into `core\mihomo.exe` (or configure it in **Settings → Kernel & Ports**).
-4. Launch **Starline**, add a subscription (or explicitly import an existing Clash profile), and toggle the system proxy or install the helper service for TUN mode.
+4. Launch **Starline**, paste a subscription URL or import a Mihomo-compatible YAML file, and toggle the system proxy or install the helper service for TUN mode.
+
+**Migrate from another app** checks common Clash Verge and Clash Verge Rev folders only when selected. You can also enter a compatible YAML file or folder path. Preview and select one profile to save a local copy. Starline leaves the source app unchanged and skips its scripts. Use a subscription URL for automatic updates.
 
 ### Option 2: Portable Edition (Zero UAC)
 

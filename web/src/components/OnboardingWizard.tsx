@@ -3,24 +3,18 @@ import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
-  LockKeyhole,
-  FolderInput,
   Globe,
-  Link2,
   Loader2,
-  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Upload,
   X,
 } from 'lucide-react';
+import { ProfileImportForm } from '../features/profiles/ProfileImportForm';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../api';
 import { useI18n } from '../i18n';
 import type {
-  ClashCandidate,
   CoexistenceStatusResponse,
   OverridePreset,
   ProfileItem,
@@ -36,8 +30,6 @@ export interface OnboardingWizardProps {
   onPortConflict?: (port: number) => void;
 }
 
-type ImportMode = 'remote' | 'clash';
-
 export function OnboardingWizard({
   open,
   onOpenChange,
@@ -49,20 +41,7 @@ export function OnboardingWizard({
 
   const [step, setStep] = useState<1 | 2>(1);
   const contentRef = useRef<HTMLDivElement>(null);
-  const urlInputRef = useRef<HTMLInputElement>(null);
-  const clashPathInputRef = useRef<HTMLInputElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // Step 1: Import
-  const [importMode, setImportMode] = useState<ImportMode>('remote');
-  const [name, setName] = useState('');
-  const [url, setUrl] = useState('');
-  const [clashPath, setClashPath] = useState('');
-  const [localFile, setLocalFile] = useState<File | null>(null);
-  const [detectingClash, setDetectingClash] = useState(false);
-  const [clashCandidates, setClashCandidates] = useState<ClashCandidate[]>([]);
   const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
   const [createdProfile, setCreatedProfile] = useState<ProfileItem | null>(null);
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
 
@@ -80,13 +59,6 @@ export function OnboardingWizard({
 
   const resetWizardState = () => {
     setStep(1);
-    setImportMode('remote');
-    setName('');
-    setUrl('');
-    setClashPath('');
-    setLocalFile(null);
-    setClashCandidates([]);
-    setImportError(null);
     setCreatedProfile(null);
     setImportWarnings([]);
     setPreset('long_conn');
@@ -97,6 +69,7 @@ export function OnboardingWizard({
   };
 
   const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && importing) return;
     if (!nextOpen) {
       resetWizardState();
     }
@@ -105,7 +78,6 @@ export function OnboardingWizard({
 
   useEffect(() => {
     if (open) {
-      setImportError(null);
       setProbeError(null);
       setProxyError(null);
       if (!createdProfile) {
@@ -137,181 +109,6 @@ export function OnboardingWizard({
       ctrl.abort();
     };
   }, [open, step]);
-
-  const handleDetectClash = async (silent = false) => {
-    setDetectingClash(true);
-    setImportError(null);
-    try {
-      const res = await api.detectClashPaths();
-      const list = res.candidates ?? [];
-      setClashCandidates(list);
-      if (list.length > 0) {
-        setClashPath((prev) => prev.trim() || list[0].path);
-        if (!silent) toast.success(l(`已定位 ${list[0].label}`, `Found ${list[0].label}`));
-      } else if (!silent) {
-        setImportError(
-          l(
-            '未在默认目录找到 Clash Verge，可点击「选择本地配置文件」直接导入',
-            'Clash Verge was not found in default paths; pick a local YAML file instead',
-          ),
-        );
-      }
-    } catch (err) {
-      if (!silent) setImportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDetectingClash(false);
-    }
-  };
-
-  useEffect(() => {
-    if (open && step === 1 && importMode === 'clash' && !clashPath && clashCandidates.length === 0) {
-      void handleDetectClash(true);
-    }
-  }, [open, step, importMode]);
-
-  const importLocalConfig = async (file: File) => {
-    setImportError(null);
-    setImportWarnings([]);
-    setImporting(true);
-    try {
-      const text = await file.text();
-      if (!text.trim()) {
-        setImportError(l('所选配置文件内容为空', 'Selected config file is empty'));
-        return;
-      }
-      const derivedName =
-        name.trim() || file.name.replace(/\.(yaml|yml)$/i, '') || l('本地配置', 'Local Profile');
-      const created = await api.createProfile({
-        name: derivedName,
-        kind: 'local',
-        content_yaml: text,
-      });
-      setCreatedProfile(created);
-      if (created.warnings && created.warnings.length > 0) setImportWarnings(created.warnings);
-      try {
-        const act = await api.activateProfile(created.id);
-        if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
-      } catch (actErr) {
-        const conflictPort = extractPortInUse(actErr);
-        if (conflictPort) {
-          setImportWarnings((prev) => [
-            ...prev,
-            l(
-              `端口 ${conflictPort} 正被占用，请在下一步改用并行试用或先退出其他代理。`,
-              `Port ${conflictPort} is currently in use; choose parallel trial in Step 2 or stop the other proxy.`,
-            ),
-          ]);
-        } else {
-          setImportWarnings((prev) => [
-            ...prev,
-            actErr instanceof Error ? actErr.message : String(actErr),
-          ]);
-        }
-      }
-      toast.success(l(`已导入本地配置：${derivedName}`, `Imported local profile: ${derivedName}`));
-      setStep(2);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  const handleImport = async () => {
-    setImportError(null);
-    setImportWarnings([]);
-    if (importMode === 'remote') {
-      const trimmedUrl = url.trim();
-      if (!trimmedUrl) {
-        setImportError(
-          l('请输入订阅链接（支持 http:// 或 https://）', 'Enter a subscription URL (http:// or https://)'),
-        );
-        return;
-      }
-      if (!/^https?:\/\//i.test(trimmedUrl)) {
-        setImportError(
-          l('订阅链接须以 http:// 或 https:// 开头', 'Subscription URL must start with http:// or https://'),
-        );
-        return;
-      }
-      setImporting(true);
-      try {
-        const created = await api.createProfile({
-          name: name.trim() || l('我的订阅', 'My Subscription'),
-          kind: 'remote',
-          url: trimmedUrl,
-          fetch_now: true,
-        });
-        setCreatedProfile(created);
-        if (created.warnings && created.warnings.length > 0) setImportWarnings(created.warnings);
-        try {
-          const act = await api.activateProfile(created.id);
-          if (act.warnings && act.warnings.length > 0) setImportWarnings(act.warnings);
-        } catch (actErr) {
-          const conflictPort = extractPortInUse(actErr);
-          if (conflictPort) {
-            setImportWarnings((prev) => [
-              ...prev,
-              l(
-                `端口 ${conflictPort} 正被占用，请在下一步改用并行试用或先退出其他代理。`,
-                `Port ${conflictPort} is currently in use; choose parallel trial in Step 2 or stop the other proxy.`,
-              ),
-            ]);
-          } else {
-            setImportWarnings((prev) => [
-              ...prev,
-              actErr instanceof Error ? actErr.message : String(actErr),
-            ]);
-          }
-        }
-        toast.success(l('订阅已导入', 'Subscription imported'));
-        setStep(2);
-      } catch (err) {
-        setImportError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setImporting(false);
-      }
-      return;
-    }
-
-    if (localFile) return importLocalConfig(localFile);
-
-    const trimmedPath = clashPath.trim();
-    if (!trimmedPath) {
-      setImportError(
-        l(
-          '请填写 Clash Verge 配置目录或本地配置文件完整路径',
-          'Enter the Clash Verge config directory or full YAML file path',
-        ),
-      );
-      return;
-    }
-    setImporting(true);
-    try {
-      const res = await api.importClashProfile({
-        path: trimmedPath,
-        name: name.trim() || undefined,
-        activate: true,
-      });
-      setCreatedProfile(res.profile);
-      setImportWarnings(res.warnings ?? []);
-      if (res.has_unsupported_scripts || (res.warnings?.length ?? 0) > 0) {
-        toast.warning(
-          l(
-            '已导入配置，自动化脚本已自动跳过',
-            'Profile imported; unsupported scripts were skipped safely',
-          ),
-        );
-      } else {
-        toast.success(l('已从 Clash Verge 导入配置', 'Imported profile from Clash Verge'));
-      }
-      setStep(2);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setImporting(false);
-    }
-  };
 
   const handleRunProbe = async () => {
     setProbePending(true);
@@ -476,11 +273,6 @@ export function OnboardingWizard({
   const parallelPort = coexistence?.suggested_parallel_port ?? 0;
   const step2Busy = parallelStarting || enablingProxy || skippingStart;
 
-  const sources = [
-    { mode: 'remote', icon: Link2, label: t('wizard.mode.remote') },
-    { mode: 'clash', icon: FolderInput, label: t('wizard.mode.clash') },
-  ] as const;
-
   return (
     <Dialog.Root open={open} onOpenChange={handleDialogOpenChange}>
       <Dialog.Portal>
@@ -490,13 +282,8 @@ export function OnboardingWizard({
           tabIndex={-1}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
-            if (step === 1 && importMode === 'remote' && urlInputRef.current) {
-              urlInputRef.current.focus();
-            } else if (step === 1 && importMode === 'clash' && clashPathInputRef.current) {
-              clashPathInputRef.current.focus();
-            } else {
-              contentRef.current?.focus();
-            }
+            const input = contentRef.current?.querySelector<HTMLInputElement>('input[type=url]');
+            (input ?? contentRef.current)?.focus();
           }}
           className="fixed left-1/2 top-1/2 z-modal flex max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-[580px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-y-auto rounded-2xl border border-line-strong bg-raised text-text shadow-overlay focus:outline-none"
         >
@@ -548,191 +335,18 @@ export function OnboardingWizard({
 
           <div className="shrink-0 space-y-4 px-6 py-6 sm:px-8">
             {step === 1 && (
-              <form
-                id="wizard-import"
-                noValidate
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (!importing) void handleImport();
+              <ProfileImportForm
+                wizard
+                activate
+                pending={importing}
+                setPending={setImporting}
+                onCancel={() => handleDialogOpenChange(false)}
+                onImported={(profile, warnings) => {
+                  setCreatedProfile(profile);
+                  setImportWarnings(warnings);
+                  setStep(2);
                 }}
-                className="space-y-5"
-              >
-                <div className="flex gap-5 border-b border-line" role="group" aria-label={l('导入方式', 'Import source')}>
-                  {sources.map(({ mode, icon: Icon, label }) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      aria-pressed={mode === importMode}
-                      disabled={importing}
-                      onClick={() => {
-                        setImportMode(mode);
-                        setImportError(null);
-                      }}
-                      className={cn(
-                        '-mb-px flex min-h-10 cursor-pointer items-center gap-2 border-b-2 pb-2 text-sm font-medium',
-                        mode === importMode ? 'border-accent text-accent' : 'border-transparent text-text-2 hover:text-text',
-                      )}
-                    >
-                      <Icon className="h-4 w-4 shrink-0" />
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="space-y-4">
-                  {importMode === 'remote' ? (
-                    <label className="block space-y-1">
-                      <span className="sr-only">
-                        {t('profiles.addDialog.url')}
-                      </span>
-                      <input
-                        ref={urlInputRef}
-                        type="url"
-                        value={url}
-                        onChange={(e) => {
-                          setUrl(e.target.value);
-                          if (importError) setImportError(null);
-                        }}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={importing}
-                        placeholder={l('在此粘贴订阅链接', 'Paste your subscription URL')}
-                        className="h-11 w-full rounded-lg border border-line-strong bg-sunken px-3.5 text-base text-text placeholder:text-text-3 hover:border-accent-border"
-                      />
-                      <span className="flex items-center gap-1.5 pt-2 text-xs text-text-3">
-                        <LockKeyhole className="h-3.5 w-3.5" />
-                        {l('链接在本机加密保存', 'Stored encrypted on this device')}
-                      </span>
-                    </label>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          loading={detectingClash}
-                          disabled={importing || !!localFile}
-                          onClick={() => void handleDetectClash(false)}
-                          className="h-9 px-3 text-sm"
-                        >
-                          <Search className="h-3.5 w-3.5" />
-                          {l('重新检测 Clash Verge 目录', 'Re-detect Clash Verge')}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="xs"
-                          disabled={importing}
-                          onClick={() => fileInputRef.current?.click()}
-                          className="h-9 px-3 text-sm"
-                        >
-                          <Upload className="h-3.5 w-3.5" />
-                          {l('选择本地配置文件', 'Choose Local YAML')}
-                        </Button>
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          accept=".yaml,.yml"
-                          className="hidden"
-                          onChange={(event) => {
-                            const file = event.currentTarget.files?.[0];
-                            if (file) {
-                              setLocalFile(file);
-                              setImportError(null);
-                            }
-                            event.currentTarget.value = '';
-                          }}
-                        />
-                      </div>
-
-                      {localFile ? (
-                        <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken px-3 py-2">
-                          <span className="min-w-0 flex-1 truncate text-sm" title={localFile.name}>{localFile.name}</span>
-                          <Button
-                            variant="ghost"
-                            disabled={importing}
-                            onClick={() => {
-                              setLocalFile(null);
-                              setImportError(null);
-                            }}
-                          >
-                            {l('移除', 'Remove')}
-                          </Button>
-                        </div>
-                      ) : (
-                        <>
-                          {clashCandidates.length > 1 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {clashCandidates.map((c) => (
-                                <button
-                                  key={c.path}
-                                  type="button"
-                                  onClick={() => setClashPath(c.path)}
-                                  className={cn(
-                                    'rounded-md px-2.5 py-1 text-xs transition-colors cursor-pointer',
-                                    clashPath === c.path
-                                      ? 'bg-selected text-accent'
-                                      : 'bg-sunken text-text-3 hover:bg-hover hover:text-text',
-                                  )}
-                                >
-                                  {c.label}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          <label className="block space-y-2">
-                            <span className="text-sm font-medium text-text-2">
-                              {l(
-                                'Clash Verge 配置目录或本地配置文件路径',
-                                'Clash Verge Directory or YAML File Path',
-                              )}
-                            </span>
-                            <input
-                              ref={clashPathInputRef}
-                              disabled={importing}
-                              type="text"
-                              value={clashPath}
-                              onChange={(e) => {
-                                setClashPath(e.target.value);
-                                if (importError) setImportError(null);
-                              }}
-                              placeholder={l('粘贴目录或文件路径', 'Paste a folder or file path')}
-                              className="h-9 w-full rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-text placeholder:text-text-faint hover:border-line-strong"
-                            />
-                            <span className="block text-xs text-text-faint leading-relaxed">
-                              {l(
-                                '将自动识别当前生效配置；若包含自动化脚本，导入时将自动跳过并提示，同时保留节点与分流规则。',
-                                'Active config is detected automatically. Unsupported scripts are skipped safely while preserving nodes and rules.',
-                              )}
-                            </span>
-                          </label>
-                        </>
-                      )}
-                    </div>
-                  )}
-                  <label className="block space-y-2">
-                    <span className="text-sm font-medium text-text-2">
-                      {l('配置名称', 'Profile name')}
-                      <span className="ml-2 text-xs font-normal text-text-3">{l('可选', 'Optional')}</span>
-                    </span>
-                    <input
-                      type="text"
-                      value={name}
-                      disabled={importing}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder={importMode === 'remote' ? t('profiles.addDialog.namePlaceholder') : l('留空则沿用原名', 'Keep original name')}
-                      className="h-10 w-full rounded-lg border border-line bg-sunken px-3.5 text-base text-text placeholder:text-text-3 hover:border-line-strong"
-                    />
-                  </label>
-                </div>
-
-                {importError && (
-                  <div role="alert" className="break-words rounded-lg bg-err-soft px-3 py-2 text-sm text-err">
-                    {importError}
-                  </div>
-                )}
-              </form>
+              />
             )}
 
             {step === 2 && (
@@ -896,9 +510,12 @@ export function OnboardingWizard({
                       </div>
                     </div>
                     <p className="text-xs text-text-3 leading-relaxed">
-                      {l(
+                      {parallelPort > 0 ? l(
                         `点击「在 ${parallelPort} 并行试用」将使用空闲端口并行启动，不修改现有系统代理或 TUN。`,
                         `Click "Try in parallel on ${parallelPort}" to start on an unused port without altering existing system proxy or TUN.`,
+                      ) : l(
+                        '未找到可用的并行端口。可以先跳过启动，稍后在设置中更换端口。',
+                        'No parallel port available. Skip launch and change the port in Settings.',
                       )}
                     </p>
                   </div>
@@ -933,90 +550,61 @@ export function OnboardingWizard({
             )}
           </div>
 
-          {/* Footer */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 pb-6 sm:px-8 sm:pb-7">
-            <div>
-              {step === 1 ? (
-                <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-                  {t('wizard.skip')}
-                </Button>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={step2Busy}
-                  onClick={() => setStep(1)}
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  {t('common.back')}
-                </Button>
-              )}
+          {step === 2 && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 pb-6 sm:px-8 sm:pb-7">
+              <Button variant="ghost" size="sm" disabled={step2Busy} onClick={() => setStep(1)}>
+                <ArrowLeft className="h-3.5 w-3.5" />
+                {t('common.back')}
+              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {hasConflict ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={skippingStart}
+                      disabled={parallelStarting}
+                      onClick={() => void handleSkipStart()}
+                    >
+                      {l('暂不启动', 'Skip Launch')}
+                    </Button>
+                    <Button
+                      variant="solid"
+                      size="sm"
+                      loading={parallelStarting}
+                      disabled={skippingStart || parallelPort <= 0}
+                      onClick={() => void handleStartParallelTrial()}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {parallelPort > 0 ? l(`在 ${parallelPort} 并行试用`, `Try on ${parallelPort}`) : l('并行试用', 'Try in parallel')}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={skippingStart}
+                      disabled={enablingProxy || (coexistenceLoading && !coexistence)}
+                      onClick={() => void handleSkipStart()}
+                    >
+                      {l('暂不启动', 'Skip Launch')}
+                    </Button>
+                    <Button
+                      variant="solid"
+                      size="sm"
+                      loading={enablingProxy}
+                      disabled={skippingStart || (coexistenceLoading && !coexistence)}
+                      onClick={() => void handleEnableAndFinish()}
+                    >
+                      <Globe className="h-3.5 w-3.5" />
+                      {l('开启系统代理并完成', 'Enable Proxy & Finish')}
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {step === 1 && (
-                <Button
-                  variant="solid"
-                  size="md"
-                  type="submit"
-                  form="wizard-import"
-                  className="h-10 rounded-lg px-5 text-sm"
-                  loading={importing}
-                >
-                  {t('wizard.next')}
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </Button>
-              )}
-
-              {step === 2 && hasConflict && (
-                <>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={skippingStart}
-                    disabled={parallelStarting}
-                    onClick={() => void handleSkipStart()}
-                  >
-                    {l('暂不启动', 'Skip Launch')}
-                  </Button>
-                  <Button
-                    variant="solid"
-                    size="sm"
-                    loading={parallelStarting}
-                    disabled={skippingStart || parallelPort <= 0}
-                    onClick={() => void handleStartParallelTrial()}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {l(`在 ${parallelPort} 并行试用`, `Try on ${parallelPort}`)}
-                  </Button>
-                </>
-              )}
-
-              {step === 2 && !hasConflict && (
-                <>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={skippingStart}
-                    disabled={enablingProxy || (coexistenceLoading && !coexistence)}
-                    onClick={() => void handleSkipStart()}
-                  >
-                    {l('暂不启动', 'Skip Launch')}
-                  </Button>
-                  <Button
-                    variant="solid"
-                    size="sm"
-                    loading={enablingProxy}
-                    disabled={skippingStart || (coexistenceLoading && !coexistence)}
-                    onClick={() => void handleEnableAndFinish()}
-                  >
-                    <Globe className="h-3.5 w-3.5" />
-                    {l('开启系统代理并完成', 'Enable Proxy & Finish')}
-                  </Button>
-                </>
-              )}
-            </div>
-          </div>
+          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

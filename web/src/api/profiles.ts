@@ -5,9 +5,10 @@ import type {
   ConfigPublishRequest,
   ConfigPublishResult,
   CreateProfileRequest,
-  DetectClashResponse,
-  ImportClashRequest,
-  ImportClashResponse,
+  MigrationPreview,
+  MigrationResult,
+  MigrationSelection,
+  MigrationSource,
   ProfileActivateResult,
   ProfileDiscoverResponse,
   ProfileItem,
@@ -67,10 +68,16 @@ export const profilesApi = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-  detectClashPaths: (signal?: AbortSignal) =>
-    fetchJson<DetectClashResponse>('/api/profiles/detect-clash', { signal }),
-  importClashProfile: (body: ImportClashRequest) =>
-    fetchJson<ImportClashResponse>('/api/profiles/import-clash', {
+  migrationSources: (signal: AbortSignal) =>
+    fetchJson<{ candidates: MigrationSource[] }>('/api/profiles/migration/sources', { signal }),
+  previewMigration: (path: string, signal: AbortSignal) =>
+    fetchJson<MigrationPreview>('/api/profiles/migration/preview', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+      signal,
+    }),
+  importMigration: (body: MigrationSelection & { name?: string; activate: boolean }) =>
+    fetchJson<MigrationResult>('/api/profiles/migration/import', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

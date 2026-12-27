@@ -1,12 +1,11 @@
 import { useState } from 'react';
-import { FolderInput, Plus, RefreshCw, Rss } from 'lucide-react';
+import { Plus, RefreshCw, Rss } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../../api';
 import { useI18n } from '../../i18n';
 import type { ProfileItem } from '../../types';
 import { Badge, Button, ConfirmAction, EmptyStateGlyph, Panel } from '../../components/ui';
 import { AddProfileDialog } from './AddProfileDialog';
-import { ImportClashDialog } from './ImportClashDialog';
 import { OverridesDrawer } from './OverridesDrawer';
 import { ProfileCard } from './ProfileCard';
 
@@ -32,7 +31,6 @@ export function ProfilesPage({
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
   const [addOpen, setAddOpen] = useState(false);
-  const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<'activate' | 'refresh' | 'delete' | 'template' | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProfileItem | null>(null);
@@ -165,10 +163,6 @@ export function ProfilesPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={() => setImportOpen(true)}>
-            <FolderInput className="h-3.5 w-3.5" />
-            {t('profiles.importClash')}
-          </Button>
           <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
             <Plus className="h-3.5 w-3.5" />
             {t('profiles.add')}
@@ -203,20 +197,13 @@ export function ProfilesPage({
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-text">{t('profiles.empty')}</h2>
             <p className="text-xs text-text-3 max-w-[420px]">
-              {tr(
-                '粘贴你的远程订阅链接，或显式指定本机 Clash Verge 配置路径导入。订阅地址将经本地系统密钥加密存储，绝不出现在日志或诊断包中。',
-                'Paste a remote subscription URL, local YAML, or import from Clash Verge. URLs are encrypted locally with OS credentials and never appear in logs or diagnostic bundles.',
-              )}
+              {t('profiles.emptyHint')}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <Button variant="solid" size="sm" onClick={() => setAddOpen(true)}>
               <Plus className="h-3.5 w-3.5" />
               {t('profiles.add')}
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => setImportOpen(true)}>
-              <FolderInput className="h-3.5 w-3.5" />
-              {t('profiles.importClash')}
             </Button>
             {onOpenWizard && (
               <Button variant="ghost" size="sm" onClick={onOpenWizard}>
@@ -252,13 +239,6 @@ export function ProfilesPage({
         isFirstProfile={profiles.length === 0}
         onCreated={onRefresh}
         onPortConflict={onPortConflict}
-      />
-
-      <ImportClashDialog
-        open={importOpen}
-        onOpenChange={setImportOpen}
-        isFirstProfile={profiles.length === 0}
-        onImported={onRefresh}
       />
 
       <OverridesDrawer

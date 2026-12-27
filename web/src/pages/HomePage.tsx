@@ -361,8 +361,8 @@ export function HomePage({
         summary:
           profiles.length === 0
             ? l(
-                '导入订阅或从 Clash Verge 迁入配置后，即可开启稳定代理与长连接观测。',
-                'Import a subscription or migrate from Clash Verge to start reliable proxying and long-connection telemetry.',
+                '添加订阅链接或本地配置，即可开始连接。',
+                'Add a subscription URL or local profile to get connected.',
               )
             : l(
                 '启动本地托管内核后，即可连接节点并开启系统代理。',

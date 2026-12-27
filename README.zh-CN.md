@@ -28,7 +28,7 @@ Starline 面向依赖稳定长连接的开发者与高频 AI 用户——AI Codi
 - **长连接断连观测与静默悬崖检测**：每秒采集活跃连接（热环缓冲 + 分钟级历史桶落盘），精准区分异常中断与正常空闲回收（`59s / 89s / 119s / 179s` 悬崖窗口），关联重试与策略组切换事件，并支持经本地代理发起静默 HTTPS Keep-Alive 保活探针（`probe`）。
 - **独立托管 Mihomo 内核 + 一键 UAC 特权服务与 TUN + 智能端口避让共存**：以隔离外部子进程（`KILL_ON_JOB_CLOSE`）托管 `mihomo.exe`，支持自动体检、原子重载与 `last_good.yaml` 自动回滚。安装版内置可选特权服务（`starline-svc.exe`），一键 UAC 安装后即可免提权静默开关 TUN；结合 WinINET 崩溃残留恢复与 `mixed-port` 冲突自动避让，可与宿主机其他代理客户端和平共存。
 - **光学玻璃质感与中英双语 i18n**：构建「环境微光层 / 光学玻璃浮层 / 实色虚拟数据层」三层材质体系，内置 3 套主题预设（`obsidian` 星轨曜石 / `arctic` 冰川浅透 / `graphite` 极简石墨）、4 套 AA 对比度强调色（`starlight` / `teal` / `violet` / `amber`）、深色/浅色/跟随系统主题、安全沙箱化的自定义 CSS 与本地素材库，以及编译期零漏翻键的中英双语（`zh-CN` / `en-US`）i18n。
-- **日常高频工作流打磨**：连接页一键添加快捷分流规则（直连 `DIRECT` / 走代理 / 屏蔽 `REJECT`，写入声明式 `prepend_rules` 并热重载），节点收藏置顶并在首页快切与线路页优先排序，订阅流量配额与到期时间解析，显式从 Clash Verge 导入（自动告警并跳过 `.js` 脚本，绝不执行），以及零 JS 声明式覆写（`balanced` / `long_conn` 预设）。
+- **日常高频工作流打磨**：连接页一键添加快捷分流规则（直连 `DIRECT` / 走代理 / 屏蔽 `REJECT`，写入声明式 `prepend_rules` 并热重载），节点收藏置顶并在首页快切与线路页优先排序，订阅流量配额与到期时间解析，配置迁移预览与脚本提示，以及零 JS 声明式覆写（`balanced` / `long_conn` 预设）。
 - **AI-Native 确定性运维**：提供独立 Console 子系统命令行工具 `starlinectl.exe`，支持结构化 `--json` 输出、稳定退出码（`0–8`）、`--dry-run` / `--yes` 安全确认门、零副作用路由模拟与白名单脱敏诊断包（`.zip`），附带可直接复用的 Agent Skill 模板，详见 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)。
 
 ## 架构与 GPL-3.0 外部内核边界
@@ -52,7 +52,9 @@ flowchart LR
 1. 从 Releases 下载 `starline-v<version>-windows-amd64-setup.exe` 与 `SHA256SUMS.txt`。
 2. 校验完整性：`Get-FileHash .\starline-v<version>-windows-amd64-setup.exe -Algorithm SHA256`。
 3. 完成安装后，将官方 `mihomo.exe` 放入安装目录的 `core\mihomo.exe`（或在「设置 → 内核与端口」中指定）。
-4. 启动 **Starline**，添加订阅（或显式导入现有 Clash 配置），按需开启系统代理或安装特权服务启用 TUN 模式。
+4. 启动 **Starline**，粘贴订阅链接或导入兼容 Mihomo 的 YAML 文件，按需开启系统代理或安装特权服务启用 TUN 模式。
+
+**从其他应用迁移** 仅在点击后检测 Clash Verge 和 Clash Verge Rev 的常用目录。也可以手动指定兼容的 YAML 文件或目录。预览并选择一份配置后，Starline 会保存本地副本，不修改原应用，也不执行其脚本。需要自动更新时请使用订阅链接。
 
 ### 方式二：便携版（免安装、零 UAC）
 

@@ -115,27 +115,27 @@ export interface UpdateProfileRequest {
   update_interval_min?: number;
 }
 
-export interface ImportClashRequest {
-  path: string;
-  name?: string;
-  activate?: boolean;
-}
-
-export interface ImportClashResponse {
-  profile: ProfileItem;
-  imported_count?: number;
-  warnings?: string[];
-  has_unsupported_scripts?: boolean;
-}
-
-export interface ClashCandidate {
+export interface MigrationSource {
   label: string;
   path: string;
   has_profiles_yaml: boolean;
 }
 
-export interface DetectClashResponse {
-  candidates: ClashCandidate[];
+export interface MigrationPreview {
+  profiles: { selection: string; name: string; current: boolean; has_scripts: boolean }[];
+  has_unsupported_scripts: boolean;
+}
+
+export interface MigrationSelection {
+  path: string;
+  selection: string;
+}
+
+export interface MigrationResult {
+  profile: ProfileItem;
+  warnings?: string[];
+  activated: boolean;
+  reload_error?: string;
 }
 
 export interface ProfileTypedPatch {
