@@ -326,6 +326,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/config/publish", s.handleConfigPublish)
 	s.mux.HandleFunc("PUT /api/mode", s.handleSetMode)
 	s.mux.HandleFunc("GET /api/rules", s.handleRules)
+	s.mux.HandleFunc("GET /api/diagnostics/service", s.handleServiceDiagnosis)
 	s.mux.HandleFunc("GET /api/assignments", s.handleAssignments)
 	s.mux.HandleFunc("POST /api/assignments/preview", s.handleAssignmentChange(false))
 	s.mux.HandleFunc("POST /api/assignments/apply", s.handleAssignmentChange(true))
