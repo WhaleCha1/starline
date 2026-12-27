@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   ScrollText,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -45,13 +46,14 @@ import {
 } from '../components/CorrelationTimeline';
 import { ConnectionsPage } from './ConnectionsPage';
 import { DiagnosticSummary, histogramCounts } from '../features/diagnostics/DiagnosticSummary';
+import { ServiceDiagnosisPanel } from '../features/diagnostics/ServiceDiagnosisPanel';
 import { LogsPage } from './LogsPage';
 
 const DurationHistogram = lazy(() =>
   import('../components/DurationHistogram').then((module) => ({ default: module.DurationHistogram })),
 );
 
-export type DiagnosticsTab = 'drops' | 'connections' | 'logs';
+export type DiagnosticsTab = 'drops' | 'service' | 'connections' | 'logs';
 
 export interface DiagnosticsPageProps {
   windowRange: TimeWindow;
@@ -85,7 +87,7 @@ const WINDOW_OPTIONS: Array<{ value: TimeWindow; label: string }> = [
 ];
 
 function parseTab(raw: string | null): DiagnosticsTab {
-  if (raw === 'connections' || raw === 'logs') return raw;
+  if (raw === 'connections' || raw === 'logs' || raw === 'service') return raw;
   return 'drops';
 }
 
@@ -187,10 +189,11 @@ function DiagnosticsViews({
   const tabs = useMemo<Array<{ id: DiagnosticsTab; label: string; icon: typeof Stethoscope }>>(
     () => [
       { id: 'drops', label: t('diag.tab.overview'), icon: Stethoscope },
+      { id: 'service', label: pick('AI 服务', 'AI services'), icon: Sparkles },
       { id: 'connections', label: t('diag.tab.connections'), icon: Activity },
       { id: 'logs', label: t('diag.tab.logs'), icon: ScrollText },
     ],
-    [t],
+    [pick, t],
   );
 
   const groupNameSet = useMemo(() => {
@@ -572,6 +575,7 @@ function DiagnosticsViews({
         aria-labelledby={`diagnostics-tab-${activeTab}`}
         className="min-w-0 space-y-4"
       >
+      {activeTab === 'service' && <ServiceDiagnosisPanel refreshTick={refreshTick} />}
       {activeTab === 'drops' && (
         <div className="space-y-4 min-w-0">
           {/* Histogram + Idle Probe */}

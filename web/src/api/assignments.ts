@@ -14,11 +14,17 @@ export interface AssignmentRule {
   status: 'pending' | 'partial' | 'verified' | 'mismatch';
 }
 
+export interface AssignmentService {
+  id: string;
+  name: string;
+  hosts: string[];
+}
+
 interface Assignments {
   profile_id: string;
   profile_name: string;
   groups: string[];
-  services: { id: string; name: string; hosts: string[] }[];
+  services: AssignmentService[];
   processes: string[];
   rules: AssignmentRule[];
 }

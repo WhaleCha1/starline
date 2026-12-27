@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowRight, Check, Globe2, Monitor, RefreshCw, Route, Sparkles, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError } from '../../api/client';
@@ -46,6 +46,7 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
     gcTime: 0,
   });
   const { state, search } = useLocation();
+  const navigate = useNavigate();
   const requested = new URLSearchParams(search).get('kind');
   const website = typeof state?.website === 'string' ? websiteHost(state.website) : '';
   const application = typeof state?.application === 'string' ? processName(state.application) : '';
@@ -53,7 +54,8 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
     website ? 'website' : application ? 'process'
       : requested === 'website' || requested === 'process' ? requested : 'service',
   );
-  const [input, setInput] = useState(website || application);
+  const [input, setInput] = useState(website || application ||
+    (kind === 'service' && typeof state?.service === 'string' ? state.service : ''));
   const [manual, setManual] = useState(!!application);
   const [group, setGroup] = useState('');
   const [review, setReview] = useState<Review>();
@@ -374,6 +376,12 @@ export function AssignmentsTab({ onRefresh }: { onRefresh?: () => void }) {
                           : rule.status === 'partial' ? <Badge tone="accent" dot>{l('部分命中', 'Partial match')} · {rule.matched_hosts.length}/{rule.hosts.length}</Badge>
                             : <Badge dot>{l('待验证', 'Pending')}</Badge>}
                       <div className="flex flex-wrap gap-1">
+                        {rule.kind === 'service' && services.some(item => item.id === rule.target) && (
+                          <Button variant="ghost" disabled={disabled}
+                            onClick={() => navigate('/diagnostics?tab=service', { state: { service: rule.target } })}>
+                            {l('诊断', 'Diagnose')}
+                          </Button>
+                        )}
                         <Button variant="ghost" disabled={disabled || !groups.length} onClick={() => edit(rule)}>{l('编辑', 'Edit')}</Button>
                         {rule.change_id && <Button variant="ghost" disabled={disabled}
                           onClick={() => void inspect({ ...change, undo_change_id: rule.change_id })}>

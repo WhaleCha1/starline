@@ -14,6 +14,7 @@ describe('route polling', () => {
     assert.equal(active('/rules', '?tab=simulate'), false);
     assert.equal(active('/rules'), false);
     assert.equal(active('/diagnostics', '?tab=logs'), false);
+    assert.equal(active('/diagnostics', '?tab=service'), false);
     for (const path of ['/', '/proxies', '/profiles', '/settings', '/diagnostics']) {
       assert.equal(active(path), false, path);
     }
@@ -23,7 +24,7 @@ describe('route polling', () => {
     for (const search of ['', '?tab=drops', '?tab=unknown']) {
       assert.equal(pollDemand('/diagnostics', search, false).probes, true);
     }
-    for (const search of ['?tab=connections', '?tab=rules', '?tab=logs']) {
+    for (const search of ['?tab=connections', '?tab=rules', '?tab=logs', '?tab=service']) {
       assert.equal(pollDemand('/diagnostics', search, false).probes, false);
     }
     assert.equal(pollDemand('/', '', false).probes, false);

@@ -34,6 +34,6 @@ export function pollDemand(pathname: string, search: string, legacyProbeBadge: b
     (diagnostics && tab === 'connections') ||
     (path === '/rules' && tab === 'live');
   // Unknown diagnostics tabs fall back to the overview, matching DiagnosticsPage.parseTab.
-  const overview = diagnostics && tab !== 'connections' && tab !== 'rules' && tab !== 'logs';
+  const overview = diagnostics && tab !== 'connections' && tab !== 'rules' && tab !== 'logs' && tab !== 'service';
   return { active, probes: legacyProbeBadge || overview, compact: path !== '/proxies' };
 }

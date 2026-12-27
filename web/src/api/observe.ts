@@ -18,12 +18,28 @@ import type {
   TimelineResponse,
 } from '../types';
 import { buildQuery, fetchJson, fetchSessionToken } from './client';
+import type { AssignmentRule, AssignmentService } from './assignments';
+
+export interface ServiceDiagnosis {
+  services: AssignmentService[];
+  service: string;
+  hosts: string[];
+  group: string;
+  live_available: boolean;
+  status: 'unassigned' | AssignmentRule['status'];
+  matched_hosts: string[];
+  routes: { host: string; chain: string[]; count: number }[];
+  history: { total: number; anomaly: number; idle: number } | null;
+  next_step: 'start_core' | 'reconnect' | 'review_rules' | 'inspect_drops' | 'observe';
+}
 
 export const observeApi = {
   /* Session */
   session: () => fetchSessionToken(true),
 
   /* Core Read Endpoints */
+  diagnoseService: (service: string | undefined, signal: AbortSignal) =>
+    fetchJson<ServiceDiagnosis>(`/api/diagnostics/service${buildQuery({ service })}`, { signal }),
   health: (signal?: AbortSignal) => fetchJson<HealthResponse>('/api/health', { signal }),
   overview: (window: TimeWindow, signal?: AbortSignal) =>
     fetchJson<OverviewResponse>(`/api/overview${buildQuery({ window })}`, { signal }),
