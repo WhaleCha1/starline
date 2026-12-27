@@ -10,6 +10,15 @@ import (
 	"starline/internal/apiclient"
 )
 
+type dropCounts struct{ Total, Anomaly int64 }
+
+func (c dropCounts) String() string {
+	if c.Total == 0 {
+		return "no samples"
+	}
+	return fmt.Sprintf("%d/%d", c.Anomaly, c.Total)
+}
+
 func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "diagnose", Short: "只读诊断网络连接"}
 	cmd.AddCommand(&cobra.Command{
@@ -39,6 +48,16 @@ func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 					Chain []string
 					Count int
 				}
+				Comparison *struct {
+					PreviousGroup  string `json:"previous_group"`
+					ChangedAt      string `json:"changed_at"`
+					WindowSeconds  int64  `json:"window_seconds"`
+					MinimumSamples int    `json:"minimum_samples"`
+					Hosts          []struct {
+						Host, Trend   string
+						Before, After dropCounts
+					}
+				}
 				History  *struct{ Total, Anomaly, Idle int64 }
 				NextStep string `json:"next_step"`
 			}
@@ -62,6 +81,12 @@ func newDiagnoseCmd(opts *cliOptions) *cobra.Command {
 					fmt.Fprintf(opts.out, "24h (all profiles): closed=%d anomaly=%d idle=%d\n", h.Total, h.Anomaly, h.Idle)
 				} else {
 					fmt.Fprintln(opts.out, "24h (all profiles): unavailable")
+				}
+				if v := res.Comparison; v != nil {
+					fmt.Fprintf(opts.out, "change %s: %q -> %q, %ds each side (all profiles, min %d per side)\n", v.ChangedAt, v.PreviousGroup, res.Group, v.WindowSeconds, v.MinimumSamples)
+					for _, h := range v.Hosts {
+						fmt.Fprintf(opts.out, "%s abnormal/closed: %s -> %s trend=%s\n", h.Host, h.Before, h.After, h.Trend)
+					}
 				}
 				fmt.Fprintf(opts.out, "next: %s\n", res.NextStep)
 				return nil

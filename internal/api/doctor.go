@@ -22,13 +22,14 @@ type doctorProfile struct {
 }
 
 type doctorReport struct {
-	Profiles    []doctorProfile `json:"profiles"`
-	KernelMode  string          `json:"kernel_mode"`
-	KernelState string          `json:"kernel_state"`
-	Connected   bool            `json:"connected"`
-	MixedPort   int             `json:"mixed_port,omitempty"`
-	SystemProxy string          `json:"system_proxy"`
-	NextStep    string          `json:"next_step"`
+	RecentServiceChanges []string        `json:"recent_service_changes"`
+	Profiles             []doctorProfile `json:"profiles"`
+	KernelMode           string          `json:"kernel_mode"`
+	KernelState          string          `json:"kernel_state"`
+	Connected            bool            `json:"connected"`
+	MixedPort            int             `json:"mixed_port,omitempty"`
+	SystemProxy          string          `json:"system_proxy"`
+	NextStep             string          `json:"next_step"`
 }
 
 func summarizeProfile(p store.ProfileSummary, now time.Time) doctorProfile {
@@ -116,10 +117,13 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "cannot inspect profiles")
 		return
 	}
-	d := doctorReport{Profiles: make([]doctorProfile, 0, len(rows)), SystemProxy: s.proxyOwnership()}
+	d := doctorReport{RecentServiceChanges: []string{}, Profiles: make([]doctorProfile, 0, len(rows)), SystemProxy: s.proxyOwnership()}
 	now := time.Now()
 	for _, row := range rows {
 		d.Profiles = append(d.Profiles, summarizeProfile(row, now))
+		if row.Active {
+			d.RecentServiceChanges = s.recentServiceChanges(r.Context(), row.ID, now)
+		}
 	}
 	if s.kernel != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)

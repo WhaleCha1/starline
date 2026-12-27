@@ -36,6 +36,8 @@ Starline separates control into four objects: **`profiles`** (subscription sourc
 
 For ChatGPT, Claude or Gemini, start with `starlinectl.exe diagnose service claude --json --compact` (substitute `chatgpt` or `gemini`). This reads local evidence without contacting the service. Compare `group` with observed `routes` (outer group to exit). Keep node names private. Check `live_available` before interpreting an empty list. `unassigned` means no dedicated service rule. For `pending` or `partial`, retry after new traffic to the missing exact hosts. A verified route alone cannot establish quality. The fixed 24h `history` covers all profiles. Treat null as unavailable and distinguish abnormal drops from idle recycling. Use `next_step` as guidance only, never as permission to change settings.
 
+For maintenance, check doctor’s `recent_service_changes` (catalog IDs only, null if unavailable). For each relevant ID run `diagnose service <id> --json --compact`. The optional `comparison` covers the latest saved group switch within seven days. Compare abnormal/closed counts by exact host in equal windows of up to 24 hours on either side. Only complete proxied sessions matching the corresponding domain rule and group count. Sessions span all profiles and can cluster. Never attribute changes to a node or switch automatically. Report `insufficient` or `unclear` honestly. If `higher`, check current routing and recent drops before proposing a rollback. If `lower`, report the observed rates without promising improvement. A missing comparison does not mean zero drops.
+
 For broader issues, run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
 
 1. **Daemon, Kernel & Coexistence Snapshot**

@@ -82,4 +82,5 @@ Read-Host 'Subscription URL' -MaskInput | & $ctl profile add --name Work --url-s
 1. 按需执行 `doctor --json --compact`。核对活动 ID、内核连接、实际 mixed_port、系统代理归属及各配置 issues。七天内到期、已过期和额度耗尽均依据供应商上报值，缺失信息无法判断。
 2. 用 `coexistence --json` 核对其他代理。保留 PAC 和其他客户端，未经明确授权不开系统代理、TUN、特权服务或定时任务。单应用接入时使用实际本机端口。
 3. 执行 `diagnose service claude --json --compact`，也支持 chatgpt 和 gemini。没有新流量时报告待验证。优化时按 [Skill](../skills/starline/SKILL.md) 对单个目标预览分流、按 revision 应用、用新流量复查，保留 change_id 供撤销。不要仅凭一次延迟选节点。
-4. 报告安装位置、配置是否激活、实际验证范围、遗留问题和恢复方法。隐去凭证、订阅地址和节点隐私。更多命令见 [CLI 参考](AGENT_GUIDE.md)。
+4. 日常巡检时按 `doctor` 的 `recent_service_changes` 逐个复查相关服务。对比切换前后同域名的异常断连占比及样本量。样本不足或变化不明确时继续观察，占比上升时先排查原因，勿自动撤销。
+5. 报告安装位置、配置是否激活、实际验证范围、遗留问题和恢复方法。隐去凭证、订阅地址和节点隐私。更多命令见 [CLI 参考](AGENT_GUIDE.md)。

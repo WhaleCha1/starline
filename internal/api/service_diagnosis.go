@@ -27,6 +27,7 @@ type serviceDiagnosis struct {
 	MatchedHosts  []string              `json:"matched_hosts"`
 	Routes        []serviceRoute        `json:"routes"`
 	History       *store.ServiceHistory `json:"history"`
+	Comparison    *serviceComparison    `json:"comparison,omitempty"`
 	NextStep      string                `json:"next_step"`
 }
 
@@ -85,10 +86,12 @@ func (s *Server) handleServiceDiagnosis(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	d.observe(connections, rule, activated)
-	history, err := s.store.ServiceHistory(ctx, hosts, time.Now().Add(-24*time.Hour), s.effectiveDetection(ctx).Effective)
+	now, cfg := time.Now(), s.effectiveDetection(ctx).Effective
+	history, err := s.store.ServiceHistory(ctx, hosts, now.Add(-24*time.Hour), cfg)
 	if err == nil {
 		d.History = &history
 	}
+	d.Comparison = s.compareService(ctx, rule, now, cfg)
 	d.NextStep = d.recommend()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, d)

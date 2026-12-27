@@ -17,7 +17,8 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			var d struct {
-				Profiles []struct {
+				RecentServiceChanges []string `json:"recent_service_changes"`
+				Profiles             []struct {
 					ID, Kind string
 					Active   bool
 					Issues   []string
@@ -36,6 +37,9 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 				fmt.Fprintf(opts.out, "kernel: %s/%s connected=%v system_proxy=%s\n", d.KernelMode, d.KernelState, d.Connected, d.SystemProxy)
 				for _, p := range d.Profiles {
 					fmt.Fprintf(opts.out, "%s %s active=%v issues=[%s]\n", p.ID, p.Kind, p.Active, strings.Join(p.Issues, ", "))
+				}
+				for _, id := range d.RecentServiceChanges {
+					fmt.Fprintf(opts.out, "recent group change: diagnose service %s\n", id)
 				}
 				fmt.Fprintf(opts.out, "next: %s\n", d.NextStep)
 				return nil
