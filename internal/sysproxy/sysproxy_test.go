@@ -11,11 +11,12 @@ import (
 )
 
 type mockBackend struct {
-	supported bool
-	current   ProxySettings
-	readErr   error
-	writeErr  error
-	notifyErr error
+	supported        bool
+	current          ProxySettings
+	readErr          error
+	writeErr         error
+	afterFailedWrite *ProxySettings
+	notifyErr        error
 
 	readCalls   int
 	writeCalls  int
@@ -43,6 +44,9 @@ func (b *mockBackend) Read() (ProxySettings, error) {
 func (b *mockBackend) Write(s ProxySettings) error {
 	b.writeCalls++
 	if b.writeErr != nil {
+		if b.afterFailedWrite != nil {
+			b.current = *b.afterFailedWrite
+		}
 		return b.writeErr
 	}
 	b.current = s
@@ -291,6 +295,83 @@ func TestEnableWritesStateBeforeBackendWriteFailure(t *testing.T) {
 	}
 	if st.Dirty {
 		t.Fatalf("expected dirty=false after RecoverIfDirty")
+	}
+}
+
+func TestFailedPortSwitchPreservesRecovery(t *testing.T) {
+	for _, action := range []string{"disable", "recover", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			orig := ProxySettings{AutoConfigURL: "https://corp.example/proxy.pac"}
+			backend := newMockBackend(orig)
+			dir := t.TempDir()
+			mgr := NewManager(dir, backend)
+			if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+				t.Fatal(err)
+			}
+			backend.writeErr = errors.New("simulated registry write failure")
+			if err := mgr.Enable("127.0.0.1:7898", ""); !errors.Is(err, backend.writeErr) {
+				t.Fatalf("port switch error = %v", err)
+			}
+			backend.writeErr = nil
+			st, err := mgr.Status()
+			if err != nil || !st.Dirty || !st.Owned || st.Server != "127.0.0.1:7897" {
+				t.Fatalf("lost ownership of unchanged proxy: %+v, err=%v", st, err)
+			}
+			if action == "recover" {
+				if ok, err := NewManager(dir, backend).RecoverIfDirty(); err != nil || !ok {
+					t.Fatalf("RecoverIfDirty() = %v, %v", ok, err)
+				}
+			} else {
+				if action == "retry" {
+					if err := mgr.Enable("127.0.0.1:7898", ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := mgr.Disable(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if backend.current != orig {
+				t.Fatalf("proxy = %+v, want original %+v", backend.current, orig)
+			}
+		})
+	}
+}
+
+func TestFailedPortSwitchChecksActualEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		current     ProxySettings
+		wantRestore bool
+	}{
+		{"partial write", ProxySettings{Enabled: true, Server: "127.0.0.1:7898", Bypass: DefaultBypass}, true},
+		{"external takeover", ProxySettings{Enabled: true, Server: "127.0.0.1:8080"}, false},
+		{"external PAC", ProxySettings{Enabled: true, Server: "127.0.0.1:7897", AutoConfigURL: "https://corp.example/other.pac"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := ProxySettings{Bypass: "localhost"}
+			backend := newMockBackend(orig)
+			mgr := NewManager(t.TempDir(), backend)
+			if err := mgr.Enable("127.0.0.1:7897", ""); err != nil {
+				t.Fatal(err)
+			}
+			backend.afterFailedWrite = &tc.current
+			backend.writeErr = errors.New("simulated partial registry write")
+			if err := mgr.Enable("127.0.0.1:7898", ""); !errors.Is(err, backend.writeErr) {
+				t.Fatalf("port switch error = %v", err)
+			}
+			backend.writeErr = nil
+			if restored, err := mgr.RecoverIfDirty(); err != nil || restored != tc.wantRestore {
+				t.Fatalf("RecoverIfDirty() = %v, %v", restored, err)
+			}
+			want := tc.current
+			if tc.wantRestore {
+				want = orig
+			}
+			if backend.current != want {
+				t.Fatalf("proxy = %+v, want %+v", backend.current, want)
+			}
+		})
 	}
 }
 

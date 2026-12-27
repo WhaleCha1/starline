@@ -196,7 +196,22 @@ func (m *Manager) Enable(server, bypass string) error {
 	}
 
 	if err := m.backend.Write(applied); err != nil {
-		return fmt.Errorf("write system proxy: %w", err)
+		writeErr := fmt.Errorf("write system proxy: %w", err)
+		// A failed port change can leave the previous Starline proxy in place.
+		// Restore its recovery signature only if the backend still reports it.
+		// A partial write may already have installed the new endpoint.
+		if snap.Dirty && hasAppliedSignature(snap.Applied) && !settingsMatchApplied(applied, snap.Applied) {
+			cur, readErr := m.backend.Read()
+			if readErr != nil {
+				return errors.Join(writeErr, fmt.Errorf("verify system proxy after failed write: %w", readErr))
+			}
+			if settingsMatchApplied(cur, snap.Applied) {
+				if restoreErr := m.writeStateAtomic(snap); restoreErr != nil {
+					return errors.Join(writeErr, fmt.Errorf("restore previous sysproxy state: %w", restoreErr))
+				}
+			}
+		}
+		return writeErr
 	}
 	if err := m.backend.Notify(); err != nil {
 		return fmt.Errorf("notify system proxy change: %w", err)
@@ -230,9 +245,7 @@ func (m *Manager) Disable() error {
 			return fmt.Errorf("read current system proxy: %w", err)
 		}
 		if !settingsMatchApplied(cur, snap.Applied) {
-			log.Printf("sysproxy: system proxy modified externally (current enabled=%t server=%q auto_config_url=%q != applied enabled=%t server=%q auto_config_url=%q); skipping restore and clearing dirty state",
-				cur.Enabled, cur.Server, cur.AutoConfigURL,
-				snap.Applied.Enabled, snap.Applied.Server, snap.Applied.AutoConfigURL)
+			log.Print("sysproxy: system proxy modified externally; skipping restore and clearing dirty state")
 			cleaned := stateSnapshot{
 				Dirty:       false,
 				Original:    snap.Original,
@@ -297,9 +310,7 @@ func (m *Manager) RecoverIfDirty() (bool, error) {
 			return false, fmt.Errorf("read current system proxy: %w", err)
 		}
 		if !settingsMatchApplied(cur, snap.Applied) {
-			log.Printf("sysproxy: system proxy modified externally during recovery (current enabled=%t server=%q auto_config_url=%q != applied enabled=%t server=%q auto_config_url=%q); skipping restore and clearing dirty state",
-				cur.Enabled, cur.Server, cur.AutoConfigURL,
-				snap.Applied.Enabled, snap.Applied.Server, snap.Applied.AutoConfigURL)
+			log.Print("sysproxy: system proxy modified externally during recovery; skipping restore and clearing dirty state")
 			cleaned := stateSnapshot{
 				Dirty:       false,
 				Original:    snap.Original,
