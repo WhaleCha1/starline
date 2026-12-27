@@ -1,6 +1,6 @@
 # Starline 打包、安装与签名发布指南
 
-本文档说明 Starline Windows 桌面版本（当前基线 `0.2.0`，与 [`internal/config/config.go`](../internal/config/config.go) `const Version` 一致）的交付产物、NSIS 安装与干净卸载、便携版使用、Windows 资源文件复现、SmartScreen 未签名阶段提示、Ed25519 自签更新清单发布流程、`mihomo` GPL-3.0 合规边界，以及当前原生桌面宿主分层。
+本文档说明 Starline Windows 桌面版本（当前基线 `0.2.1`，与 [`internal/config/config.go`](../internal/config/config.go) `const Version` 一致）的交付产物、NSIS 安装与干净卸载、便携版使用、Windows 资源文件复现、SmartScreen 未签名阶段提示、Ed25519 自签更新清单发布流程、`mihomo` GPL-3.0 合规边界，以及当前原生桌面宿主分层。
 
 ## 1. 交付产物矩阵
 
@@ -58,7 +58,7 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipNSIS
 pwsh -NoProfile -File .\scripts\build-release.ps1 -SkipWebBuild -SkipNSIS
 
 # 安装 NSIS 后的完整出包（自动检测 makensis；加 -RequireNSIS 在缺失时直接失败）
-pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.0 -OutDir dist/release -RequireNSIS
+pwsh -NoProfile -File .\scripts\build-release.ps1 -Version 0.2.1 -OutDir dist/release -RequireNSIS
 ```
 
 - **版本锁步校验**：脚本强制校验 `-Version` 与 `internal/config/config.go` 中 `const Version` 一致，防止仅注入 `starline-svc.exe` `ServiceVersion` 导致版本漂移。
@@ -96,7 +96,7 @@ python .\scripts\build-icons.py --preview dist\icons.png
 windres -i packaging/windows/starline.rc -O coff -o cmd/starline/resource_windows_amd64.syso
 ```
 
-> 同步更新版本时，请确保 `internal/config/config.go`（`const Version`）、`cmd/starline-svc/handler.go`（默认 `ServiceVersion`）、`packaging/windows/starline.rc`、`packaging/windows/starline.manifest` 与 `packaging/nsis/starline.nsi` 默认值保持一致（当前均为 `0.2.0`）。
+> 同步更新版本时，请确保 `internal/config/config.go`（`const Version`）、`cmd/starline-svc/handler.go`（默认 `ServiceVersion`）、`packaging/windows/starline.rc`、`packaging/windows/starline.manifest` 与 `packaging/nsis/starline.nsi` 默认值保持一致（当前均为 `0.2.1`）。
 
 ## 5. Windows SmartScreen 提示与代码签名路线
 
@@ -104,7 +104,7 @@ windres -i packaging/windows/starline.rc -O coff -o cmd/starline/resource_window
 
 - **用户验证指引**：运行前核对 `SHA256SUMS.txt`：
   ```powershell
-  Get-FileHash .\starline-v0.2.0-windows-amd64-setup.exe -Algorithm SHA256
+  Get-FileHash .\starline-v0.2.1-windows-amd64-setup.exe -Algorithm SHA256
   Get-FileHash .\starline.exe -Algorithm SHA256
   ```
   确认一致后点击「更多信息」→「仍要运行」。

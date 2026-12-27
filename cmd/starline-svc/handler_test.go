@@ -339,8 +339,8 @@ func TestExtractAndPatchYAMLTunEnabled(t *testing.T) {
 }
 
 func TestServiceVersionVariable(t *testing.T) {
-	if ServiceVersion != "0.2.0" {
-		t.Fatalf("expected default ServiceVersion 0.2.0, got %q", ServiceVersion)
+	if ServiceVersion != "0.2.1" {
+		t.Fatalf("expected default ServiceVersion 0.2.1, got %q", ServiceVersion)
 	}
 	// Confirm ServiceVersion is an injectable var, not a const.
 	orig := ServiceVersion
