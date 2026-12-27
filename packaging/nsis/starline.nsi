@@ -221,6 +221,10 @@ Section "${APP_NAME} 核心程序（必选）" SEC_CORE
   File "${DIST_DIR}\LICENSE"
   File "${DIST_DIR}\THIRD_PARTY_NOTICES.txt"
 
+  ; Ship the matching Skill without modifying user agent settings.
+  SetOutPath "$INSTDIR\skills\starline"
+  File "${DIST_DIR}\skills\starline\SKILL.md"
+
   ; Bundled web frontend dist
   SetOutPath "$INSTDIR\web\dist"
   File /r "${DIST_DIR}\web\dist\*.*"
@@ -330,6 +334,9 @@ Section "Uninstall"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\web"
+  Delete "$INSTDIR\skills\starline\SKILL.md"
+  RMDir "$INSTDIR\skills\starline"
+  RMDir "$INSTDIR\skills"
   Delete "$INSTDIR\core\README-core.txt"
   RMDir "$INSTDIR\core"
   RMDir "$INSTDIR"

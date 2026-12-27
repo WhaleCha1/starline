@@ -5,6 +5,7 @@ Starline 便携版使用说明（Portable Edition）
 -----------
 - starline.exe         主程序（GUI 托盘 + 本地控制面守护进程）
 - starlinectl.exe      独立命令行客户端（Console 子系统，支持 --json）
+- skills\starline\SKILL.md  与本版 CLI 配套的 Agent 操作指南，按需接入
 - web\dist\            前端静态资源
 - core\                外部 mihomo 内核放置目录（详见 core\README-core.txt）
 - portable.flag        便携模式标记文件（存在时数据写入当前目录 .\data\ 与 .\logs\）

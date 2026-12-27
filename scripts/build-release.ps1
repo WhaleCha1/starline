@@ -262,6 +262,9 @@ function Populate-CommonStage([string]$StageDir, [bool]$IncludeService) {
   }
   Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $StageDir "LICENSE")
   Copy-Item -LiteralPath $ThirdPartyNoticesPath -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
+  $skillDir = Join-Path $StageDir "skills\starline"
+  New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+  Copy-Item -LiteralPath (Join-Path $RepoRoot "skills\starline\SKILL.md") -Destination $skillDir
 
   $stageWeb = Join-Path $StageDir "web\dist"
   New-Item -ItemType Directory -Force -Path $stageWeb | Out-Null

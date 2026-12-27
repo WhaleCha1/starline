@@ -3,11 +3,15 @@
 本文档为 AI Coding Agent 与自动化脚本提供基于源码实地核查的 **`starline.exe`**（`cmd/starline/cli*.go`）与 **`starlinectl.exe`**（`cmd/starlinectl/*.go`）确定性 JSON CLI 参考、退出码契约（`internal/apiclient/exit.go`）、只读排障协议与可直接复用的 Agent Skill 模板。
 
 > **为什么推荐优先使用 `starlinectl.exe`？**  
-> `starline.exe` 使用 `-H windowsgui` 子系统以消除启动黑框，在 Windows 管道重定向时可能丢失控制台句柄；`starlinectl.exe` 为独立 **Console 子系统**二进制，纯 HTTP 通信、不抢占单实例锁、不直开 SQLite，保证 `--json` stdout、stderr 与退出码 `0–8` 100% 可靠。
+> GUI 程序 `starline.exe` 在 Windows 管道重定向时可能丢失控制台句柄。控制台程序 `starlinectl.exe` 通过 HTTP 操作守护进程，不抢占单实例锁，也不直接打开 SQLite。自动化脚本可读取 JSON 输出和退出码。
 
 ---
 
 ## 1. 鉴权、全局参数与安全边界
+
+### 找到配套 CLI
+
+优先使用正在运行的 Starline 所在目录中的 `starlinectl.exe`。安装版默认位于 `%ProgramFiles%\Starline`。便携版应使用与 `portable.flag` 同目录的 CLI，它会按可执行文件的位置查找数据。可用 `Get-Command starlinectl.exe -All` 查看 PATH 中的副本。存在多个版本时，使用已核对的完整路径，先跑 `--version`、`website --help` 和 `status --json`，确认支持目标操作并连到预期实例。下文的相对路径假定在该目录运行。
 
 ### 鉴权解析优先级
 1. 环境变量 `STARLINE_AUTH_TOKEN`（最高优先级，直接覆盖令牌文件）。
@@ -25,7 +29,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `--json` | `false` | — | 输出结构化 JSON |
 | `--compact` | `false` | — | 仅 `starlinectl`：配合 `--json` 输出单行紧凑 JSON |
 | `--window` | `24h` | — | 观测时间窗口（如 `1h`, `6h`, `24h`, `7d`） |
-| `--dry-run` | `false` | — | 仅预览操作影响，不修改任何状态 |
+| `--dry-run` | `false` | — | 不提交变更。网站分流会请求编译预览，其他命令可能只回显参数 |
 | `--yes` | `false` | — | 确认高风险/破坏性变更操作 |
 | `--timeout` | `15s`（`starline`）/ `30s`（`starlinectl`） | — | 单次 HTTP 请求超时 |
 
@@ -49,7 +53,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 
 ## 2. `starlinectl` 子命令全量参考（核查自 `cmd/starlinectl/`）
 
-> **四对象模型**：控制面围绕 4 个正交对象组织——**`profiles`**（订阅源与覆写）、**`proxies`**（策略组选择、测速与容灾）、**`rules`**（三层规则栈：`global_rules` 全局置顶 → `profile_prepend_rules` 单订阅置顶 → `rule_template` 托管模块/底稿规则）、**`connections`**（活跃连接、异常断连与时间轴）。
+> 控制面包括订阅源与覆写、策略组与测速、规则、连接与断连记录。规则优先级从高到低依次为全局置顶、单订阅置顶、精确网站分流、托管模板或底稿规则。
 
 ### 2.1 只读观测与诊断
 
@@ -92,6 +96,11 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `profile compile-preview <id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径) | 只读 | 纯内存编译预览（不落盘、不重载、返回脱敏规则与不变量摘要） |
 | `override get <profile_id>` | — | 只读 | 读取订阅声明式覆写配置（含 `etag`） |
 | `override set <profile_id>` | `--preset` (`balanced\|long_conn`), `--patch` (JSON), `--custom-yaml` (文件路径), `--if-match` (ETag), `--apply` (`true`) | 支持 `--dry-run` | 更新覆写配置（支持 `If-Match` 乐观并发；`412` 映射退出码 `8`） |
+| `website list` | — | 只读 | 当前配置、可用策略组、网站规则、最近变更标识与新连接验证状态 |
+| `website preview <host>` | `--group` | 只读 | 编译预览，返回作用范围、目标组、警告和 `revision` |
+| `website apply <host>` | `--group`, `--revision` | 提交需匹配预览版本 | `--dry-run` 仅请求编译预览 |
+| `website undo <host>` | `--change-id`, `--revision` | 默认只预览 | 提供撤销预览的版本后恢复上一次绑定，首次创建时则移除 |
+| `website remove <host>` | `--revision` | 默认只预览 | 提供移除预览的版本后删除该网站规则及其撤销信息 |
 | `rules stack` | — | 只读 | 查看三层规则栈状态、Profile 形态、全局规则与托管模块（`GET /api/rules/stack`） |
 | `rules global list` | — | 只读 | 列出全局置顶规则（1-based 序号与 `global_rules`） |
 | `rules global add <domain>` | `--action` (`DIRECT\|REJECT\|<group>`, 必填), `--match` (`domain_suffix\|domain`, 默认 `domain_suffix`), `--scope` (`global\|profile`, 默认 `global`) | 支持 `--dry-run` | 添加单条置顶快捷规则（`POST /api/profiles/active/quick-rule`） |
@@ -106,7 +115,7 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 | `sysproxy status` | — | 只读 | 查看系统代理状态与崩溃残留 `dirty` 标记 |
 | `sysproxy enable` | `--bypass`, `--server` | 支持 `--dry-run` | 开启系统代理 |
 | `sysproxy disable\|recover` | — | 支持 `--dry-run` | 关闭系统代理或恢复崩溃残留 |
-| `rollback` | — | 支持 `--dry-run` | 回滚至 `last_good.yaml` 并重载内核 |
+| `rollback` | — | 支持 `--dry-run` | 恢复 `last_good.yaml` 并重载内核。持久化的覆写和网站规则仍会在重编译时生效 |
 | `export-diag` | `-o/--output` | 覆盖已有文件需 `--yes` | 导出白名单脱敏诊断包（`.zip`） |
 | `assets status\|sync` | — | `sync` 支持 `--dry-run` | 查看或同步 Geo 规则资产 |
 
@@ -157,7 +166,31 @@ CLI 自动附加 `Authorization: Bearer <token>` 请求头；切勿在日志、�
 .\starlinectl.exe export-diag -o .\starline-diag.zip --json
 ```
 
-如需进一步变更（如切换策略组或关闭异常连接）：先执行 `--dry-run` 展示影响范围，取得用户确认后再附加 `--yes` 执行。
+如需进一步变更，先预览并核对授权范围。仅对表中要求确认的操作使用 `--yes`。
+
+### 4.1 仅调整当前配置下的一个网站
+
+命令行只接受 ASCII 域名，不接收完整网址、端口、路径、查询参数或凭据。避免将敏感网址写入命令历史。下列示例使用虚构域名和组名，执行时应从 `groups` 选择实际存在的策略组。
+
+```powershell
+.\starlinectl.exe website list --json
+.\starlinectl.exe website preview api.example.com --group "Work" --json
+```
+
+核对配置、精确域名、原策略组、目标组及警告。用户授权后，使用本次预览返回的 `revision`。若退出码为 8，重新读取并检查变化，不要盲目重试。
+
+```powershell
+.\starlinectl.exe website apply api.example.com --group "Work" --revision $revision --json
+.\starlinectl.exe website list --json
+```
+
+记录返回的 `change_id`。`reloaded` 只说明内核是否已重载。产生新流量后，再用 `website list` 复核。`pending` 表示证据不足，`mismatch` 表示观测到不一致，`verified` 表示观测到新连接命中目标规则和策略组。判断断连是否减少还需对比相近时间窗的样本。`active --host` 按子串筛选，核实时须检查完整主机名和连接开始时间。
+
+撤销时用 `website undo api.example.com --change-id $changeId --json` 预览，确认这是要撤销的最近一次变更，再附加 `--revision $undoRevision` 执行。彻底删除规则使用 `website remove api.example.com --json`，核对后附加该次移除预览的 `--revision`。两者加 `--dry-run` 都只编译预览。
+
+### 4.2 编辑其他覆写
+
+`override set --patch` 会**整体替换**已有 patch，且默认 `--apply=true`。只改预设时省略 `--patch`。需要修改 patch 时，先读 `override get`，保留无关字段，合并后用 `profile compile-preview` 编译候选内容。检查警告和不变量，再用原 `etag` 执行 `override set --if-match`。该版本只保护覆写本身，无法排除订阅或全局规则的变化。`override set --dry-run` 仅回显参数。
 
 ---
 

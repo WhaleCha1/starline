@@ -90,6 +90,7 @@ func newRootCmd(opts *cliOptions) *cobra.Command {
 		newProfileCmd(opts),
 		newOverrideCmd(opts),
 		newRulesCmd(opts),
+		newWebsiteCmd(opts),
 		kernelCmd,
 		newSysproxyCmd(opts),
 		newCoexistenceCmd(opts),

@@ -4,7 +4,7 @@ description: >-
   Use starlinectl.exe (--json) to operate and diagnose Starline on Windows.
   Trigger when the user mentions Starline or asks to check proxy/daemon status,
   diagnose long-connection drops/cliff disconnects, simulate routing, switch or
-  delay-test proxy groups, manage quick rules or declarative overrides, export a
+  delay-test proxy groups, preview or undo website routing, manage quick rules or declarative overrides, export a
   redacted diagnostic bundle, or operate managed kernel, system proxy, and TUN.
   当用户提到 Starline，或要求检查代理状态、排查长连接断连、路由模拟、策略组切换/测速、
   一键规则或覆写配置、导出脱敏诊断包、以及运维内核/系统代理/TUN 时触发。
@@ -14,15 +14,15 @@ description: >-
 
 ## 1. Binary Selection & Global Contract
 
-- **Always prefer `starlinectl.exe`** (`%LOCALAPPDATA%\starline\bin\starlinectl.exe` or on `PATH`) over GUI `starline.exe`. `starline.exe` uses `-H windowsgui` and can drop stdout/stderr handles when piped; `starlinectl.exe` is a console HTTP-only client that holds no single-instance lock and never opens SQLite directly.
+- **Prefer the console client `starlinectl.exe` next to the intended `starline.exe`.** Use the running application's verified folder or the user's portable folder. The default installer location is `%ProgramFiles%\Starline`. Check `Get-Command starlinectl.exe -All` for other copies and avoid silently selecting a different instance. Use the verified full path for every command below. The console client talks HTTP without opening SQLite or taking the GUI lock.
 - **Always pass `--json`** (and `--compact` for single-line token-efficient output) for deterministic stdout/stderr parsing. On failure, error JSON is `{"ok": false, "exit_code": <code>, "error": "<msg>"}`.
 - Useful global flags: `--addr` (default `http://127.0.0.1:9099`, env `STARLINE_ADDR`), `--token-file` (env `STARLINE_TOKEN_FILE`, overridden by `STARLINE_AUTH_TOKEN`), `--compact`, `--window` (default `24h`), `--dry-run`, `--yes`, `--timeout` (default `30s`).
-- Leave auth resolution to `starlinectl.exe` (reads default `%LOCALAPPDATA%\starline\run\control.token` or env automatically); **do not** inspect or pass the raw token in commands or replies.
+- Leave auth resolution to `starlinectl.exe`. A sibling `portable.flag` selects `.\data\run\control.token` relative to that executable. Installed copies default to `%LOCALAPPDATA%\starline\run\control.token`. Environment overrides may select another instance. **Do not** inspect or pass the raw token in commands or replies. Check `--version`, `website --help` and `status --json` before changes.
 - Use `starline.exe` only for daemon-unique verbs not present in `starlinectl`: `validate [--live]`, `config check`, or `config publish`.
 
 ## 2. Core 4-Object Model & Read-Only 4-Step Diagnosis SOP
 
-Starline separates control into four orthogonal objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (3-tier stack: global pinned rules -> profile prepend overrides -> rule template / managed rulesets + profile base), and **`connections`** (live sessions, drops, timeline).
+Starline separates control into four objects: **`profiles`** (subscription sources & overrides), **`proxies`** (node groups, selection, latency, failover), **`rules`** (global pinned rules → profile prepend overrides → exact website routes → template or base rules), and **`connections`** (live sessions, drops, timeline).
 
 Run these zero-mutation commands in order and stop as soon as evidence isolates the cause:
 
@@ -60,9 +60,21 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
    Produces an allowlisted redacted `.zip`. Overwriting an existing file requires `--yes` after user confirmation.
    *Done when*: bundle path and byte count are verified (or skipped if not needed).
 
-## 3. Controlled Mutations & Confirmation Gates
+## 3. Exact website routing for the active profile
 
-**Rule**: Preview every state-changing command with `--dry-run --json` first.
+Use this path when the user wants one host to use an existing group. Keep full URLs, credentials, paths, queries and fragments out of shell history, JSON and logs. Pass only the bare ASCII DNS name, such as `api.example.com`. Do not infer a suffix, all browser traffic or all services from one host.
+
+1. Read `website list --json`. Confirm the intended active profile and choose an existing entry in `groups`. Record any prior rule. If unsupported, report the version mismatch instead of silently creating a global rule.
+2. Compile without saving via `website preview api.example.com --group "Work" --json`. Check the profile, host, previous and proposed groups, warnings and revision. Stay read-only for diagnosis requests.
+3. Within authorized scope, use `website apply api.example.com --group "Work" --revision <revision> --json` with that exact preview. Save the returned `change_id`. On conflict, read current state and review a new preview. Never auto-retry a stale write.
+4. After fresh traffic, repeat `website list --json`. Distinguish persistence, kernel reload (`reloaded`) and observation (`pending`, `verified`, `mismatch`). Check the full host and start time when using `active --host`, which filters by substring. A verified route alone does not prove fewer drops.
+5. To undo the latest change, preview `website undo api.example.com --change-id <change_id> --json`. Verify that this is the intended change. Repeat with `--revision <undo_revision>` only when authorized. To delete the website rule entirely, use `website remove api.example.com --json`, then repeat with its own revision. Deletion discards undo history.
+
+## 4. Controlled Mutations & Confirmation Gates
+
+Preview state changes first. For website changes, `--dry-run --json` always requests a fresh server-side compile preview, even with a revision. For other commands, `--dry-run` may only describe parameters.
+
+`override set --patch` replaces the **entire** stored patch and defaults to `--apply=true`. Omit `--patch` for preset-only changes. For patch edits, read `override get`, merge with existing settings, run `profile compile-preview` on the candidate, inspect warnings, then use `--if-match` with the original ETag. The ETag covers the override only. `rollback` restores the kernel's last good YAML and leaves saved overrides and website settings in place.
 
 | Command | Confirmation Gate | Notes |
 | --- | --- | --- |
@@ -89,7 +101,7 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
 
 *Never pass `--yes` silently; state the exact target and impact, then wait for explicit user approval.*
 
-## 4. Exit Code `0–8` Decision Table
+## 5. Exit Code `0–8` Decision Table
 
 | Code | Constant | Meaning | Required Action |
 | --- | --- | --- | --- |
@@ -103,7 +115,7 @@ Run these zero-mutation commands in order and stop as soon as evidence isolates 
 | `7` | `ExitAuthFail` | HTTP `401`/`403` | Ask user to check `--token-file` or `STARLINE_AUTH_TOKEN` |
 | `8` | `ExitBusy` | HTTP `409`/`412`/`429` conflict/ETag/cooldown | Re-read ETag, wait for cooldown, or retry later |
 
-## 5. Hard Security & Coexistence Redlines
+## 6. Hard Security & Coexistence Redlines
 
 - **Secrets**: Never read, print, echo, or commit `control.token` contents, plaintext subscription URLs/tokens, node passwords/UUIDs, or real relay/node IPs.
 - **TUN & Proxy Coexistence**: Never force-enable TUN when another proxy kernel (e.g., Clash Verge / Wintun) is active. Check `coexistence --json`, `service status --json`, and `sysproxy status --json` before enabling TUN or taking over system proxy.
