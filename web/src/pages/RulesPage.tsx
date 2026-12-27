@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
-  Globe2,
+  Route,
   Layers,
   ListFilter,
   Play,
@@ -22,7 +22,7 @@ import { Button, SegmentedSwitch, StatusBanner } from '../components/ui';
 import { RulesStackTab } from '../features/rules/RulesStackTab';
 import { RulesLiveTab } from '../features/rules/RulesLiveTab';
 import { RulesSimulateTab } from '../features/rules/RulesSimulateTab';
-import { WebsitesTab } from '../features/rules/WebsitesTab';
+import { AssignmentsTab } from '../features/rules/AssignmentsTab';
 
 export interface RulesPageProps {
   hostFilterChips?: string[];
@@ -31,9 +31,9 @@ export interface RulesPageProps {
   onRefresh?: () => void;
 }
 
-type RulesTab = 'websites' | 'stack' | 'live' | 'simulate';
+type RulesTab = 'assignments' | 'stack' | 'live' | 'simulate';
 
-const RULES_TABS = new Set<RulesTab>(['websites', 'stack', 'live', 'simulate']);
+const RULES_TABS = new Set<RulesTab>(['assignments', 'stack', 'live', 'simulate']);
 
 export function RulesPage({
   hostFilterChips,
@@ -51,14 +51,14 @@ export function RulesPage({
   const rawUrlTab = isStandalone ? (searchParams.get('tab') as RulesTab | null) : null;
   const [localTab, setLocalTab] = useState<RulesTab>('stack');
   const activeTab: RulesTab = rawUrlTab && RULES_TABS.has(rawUrlTab)
-    ? rawUrlTab : isStandalone ? 'websites' : localTab;
-  const websites = activeTab === 'websites';
+    ? rawUrlTab : isStandalone ? 'assignments' : localTab;
+  const assignments = activeTab === 'assignments';
 
   const setActiveTab = useCallback(
     (next: RulesTab) => {
       if (isStandalone) {
         const params = new URLSearchParams(searchParams);
-        if (next === 'websites') params.delete('tab');
+        if (next === 'assignments') params.delete('tab');
         else params.set('tab', next);
         setSearchParams(params, { replace: true });
       } else {
@@ -130,10 +130,10 @@ export function RulesPage({
   }, []);
 
   useEffect(() => {
-    if (websites) return;
+    if (assignments) return;
     void loadStack();
     void loadRules();
-  }, [loadStack, loadRules, websites]);
+  }, [loadStack, loadRules, assignments]);
 
   const handleSimDiffUpdate = useCallback((diff: RuleDiff | null, diffCount: number | null) => {
     setSimDiffObj(diff);
@@ -185,9 +185,9 @@ export function RulesPage({
           className="max-w-full overflow-x-auto"
           options={[
             ...(isStandalone ? [{
-              value: 'websites' as const,
-              label: pick('网站分流', 'Websites'),
-              icon: <Globe2 className="h-3.5 w-3.5" />,
+              value: 'assignments' as const,
+              label: pick('定向分流', 'Custom routes'),
+              icon: <Route className="h-3.5 w-3.5" />,
             }] : []),
             {
               value: 'stack',
@@ -209,7 +209,7 @@ export function RulesPage({
           ]}
         />
 
-        {!websites && <Button
+        {!assignments && <Button
           variant="secondary"
           size="sm"
           onClick={() => {
@@ -223,7 +223,7 @@ export function RulesPage({
       </div>
 
       {/* Live vs Repo rule diff notice */}
-      {diffBannerMessage && !websites && activeTab !== 'stack' && (
+      {diffBannerMessage && !assignments && activeTab !== 'stack' && (
         <StatusBanner
           tone="warn"
           icon={<AlertTriangle className="h-5 w-5" />}
@@ -232,7 +232,7 @@ export function RulesPage({
         />
       )}
 
-      {websites && <WebsitesTab onRefresh={onRefresh} />}
+      {assignments && <AssignmentsTab onRefresh={onRefresh} />}
 
       {activeTab === 'stack' && (
         <RulesStackTab

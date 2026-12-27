@@ -13,6 +13,7 @@ import {
 import { toast } from 'sonner';
 import { Link } from 'react-router-dom';
 import { websiteHost } from '../../lib/websiteHost';
+import { processName } from '../rules/processName';
 import { useI18n } from '../../i18n';
 import type { ActiveConnection, ConnSession, RuleSourceLayer } from '../../types';
 import {
@@ -177,6 +178,7 @@ export function ConnectionDetailDrawer({
   const ruleLayer = conn ? resolveLayer(conn.rule, conn.rule_payload) : null;
   const quickRuleDomain = conn ? extractQuickRuleDomain(conn.host) : null;
   const website = websiteHost(conn?.host ?? '');
+  const application = processName(conn?.process ?? '');
   const closeReason = selection?.kind === 'session' ? resolveCloseReason(selection.session) : null;
   const closeSubtitle =
     selection?.kind === 'session' && closeReason
@@ -440,11 +442,21 @@ export function ConnectionDetailDrawer({
                       )}
                     </div>
                   )}
-                  {website && (
-                    <Link to="/rules" state={{ website }} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
-                      {pick('为此网站指定线路', 'Choose a route for this website')}
-                      <ExternalLink className="h-3 w-3" />
-                    </Link>
+                  {(website || application) && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-2">
+                      {website && (
+                        <Link to="/rules" state={{ website }} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
+                          {pick('为此网站指定线路', 'Choose a route for this website')}
+                          <ExternalLink className="h-3 w-3" />
+                        </Link>
+                      )}
+                      {application && (
+                        <Link to="/rules" state={{ application }} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
+                          {pick('为此应用指定线路', 'Choose a route for this app')}
+                          <ExternalLink className="h-3 w-3" />
+                        </Link>
+                      )}
+                    </div>
                   )}
                   {quickRuleDomain && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2">

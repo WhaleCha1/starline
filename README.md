@@ -56,6 +56,8 @@ flowchart LR
 
 **Migrate from another app** checks common Clash Verge and Clash Verge Rev folders only when selected. You can also enter a compatible YAML file or folder path. Preview and select one profile to save a local copy. Starline leaves the source app unchanged and skips its scripts. Use a subscription URL for automatic updates.
 
+**Rules → Custom routes** assigns ChatGPT, Claude, Gemini, individual websites or Windows executables to a group in the active profile. Review the exact hosts or process name before applying. Saved service scopes stay pinned when the catalog changes. Exact hosts take priority over process names, which match all executables of that name. Start a new request and refresh to verify live matches. Agents can use the same workflow through the [assignment CLI](docs/AGENT_GUIDE.md).
+
 ### Option 2: Portable Edition (Zero UAC)
 
 1. Extract `starline-v<version>-windows-amd64-portable.zip` (includes `portable.flag`, omits `starline-svc.exe`).

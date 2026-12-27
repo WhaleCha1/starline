@@ -56,6 +56,8 @@ flowchart LR
 
 **从其他应用迁移** 仅在点击后检测 Clash Verge 和 Clash Verge Rev 的常用目录。也可以手动指定兼容的 YAML 文件或目录。预览并选择一份配置后，Starline 会保存本地副本，不修改原应用，也不执行其脚本。需要自动更新时请使用订阅链接。
 
+**规则 → 定向分流** 支持 ChatGPT、Claude、Gemini、单个网站和 Windows 应用。先查看精确域名或进程名，再选择当前配置中的策略组并预览。服务只覆盖列出的入口，已有设置不会随目录更新自动扩展。应用按同名进程匹配，精确域名优先。重新发起请求后点击「刷新验证」，可查看仍活跃的新连接是否命中。Agent 可通过 [assignment 命令](docs/AGENT_GUIDE.md) 完成同一流程。
+
 ### 方式二：便携版（免安装、零 UAC）
 
 1. 解压 `starline-v<version>-windows-amd64-portable.zip`（自带 `portable.flag`，不含 `starline-svc.exe`）。
