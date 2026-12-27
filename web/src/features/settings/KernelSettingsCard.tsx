@@ -21,6 +21,7 @@ import {
   Switch,
 } from '../../components/ui';
 import { ProxyEnvCopy } from '../../components/ProxyEnvCopy';
+import { KernelSetup } from '../../components/KernelSetup';
 
 export interface KernelSettingsCardProps {
   portable: boolean;
@@ -57,6 +58,7 @@ export function KernelSettingsCard({
   const tr = (zh: string, en: string) => (isEn ? en : zh);
 
   const [kernelBusy, setKernelBusy] = useState<string | null>(null);
+  const [kernelReady, setKernelReady] = useState(false);
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const [portConfirmOpen, setPortConfirmOpen] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -208,7 +210,7 @@ export function KernelSettingsCard({
                     variant="primary"
                     size="sm"
                     loading={kernelBusy === 'start'}
-                    disabled={kernelBusy !== null || kernelStatus?.state === 'running' || kernelStatus?.state === 'starting'}
+                    disabled={!kernelReady || kernelBusy !== null || kernelStatus?.state === 'running' || kernelStatus?.state === 'starting'}
                     onClick={() => void handleKernelAction('start')}
                   >
                     <Play className="h-3.5 w-3.5" />
@@ -228,7 +230,7 @@ export function KernelSettingsCard({
                     variant="secondary"
                     size="sm"
                     loading={kernelBusy === 'restart'}
-                    disabled={kernelBusy !== null}
+                    disabled={!kernelReady || kernelBusy !== null}
                     onClick={() => void handleKernelAction('restart')}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -260,6 +262,8 @@ export function KernelSettingsCard({
             </div>
           }
         />
+
+        <KernelSetup onChange={setKernelReady} onInstalled={onRefreshGlobal} disabled={kernelBusy !== null} />
 
         <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-line-subtle pt-3 text-xs">
           <div className="rounded-lg bg-sunken px-3 py-2.5">

@@ -137,8 +137,9 @@ export const systemApi = {
   /* Privileged Service, Coexistence, TUN, Signed Upgrade & UWP Loopback */
   serviceStatus: (signal?: AbortSignal) =>
     fetchJson<ServiceStatusResponse>('/api/service/status', { signal }),
-  serviceInstall: () =>
+  serviceInstall: (signal?: AbortSignal) =>
     fetchJson<ServiceInstallResponse>('/api/service/install', {
+      signal,
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
     }),

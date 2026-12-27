@@ -6,6 +6,7 @@ import type { MigrationSelection, ProfileItem } from '../../types';
 import { cn } from '../../lib/format';
 import { Button } from '../../components/ui';
 import { MigrationPicker } from './MigrationPicker';
+import { activationConfirmed } from './onboarding';
 
 type Source = 'remote' | 'local' | 'migration';
 
@@ -37,6 +38,32 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
     { mode: 'migration', icon: FolderInput, label: l('迁移配置', 'Migrate profiles') },
   ] as const;
 
+  async function finishImport(created: ProfileItem, warnings: string[], portable?: boolean, linked?: boolean) {
+    const activationWarning = l(
+      '配置已保存，但未确认激活。请在订阅页检查并重试，无需重新导入。',
+      'Profile saved. Check and retry activation on the Profiles page without importing again.',
+    );
+    let conflict: number | undefined;
+    if (activate && !linked) {
+      try {
+        const result = await api.activateProfile(created.id);
+        warnings.push(...(result.warnings ?? []));
+        if (!activationConfirmed(created.id, result)) {
+          warnings.unshift(activationWarning);
+          const reason = result.reload_error || result.error;
+          if (reason) warnings.push(reason);
+        }
+      } catch (err) {
+        warnings.unshift(activationWarning);
+        conflict = extractPortInUse(err) ?? undefined;
+        warnings.push(conflict
+          ? l(`端口 ${conflict} 已占用，请更换端口或退出占用它的应用。`, `Port ${conflict} is busy. Choose a different port or close the other app.`)
+          : err instanceof Error ? err.message : String(err));
+      }
+    }
+    onImported(created, [...new Set(warnings)], conflict, portable, linked);
+  }
+
   async function submit() {
     if (pending) return;
     setError('');
@@ -44,9 +71,15 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
     try {
       if (source === 'migration') {
         if (!selection) return;
-        const result = await api.importMigration({ ...selection, name: selection.link_profile_id ? undefined : name.trim() || undefined, activate: !selection.link_profile_id && activate });
-        const warnings = result.warnings ?? [];
-        onImported(result.profile, result.reload_error ? [...warnings, result.reload_error] : warnings, undefined, result.portable, Boolean(selection.link_profile_id));
+        // Activate by saved ID so migration and direct import get the same reload and conflict checks.
+        const result = await api.importMigration({
+          ...selection,
+          name: selection.link_profile_id ? undefined : name.trim() || undefined,
+          activate: false,
+        });
+        const warnings = [...(result.warnings ?? [])];
+        if (result.reload_error) warnings.push(result.reload_error);
+        await finishImport(result.profile, warnings, result.portable, Boolean(selection.link_profile_id));
         return;
       }
 
@@ -79,20 +112,7 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
         onImported(created, [l('已保存订阅链接，但未能获取配置。请在订阅页检查链接并重试更新。', 'Link saved, but the download failed. Check the link and retry the update on the Profiles page.')]);
         return;
       }
-      let conflict: number | undefined;
-      if (activate) {
-        try {
-          const result = await api.activateProfile(created.id);
-          warnings.push(...(result.warnings ?? []));
-          if (result.reload_error) warnings.push(result.reload_error);
-        } catch (err) {
-          conflict = extractPortInUse(err) ?? undefined;
-          warnings.push(conflict
-            ? l(`端口 ${conflict} 已占用，请更换端口或退出占用它的应用。`, `Port ${conflict} is busy. Choose a different port or close the other app.`)
-            : err instanceof Error ? err.message : String(err));
-        }
-      }
-      onImported(created, [...new Set(warnings)], conflict);
+      await finishImport(created, warnings);
     } catch (err) {
       if (source === 'migration' && err instanceof ApiError && err.status === 409) {
         setSelection(null);
@@ -184,7 +204,7 @@ export function ProfileImportForm({ wizard, activate, pending, setPending, onCan
             </div>
           </div>
         )}
-        {source === 'migration' && <MigrationPicker key={previewRevision} allowLink={!activate} value={selection} onChange={choice => { setSelection(choice); setError(''); }} />}
+        {source === 'migration' && <MigrationPicker key={previewRevision} allowLink={!wizard && !activate} value={selection} onChange={choice => { setSelection(choice); setError(''); }} />}
         {(source !== 'migration' || (selection && !selection.link_profile_id)) && (
           <label className="block space-y-2">
             <span className="text-sm font-medium text-text-2">

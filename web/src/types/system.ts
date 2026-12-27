@@ -182,6 +182,7 @@ export interface KernelActionResponse {
 }
 
 export interface SysProxyStatusResponse {
+  owned?: boolean;
   enabled: boolean;
   server?: string;
   bypass?: string;
@@ -315,6 +316,7 @@ export interface UwpExemptResponse {
 }
 
 export interface CoexistenceStatusResponse {
+  checks_incomplete?: boolean;
   default_port: number;
   port_in_use: boolean;
   suggested_parallel_port: number;

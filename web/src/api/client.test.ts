@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createLogFeed } from '../lib/logFeed.ts';
+import { getKernelSetup, installKernel } from './kernelSetup.ts';
 import type { LogEnvelope, LogsResponse } from '../types';
 import {
   ApiError,
@@ -78,6 +79,33 @@ describe('api/client.ts', () => {
     globalThis.fetch = originalFetch;
     globalThis.EventSource = originalEventSource;
     resetCsrfToken();
+  });
+
+  it('checks the kernel without mutation and sends explicit JSON or raw ZIP installs with CSRF', async () => {
+    const calls: Request[] = [];
+    globalThis.fetch = async (url, init) => {
+      if (url === '/api/session') return jsonResponse({ csrf_token: 'kernel-token' });
+      calls.push(new Request(new URL(String(url), 'http://localhost'), init));
+      return jsonResponse({ state: calls.length === 1 ? 'missing' : 'ready' });
+    };
+    const { signal } = new AbortController();
+    assert.equal((await getKernelSetup(signal)).state, 'missing');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(new URL(calls[0].url).pathname, '/api/kernel/setup');
+
+    const archive = new File([new Uint8Array([80, 75, 3, 4, 255])], 'test.zip');
+    assert.equal((await installKernel(signal)).state, 'ready');
+    assert.equal((await installKernel(signal, archive)).state, 'ready');
+    for (const request of calls.slice(1)) {
+      assert.equal(new URL(request.url).pathname, '/api/kernel/install');
+      assert.equal(request.method, 'POST');
+      assert.equal(request.headers.get('X-Starline-CSRF'), 'kernel-token');
+    }
+    assert.equal(calls[1].headers.get('Content-Type'), 'application/json');
+    assert.equal(await calls[1].text(), '{}');
+    assert.equal(calls[2].headers.get('Content-Type'), 'application/zip');
+    assert.deepEqual(await calls[2].arrayBuffer(), await archive.arrayBuffer());
   });
 
   it('[W1-6] resetCsrfToken clears in-flight /api/session promise after 401', async () => {

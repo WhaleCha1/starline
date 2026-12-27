@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertTriangle,
-  ArrowLeft,
   Globe,
   Loader2,
   ShieldAlert,
@@ -10,6 +9,8 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { activationConfirmed, checkedEnvironment, kernelConnected, proxyConfirmed } from '../features/profiles/onboarding';
+import { KernelSetup } from './KernelSetup';
 import { ProfileImportForm } from '../features/profiles/ProfileImportForm';
 import { toast } from 'sonner';
 import { api, extractPortInUse } from '../api';
@@ -22,6 +23,19 @@ import type {
 } from '../types';
 import { cn, formatDelay } from '../lib/format';
 import { Badge, Button, HeroOrbitMotif, StarlineMark } from './ui';
+
+function errorMessage(err: unknown) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function readCoexistence(signal?: AbortSignal) {
+  try {
+    const status = await api.coexistenceStatus(signal);
+    return checkedEnvironment(status);
+  } catch {
+    return null;
+  }
+}
 
 export interface OnboardingWizardProps {
   open: boolean;
@@ -57,6 +71,14 @@ export function OnboardingWizard({
   const [coexistenceLoading, setCoexistenceLoading] = useState(false);
   const [parallelStarting, setParallelStarting] = useState(false);
 
+  const [kernelReady, setKernelReady] = useState(false);
+  const [kernelBusy, setKernelBusy] = useState(false);
+  const [activating, setActivating] = useState(false);
+  const [checkRevision, setCheckRevision] = useState(0);
+  const mutating = importing || activating || parallelStarting || enablingProxy || skippingStart;
+  const busy = mutating || kernelBusy;
+  const active = createdProfile?.active === true;
+
   const resetWizardState = () => {
     setStep(1);
     setCreatedProfile(null);
@@ -69,46 +91,31 @@ export function OnboardingWizard({
   };
 
   const handleDialogOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen && importing) return;
+    if (!nextOpen && busy) return;
     if (!nextOpen) {
+      if (createdProfile) onCompleted();
       resetWizardState();
     }
     onOpenChange(nextOpen);
   };
 
   useEffect(() => {
-    if (open) {
-      setProbeError(null);
-      setProxyError(null);
-      if (!createdProfile) {
-        setStep(1);
-      }
-    }
-  }, [open, createdProfile]);
-
-  useEffect(() => {
     if (!open || step !== 2) return;
     contentRef.current?.focus();
     contentRef.current?.scrollTo(0, 0);
-    let cancelled = false;
+  }, [open, step]);
+
+  useEffect(() => {
+    if (!open || step !== 2 || activating) return;
     const ctrl = new AbortController();
     setCoexistenceLoading(true);
-    const loadCoexistence = async () => {
-      try {
-        const res = await api.coexistenceStatus(ctrl.signal);
-        if (!cancelled) setCoexistence(res);
-      } catch {
-        // Keep last snapshot (or null) so unavailable status never blocks the wizard
-      } finally {
-        if (!cancelled) setCoexistenceLoading(false);
-      }
-    };
-    void loadCoexistence();
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-    };
-  }, [open, step]);
+    void readCoexistence(ctrl.signal).then(result => {
+      if (ctrl.signal.aborted) return;
+      setCoexistence(result);
+      setCoexistenceLoading(false);
+    });
+    return () => ctrl.abort();
+  }, [open, step, activating, checkRevision]);
 
   const handleRunProbe = async () => {
     setProbePending(true);
@@ -123,154 +130,122 @@ export function OnboardingWizard({
     }
   };
 
-  const savePresetQuietly = async (apply: boolean): Promise<{ conflictPort?: number }> => {
-    if (!createdProfile || preset === null) return {};
+  const finish = () => {
+    onCompleted();
+    resetWizardState();
+    onOpenChange(false);
+  };
+
+  const activate = async (profile: ProfileItem) => {
+    const result = await api.activateProfile(profile.id);
+    if (!activationConfirmed(profile.id, result)) {
+      throw new Error(result.reload_error || result.error || l('未能确认配置已加载。', 'Could not verify that the profile was loaded.'));
+    }
+    setCreatedProfile({ ...profile, active: true });
+    setImportWarnings(current => [...new Set([...current, ...(result.warnings ?? [])])]);
+  };
+
+  const handleActivate = async (profile: ProfileItem) => {
+    setActivating(true);
+    setProxyError(null);
+    setCoexistence(null);
     try {
-      const res = await api.updateProfileOverrides(createdProfile.id, {
-        preset,
-        apply,
-      });
-      if (res.reload_error) {
-        toast.warning(
-          l(
-            `预设已保存，但重载提示：${res.reload_error}`,
-            `Preset saved with reload notice: ${res.reload_error}`,
-          ),
-        );
+      if (profile.has_content === false) {
+        const refreshed = await api.refreshProfile(profile.id);
+        if (refreshed.profile.id !== profile.id || !refreshed.profile.has_content || refreshed.reload_error) {
+          throw new Error(refreshed.reload_error || l('订阅下载失败，请检查链接。', 'Download failed. Check the subscription URL.'));
+        }
+        profile = { ...refreshed.profile, active: false };
+        setCreatedProfile(profile);
+        setImportWarnings(refreshed.warnings ?? []);
       }
-      return {};
+      await activate(profile);
     } catch (err) {
-      const conflictPort = extractPortInUse(err);
-      if (conflictPort) return { conflictPort };
-      throw err;
+      const port = extractPortInUse(err);
+      setProxyError(port ? l(`端口 ${port} 已占用。`, `Port ${port} is in use.`) : errorMessage(err));
+    } finally {
+      setActivating(false);
     }
   };
 
-  const handleStartParallelTrial = async () => {
-    const port = coexistence?.suggested_parallel_port;
-    if (!port) return;
-    setParallelStarting(true);
-    setProxyError(null);
-    try {
-      await savePresetQuietly(false);
-      await api.kernelSwitchPort(port);
-      if (createdProfile?.id) {
-        await api.activateProfile(createdProfile.id);
-      }
-      await api.kernelStart();
-      toast.success(
-        l(
-          `已在端口 ${port} 并行启动，未改动现有系统代理`,
-          `Started in parallel on port ${port} without modifying system proxy`,
-        ),
-      );
-      onCompleted();
-      resetWizardState();
-      onOpenChange(false);
-    } catch (err) {
-      setProxyError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setParallelStarting(false);
+  const savePreset = async (profile: ProfileItem, apply: boolean) => {
+    if (preset === null) return;
+    const result = await api.updateProfileOverrides(profile.id, { preset, apply });
+    if (result.reload_error || (apply && result.applied !== true)) {
+      throw new Error(result.reload_error || l('无法确认预设已应用。', 'Could not confirm that the preset was applied.'));
     }
   };
 
   const handleSkipStart = async () => {
     setSkippingStart(true);
-    setProxyError(null);
     try {
-      if (createdProfile) {
-        try {
-          await savePresetQuietly(false);
-        } catch {
-          // Best-effort save so closing is never blocked
-        }
-      }
-      onCompleted();
-      resetWizardState();
-      onOpenChange(false);
+      if (createdProfile && active) await savePreset(createdProfile, false);
+    } catch (err) {
+      toast.warning(l('保存预设失败：', 'Could not save preset: ') + errorMessage(err));
     } finally {
       setSkippingStart(false);
+      finish();
     }
   };
 
-  const handleEnableAndFinish = async () => {
-    setEnablingProxy(true);
+  const hasConflict = coexistence?.conflict_detected === true;
+  const parallelPort = coexistence?.suggested_parallel_port ?? 0;
+
+  const launch = async (parallel: boolean) => {
+    if (!createdProfile || busy || !kernelReady || !coexistence || coexistenceLoading) return;
+    if (parallel ? !hasConflict || !parallelPort || createdProfile.has_content === false : hasConflict || !active) return;
+    const setPending = parallel ? setParallelStarting : setEnablingProxy;
+    setPending(true);
     setProxyError(null);
     try {
-      let detected = coexistence;
-      if (!detected) {
-        try {
-          detected = await api.coexistenceStatus();
-          setCoexistence(detected);
-        } catch {
-          // Proceed with exclusive default if probe is unavailable
-        }
-      }
-      if (detected?.conflict_detected) {
-        setProxyError(
-          l(
-            '检测到端口或其他代理冲突，请改用并行试用或先退出其他代理客户端。',
-            'Port or proxy conflict detected; use parallel trial or exit the other proxy client first.',
-          ),
-        );
+      const latest = await readCoexistence();
+      setCoexistence(latest);
+      if (!latest) return;
+      if (latest.conflict_detected !== parallel || (parallel && latest.suggested_parallel_port !== parallelPort)) {
+        setProxyError(l('代理环境已变化，请重新确认连接方式。', 'The proxy environment changed. Review your options again.'));
         return;
       }
 
-      const presetRes = await savePresetQuietly(true);
-      if (presetRes.conflictPort) {
-        try {
-          const latest = await api.coexistenceStatus();
-          setCoexistence(latest);
-        } catch {
-          // Keep snapshot
+      if (parallel) {
+        await savePreset(createdProfile, false);
+        const switched = await api.kernelSwitchPort(parallelPort);
+        if (!switched.ok || switched.port !== parallelPort) {
+          throw new Error(switched.error || l('未能确认端口切换。', 'Could not confirm the port change.'));
         }
-        setProxyError(
-          l(
-            `端口 ${presetRes.conflictPort} 正被占用，请改用并行试用`,
-            `Port ${presetRes.conflictPort} is in use; use parallel trial instead`,
-          ),
-        );
-        return;
+        await activate(createdProfile);
+      } else {
+        await savePreset(createdProfile, true);
       }
-
-      try {
-        await api.kernelStart();
-      } catch (startErr) {
-        const conflictPort = extractPortInUse(startErr);
-        if (conflictPort) {
-          try {
-            const latest = await api.coexistenceStatus();
-            setCoexistence(latest);
-          } catch {
-            // Keep snapshot
-          }
-          setProxyError(
-            l(
-              `端口 ${conflictPort} 正被占用，请改用并行试用`,
-              `Port ${conflictPort} is in use; use parallel trial instead`,
-            ),
-          );
-          return;
+      const current = await api.profile(createdProfile.id);
+      if (!current.active || current.id !== createdProfile.id) {
+        setCreatedProfile({ ...createdProfile, active: false });
+        throw new Error(l('当前配置已变化，请重新激活。', 'The active profile changed. Activate this profile again.'));
+      }
+      const started = await api.kernelStart();
+      if (started.ok === false || started.error) throw new Error(started.error || l('内核启动失败。', 'Kernel start failed.'));
+      const status = await api.kernelStatus();
+      if (!kernelConnected(status, parallel ? parallelPort : undefined)) {
+        throw new Error(l('未确认内核已连接，请检查内核状态后重试。', 'Kernel connection unconfirmed. Check its status and retry.'));
+      }
+      if (parallel) {
+        toast.success(l(`已在端口 ${parallelPort} 并行启动`, `Started in parallel on port ${parallelPort}`));
+      } else {
+        const result = await api.setSysProxy({ action: 'enable' });
+        const proxy = await api.sysProxy().catch(() => null);
+        if (result.ok !== true || !proxyConfirmed(proxy)) {
+          throw new Error(l('内核已连接，但无法确认系统代理已由星轨接管。请先检查系统代理设置。', 'Kernel connected. Check system proxy settings because Starline ownership could not be confirmed.'));
         }
-        setProxyError(startErr instanceof Error ? startErr.message : String(startErr));
-        return;
+        toast.success(l('内核已连接，系统代理已开启', 'Kernel connected and system proxy enabled'));
       }
-
-      await api.setSysProxy({ action: 'enable' });
-      toast.success(l('系统代理已开启，Starline 已就绪', 'System proxy enabled; Starline is ready'));
-      onCompleted();
-      resetWizardState();
-      onOpenChange(false);
+      finish();
     } catch (err) {
-      setProxyError(err instanceof Error ? err.message : String(err));
+      setProxyError(errorMessage(err));
+      setCoexistence(null);
+      setCheckRevision(value => value + 1);
     } finally {
-      setEnablingProxy(false);
+      setPending(false);
     }
   };
-
-  const hasConflict = Boolean(coexistence?.conflict_detected);
-  const parallelPort = coexistence?.suggested_parallel_port ?? 0;
-  const step2Busy = parallelStarting || enablingProxy || skippingStart;
 
   return (
     <Dialog.Root open={open} onOpenChange={handleDialogOpenChange}>
@@ -289,7 +264,7 @@ export function OnboardingWizard({
           <header className="relative isolate shrink-0 overflow-hidden px-6 pt-6 sm:px-8 sm:pt-8">
             <HeroOrbitMotif className="absolute right-0 top-0 -z-10 hidden h-full w-auto sm:block" />
             <Dialog.Close asChild>
-              <Button variant="ghost" aria-label={l('关闭向导', 'Close wizard')} className="absolute right-3 top-3 h-8 w-8 px-0">
+              <Button variant="ghost" disabled={busy} aria-label={l('关闭向导', 'Close wizard')} className="absolute right-3 top-3 h-8 w-8 px-0">
                 <X className="h-4 w-4" />
               </Button>
             </Dialog.Close>
@@ -305,32 +280,30 @@ export function OnboardingWizard({
             <Dialog.Description className="mt-2 text-sm leading-relaxed text-text-2">
               {step === 1
                 ? t('wizard.subtitle')
-                : hasConflict
-                  ? l('检测到端口冲突。你可以换一个端口试用，或稍后启动。', 'A port is in use. Try another port or start later.')
-                  : l('配置已导入。你可以现在启用系统代理，也可以稍后启动。', 'Profile imported. Enable the system proxy now or start later.')}
+                : activating
+                  ? l('配置已保存，正在激活…', 'Profile saved. Activating…')
+                  : active
+                    ? l('配置已激活。请选择连接方式，或稍后启动。', 'Profile activated. Choose how to connect or start later.')
+                    : l('配置已保存，尚未确认激活。可直接重试，无需重新导入。', 'Profile saved. Retry activation without importing again.')}
             </Dialog.Description>
           </header>
 
           <div className="shrink-0 space-y-4 px-6 py-6 sm:px-8">
+            <KernelSetup onChange={setKernelReady} onBusyChange={setKernelBusy} disabled={mutating} />
             {step === 1 && (
               <ProfileImportForm
                 wizard
-                activate
-                pending={importing}
+                activate={false}
+                pending={importing || kernelBusy}
                 setPending={setImporting}
                 onCancel={() => handleDialogOpenChange(false)}
-                onImported={(profile, warnings, _conflict, portable, linked) => {
-                  if (profile.has_content === false || linked) {
-                    if (warnings.length) toast.warning(warnings.join('\n'), { duration: 8000 });
-                    if (linked) toast.success(l('已关联订阅，保留当前设置。', 'Subscription linked. Current settings preserved.'));
-                    onCompleted();
-                    onOpenChange(false);
-                    return;
-                  }
+                onImported={(profile, warnings, _conflict, portable) => {
+                  const saved = { ...profile, active: false };
                   setPreset(portable ? null : 'long_conn');
-                  setCreatedProfile(profile);
+                  setCreatedProfile(saved);
                   setImportWarnings(warnings);
                   setStep(2);
+                  if (kernelReady && !kernelBusy && saved.has_content !== false) void handleActivate(saved);
                 }}
               />
             )}
@@ -356,117 +329,131 @@ export function OnboardingWizard({
                   </div>
                 )}
 
-                {preset === null ? (
-                  <p className="rounded-lg bg-sunken p-3 text-sm text-text-2">
-                    {l('已保留便携版的配置和分流设置。', 'Your portable profile and routing settings have been preserved.')}
-                  </p>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-text-2">
-                        {l('选择推荐优化预设', 'Choose Optimization Preset')}
-                      </span>
-                      {createdProfile && (
-                        <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
-                          {l('当前配置：', 'Profile: ')}
-                          <span className="text-text">{createdProfile.name}</span>
-                        </span>
+                {(active || (hasConflict && createdProfile?.has_content !== false)) && (
+                  <>
+                    {preset === null ? (
+                      <p className="rounded-lg bg-sunken p-3 text-sm text-text-2">
+                        {l('已保留便携版的配置和分流设置。', 'Your portable profile and routing settings have been preserved.')}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-text-2">
+                            {l('选择推荐优化预设', 'Choose Optimization Preset')}
+                          </span>
+                          {createdProfile && (
+                            <span className="text-xs text-text-3 cjk-truncate max-w-[260px]">
+                              {l('当前配置：', 'Profile: ')}
+                              <span className="text-text">{createdProfile.name}</span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setPreset('long_conn')}
+                            className={cn(
+                              'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                              preset === 'long_conn'
+                                ? 'border-accent-border bg-selected'
+                                : 'border-line bg-sunken hover:border-line-strong',
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-text">
+                                {t('profiles.overridesDrawer.presetLongConn')}
+                              </span>
+                              <Badge tone="accent" size="xs">{l('推荐', 'Recommended')}</Badge>
+                            </div>
+                            <p className="text-xs text-text-3 leading-relaxed">
+                              {l(
+                                '启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。',
+                                'Enables keep-alive heartbeats, unified delay checks, and active relay guards to prevent unexpected streaming drops.',
+                              )}
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setPreset('balanced')}
+                            className={cn(
+                              'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
+                              preset === 'balanced'
+                                ? 'border-accent-border bg-selected'
+                                : 'border-line bg-sunken hover:border-line-strong',
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-text">
+                                {t('profiles.overridesDrawer.presetBalanced')}
+                              </span>
+                              <Badge tone="neutral" size="xs">{l('轻量', 'Light')}</Badge>
+                            </div>
+                            <p className="text-xs text-text-3 leading-relaxed">
+                              {l(
+                                '并发握手与基础保活，适合日常浏览、下载与多终端办公场景。',
+                                'Concurrent handshakes and basic keep-alive tuned for everyday browsing, downloads, and office work.',
+                              )}
+                            </p>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Optional quick probe */}
+                    <div className="rounded-lg bg-sunken p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-medium text-text flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5 text-accent" />
+                          {l('连通性快速体检（可选）', 'Quick Connectivity Check (optional)')}
+                        </div>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={busy || !active}
+                          loading={probePending}
+                          onClick={() => void handleRunProbe()}
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          {l('立即检测', 'Run Check')}
+                        </Button>
+                      </div>
+                      {probeError && <p className="text-xs text-err">{probeError}</p>}
+                      {probeResult && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {probeResult.results.map((r) => (
+                            <Badge key={r.preset} tone={r.ok ? 'ok' : 'err'} size="xs" mono>
+                              {r.label} {r.ok ? formatDelay(r.latency_ms) : l('不可达', 'Unreachable')}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                      {!probeResult && !probeError && (
+                        <p className="text-xs text-text-faint">
+                          {l(
+                            '可在导入后快速检测常用目标连通性，也可跳过稍后在首页执行。',
+                            'Test reachability now or skip and run it later from the Home page.',
+                          )}
+                        </p>
                       )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setPreset('long_conn')}
-                        className={cn(
-                          'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
-                          preset === 'long_conn'
-                            ? 'border-accent-border bg-selected'
-                            : 'border-line bg-sunken hover:border-line-strong',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-text">
-                            {t('profiles.overridesDrawer.presetLongConn')}
-                          </span>
-                          <Badge tone="accent" size="xs">{l('推荐', 'Recommended')}</Badge>
-                        </div>
-                        <p className="text-xs text-text-3 leading-relaxed">
-                          {l(
-                            '启用保活心跳、统一测速、关键前置防休眠，减少流式连接意外断连。',
-                            'Enables keep-alive heartbeats, unified delay checks, and active relay guards to prevent unexpected streaming drops.',
-                          )}
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setPreset('balanced')}
-                        className={cn(
-                          'rounded-lg border p-3 text-left transition-colors cursor-pointer space-y-1',
-                          preset === 'balanced'
-                            ? 'border-accent-border bg-selected'
-                            : 'border-line bg-sunken hover:border-line-strong',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-text">
-                            {t('profiles.overridesDrawer.presetBalanced')}
-                          </span>
-                          <Badge tone="neutral" size="xs">{l('轻量', 'Light')}</Badge>
-                        </div>
-                        <p className="text-xs text-text-3 leading-relaxed">
-                          {l(
-                            '并发握手与基础保活，适合日常浏览、下载与多终端办公场景。',
-                            'Concurrent handshakes and basic keep-alive tuned for everyday browsing, downloads, and office work.',
-                          )}
-                        </p>
-                      </button>
-                    </div>
-                  </div>
+                  </>
                 )}
 
-                {/* Optional quick probe */}
-                <div className="rounded-lg bg-sunken p-3 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-medium text-text flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5 text-accent" />
-                      {l('连通性快速体检（可选）', 'Quick Connectivity Check (optional)')}
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      loading={probePending}
-                      onClick={() => void handleRunProbe()}
-                      className="h-7 px-2.5 text-xs"
-                    >
-                      {l('立即检测', 'Run Check')}
-                    </Button>
-                  </div>
-                  {probeError && <p className="text-xs text-err">{probeError}</p>}
-                  {probeResult && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {probeResult.results.map((r) => (
-                        <Badge key={r.preset} tone={r.ok ? 'ok' : 'err'} size="xs" mono>
-                          {r.label} {r.ok ? formatDelay(r.latency_ms) : l('不可达', 'Unreachable')}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                  {!probeResult && !probeError && (
-                    <p className="text-xs text-text-faint">
-                      {l(
-                        '可在导入后快速检测常用目标连通性，也可跳过稍后在首页执行。',
-                        'Test reachability now or skip and run it later from the Home page.',
-                      )}
-                    </p>
-                  )}
-                </div>
-
                 {/* Coexistence / Launch status */}
-                {coexistenceLoading && !coexistence ? (
+                {!activating && (coexistenceLoading ? (
                   <div className="flex items-center justify-center gap-2 rounded-lg bg-sunken px-4 py-4 text-xs text-text-3">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     {l('正在检测本地端口与代理环境…', 'Checking local ports and active proxies…')}
+                  </div>
+                ) : !coexistence ? (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-warn-soft p-3 text-xs text-warn" role="status">
+                    {l('无法确认本地代理环境，已暂停启动。', 'Local proxy checks unavailable. Launch paused.')}
+                    <Button size="xs" variant="secondary" disabled={busy} onClick={() => setCheckRevision(value => value + 1)}>
+                      {l('重新检测', 'Check again')}
+                    </Button>
                   </div>
                 ) : hasConflict ? (
                   <div className="space-y-2 rounded-lg bg-warn-soft/55 p-3">
@@ -474,7 +461,7 @@ export function OnboardingWizard({
                       <ShieldAlert className="h-4 w-4 text-warn shrink-0 mt-0.5" />
                       <div className="space-y-1 min-w-0 flex-1">
                         <div className="text-xs font-semibold text-text">
-                          {l('检测到其他代理客户端正在运行', 'Another proxy client is running')}
+                          {l('检测到代理或端口冲突', 'Proxy or port conflict detected')}
                         </div>
                         <p className="text-xs text-text-2 leading-relaxed">
                           {coexistence?.summary}
@@ -503,20 +490,20 @@ export function OnboardingWizard({
                     </div>
                     <p className="text-xs text-text-3 leading-relaxed">
                       {parallelPort > 0 ? l(
-                        `点击「在 ${parallelPort} 并行试用」将使用空闲端口并行启动，不修改现有系统代理或 TUN。`,
-                        `Click "Try in parallel on ${parallelPort}" to start on an unused port without altering existing system proxy or TUN.`,
+                        `并行试用将在端口 ${parallelPort} 启动，不请求开启系统代理或 TUN。`,
+                        `Parallel trial starts on port ${parallelPort} without requesting system proxy or TUN activation.`,
                       ) : l(
                         '未找到可用的并行端口。可以先跳过启动，稍后在设置中更换端口。',
                         'No parallel port available. Skip launch and change the port in Settings.',
                       )}
                     </p>
                   </div>
-                ) : (
+                ) : active && kernelReady && !proxyError ? (
                   <div className="flex items-start gap-2.5 rounded-lg bg-ok-soft/60 p-3">
                     <ShieldCheck className="h-4 w-4 text-ok shrink-0 mt-0.5" />
                     <div className="space-y-0.5 min-w-0">
                       <div className="text-xs font-semibold text-text">
-                        {l('配置已准备就绪', 'Ready to launch')}
+                        {l('未检测到代理或端口冲突', 'No proxy or port conflicts detected')}
                       </div>
                       <p className="text-xs text-text-2 leading-relaxed">
                         {l(
@@ -526,75 +513,41 @@ export function OnboardingWizard({
                       </p>
                     </div>
                   </div>
-                )}
+                ) : null)}
 
                 {proxyError && (
-                  <div className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err">
-                    {hasConflict
-                      ? l(`并行试用启动失败：${proxyError}`, `Parallel trial failed: ${proxyError}`)
-                      : l(
-                          `启动或开启系统代理失败：${proxyError}`,
-                          `Failed to start kernel or enable system proxy: ${proxyError}`,
-                        )}
-                  </div>
+                  <div role="alert" className="rounded-lg bg-err-soft px-3 py-2 text-xs text-err break-words">{proxyError}</div>
                 )}
               </div>
             )}
           </div>
 
           {step === 2 && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 pb-6 sm:px-8 sm:pb-7">
-              <Button variant="ghost" size="sm" disabled={step2Busy} onClick={() => setStep(1)}>
-                <ArrowLeft className="h-3.5 w-3.5" />
-                {t('common.back')}
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-6 pb-6 sm:px-8 sm:pb-7">
+              <Button variant="secondary" size="sm" loading={skippingStart} disabled={busy} onClick={() => void handleSkipStart()}>
+                {l('稍后设置', 'Finish later')}
               </Button>
-              <div className="flex flex-wrap items-center gap-2">
-                {hasConflict ? (
-                  <>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={skippingStart}
-                      disabled={parallelStarting}
-                      onClick={() => void handleSkipStart()}
-                    >
-                      {l('暂不启动', 'Skip Launch')}
-                    </Button>
-                    <Button
-                      variant="solid"
-                      size="sm"
-                      loading={parallelStarting}
-                      disabled={skippingStart || parallelPort <= 0}
-                      onClick={() => void handleStartParallelTrial()}
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      {parallelPort > 0 ? l(`在 ${parallelPort} 并行试用`, `Try on ${parallelPort}`) : l('并行试用', 'Try in parallel')}
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={skippingStart}
-                      disabled={enablingProxy || (coexistenceLoading && !coexistence)}
-                      onClick={() => void handleSkipStart()}
-                    >
-                      {l('暂不启动', 'Skip Launch')}
-                    </Button>
-                    <Button
-                      variant="solid"
-                      size="sm"
-                      loading={enablingProxy}
-                      disabled={skippingStart || (coexistenceLoading && !coexistence)}
-                      onClick={() => void handleEnableAndFinish()}
-                    >
-                      <Globe className="h-3.5 w-3.5" />
-                      {l('开启系统代理并完成', 'Enable Proxy & Finish')}
-                    </Button>
-                  </>
-                )}
-              </div>
+              {!active && createdProfile && (
+                <Button size="sm" variant={hasConflict ? 'secondary' : 'solid'} loading={activating}
+                  disabled={busy || !kernelReady} onClick={() => void handleActivate(createdProfile)}>
+                  {createdProfile.has_content === false ? l('重试下载并激活', 'Retry download and activate') : l('激活已保存的配置', 'Activate saved profile')}
+                </Button>
+              )}
+              {hasConflict && createdProfile?.has_content !== false ? (
+                <Button variant="solid" size="sm" loading={parallelStarting}
+                  disabled={busy || !kernelReady || coexistenceLoading || parallelPort <= 0}
+                  onClick={() => void launch(true)}>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {parallelPort > 0 ? l(`在 ${parallelPort} 并行试用`, `Try on ${parallelPort}`) : l('并行试用', 'Try in parallel')}
+                </Button>
+              ) : active && (
+                <Button variant="solid" size="sm" loading={enablingProxy}
+                  disabled={busy || !kernelReady || coexistenceLoading || !coexistence}
+                  onClick={() => void launch(false)}>
+                  <Globe className="h-3.5 w-3.5" />
+                  {l('开启系统代理并完成', 'Enable Proxy & Finish')}
+                </Button>
+              )}
             </div>
           )}
         </Dialog.Content>
