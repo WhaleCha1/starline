@@ -325,6 +325,8 @@ export const zhCN = {
   'profiles.shape.minimal': '精简配置',
   'profiles.shape.managedRules': '托管规则',
   'profiles.shape.summary': '{proxies} 节点 · {regions} 地区',
+  'profiles.shape.summaryWithProviders': '{proxies} 静态节点 · 含外部订阅源',
+  'profiles.shape.summaryWithProvidersHint': '静态配置含 {proxies} 个可用节点（识别出 {regions} 个地区）；外部订阅源节点与地区请以代理页实时状态为准。',
   'profiles.shape.infoNodes': '已识别 {count} 信息节点',
   'profiles.shape.suggestTitle': '未包含完整分流规则',
   'profiles.shape.suggestDesc': '启用托管规则可自动获得 AI 避港、开发长连、流媒体与国内直连分流。',

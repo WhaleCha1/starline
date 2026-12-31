@@ -54,6 +54,20 @@ export function ProfileCard({
     shape?.suggest_managed_rules && !isManagedRules && onEnableManagedRules,
   );
   const regionCount = shape?.regions?.length ?? 0;
+  const usableCount = shape ? (shape.usable_proxy_count ?? shape.proxy_count) : 0;
+  const infoNodeCount = shape?.info_node_count ?? 0;
+  const shapeSummary = shape
+    ? shape.has_proxy_providers
+      ? t('profiles.shape.summaryWithProviders', { proxies: usableCount })
+      : t('profiles.shape.summary', { proxies: usableCount, regions: regionCount })
+    : null;
+  const shapeTitle = shape
+    ? shape.has_proxy_providers
+      ? t('profiles.shape.summaryWithProvidersHint', { proxies: usableCount, regions: regionCount })
+      : infoNodeCount > 0
+        ? t('profiles.shape.infoNodes', { count: infoNodeCount })
+        : undefined
+    : undefined;
 
   const used = (profile.upload_bytes ?? 0) + (profile.download_bytes ?? 0);
   const total = profile.total_bytes ?? 0;
@@ -88,8 +102,8 @@ export function ProfileCard({
                   : autoUpdates === false ? tr('自动更新已暂停', 'Auto-update paused')
                   : frequency(interval)}</span>
               )}
-              {shape && (
-                <span>{t('profiles.shape.summary', { proxies: shape.proxy_count, regions: regionCount })}</span>
+              {shapeSummary && (
+                <span title={shapeTitle}>{shapeSummary}</span>
               )}
               {updated && <span>{t('profiles.updated', { time: updated })}</span>}
               {expiry && <span>{t('profiles.expire')} {expiry}</span>}

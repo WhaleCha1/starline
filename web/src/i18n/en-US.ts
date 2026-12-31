@@ -327,6 +327,8 @@ export const enUS = {
   'profiles.shape.minimal': 'Minimal',
   'profiles.shape.managedRules': 'Managed Rules',
   'profiles.shape.summary': '{proxies} nodes · {regions} regions',
+  'profiles.shape.summaryWithProviders': '{proxies} static nodes · +providers',
+  'profiles.shape.summaryWithProvidersHint': 'Static config defines {proxies} usable node(s) across {regions} recognized region(s); check the Proxies page for live provider nodes and regions.',
   'profiles.shape.infoNodes': '{count} info node(s) detected',
   'profiles.shape.suggestTitle': 'No full routing rules detected',
   'profiles.shape.suggestDesc': 'Enable Managed Rules for automatic AI non-HK, dev keepalive, streaming, and China direct routing.',
