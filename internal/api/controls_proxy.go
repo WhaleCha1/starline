@@ -499,8 +499,8 @@ func (s *Server) handleSwitchProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	storeSelected := false
-	if s.policyMeta != nil {
-		storeSelected = s.policyMeta.StoreSelected
+	if meta := s.currentPolicyMeta(); meta != nil {
+		storeSelected = meta.StoreSelected
 	}
 	resp := SwitchProxyResponse{
 		Group:         group,

@@ -19,6 +19,30 @@ type UsageResponse struct {
 	store.UsageSummary
 }
 
+// usageOnlyServiceHosts extends service-level traffic attribution with exact,
+// non-shared API hosts without widening assignment.Catalog routing scopes.
+var usageOnlyServiceHosts = map[string]string{
+	"aicode.googleapis.com":           "antigravity",
+	"daily-cloudcode-pa.googleapis.com": "antigravity",
+	"cloudcode-pa.googleapis.com":     "antigravity",
+	"jetski-webchannel.googleapis.com": "antigravity",
+	"antigravity.google":              "antigravity",
+	"antigravity.google.com":          "antigravity",
+}
+
+func usageServiceHostMap() map[string]string {
+	hosts := make(map[string]string, len(usageOnlyServiceHosts)+8)
+	for host, id := range usageOnlyServiceHosts {
+		hosts[host] = id
+	}
+	for _, svc := range assignment.Catalog {
+		for _, host := range svc.Hosts {
+			hosts[host] = svc.ID
+		}
+	}
+	return hosts
+}
+
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	window, duration, err := parseWindowStrict(q.Get("window"), "24h", 24*time.Hour)
@@ -49,12 +73,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	var hosts map[string]string
 	if by == "service" {
-		hosts = map[string]string{}
-		for _, svc := range assignment.Catalog {
-			for _, host := range svc.Hosts {
-				hosts[host] = svc.ID
-			}
-		}
+		hosts = usageServiceHostMap()
 	}
 	ctx := r.Context()
 	until := time.Now().UTC()

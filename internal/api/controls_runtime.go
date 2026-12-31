@@ -25,8 +25,8 @@ func (s *Server) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 		caps = s.kernel.Capabilities()
 	}
 	storeSelected := false
-	if s.policyMeta != nil {
-		storeSelected = s.policyMeta.StoreSelected
+	if meta := s.currentPolicyMeta(); meta != nil {
+		storeSelected = meta.StoreSelected
 	}
 
 	hasValidate := false
@@ -369,8 +369,8 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 				RuleCount:   lp.RuleCount,
 				UpdatedAt:   lp.UpdatedAt,
 			}
-			if s.policyMeta != nil {
-				if mp, ok := s.policyMeta.RuleProviders[name]; ok {
+			if meta := s.currentPolicyMeta(); meta != nil {
+				if mp, ok := meta.RuleProviders[name]; ok {
 					pi.Path = mp.Path
 				}
 			}

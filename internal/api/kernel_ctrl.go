@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"starline/internal/config"
 	"starline/internal/events"
 	"starline/internal/kernel"
 	"starline/internal/redact"
@@ -103,8 +104,28 @@ func (s *Server) handleKernelStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) currentPolicyMeta() *config.PolicyMeta {
+	return s.policyMeta.Load()
+}
+
+func (s *Server) reloadPolicyMeta() {
+	if s.kernel == nil {
+		return
+	}
+	activePath := strings.TrimSpace(s.kernel.ActiveConfigPath())
+	if activePath == "" {
+		return
+	}
+	meta, err := config.LoadPolicyMeta(activePath)
+	if err != nil {
+		return
+	}
+	s.policyMeta.Store(&meta)
+}
+
 func (s *Server) refreshCollectorsFromKernel(ctx context.Context) {
 	s.invalidateLiveTargets()
+	s.reloadPolicyMeta()
 	if s.refreshCollectorsFn != nil {
 		s.refreshCollectorsFn(ctx)
 		return

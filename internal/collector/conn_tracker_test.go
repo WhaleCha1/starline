@@ -16,6 +16,24 @@ import (
 	"starline/internal/store"
 )
 
+func TestConnectionProcessFallback(t *testing.T) {
+	if got := connectionProcess(mihomo.Metadata{Process: "keep.exe", ProcessPath: `C:\private\other.exe`}); got != "keep.exe" {
+		t.Fatalf("expected explicit process preserved, got %q", got)
+	}
+	if got := connectionProcess(mihomo.Metadata{ProcessPath: `C:\Users\private\Demo.EXE`}); got != "demo.exe" {
+		t.Fatalf("expected normalized basename demo.exe, got %q", got)
+	}
+	if got := connectionProcess(mihomo.Metadata{ProcessPath: `/opt/app/tool.exe`}); got != "tool.exe" {
+		t.Fatalf("expected posix basename tool.exe, got %q", got)
+	}
+	if got := connectionProcess(mihomo.Metadata{ProcessPath: `C:\Users\private\not-an-exe`}); got != "" {
+		t.Fatalf("expected non-exe path rejected, got %q", got)
+	}
+	if got := connectionProcess(mihomo.Metadata{ProcessPath: "C:\\bad\\\x00app.exe"}); got != "" {
+		t.Fatalf("expected control char path rejected, got %q", got)
+	}
+}
+
 func TestConnTrackerIdleAndFlush(t *testing.T) {
 	redact.SetRelayGroups([]string{"Relay-Front"})
 	redact.SetRelayKeywords([]string{"relay-kw"})

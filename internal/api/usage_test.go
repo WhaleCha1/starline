@@ -52,4 +52,13 @@ func TestUsageAPI(t *testing.T) {
 	if len(service.Rows) != 3 || service.Rows[0].Key != "claude" || service.Rows[1].Evidence != "ai_client" || service.Rows[2].Evidence != "unknown" || k.reloadedCount != 0 {
 		t.Fatal(service)
 	}
+	if err := s.store.InsertConnSessions(t.Context(), []store.ConnSession{
+		{CloseTS: closeTS, Host: "aicode.googleapis.com", Chain: []string{"Exit", "Gemini"}, DownBytes: 42},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	serviceWithAG := call("?by=service&window=6h", 200)
+	if len(serviceWithAG.Rows) != 4 || serviceWithAG.Rows[0].Key != "antigravity" || serviceWithAG.Rows[0].Evidence != "exact_host" || serviceWithAG.Rows[0].DownBytes != 42 {
+		t.Fatal(serviceWithAG)
+	}
 }

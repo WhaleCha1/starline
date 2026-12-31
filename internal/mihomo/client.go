@@ -111,6 +111,7 @@ type Metadata struct {
 	Host            string `json:"host"`
 	SniffHost       string `json:"sniffHost"`
 	Process         string `json:"process"`
+	ProcessPath     string `json:"processPath,omitempty"`
 }
 
 type ProxiesResponse struct {

@@ -84,16 +84,17 @@ func (s *Server) buildGroupGraph(
 func (s *Server) proxyMetaMap() (map[string]config.ProxyGroupMeta, map[string]config.ProxyNodeMeta, bool) {
 	groups := make(map[string]config.ProxyGroupMeta)
 	nodes := make(map[string]config.ProxyNodeMeta)
-	if s.policyMeta == nil {
+	meta := s.currentPolicyMeta()
+	if meta == nil {
 		return groups, nodes, false
 	}
-	for _, g := range s.policyMeta.ProxyGroups {
+	for _, g := range meta.ProxyGroups {
 		groups[g.Name] = g
 	}
-	for _, n := range s.policyMeta.Proxies {
+	for _, n := range meta.Proxies {
 		nodes[n.Name] = n
 	}
-	return groups, nodes, s.policyMeta.StoreSelected
+	return groups, nodes, meta.StoreSelected
 }
 
 func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {

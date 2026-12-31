@@ -130,7 +130,7 @@ type Server struct {
 	mihomoURL              string
 	kernel                 kernel.Manager
 	logs                   *logging.Manager
-	policyMeta             *config.PolicyMeta
+	policyMeta             atomic.Pointer[config.PolicyMeta]
 	repoRules              []string
 	ruleMatcher            *rules.Matcher
 	checker                *cfgcheck.Checker
@@ -232,7 +232,6 @@ func NewServerWithDeps(deps Deps) *Server {
 		mihomoURL:              deps.MihomoURL,
 		kernel:                 deps.Kernel,
 		logs:                   deps.Logs,
-		policyMeta:             deps.PolicyMeta,
 		repoRules:              deps.RepoRules,
 		ruleMatcher:            deps.RuleMatcher,
 		checker:                deps.Checker,
@@ -270,6 +269,11 @@ func NewServerWithDeps(deps Deps) *Server {
 		protectFn:              secret.Protect,
 		unprotectFn:            secret.Unprotect,
 		mux:                    http.NewServeMux(),
+	}
+	if deps.PolicyMeta != nil {
+		s.policyMeta.Store(deps.PolicyMeta)
+	} else {
+		s.reloadPolicyMeta()
 	}
 	if deps.ServiceAvailable != nil {
 		s.serviceAvailSet = true

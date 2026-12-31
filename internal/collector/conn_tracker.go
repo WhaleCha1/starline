@@ -15,6 +15,7 @@ import (
 	"starline/internal/mihomo"
 	"starline/internal/redact"
 	"starline/internal/store"
+	"starline/internal/website"
 )
 
 type ActiveConnection struct {
@@ -568,7 +569,7 @@ func (t *ConnTracker) ingestSnapshotForEpoch(conns []mihomo.Connection, uploadTo
 				dstIP:        dstIP,
 				dstPort:      strings.TrimSpace(c.Metadata.DestinationPort),
 				network:      strings.ToLower(strings.TrimSpace(c.Metadata.Network)),
-				process:      strings.TrimSpace(c.Metadata.Process),
+				process:      connectionProcess(c.Metadata),
 				rule:         c.Rule,
 				rulePayload:  c.Payload,
 				chain:        chain,
@@ -846,6 +847,21 @@ func (t *ConnTracker) FindChainByHost(host string) []string {
 		}
 	}
 	return best
+}
+
+func connectionProcess(meta mihomo.Metadata) string {
+	if p := strings.TrimSpace(meta.Process); p != "" {
+		return p
+	}
+	rawPath := strings.TrimSpace(meta.ProcessPath)
+	if rawPath == "" {
+		return ""
+	}
+	base := rawPath
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return website.NormalizeProcess(base)
 }
 
 func parseMihomoStart(raw string, fallback time.Time) time.Time {
